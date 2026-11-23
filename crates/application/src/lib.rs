@@ -228,6 +228,26 @@ pub trait LibraryWrites: Send + Sync {
     async fn import(&self, bundle: &ImportBundle) -> Result<bool, PersistenceError>;
     async fn rename(&self, id: &str, title: &str) -> Result<bool, PersistenceError>;
 }
+/// Whether a diarization run speaks for its whole source. Bounded (start or
+/// duration limited) runs stay in history but must not replace full-source
+/// attribution, matching the transcript rule in `current_transcript_segments`.
+/// Cluster-edit runs carry no request, so they inherit the coverage of the
+/// speech run they were derived from; an unresolvable chain is not full.
+pub(crate) fn covers_full_source(run: &ProcessingRun, runs: &[ProcessingRun]) -> bool {
+    let mut current = run;
+    for _ in 0..=runs.len() {
+        let Some(source) = current.configuration["human_edit_source_run"].as_str() else {
+            let request = &current.configuration["request"];
+            return (request["start_ms"].is_null() || request["start_ms"].as_i64() == Some(0))
+                && request["duration_ms"].is_null();
+        };
+        match runs.iter().find(|r| r.id == source) {
+            Some(parent) => current = parent,
+            None => return false,
+        }
+    }
+    false
+}
 #[derive(Clone)]
 pub struct LibraryService {
     queries: Arc<dyn LibraryQueries>,
@@ -299,7 +319,7 @@ impl LibraryService {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        let mut latest = std::collections::BTreeMap::<String, Vec<SpeakerInterval>>::new();
+        let mut latest = std::collections::BTreeMap::<String, (bool, Vec<SpeakerInterval>)>::new();
         for run in d
             .runs
             .iter()
@@ -309,11 +329,21 @@ impl LibraryService {
                 .as_str()
                 .unwrap_or("unknown")
                 .to_owned();
+            let full = covers_full_source(run, &d.runs);
+            if latest
+                .get(&track)
+                .is_some_and(|(current, _)| *current && !full)
+            {
+                continue;
+            }
             if let Ok(intervals) = serde_json::from_value(run.result["intervals"].clone()) {
-                latest.insert(track, intervals);
+                latest.insert(track, (full, intervals));
             }
         }
-        let intervals = latest.into_values().flatten().collect::<Vec<_>>();
+        let intervals = latest
+            .into_values()
+            .flat_map(|(_, intervals)| intervals)
+            .collect::<Vec<_>>();
         d.attributions = parakeet_domain::reconciliation::reconcile(&d.segments, &intervals);
         d.word_attributions = parakeet_domain::word_timing::reconcile_words(
             &d.segments,
@@ -712,6 +742,8 @@ pub mod dictation;
 
 #[cfg(test)]
 mod consent_tests;
+#[cfg(test)]
+mod coverage_tests;
 
 operation_error!(TranscribeMediaError,sources{Import:MediaImportError=>"nested"},values{});
 #[derive(Debug, Clone)]

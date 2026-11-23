@@ -484,19 +484,28 @@ impl SpeakerService {
             .detail(recording_id)
             .await?
             .ok_or_else(|| EnrollmentCandidatesError::NotFound(recording_id.into()))?;
-        let mut latest = std::collections::BTreeMap::new();
+        let mut latest = std::collections::BTreeMap::<String, (bool, &ProcessingRun)>::new();
         for r in d.runs.iter().filter(|r| {
             r.kind == "diarization"
                 && r.status == "completed"
                 && run_ids.is_none_or(|ids| ids.contains(&r.id))
         }) {
             if let Some(track) = r.configuration["track"]["id"].as_str() {
-                latest.insert(track.to_owned(), r);
+                // Explicitly selected runs are honored; otherwise a bounded run
+                // never replaces a full-source run for the same track.
+                let full = run_ids.is_some() || crate::covers_full_source(r, &d.runs);
+                if latest
+                    .get(track)
+                    .is_some_and(|(current, _)| *current && !full)
+                {
+                    continue;
+                }
+                latest.insert(track.to_owned(), (full, r));
             }
         }
         let mut selected =
             std::collections::BTreeMap::<(String, String), EnrollmentCandidate>::new();
-        for (track_id, run) in latest {
+        for (track_id, (_, run)) in latest {
             let Some(track) = d.tracks.iter().find(|t| t.id == track_id && t.available) else {
                 continue;
             };
