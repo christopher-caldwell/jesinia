@@ -2328,6 +2328,98 @@ async fn regression_excerpt_must_not_hide_existing_complete_transcript() {
 }
 
 #[tokio::test]
+async fn regression_scoped_transcript_read_matches_view_across_recordings() {
+    // library/segments.sql repeats the current_transcript_segments selection with
+    // the recording predicate moved inside it. Other recordings' runs must not leak
+    // into the per-track latest-run choice, the import fallback or the
+    // publication-group peer check.
+    async fn complete(s: &SqliteStore, recording: &str, configuration: serde_json::Value) {
+        let mut run = ProcessingRun {
+            id: format!("{recording}-run"),
+            recording_id: recording.into(),
+            kind: "transcription".into(),
+            model: "fixture".into(),
+            model_revision: "v1".into(),
+            status: "running".into(),
+            started_at: "now".into(),
+            completed_at: None,
+            configuration,
+            result: json!({}),
+            error: None,
+        };
+        s.start(&run).await.unwrap();
+        run.status = "completed".into();
+        run.completed_at = Some("now".into());
+        let mut segment = bundle().segments.remove(0);
+        segment.id = format!("{recording}-new");
+        segment.recording_id = recording.into();
+        segment.run_id = run.id.clone();
+        s.finish(&run, &[segment]).await.unwrap();
+    }
+    let (tmp, s) = database().await;
+    for id in ["a", "b", "c", "d", "e"] {
+        let mut b = bundle();
+        b.recording.id = id.into();
+        b.recording.source_key = format!("original:{id}");
+        b.tracks[0].id = format!("{id}-track");
+        b.tracks[0].recording_id = id.into();
+        b.segments[0].id = format!("{id}-import");
+        b.segments[0].recording_id = id.into();
+        b.segments[0].run_id = format!("import:{id}");
+        if id == "e" {
+            b.segments.clear();
+        }
+        s.import(&b).await.unwrap();
+    }
+    // a and b: full-source runs with no track id; b's run is newer than a's.
+    complete(&s, "a", json!({})).await;
+    complete(&s, "b", json!({})).await;
+    // c: imported evidence only.
+    // d: a coordinated batch whose second source completed only under recording e.
+    complete(
+        &s,
+        "d",
+        json!({"track":{"id":"d-1"},"publication_group":{"id":"g","track_ids":["d-1","d-2"]}}),
+    )
+    .await;
+    complete(
+        &s,
+        "e",
+        json!({"track":{"id":"d-2"},"publication_group":{"id":"g","track_ids":["d-2"]}}),
+    )
+    .await;
+    let pool = open_existing(&tmp.path().join("test.db")).await.unwrap();
+    for (id, expected) in [
+        ("a", "a-new"),
+        ("b", "b-new"),
+        ("c", "c-import"),
+        ("d", "d-import"),
+        ("e", "e-new"),
+    ] {
+        let read = s
+            .detail(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .segments
+            .into_iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>();
+        let view = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM current_transcript_segments WHERE recording_id=?1 \
+             ORDER BY start_ms IS NULL,start_ms,ordinal,id",
+        )
+        .bind(id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(read, [expected], "recording {id}");
+        assert_eq!(read, view, "recording {id} differs from the view");
+    }
+    pool.close().await;
+}
+
+#[tokio::test]
 async fn regression_library_search_must_find_corrected_current_text() {
     let (_tmp, s) = database().await;
     s.import(&bundle()).await.unwrap();
