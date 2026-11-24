@@ -2327,6 +2327,185 @@ async fn regression_excerpt_must_not_hide_existing_complete_transcript() {
     );
 }
 
+struct NoRecordingSource;
+#[async_trait::async_trait]
+impl parakeet_application::RecordingSource for NoRecordingSource {
+    async fn discover(
+        &self,
+        _: &std::path::Path,
+    ) -> Result<parakeet_application::Discovery, parakeet_application::CapabilityError> {
+        Err(parakeet_application::CapabilityError::message("unused"))
+    }
+    async fn import_file(
+        &self,
+        _: &std::path::Path,
+    ) -> Result<ImportBundle, parakeet_application::CapabilityError> {
+        Err(parakeet_application::CapabilityError::message("unused"))
+    }
+    async fn inspect_tracks(
+        &self,
+        _: &[AudioTrack],
+    ) -> Result<Vec<serde_json::Value>, parakeet_application::CapabilityError> {
+        Err(parakeet_application::CapabilityError::message("unused"))
+    }
+}
+
+#[tokio::test]
+async fn regression_bounded_diarization_must_not_replace_full_attribution() {
+    use parakeet_application::{LibraryService, cluster_edits::*, speakers::SpeakerService};
+    use std::sync::Arc;
+    let (tmp, store) = database().await;
+    let mut b = bundle();
+    b.tracks[0].available = true;
+    store.import(&b).await.unwrap();
+    let run = |id: &str, kind: &str, request: serde_json::Value| ProcessingRun {
+        id: id.into(),
+        recording_id: "r".into(),
+        kind: kind.into(),
+        model: "fixture".into(),
+        model_revision: "v1".into(),
+        status: "running".into(),
+        started_at: "2020-01-01T00:00:00Z".into(),
+        completed_at: None,
+        configuration: json!({"track":{"id":"track"},"request":request}),
+        result: json!({}),
+        error: None,
+    };
+    let full_request = json!({"start_ms":0,"duration_ms":null});
+    let mut transcript = run("transcript", "transcription", full_request.clone());
+    store.start(&transcript).await.unwrap();
+    transcript.status = "completed".into();
+    let mut early = bundle().segments.remove(0);
+    early.id = "early".into();
+    early.run_id = "transcript".into();
+    early.track_id = Some("track".into());
+    early.start_ms = Some(3000);
+    early.end_ms = Some(4000);
+    let mut late = early.clone();
+    late.id = "late".into();
+    late.ordinal = 1;
+    late.start_ms = Some(11000);
+    late.end_ms = Some(12000);
+    store.finish(&transcript, &[early, late]).await.unwrap();
+    let interval = |start_ms, end_ms, speaker: &str| SpeakerInterval {
+        start_ms,
+        end_ms,
+        speaker: speaker.into(),
+        track_id: Some("track".into()),
+    };
+    // The audited trigger: a bounded run started after the full run.
+    for (id, request, intervals) in [
+        ("full", full_request, vec![interval(2800, 12800, "a")]),
+        (
+            "bounded-after",
+            json!({"start_ms":5000,"duration_ms":5000}),
+            vec![interval(7800, 12800, "b")],
+        ),
+    ] {
+        let mut r = run(id, "diarization", request);
+        store.start(&r).await.unwrap();
+        r.status = "completed".into();
+        r.result = json!({"intervals":intervals});
+        store.finish(&r, &[]).await.unwrap();
+    }
+    let store = Arc::new(store);
+    let library = LibraryService::new(store.clone(), store.clone(), Arc::new(NoRecordingSource));
+    let shown = library.show("r").await.unwrap();
+    for id in ["early", "late"] {
+        let a = shown
+            .attributions
+            .iter()
+            .find(|a| a.segment_id == id)
+            .unwrap();
+        assert_eq!(
+            a.state, "anonymous_model_attribution",
+            "a newer bounded diarization replaced full attribution for {id}"
+        );
+        assert_eq!(a.anonymous_speakers, ["a"], "speaker for {id}");
+    }
+    let speakers = SpeakerService::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        Arc::new(FixtureEngine),
+        Arc::new(FixtureModels),
+    );
+    let candidates = speakers.candidates("r").await.unwrap();
+    assert!(!candidates.is_empty());
+    assert!(
+        candidates.iter().all(|c| c.run_id == "full"),
+        "enrollment candidates came from a bounded run: {:?}",
+        candidates.iter().map(|c| &c.run_id).collect::<Vec<_>>()
+    );
+    let clusters = ClusterEditingService::new(
+        store.clone(),
+        store.clone(),
+        Arc::new(
+            parakeet_infrastructure::jobs::FileProcessingOwnership::for_database(
+                &tmp.path().join("test.db"),
+            )
+            .unwrap(),
+        ),
+    );
+    async fn inspected_run(clusters: &ClusterEditingService, run_id: Option<&str>) -> String {
+        let input = InspectClustersInput {
+            recording_id: "r".into(),
+            track_id: "track".into(),
+            run_id: run_id.map(str::to_owned),
+        };
+        clusters.inspect(input).await.unwrap().run_id
+    }
+    assert_eq!(inspected_run(&clusters, None).await, "full");
+    assert_eq!(
+        inspected_run(&clusters, Some("bounded-after")).await,
+        "bounded-after",
+        "an explicit run is still inspectable"
+    );
+    // A cluster edit inherits its source's coverage through the edit chain.
+    let bounded_edit = clusters
+        .edit(EditClustersInput {
+            recording_id: "r".into(),
+            run_id: "bounded-after".into(),
+            edit: ClusterEdit::Split {
+                speaker: "b".into(),
+                at_ms: 10000,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(inspected_run(&clusters, None).await, "full");
+    clusters
+        .edit(EditClustersInput {
+            recording_id: "r".into(),
+            run_id: bounded_edit.id,
+            edit: ClusterEdit::Undo,
+        })
+        .await
+        .unwrap();
+    assert_eq!(inspected_run(&clusters, None).await, "full");
+    let full_edit = clusters
+        .edit(EditClustersInput {
+            recording_id: "r".into(),
+            run_id: "full".into(),
+            edit: ClusterEdit::Split {
+                speaker: "a".into(),
+                at_ms: 8000,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(inspected_run(&clusters, None).await, full_edit.id);
+    let shown = library.show("r").await.unwrap();
+    assert!(
+        shown
+            .attributions
+            .iter()
+            .filter(|a| a.segment_id == "early" || a.segment_id == "late")
+            .all(|a| a.state == "anonymous_model_attribution"),
+        "an edit of the full run must stay current over bounded history"
+    );
+}
+
 #[tokio::test]
 async fn regression_scoped_transcript_read_matches_view_across_recordings() {
     // library/segments.sql repeats the current_transcript_segments selection with

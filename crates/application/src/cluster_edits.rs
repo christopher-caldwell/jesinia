@@ -69,21 +69,26 @@ impl ClusterEditingService {
             .iter()
             .find(|t| t.id == input.track_id)
             .ok_or_else(|| InspectClustersError::NotFound(input.track_id.clone()))?;
-        let run = detail
+        let newest_first: Vec<&ProcessingRun> = detail
             .runs
             .iter()
             .rev()
-            .find(|r| {
+            .filter(|r| {
                 r.status == "completed"
                     && r.kind == "diarization"
                     && r.configuration["track"]["id"] == input.track_id
                     && input.run_id.as_ref().is_none_or(|id| *id == r.id)
             })
-            .ok_or_else(|| {
-                InspectClustersError::NotFound(
-                    "no completed diarization for this source/run".into(),
-                )
-            })?;
+            .collect();
+        // Without an explicit run, a bounded run never hides a full-source one.
+        let selected: Option<&ProcessingRun> = newest_first
+            .iter()
+            .copied()
+            .find(|r| input.run_id.is_some() || crate::covers_full_source(r, &detail.runs))
+            .or_else(|| newest_first.first().copied());
+        let run = selected.ok_or_else(|| {
+            InspectClustersError::NotFound("no completed diarization for this source/run".into())
+        })?;
         let intervals: Vec<SpeakerInterval> =
             serde_json::from_value(run.result["intervals"].clone())
                 .map_err(|e| ValidationError(e.to_string()))?;
