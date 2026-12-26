@@ -2,38 +2,11 @@
 
 A personal Apple Silicon macOS transcription workbench: one Rust application core, a JSON CLI, and a native GPUI desktop. This is an initial working implementation, not a completed or human-validated MacParakeet replacement.
 
-The development library already contains ten imported MacParakeet records (six meetings and four media items), plus public evaluation fixtures. Original recordings remain referenced in place. No source files or source database are modified. Model weights, private transcripts, audio, embeddings, caches and test databases are excluded from Git.
+## Start on a fresh Mac
 
-## Try the existing development library
+Clone the repository and follow the [Mac mini development handoff](docs/mac-mini-handoff.md) to install build prerequisites, create a separate library and run the app. Each checkout starts without a library or model weights. The command examples below use `.local/app`; substitute the data root of the library you want to open.
 
-```sh
-scripts/run-desktop .local/app
-
-target/debug/parakeet --data-root .local/app doctor
-target/debug/parakeet --data-root .local/app meetings list
-target/debug/parakeet --data-root .local/app models selected
-```
-
-The app bundle is `target/Parakeet Local.app`. Use the launcher above to select the existing development library explicitly. Opening the bundle directly selects `~/Library/Application Support/ParakeetLocal`; desktop startup never creates or migrates a library silently.
-
-## Build and initialize a separate library
-
-Requirements: Apple Silicon, macOS 14+, Rust 1.99.1, macOS command-line developer tools, CMake, FFmpeg/FFprobe, and yt-dlp for requested YouTube operations. The current build works with Swift 5.8.1 and the macOS 13.3 SDK. `scripts/cargo` avoids an older Homebrew compiler taking precedence over the pinned rustup compiler.
-
-```sh
-scripts/build-app
-scripts/cargo test --workspace
-scripts/cargo clippy --workspace --all-targets -- -D warnings
-
-# Explicit provisioning, using an independent storage directory:
-target/debug/parakeet --data-root /path/to/new-library db create
-target/debug/parakeet --data-root /path/to/new-library db migrate
-target/debug/parakeet --data-root /path/to/new-library models install whisper-base.en
-target/debug/parakeet --data-root /path/to/new-library models install nemotron3-fast128
-scripts/run-desktop /path/to/new-library
-```
-
-Ordinary operations do not migrate databases or download weights. SQLx checked-query metadata is committed in `.sqlx`; builds use it offline. After changing SQL or migrations, `scripts/prepare-sql` creates an isolated compiler-only schema and regenerates that metadata. It requires `sqlx-cli` 0.8.6 built with SQLite support.
+The original development library lives outside version control and references original recordings in place. If you already have that library on this Mac, open it with `scripts/run-desktop .local/app`.
 
 ## Useful commands
 
@@ -73,7 +46,7 @@ Speakers expose profile creation/rename/deletion, verified `enroll`, `examples`,
 
 `storage usage`, `storage policy` and `storage preview` inspect local file usage and conservative retention candidates. `storage preview --completed-scratch-days 30` is hypothetical; `storage set-policy --completed-scratch-days 30 --expected-revision N` saves only the preview threshold. Keep all is the default. No cleanup executor or automatic removal is enabled. Schema 4 requires explicit `db migrate`. See [scope, commands and protection rules](docs/storage.md).
 
-`capture devices`, `permissions` and `recoverable` are inspections. `capture record` needs an explicit microphone UID and/or `--system`; `capture recover` is restricted to this application's own capture directories. `dictation listen` starts the configured native hold bindings. `dictation history` and `dictation show ID` expose retained results. `dictation audio-settings` without flags is read-only; `--microphone-uid UID`, `--clear-microphone` and `--system true|false` change only the requested preferences. Shortcut settings accept editable JSON through `shortcuts set FILE` and are also editable in GPUI. `meetings play-segment RECORDING_ID SEGMENT_ID` resolves playback from the shared timeline service.
+`capture devices`, `permissions` and `recoverable` are inspections. `capture record` needs an explicit microphone UID and/or `--system`; `capture recover` is restricted to this application's own capture directories. `dictation listen` starts the configured native hold bindings. `dictation history` and `dictation show ID` expose retained results. `dictation audio-settings` without flags is read-only; `--microphone-uid UID`, `--clear-microphone` and `--system true|false` change only the requested preferences. Shortcut settings accept editable JSON through `shortcuts set FILE` and are also editable in GPUI. Meeting finalization and analysis on the same data root give way to dictation at [model-specific safe points](docs/architecture.md#dictation-priority). `meetings play-segment RECORDING_ID SEGMENT_ID` resolves playback from the shared timeline service.
 
 `prompts put FILE` saves a disabled authorization state unless `--authorize` is explicitly supplied; `prompts revoke ID` revokes it. Profiles specify an exact bundle identifier, user prompt, absolute CLI executable, argument array, declared local/remote route and timeout. `prompts test BUNDLE_ID TEXT --dry-run` resolves without execution. No remote route has been authorized during development.
 

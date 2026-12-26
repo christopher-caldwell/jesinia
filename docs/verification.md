@@ -202,11 +202,11 @@ Schema 4→5 migration passed on an isolated SQLite snapshot and then on the per
 
 Staging retains bytes on the same volume and reclaims **zero space**. Permanent reclamation, expiry and batches above 128 files/512 MiB are not implemented. Advisory coordination covers current cooperating processes for the selected database/root; direct database edits, old binaries and arbitrary external filesystem writers remain outside it. Moving/replacing the root or database invalidates automatic review restoration. Source audio and uncertain/recoverable work remain protected.
 
-Next independent step: background job scheduling with explicit dictation priority and durable queue state, building on the current model ownership and cancellation controls. Current knowledge and simulated/public fixtures are sufficient; the separate physical microphone/keyboard, M3 and personal-identity acceptance checks still require their respective evidence.
+Background meeting work now gives way to dictation at model-specific safe points. Durable job scheduling remains open.
 
 ## Dictation priority over meeting work
 
-Meeting finalization and analysis now yield to dictation; this replaces the "explicit dictation priority" next step above and below. There is still no durable job queue, and a second dictation is not queued behind the first. See [the design and limits](architecture.md#dictation-priority).
+Meeting finalization and analysis now yield to dictation at model-specific safe points. Durable job queuing and queuing a second dictation remain open. See [the design and limits](architecture.md#dictation-priority).
 
 Simulated only: wired tests run the real dictation, processing and meeting services on an isolated SQLite database with synthetic audio and an engine double that takes turns through the production lease and lock files, in one process and across two test processes. Lock tests cover yielding, waiting, cancellation, release and a changed model; a fake script stands in for the Nemotron child. Gated tests claim during an inference call, asserting dictation goes before the next decode, and during preparation of the next; the speaker embedding window loop runs with stubbed model calls. The shipped desktop and CLI binaries have not been run against each other.
 
@@ -232,4 +232,10 @@ The release CLI inspected ten actual source records without changing the origina
 
 Backed-up personal schema 5→6 migration passed an isolated rehearsal, preserved all 15 existing table hashes, 18 recordings, exact three confirmed samples, selected models and 48 original artifact fingerprints/JSON hashes. Keep all/revision 0 and both automatic after-Stop options remain off. No personal cleanup or remote AI occurred. Private receipts are in `.local/integrated-pass/`; portable numeric results omit content/identities.
 
-Next: job scheduling and explicit dictation priority; current knowledge and fixtures suffice. Physical capture/keyboard/editor, Bluetooth/M3 and additional personal-quality validation remain separate user/hardware checkpoints.
+Durable job scheduling remains open. The [Mac mini development handoff](mac-mini-handoff.md#checks-on-the-mac-mini) lists the remaining device checks.
+
+## Mac mini handoff verification
+
+On December 26, 2026, the combined dictation changes passed the locked offline workspace suite on arm64 macOS 26.7.3 with Rust 1.99.1. **158 tests passed, zero failed and three opt-in probes were skipped** (native cleanup fixture, decoder resources and real model reuse). Formatting and locked offline Clippy passed for both the default and desktop performance configurations.
+
+The debug app bundle built with Swift 6.4 and the macOS 27 SDK, and strict ad-hoc signature verification passed. Upstream Rust and Swift compiler warnings remain. Synthetic capture passed 17 cases, synthetic delivery passed 35 cases, and the private pasteboard test passed, including killed-process recovery. CLI provisioning and migration of a fresh temporary library verified SQLite integrity and schema 6. These checks used synthetic data and local fixtures. Real model contention, sleep/wake, editor insertion and the physical device checks remain on the [Mac mini checklist](mac-mini-handoff.md#checks-on-the-mac-mini).
