@@ -27,6 +27,12 @@ python3 scripts/package_macos.py build
 
 Mount the DMG and copy the app out. Check the bundle version and strict `codesign` verification, and launch using a disposable library. Exercise the bundled CLI and Swift helpers. The build receipt under `target/` binds the DMG bytes to the tested checkout. Keep development copies and test keys away from the tagged release.
 
+## Store the signing key in 1Password
+
+Save the existing private key as a Document item in your personal Private vault. Enable the 1Password desktop app’s CLI integration. In `${XDG_CONFIG_HOME:-$HOME/.config}/parakeet-local/1password-signing-key`, save the 1Password account address, vault ID and Document item ID, in that order on three separate lines. This file contains item references only. [1Password CLI setup](https://developer.1password.com/docs/cli/app-integration/) · [Document commands](https://developer.1password.com/docs/cli/reference/management-commands/document/)
+
+The signing script retrieves the key into a private temporary directory, signs with Minisign, then removes the temporary copy. To use a key file directly, pass its path as the second argument to `scripts/sign_release.sh`.
+
 ## Sign and publish
 
 Set `version` to the actual workspace version. Pushing the tag leaves the published release in place until the script promotes the finished draft.
@@ -34,7 +40,7 @@ Set `version` to the actual workspace version. Pushing the tag leaves the publis
 ```sh
 set -e
 version=0.0.1
-bash scripts/sign_release.sh "$version" "$HOME/.config/parakeet-local/release.key"
+bash scripts/sign_release.sh "$version"
 git tag "v$version"
 git push origin "refs/tags/v$version"
 bash scripts/publish_release.sh "v$version"
