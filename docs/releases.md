@@ -1,5 +1,7 @@
 # Install and release Parakeet Local
 
+[Agent release runbook](#agent-release-runbook)
+
 ## Install on a Mac
 
 Download `Parakeet-Local-<version>-macos-arm64.dmg` from [GitHub Releases](https://github.com/christopher-caldwell/parakeet_local/releases), open it, drag **Parakeet Local** to **Applications**, and eject the disk image. The build is ad-hoc signed and unnotarized, like Smaller Talk. If macOS blocks a download you trust, see [Apple’s instructions for opening it](https://support.apple.com/en-us/102445).
@@ -12,40 +14,73 @@ Back up the library with Parakeet Local and its CLI processes closed. Then open 
 
 If the app cannot relaunch, install a verified copy from GitHub Releases. An interruption during replacement can leave `.Parakeet Local.app.old` or `.Parakeet Local.app.new` next to the app. With the app and CLI closed, move these aside before retrying the installation. Use the old copy only after identifying and verifying it. An older app may need the pre-migration library backup if the library was migrated after the update.
 
-## Prepare a release
+## Agent release runbook
 
-Build on an Apple Silicon Mac with the [development prerequisites](mac-mini-handoff.md). Install Minisign and authenticate the GitHub CLI. Create a dedicated release key once. With Homebrew Minisign, run `minisign -G -p release.pub -s "$HOME/.config/parakeet-local/release.key"` after creating the private directory. For unattended signing, add `-W` to create a key without a passphrase. Keep the private key outside the repo with access restricted to your account and back it up securely. Track `release.pub` or provide the same public key file with `--public-key`. Existing app installations trust that key. Plan a trust transition before changing it.
+When the maintainer asks for a public release, take the requested version through the release PR, signed installer, GitHub draft, publication, and public verification. Run the commands from the `parakeet_local` repository root on the local Apple Silicon Mac. The flow follows [Smaller Talk](https://github.com/christopher-caldwell/smaller_talk/blob/v0.9.0/docs/releases.md).
 
-Set `[workspace.package].version` in `Cargo.toml` and refresh `Cargo.lock` with `scripts/cargo metadata --format-version 1`. Include both files in the release PR. Run formatting, workspace tests and Clippy. Build the exact merged commit from a clean checkout. If the merged tree differs from the one you tested, rebuild and retest the merged tree.
+### 1. Start from the current release state
+
+Check `git status --short --branch`, confirm `origin` points to `christopher-caldwell/parakeet_local`, and check GitHub CLI access with `gh auth status` and `gh repo view --json viewerPermission,defaultBranchRef`. Check the latest stable release, and look up the requested tag and release on both sides before creating anything. If the tag or draft already exists, use [Resume an interrupted release](#resume-an-interrupted-release).
+
+With `version` set to the requested version, these commands show the starting state.
+
+```sh
+gh api repos/christopher-caldwell/parakeet_local/releases/latest --jq .tag_name
+git tag --list "v$version"
+git ls-remote --tags origin "refs/tags/v$version" "refs/tags/v$version^{}"
+gh release view "v$version" --repo christopher-caldwell/parakeet_local --json isDraft,tagName,url,assets
+```
+
+Use the [Mac build prerequisites](mac-mini-handoff.md#build-and-open-a-fresh-library), plus `gh`, `minisign`, and `op`. Preserve existing work and use a clean checkout for packaging. Use a temporary library for launch and update checks.
+
+### 2. Locate the signing key
+
+The Parakeet Local Minisign private key is the Document named **Parakeet Local release signing key** in the maintainer’s personal **Private** vault in 1Password (`my.1password.com`). On the release Mac, use the existing lookup file at `~/.config/parakeet-local/1password-signing-key`, or under `$XDG_CONFIG_HOME` if set. It holds three lines in order, the account address, vault ID, and Document item ID. If it is missing, use `op --account my.1password.com vault list` and `op --account my.1password.com document list --vault Private` to recover those references. If the 1Password CLI prompts for approval through the desktop app, ask the maintainer to approve it on the Mac and then retry. [1Password CLI setup](https://developer.1password.com/docs/cli/app-integration/) · [Document commands](https://developer.1password.com/docs/cli/reference/management-commands/document/)
+
+Keep using the key that matches the tracked `release.pub`. Installed apps trust it, and changing it requires a planned trust transition. Let `scripts/sign_release.sh` handle retrieval, signing, verification, and temporary file cleanup. Keep the key contents out of chat, command arguments, logs, and Git. The local recovery copy is `~/.config/parakeet-local/release.key`. Use an explicit key file argument only for an authorized recovery or the Actions signing job.
+
+### 3. Merge and build the release version
+
+Set `[workspace.package].version` in `Cargo.toml` and refresh `Cargo.lock` with `scripts/cargo metadata --format-version 1`. Include both in the release PR along with the changes being released. Compare local `main` with `origin/main` so the PR includes any approved local release tooling changes. Run the gates below. Merge the tested PR, then confirm the merged tree matches the tested tree. If it differs, repeat the gates there. Build the DMG from the exact merged commit with a clean checkout.
 
 ```sh
 scripts/cargo fmt --all --check
 scripts/cargo test --workspace --locked
 scripts/cargo clippy --workspace --all-targets --locked -- -D warnings
+```
+
+```sh
 python3 scripts/package_macos.py build
 ```
 
-Mount the DMG and copy the app out. Check the bundle version and strict `codesign` verification, and launch using a disposable library. Exercise the bundled CLI and Swift helpers. The build receipt under `target/` binds the DMG bytes to the tested checkout. Keep development copies and test keys away from the tagged release.
+The output is `target/Parakeet-Local-<version>-macos-arm64.dmg` and its build receipt, `target/Parakeet-Local-<version>-macos-arm64.dmg.json`. Mount the image and check the Applications link, bundle version, and strict signature with `codesign --verify --deep --strict`. Copy the app out and open it with `open -na '<copied app path>' --args --data-root '<temporary library path>'`. Exercise the bundled CLI and the two Swift helpers. Use the synthetic checks in the [Mac mini handoff](mac-mini-handoff.md#checks-on-the-mac-mini) for the capture bridge.
 
-## Store the signing key in 1Password
+### 4. Sign, tag, and publish
 
-Save the existing private key as a Document item in your personal Private vault. Enable the 1Password desktop app’s CLI integration. In `${XDG_CONFIG_HOME:-$HOME/.config}/parakeet-local/1password-signing-key`, save the 1Password account address, vault ID and Document item ID, in that order on three separate lines. This file contains item references only. [1Password CLI setup](https://developer.1password.com/docs/cli/app-integration/) · [Document commands](https://developer.1password.com/docs/cli/reference/management-commands/document/)
-
-The signing script retrieves the key into a private temporary directory, signs with Minisign, then removes the temporary copy. To use a key file directly, pass its path as the second argument to `scripts/sign_release.sh`.
-
-## Sign and publish
-
-Set `version` to the actual workspace version. Pushing the tag leaves the published release in place until the script promotes the finished draft.
+Set `version` to the requested version that now appears in `Cargo.toml`, without the `v` prefix. Run these commands from the clean release checkout.
 
 ```sh
 set -e
-version=0.0.1
+version='<release version>'
 bash scripts/sign_release.sh "$version"
+python3 scripts/package_macos.py verify "$version" --publish >/dev/null
 git tag "v$version"
 git push origin "refs/tags/v$version"
 bash scripts/publish_release.sh "v$version"
 ```
 
-The script verifies the signature and version, checks the remote tag against `HEAD`, uploads the DMG and signature to a draft, checks the asset names, then publishes it as latest. If interrupted, inspect the draft and its existing assets before resuming. Keep published tags and assets fixed. After publishing, download the public pair, verify the Minisign signature and its `version:<version>` trusted comment, and try **Check for Updates…** from the prior installed version.
+The tag points to the tested commit. Pushing it leaves the current release in place. The publish script checks the remote tag and signed DMG, uploads the DMG and `.minisig` to a draft, checks both asset names, then publishes the draft as latest.
 
-If local publishing is unavailable, push the tested tag and use `gh workflow run release.yml --ref "v$version"`. Configure `PARAKEET_RELEASE_SIGNING_KEY` as a repository Actions secret for the unattended signing key. Use the tracked `release.pub` or set `PARAKEET_RELEASE_PUBLIC_KEY` as an Actions variable. Dispatch the workflow in place of running the local publish script for that tag. [Release workflow](../.github/workflows/release.yml)
+### 5. Verify the published release
+
+Check that GitHub’s latest stable release is `v<version>` and the remote tag still resolves to the tested commit. Download both assets from their public URLs to a temporary directory. Compare their bytes to the signed local pair, then verify the downloaded DMG with `minisign -V -H -p release.pub -m '<downloaded DMG>'` and confirm `Trusted comment: version:<version>`. Check the mounted copy’s bundle version and strict code signature.
+
+Run **Check for Updates… → Install and Restart** in a disposable copy of the previous version with a temporary library. Confirm the new version opens the same library, and that a second check reports it is current. For the first release, a disposable local build with a lower version can exercise the same path. Keep the signed pair, build receipt, and verification logs. Remove temporary test copies once the app has quit and the disk images are ejected. Report the public release and download links, the tagged commit, the verification results, and any checks left open. See the [v0.0.1 release evidence](verification.md#published-v001) for the completed sequence.
+
+### Resume an interrupted release
+
+Inspect the remote tag, draft state, and assets with `git ls-remote` and `gh release view "v$version" --repo christopher-caldwell/parakeet_local --json isDraft,isPrerelease,tagName,url,assets`. Reuse a matching tag and any local artifact that still passes `package_macos.py verify "$version" --publish`. That verification requires the original build receipt and the exact clean tagged checkout. If a draft exists, compare its assets with the verified local files, upload only missing files, and confirm the complete matching pair before `gh release edit "v$version" --repo christopher-caldwell/parakeet_local --draft=false --latest`. If the release is public, continue at public verification. Keep published tags and assets fixed. A conflicting tag or asset needs resolution before promotion.
+
+### GitHub Actions fallback
+
+If local publishing is unavailable and the signing secret is already configured, run `gh workflow run release.yml --repo christopher-caldwell/parakeet_local --ref "v$version"` against the tested remote tag in place of local publishing. The workflow uses the repository’s `PARAKEET_RELEASE_SIGNING_KEY` secret and the tracked `release.pub`. Wait for the workflow result and complete the same public verification. If the secret is missing, report that blocker before sending signing key material to GitHub. [Release workflow](../.github/workflows/release.yml)
