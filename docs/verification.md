@@ -250,4 +250,12 @@ The mounted app copy showed **Set Up** for a new library. After confirmation it 
 
 Minisign verified the local DMG and its `version:0.1.0` comment using a disposable key. A locally signed image declaring 0.1.1 replaced a disposable copy through the same install engine. The probe exercised missing signatures, a mismatched version and a parked prior bundle. Exact asset selection was tested with the signature listed before the DMG. The real packager rejected a mismatched version and a dirty checkout for publication. A simulated GitHub CLI exercised wrong-tag and missing-asset refusal, followed by editing a complete draft to latest.
 
-The public publish and GitHub Actions dispatch, a live update and restart from one published version to the next, Gatekeeper on a freshly downloaded copy, a macOS 14 launch, real inference from the installed package and hardware permissions after replacement remain unverified. Local test artifacts use a disposable key. Verification logs are in `.local/release-verification/`.
+The first rehearsal used a disposable key. Verification logs are in `.local/release-verification/`.
+
+## Published v0.0.1
+
+The [first public release](https://github.com/christopher-caldwell/parakeet_local/releases/tag/v0.0.1) was built from the merged release PR at `c3153ed75f8cb80207c2427ad4a8affa633df411`. The local draft-first publish flow promoted it to latest. Both public downloads matched the local artifacts byte for byte. Minisign verified the DMG and the `version:0.0.1` trusted comment with the tracked public key. The mounted app passed strict ad-hoc signature verification.
+
+A disposable local `0.0.0` build found `0.0.1` through **Check for Updates…**, installed the public DMG and restarted with the same selected library. SQLite integrity and the recording metadata, including a title override, matched after the update. A second check in the updated app reported **Parakeet Local is up to date**. Private receipts are in `.local/v0.0.1-release/`.
+
+This release was published locally. The Actions fallback, browser-download Gatekeeper flow, a launch on macOS 14, installed-package inference and hardware permissions after replacement remain unverified.
