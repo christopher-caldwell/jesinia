@@ -304,7 +304,7 @@ impl AudioCapture for NativeBridge {
             .map_err(CapabilityError::new)?;
         let options = directory.join("session.json");
         let created_at = now();
-        let value = json!({"id":id,"created_at":created_at,"directory":directory,"title":request.title,"microphone_uid":request.microphone_uid,"system_audio":request.system_audio,"maximum_seconds":request.maximum_seconds,"final_transcription":request.final_transcription,"state":"starting"});
+        let value = json!({"id":id,"created_at":created_at,"directory":directory,"title":request.title,"microphone_uid":request.microphone_uid,"system_audio":request.system_audio,"maximum_seconds":request.maximum_seconds,"final_transcription":request.final_transcription,"dictation":request.release.is_some(),"state":"starting"});
         tokio::fs::write(
             &options,
             serde_json::to_vec_pretty(&value).map_err(CapabilityError::new)?,
@@ -385,7 +385,11 @@ impl AudioCapture for NativeBridge {
                 break status;
             }
             if stop.load(Ordering::SeqCst) && stopping.is_none() {
-                let _ = stdin.write_all(b"stop\n").await;
+                let command = match request.release.as_ref().and_then(|at| at.get()) {
+                    Some(at) => format!("stop {at}\n"),
+                    None => "stop\n".into(),
+                };
+                let _ = stdin.write_all(command.as_bytes()).await;
                 stopping = Some(tokio::time::Instant::now());
             }
             if tokio::time::Instant::now() >= deadline
@@ -545,5 +549,93 @@ pub struct StderrDictationObserver;
 impl parakeet_application::dictation::DictationObserver for StderrDictationObserver {
     fn event(&self, event: Value) {
         eprintln!("dictation: {event}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    // A shell script stands in for the helper: it keeps the stop command and writes its report.
+    async fn record(
+        release: Option<ReleaseTime>,
+        errors: &str,
+        session_errors: &str,
+    ) -> (ImportBundle, String, Value) {
+        let tmp = tempfile::tempdir().unwrap();
+        let audio = tmp.path().join("synthetic.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut wav = hound::WavWriter::create(&audio, spec).unwrap();
+        for _ in 0..16000 {
+            wav.write_sample(0i16).unwrap();
+        }
+        wav.finalize().unwrap();
+        let helper = tmp.path().join("helper");
+        std::fs::write(
+            &helper,
+            format!(
+                r#"#!/bin/sh
+d=$(dirname "$2")
+read -r command
+printf '%s' "$command" > "$d/stop"
+cp "{audio}" "$d/microphone-raw.caf"
+printf '{{"schema":"com.parakeet.local.capture","schemaVersion":1,"meeting":{{"id":"m"}}}}' > "$d/manifest.json"
+printf '{{"requestedMicrophoneUID":"mic","requestedSystemAudio":false,"sourceAlignment":{{"microphone":{{"startOffsetMs":0,"sampleRate":16000,"writtenFrameCount":16000,"timelineFrameCount":16000,"droppedBuffers":0,"gaps":[],"errors":{errors},"firstBufferReceived":true}}}},"errors":{session_errors}}}' > "$d/meeting-recording-metadata.json"
+"#,
+                audio = audio.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let bridge = NativeBridge::new(helper, tmp.path().join("data"));
+        let request = CaptureRecordingInput {
+            microphone_uid: Some("mic".into()),
+            system_audio: false,
+            title: "Synthetic".into(),
+            maximum_seconds: 5,
+            final_transcription: None,
+            release,
+        };
+        let bundle = AudioCapture::record(&bridge, &request, Arc::new(AtomicBool::new(true)))
+            .await
+            .unwrap();
+        let directory = PathBuf::from(&bundle.tracks[0].path)
+            .parent()
+            .unwrap()
+            .to_owned();
+        let command = std::fs::read_to_string(directory.join("stop")).unwrap();
+        let session =
+            serde_json::from_slice(&std::fs::read(directory.join("session.json")).unwrap())
+                .unwrap();
+        (bundle, command, session)
+    }
+
+    #[tokio::test]
+    async fn dictation_stop_carries_release_time_and_microphone_errors_warn() {
+        let release = ReleaseTime::default();
+        release.set(1234.5).unwrap();
+        let (bundle, command, session) = record(Some(release), "[]", "[]").await;
+        assert_eq!(command, "stop 1234.5");
+        assert_eq!(session["dictation"], true);
+        assert!(bundle.warnings.is_empty(), "{:?}", bundle.warnings);
+
+        let (bundle, command, session) = record(None, r#"["Microphone disconnected"]"#, "[]").await;
+        assert_eq!(command, "stop");
+        assert_eq!(session["dictation"], false);
+        assert_eq!(bundle.warnings.len(), 1, "{:?}", bundle.warnings);
+        assert_eq!(
+            bundle.recording.metadata["state"],
+            "partial_needs_inspection"
+        );
+
+        // A failure of the whole session can leave the track's own report clean.
+        let (bundle, ..) = record(None, "[]", r#"["No usable buffers within 12 seconds"]"#).await;
+        assert_eq!(bundle.warnings.len(), 1, "{:?}", bundle.warnings);
     }
 }

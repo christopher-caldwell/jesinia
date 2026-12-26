@@ -119,6 +119,12 @@ fn parse_folder(folder: &Path) -> Result<ImportBundle, CapabilityError> {
             .filter(|x| *x >= 0),
         metadata: json!({"source_id":source_id,"source_folder":folder,"manifest":manifest,"capture":metadata,"imported_claims_verified":false}),
     };
+    // The session can fail while every track's own report stays clean.
+    if native && metadata["errors"].as_array().is_some_and(|e| !e.is_empty()) {
+        warnings.push(format!(
+            "{source_id}: capture session errors; inspect source report"
+        ));
+    }
     let mut tracks = vec![];
     for (kind, key, current, legacy) in [
         (

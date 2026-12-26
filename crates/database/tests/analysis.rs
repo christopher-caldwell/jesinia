@@ -526,6 +526,7 @@ async fn after_stop_intent_preflights_and_completes_shared_workflow() {
                     title: "Synthetic meeting".into(),
                     maximum_seconds: 1,
                     final_transcription: None,
+                    release: None,
                 },
                 transcribe_after_stop: true,
                 analyze_speakers: true,
@@ -569,6 +570,7 @@ async fn after_stop_analysis_failure_can_resume_through_finalization() {
                     title: "Synthetic meeting".into(),
                     maximum_seconds: 1,
                     final_transcription: None,
+                    release: None,
                 },
                 transcribe_after_stop: true,
                 analyze_speakers: true,
@@ -659,7 +661,8 @@ async fn wrong_model_role_refuses_capture_and_pending_analysis_protects_processi
                         system_audio: true,
                         title: "Synthetic meeting".into(),
                         maximum_seconds: 1,
-                        final_transcription: None
+                        final_transcription: None,
+                        release: None,
                     },
                     transcribe_after_stop: true,
                     analyze_speakers: true
@@ -682,7 +685,8 @@ async fn wrong_model_role_refuses_capture_and_pending_analysis_protects_processi
                         system_audio: true,
                         title: "Synthetic meeting".into(),
                         maximum_seconds: 1,
-                        final_transcription: None
+                        final_transcription: None,
+                        release: None,
                     },
                     transcribe_after_stop: true,
                     analyze_speakers: true

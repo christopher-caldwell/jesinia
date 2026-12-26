@@ -647,7 +647,8 @@ async fn cluster_edits_and_repeated_undo_preserve_original_runs() {
     );
 }
 
-struct FixtureCapture;
+#[derive(Default)]
+struct FixtureCapture(Vec<String>);
 #[async_trait::async_trait]
 impl parakeet_application::capture::AudioCapture for FixtureCapture {
     fn current_status(&self) -> serde_json::Value {
@@ -668,6 +669,7 @@ impl parakeet_application::capture::AudioCapture for FixtureCapture {
     ) -> Result<ImportBundle, parakeet_application::CapabilityError> {
         let mut b = bundle();
         b.tracks[0].available = true;
+        b.warnings = self.0.clone();
         Ok(b)
     }
     async fn recoverable(
@@ -735,15 +737,15 @@ impl parakeet_application::processing::SpeechProcessing for UncertainEngine {
 }
 async fn dictate_fixture(
     cancel: bool,
+    warnings: Vec<String>,
+    engine: std::sync::Arc<dyn parakeet_application::processing::SpeechProcessing>,
 ) -> (
     tempfile::TempDir,
     SqliteStore,
     parakeet_application::dictation::DictationReceipt,
     usize,
 ) {
-    use parakeet_application::{
-        capture::CaptureService, dictation::*, processing::ProcessingService, settings::*,
-    };
+    use parakeet_application::{capture::CaptureService, dictation::*, settings::*};
     use std::sync::Arc;
     let (tmp, store) = database().await;
     let store = Arc::new(store);
@@ -768,21 +770,11 @@ async fn dictate_fixture(
         })
         .await
         .unwrap();
-    let capture = Arc::new(CaptureService::new(Arc::new(FixtureCapture), store.clone()));
-    let processing = Arc::new(ProcessingService::new(
-        store.clone(),
-        store.clone(),
-        Arc::new(FixtureModels),
-        Arc::new(UncertainEngine),
-        store.clone(),
-        Arc::new(
-            parakeet_infrastructure::jobs::FileProcessingOwnership::for_database(
-                &tmp.path().join("test.db"),
-            )
-            .unwrap(),
-        ),
+    let capture = Arc::new(CaptureService::new(
+        Arc::new(FixtureCapture(warnings)),
         store.clone(),
     ));
+    let processing = controlled_service(&tmp, store.clone(), engine, store.clone(), store.clone());
     let service = DictationService::new(capture, processing, settings, spy.clone(), store.clone());
     let control = DictationControl::default();
     if cancel {
@@ -808,7 +800,8 @@ async fn dictate_fixture(
 #[tokio::test]
 async fn cancelled_dictation_never_runs_models_ai_or_insertion() {
     use parakeet_application::dictation::DictationQueries;
-    let (_tmp, store, receipt, calls) = dictate_fixture(true).await;
+    let (_tmp, store, receipt, calls) =
+        dictate_fixture(true, vec![], std::sync::Arc::new(UncertainEngine)).await;
     assert_eq!(calls, 0);
     assert_eq!(receipt.status, "cancelled");
     assert!(store.detail("r").await.unwrap().unwrap().runs.is_empty());
@@ -820,7 +813,8 @@ async fn cancelled_dictation_never_runs_models_ai_or_insertion() {
 #[tokio::test]
 async fn uncertain_dictation_retains_text_without_ai_or_automatic_insertion() {
     use parakeet_application::dictation::DictationQueries;
-    let (_tmp, store, receipt, calls) = dictate_fixture(false).await;
+    let (_tmp, store, receipt, calls) =
+        dictate_fixture(false, vec![], std::sync::Arc::new(UncertainEngine)).await;
     assert_eq!(calls, 0);
     assert_eq!(receipt.status, "retained_after_failure");
     assert_eq!(receipt.raw, "Potentially fabricated speech");
@@ -829,6 +823,240 @@ async fn uncertain_dictation_retains_text_without_ai_or_automatic_insertion() {
         store.dictations().await.unwrap()[0].raw,
         "Potentially fabricated speech"
     );
+}
+
+struct FailingEngine;
+#[async_trait::async_trait]
+impl parakeet_application::processing::SpeechProcessing for FailingEngine {
+    async fn process(
+        &self,
+        _: &parakeet_application::processing::RunProcessingInput,
+        _: &AudioTrack,
+        _: &ProcessingRun,
+    ) -> Result<parakeet_application::processing::EngineOutput, parakeet_application::CapabilityError>
+    {
+        Err(parakeet_application::CapabilityError::message(
+            "synthetic recognition failure",
+        ))
+    }
+}
+struct SilentEngine;
+#[async_trait::async_trait]
+impl parakeet_application::processing::SpeechProcessing for SilentEngine {
+    async fn process(
+        &self,
+        _: &parakeet_application::processing::RunProcessingInput,
+        _: &AudioTrack,
+        _: &ProcessingRun,
+    ) -> Result<parakeet_application::processing::EngineOutput, parakeet_application::CapabilityError>
+    {
+        Ok(parakeet_application::processing::EngineOutput {
+            segments: vec![],
+            intervals: vec![],
+            raw: json!([]),
+            metrics: json!({"mock":true}),
+        })
+    }
+}
+#[tokio::test]
+async fn incomplete_capture_keeps_text_without_ai_or_insertion() {
+    use parakeet_application::{dictation::DictationQueries, processing::SpeechProcessing};
+    use std::sync::Arc;
+    // The same text reaches AI and insertion when the capture is clean.
+    let (_tmp, _, receipt, calls) =
+        dictate_fixture(false, vec![], Arc::new(ReviewGoodEngine)).await;
+    assert_eq!((receipt.status.as_str(), calls), ("inserted", 2));
+    let cases: [(Arc<dyn SpeechProcessing>, &str, &str); 3] = [
+        (
+            Arc::new(ReviewGoodEngine),
+            "synthetic fixture",
+            "retained for review",
+        ),
+        (Arc::new(SilentEngine), "", "no text"),
+        (Arc::new(FailingEngine), "", "transcription is incomplete"),
+    ];
+    for (engine, raw, detail) in cases {
+        let (_tmp, store, receipt, calls) =
+            dictate_fixture(false, vec!["synthetic gap".into()], engine).await;
+        assert_eq!(calls, 0, "automatic delivery with outcome {detail}");
+        let saved = store.dictation(&receipt.id).await.unwrap().unwrap();
+        assert_eq!(saved.status, "retained_after_failure");
+        assert_eq!(saved.raw, raw);
+        assert_eq!(saved.recording_id, "r");
+        let failure = saved.failure.unwrap();
+        assert!(failure.contains("capture was incomplete"), "{failure}");
+        assert!(failure.contains(detail), "{failure}");
+        assert!(store.detail("r").await.unwrap().is_some());
+    }
+}
+
+#[tokio::test]
+async fn cut_capture_settles_and_the_next_hold_inserts_once() {
+    use parakeet_application::{capture::*, dictation::*, settings::*, *};
+    use parakeet_domain::gestures::{InsertionTarget, Shortcut};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use tokio::sync::{Semaphore, mpsc};
+    #[derive(Default)]
+    struct Capture {
+        calls: AtomicUsize,
+        released_at: Mutex<Option<f64>>,
+    }
+    #[async_trait::async_trait]
+    impl AudioCapture for Capture {
+        fn current_status(&self) -> serde_json::Value {
+            json!({})
+        }
+        async fn devices(&self) -> Result<serde_json::Value, CapabilityError> {
+            Ok(json!([]))
+        }
+        async fn permissions(&self) -> Result<serde_json::Value, CapabilityError> {
+            Ok(json!({}))
+        }
+        async fn recoverable(&self) -> Result<serde_json::Value, CapabilityError> {
+            Ok(json!([]))
+        }
+        async fn recover(&self, _: &std::path::Path) -> Result<ImportBundle, CapabilityError> {
+            Err(CapabilityError::message("unused"))
+        }
+        async fn record(
+            &self,
+            request: &CaptureRecordingInput,
+            stop: Arc<AtomicBool>,
+        ) -> Result<ImportBundle, CapabilityError> {
+            let mut b = bundle();
+            b.tracks[0].available = true;
+            // The first capture ends on its own while the key is held.
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                b.warnings.push("synthetic cut".into());
+            } else {
+                while !stop.load(Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                *self.released_at.lock().unwrap() =
+                    request.release.as_ref().and_then(|at| at.get().copied());
+            }
+            Ok(b)
+        }
+    }
+    struct Gated {
+        entered: Arc<Semaphore>,
+        gate: Arc<Semaphore>,
+    }
+    #[async_trait::async_trait]
+    impl parakeet_application::processing::SpeechProcessing for Gated {
+        async fn process(
+            &self,
+            input: &parakeet_application::processing::RunProcessingInput,
+            track: &AudioTrack,
+            run: &ProcessingRun,
+        ) -> Result<parakeet_application::processing::EngineOutput, CapabilityError> {
+            self.entered.add_permits(1);
+            self.gate.acquire().await.unwrap().forget();
+            ReviewGoodEngine.process(input, track, run).await
+        }
+    }
+    struct Stream(mpsc::Receiver<ShortcutEvent>);
+    #[async_trait::async_trait]
+    impl ShortcutStream for Stream {
+        async fn next_event(&mut self) -> Result<Option<ShortcutEvent>, CapabilityError> {
+            Ok(self.0.recv().await)
+        }
+    }
+    struct Keys(Mutex<Option<Stream>>);
+    #[async_trait::async_trait]
+    impl GlobalShortcuts for Keys {
+        async fn listen(&self, _: &[Shortcut]) -> Result<Box<dyn ShortcutStream>, CapabilityError> {
+            Ok(Box::new(self.0.lock().unwrap().take().unwrap()))
+        }
+    }
+    struct Terminal(mpsc::UnboundedSender<String>);
+    impl DictationObserver for Terminal {
+        fn event(&self, event: serde_json::Value) {
+            if event.get("receipt").is_some() {
+                let _ = self.0.send(event["state"].as_str().unwrap().into());
+            }
+        }
+    }
+    let down = || ShortcutEvent::Down {
+        binding: "f6".into(),
+        target: InsertionTarget {
+            bundle_id: "com.example.fixture".into(),
+            process_id: 1,
+            element_token: "fixture".into(),
+        },
+    };
+    let up = |binding: &str| ShortcutEvent::Up {
+        binding: binding.into(),
+        released_at: Some(42.5),
+    };
+    let (tmp, s) = database().await;
+    let s = Arc::new(s);
+    let spy = Arc::new(InsertionSpy::default());
+    let settings = Arc::new(SettingsService::new(s.clone(), s.clone(), spy.clone()));
+    settings
+        .save_shortcuts(&[Shortcut {
+            id: "f6".into(),
+            key: "f6".into(),
+            modifiers: vec![],
+            enabled: true,
+        }])
+        .await
+        .unwrap();
+    let capture = Arc::new(Capture::default());
+    let entered = Arc::new(Semaphore::new(0));
+    let gate = Arc::new(Semaphore::new(0));
+    let engine = Arc::new(Gated {
+        entered: entered.clone(),
+        gate: gate.clone(),
+    });
+    let dictation = Arc::new(DictationService::new(
+        Arc::new(CaptureService::new(capture.clone(), s.clone())),
+        controlled_service(&tmp, s.clone(), engine, s.clone(), s.clone()),
+        settings.clone(),
+        spy.clone(),
+        s,
+    ));
+    let (keys, events) = mpsc::channel(1);
+    let (terminal, mut settled) = mpsc::unbounded_channel();
+    let listener = DictationListener::new(
+        Arc::new(Keys(Mutex::new(Some(Stream(events))))),
+        settings,
+        dictation,
+        Arc::new(Terminal(terminal)),
+    );
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let task = tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move { listener.run("synthetic-mic".into(), shutdown).await }
+    });
+    let limit = std::time::Duration::from_secs(10);
+    tokio::time::timeout(limit, async {
+        keys.send(down()).await.unwrap();
+        entered.acquire().await.unwrap().forget();
+        // Still settling: a whole release, press, release is ignored. The last
+        // event only proves the listener has taken the ones before it.
+        for event in [up("f6"), down(), up("f6"), up("unbound")] {
+            keys.send(event).await.unwrap();
+        }
+        assert_eq!(capture.calls.load(Ordering::SeqCst), 1);
+        gate.add_permits(1);
+        assert_eq!(settled.recv().await.unwrap(), "retained_after_failure");
+        assert_eq!(spy.0.load(Ordering::SeqCst), 0);
+        keys.send(down()).await.unwrap();
+        keys.send(up("f6")).await.unwrap();
+        gate.add_permits(1);
+        assert_eq!(settled.recv().await.unwrap(), "inserted");
+    })
+    .await
+    .unwrap();
+    assert_eq!(capture.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(spy.0.load(Ordering::SeqCst), 1);
+    assert_eq!(*capture.released_at.lock().unwrap(), Some(42.5));
+    shutdown.store(true, Ordering::SeqCst);
+    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -1154,7 +1382,7 @@ fn meeting_service(
     ));
     parakeet_application::meeting::MeetingService::new(
         Arc::new(parakeet_application::capture::CaptureService::new(
-            Arc::new(FixtureCapture),
+            Arc::new(FixtureCapture::default()),
             store.clone(),
         )),
         store,
@@ -1180,6 +1408,7 @@ async fn meeting_capture_saves_a_durable_plan_and_finalization_is_idempotent() {
                     title: "Fixture capture".into(),
                     maximum_seconds: 1,
                     final_transcription: None,
+                    release: None,
                 },
                 transcribe_after_stop: true,
                 analyze_speakers: false,
@@ -1498,7 +1727,7 @@ async fn meeting_revision_change_between_preflight_and_run_is_refused() {
     ));
     let service = parakeet_application::meeting::MeetingService::new(
         Arc::new(parakeet_application::capture::CaptureService::new(
-            Arc::new(FixtureCapture),
+            Arc::new(FixtureCapture::default()),
             store.clone(),
         )),
         store.clone(),
@@ -1870,7 +2099,10 @@ async fn cancellation_stops_remaining_sources_in_both_recording_workflows() {
             store.clone(),
         );
         let service = MeetingService::new(
-            Arc::new(CaptureService::new(Arc::new(FixtureCapture), store.clone())),
+            Arc::new(CaptureService::new(
+                Arc::new(FixtureCapture::default()),
+                store.clone(),
+            )),
             store.clone(),
             store.clone(),
             Arc::new(FixtureModels),

@@ -1252,6 +1252,7 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
                             title,
                             maximum_seconds: seconds,
                             final_transcription: None,
+                            release: None,
                         },
                         transcribe_after_stop: transcribe,
                         analyze_speakers,

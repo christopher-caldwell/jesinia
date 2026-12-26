@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    capture::{CaptureRecordingInput, CaptureService},
+    capture::{CaptureRecordingInput, CaptureService, ReleaseTime},
     processing::ProcessingService,
     settings::{SettingsService, TransformResult},
 };
@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub struct DictationControl {
     pub stop: Arc<AtomicBool>,
     pub cancelled: Arc<AtomicBool>,
+    pub release: ReleaseTime,
     cancelled_notice: Arc<tokio::sync::Notify>,
 }
 impl DictationControl {
@@ -131,6 +132,7 @@ impl DictationService {
                     title: format!("Dictation {}", now()),
                     maximum_seconds: 120,
                     final_transcription: None,
+                    release: Some(control.release.clone()),
                 },
                 control.stop.clone(),
             )
@@ -174,6 +176,9 @@ impl DictationService {
                     receipt.status = "cancelled".into();
                     return Ok(());
                 }
+                if !bundle.warnings.is_empty() {
+                    return Err(CapabilityError::message("raw text retained for review"));
+                }
                 if runs.iter().flat_map(|r|r.result["raw"].as_array().into_iter().flatten()).any(|segment|segment["evidence"]["uncertain_speech"]==true){
                     return Err(CapabilityError::message("Recognition includes low-energy or uncertain speech; raw text retained for review instead of automatic insertion"));
                 }
@@ -204,7 +209,11 @@ impl DictationService {
             .await;
             if let Err(error) = result {
                 receipt.status = "retained_after_failure".into();
-                receipt.failure = Some(error.to_string());
+                receipt.failure = Some(if bundle.warnings.is_empty() {
+                    error.to_string()
+                } else {
+                    format!("Microphone capture was incomplete; nothing was inserted: {error}")
+                });
             }
         }
         self.writes.save_dictation(&receipt).await?;
@@ -221,6 +230,8 @@ pub enum ShortcutEvent {
     },
     Up {
         binding: String,
+        #[serde(default)]
+        released_at: Option<f64>,
     },
     Cancel {
         reason: String,
@@ -309,7 +320,7 @@ impl DictationListener {
              event=events.next_event()=>{let event=match event {Ok(Some(event))=>event,other=>{if let Some(active)=current.take(){active.cancel_and_wait().await;}return Err(other.err().unwrap_or_else(||CapabilityError::message("native shortcut stream ended")).into());}};
               match event{
                ShortcutEvent::Down{binding,target}=>{if current.is_none()&& let gestures::GestureEffect::Start(target)=gesture.down(&binding,target,began.elapsed().as_millis() as u64){let control=DictationControl::default();let job_control=control.clone();let service=self.dictation.clone();let uid=microphone_uid.clone();let task=tokio::spawn(async move{service.dictate(DictateSpeechInput{microphone_uid:uid,target},job_control).await});current=Some(ActiveDictation {control,task});self.observer.event(json!({"state":"starting","owner":binding}));}},
-               ShortcutEvent::Up{binding}=>{if matches!(gesture.up(&binding),gestures::GestureEffect::Finish(_))&& let Some(ActiveDictation {control,..})=&current{control.stop.store(true,Ordering::SeqCst);self.observer.event(json!({"state":"transcribing"}));}},
+               ShortcutEvent::Up{binding,released_at}=>{if matches!(gesture.up(&binding),gestures::GestureEffect::Finish(_))&& let Some(ActiveDictation {control,..})=&current{if let Some(at)=released_at{let _=control.release.set(at);}control.stop.store(true,Ordering::SeqCst);self.observer.event(json!({"state":"transcribing"}));}},
                ShortcutEvent::Cancel{reason}=>{gesture.cancel();if let Some(ActiveDictation {control,..})=&current{control.cancel();}self.observer.event(json!({"state":"cancelled","reason":reason}));}
               }
              },

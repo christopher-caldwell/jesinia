@@ -1,5 +1,7 @@
 use super::*;
-use std::sync::atomic::AtomicBool;
+use std::sync::{OnceLock, atomic::AtomicBool};
+/// Key release time in seconds since system startup, the clock of audio host times.
+pub type ReleaseTime = Arc<OnceLock<f64>>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptureRecordingInput {
     pub microphone_uid: Option<String>,
@@ -8,6 +10,9 @@ pub struct CaptureRecordingInput {
     pub maximum_seconds: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_transcription: Option<crate::meeting::MeetingFinalization>,
+    /// Present only for dictation; filled before `stop` is raised when the key is released.
+    #[serde(skip)]
+    pub release: Option<ReleaseTime>,
 }
 impl CaptureRecordingInput {
     pub fn validate(&self) -> Result<(), ValidationError> {

@@ -1793,6 +1793,7 @@ impl Workbench {
             title: format!("Meeting {}", now()),
             maximum_seconds: 7200,
             final_transcription: None,
+            release: None,
         };
         let transcribe = self.audio_preferences.transcribe_meetings_after_stop;
         let analyze_speakers = self.audio_preferences.analyze_meetings_after_stop;

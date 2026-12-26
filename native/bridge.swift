@@ -62,20 +62,33 @@ final class TrackWriter {
     let source: String; let path: URL; let origin: Double
     private let queue: DispatchQueue; private let lock = NSLock(); private var pending = 0
     private var healthyFrames: Int64 = 0; private var lastCallback: Double = 0; private var latestPeak:Float = 0; private var healthRate:Double = 0
-    private var file: AVAudioFile?; private var first: Double?; private var rate: Double = 0
+    private var file: AVAudioFile?; private var first: Double?; private var anchored = false; private var undatedAudio = false; private var rate: Double = 0
     private var written: Int64 = 0; private var timeline: Int64 = 0; private var dropped = 0; private var gaps: [[String: Any]] = []; private var errors: [String] = []; private var failed=false; private var peak: Float = 0
-    init(source: String, directory: URL, origin: Double) { self.source = source; self.path = directory.appendingPathComponent(source + "-raw.caf"); self.origin = origin; self.queue = DispatchQueue(label: "parakeet.writer." + source) }
-    func enqueue(_ buffer: AVAudioPCMBuffer, hostSeconds: Double) {
-        lock.lock(); if pending >= 32 { dropped += 1; lock.unlock(); return }; pending += 1; lock.unlock()
+    // Dictation only. `spans` and `cutoff` are guarded by `lock`; `placed` and `format` belong to `queue`.
+    private let dictation: Bool; private var spans: [(start: Double, end: Double)] = []; private var cutoff: Double?
+    private var placed: [(position: Int64, frames: Int64, start: Double?)] = []; private var format: AVAudioFormat?
+    init(source: String, directory: URL, origin: Double, dictation: Bool = false) { self.source = source; self.path = directory.appendingPathComponent(source + "-raw.caf"); self.origin = origin; self.dictation = dictation; self.queue = DispatchQueue(label: "parakeet.writer." + source) }
+    // A nil host time means the buffer carried none: it proves no coverage. A dictation appends it in order and
+    // never discards it, because arrival time cannot tell whether it was captured before the release.
+    func enqueue(_ buffer: AVAudioPCMBuffer, hostSeconds captured: Double?) {
+        // An empty buffer holds no audio, so it must not count toward dictation coverage.
+        if dictation && buffer.frameLength == 0 { return }
+        let hostSeconds = captured ?? monotonic()
+        lock.lock()
+        if let cutoff = cutoff, let start = captured, start >= cutoff { spans.append((start, start)); lock.unlock(); return }
+        if dictation, let start = captured { spans.append((start, start + Double(buffer.frameLength) / buffer.format.sampleRate)) }
+        if pending >= 32 { dropped += 1; lock.unlock(); return }; pending += 1; lock.unlock()
         queue.async { [self] in
             defer { lock.lock(); pending -= 1; lock.unlock() }
             do {
                 if failed{return}
-                if file == nil { file = try AVAudioFile(forWriting: path, settings: buffer.format.settings, commonFormat: buffer.format.commonFormat, interleaved: buffer.format.isInterleaved); rate = buffer.format.sampleRate; first = hostSeconds; emit(["event": "first_buffer", "source": source, "start_offset_ms": max(0, Int((hostSeconds-origin)*1000)), "sample_rate": rate]) }
+                if file == nil { file = try AVAudioFile(forWriting: path, settings: buffer.format.settings, commonFormat: buffer.format.commonFormat, interleaved: buffer.format.isInterleaved); rate = buffer.format.sampleRate; first = hostSeconds; emit(["event": "first_buffer", "source": source, "start_offset_ms": dictation && captured == nil ? NSNull() : max(0, Int((hostSeconds-origin)*1000)) as Any, "sample_rate": rate]) }
+                // Untimed buffers that came first leave the timeline unanchored until a timed one arrives.
+                if dictation && !anchored && captured != nil { first = hostSeconds - Double(timeline) / rate; anchored = true }
                 guard let first = first, let file = file else { return }
                 guard buffer.format.sampleRate==rate && buffer.format.channelCount==file.processingFormat.channelCount else{throw failure("Source audio format changed during capture; retained original format audio")}
                 let expected = Int64(max(0, (hostSeconds-first)*rate))
-                let delta = expected - timeline
+                let delta = dictation && captured == nil ? 0 : expected - timeline
                 if delta > Int64(rate * 0.1) {
                     guard delta < Int64(rate*7200) else { throw failure("Implausible source timestamp jump") }
                     gaps.append(["startFrame": timeline, "frames": delta, "reason": "capture_timestamp_gap"])
@@ -83,7 +96,8 @@ final class TrackWriter {
                     while missing > 0 { let count = AVAudioFrameCount(min(missing, 4096)); guard let silence = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: count) else { throw failure("Cannot allocate gap buffer") }; silence.frameLength = count; for audio in UnsafeMutableAudioBufferListPointer(silence.mutableAudioBufferList) { if let data = audio.mData { memset(data, 0, Int(audio.mDataByteSize)) } }; try file.write(from: silence); missing -= Int64(count) }
                     timeline += delta
                 }
-                if delta < -Int64(rate * 0.1) { errors.append("Out-of-order native audio buffer rejected"); return }
+                // Undated audio takes up an unknown stretch of the timeline, so a later timestamp cannot be called out of order.
+                if delta < -Int64(rate * 0.1) && !undatedAudio { errors.append("Out-of-order native audio buffer rejected"); return }
                 var bufferPeak:Float=0
                 let count=Int(buffer.frameLength);let channels=Int(buffer.format.channelCount)
                 for channel in 0..<channels { for frame in 0..<count {
@@ -93,16 +107,83 @@ final class TrackWriter {
                     if sample.isFinite{bufferPeak=max(bufferPeak,abs(sample))}
                 }}
                 peak=max(peak,bufferPeak)
-                try file.write(from: buffer); written += Int64(buffer.frameLength); timeline += Int64(buffer.frameLength); lock.lock(); healthyFrames=written; lastCallback=monotonic();latestPeak=bufferPeak;healthRate=rate; lock.unlock()
+                if dictation { format = buffer.format; undatedAudio = undatedAudio || captured == nil }
+                try file.write(from: buffer)
+                if dictation { placed.append((timeline, Int64(buffer.frameLength), captured)) }
+                written += Int64(buffer.frameLength); timeline += Int64(buffer.frameLength); lock.lock(); healthyFrames=written; lastCallback=monotonic();latestPeak=bufferPeak;healthRate=rate; lock.unlock()
             } catch { failed=true;errors.append(error.localizedDescription);emit(["event":"source_failed","source":source,"message":error.localizedDescription]) }
         }
     }
-    func markFailure(_ reason:String){queue.async{[self] in failed=true;errors.append(reason);emit(["event":"source_failed","source":source,"message":reason])}}
+    // With `keepWriting`, audio that arrives later is still saved on the failed track.
+    func markFailure(_ reason:String,keepWriting:Bool=false){queue.async{[self] in if !keepWriting{failed=true};errors.append(reason);emit(["event":"source_failed","source":source,"message":reason])}}
     func health() -> [String: Any] { lock.lock(); defer { lock.unlock() }; return ["peak_amplitude":latestPeak,"sample_rate":healthRate,"written_frames": healthyFrames, "seconds_since_buffer": lastCallback > 0 ? monotonic()-lastCallback : NSNull(), "first_buffer_ready": healthyFrames > 0, "is_receiving": healthyFrames > 0 && monotonic()-lastCallback < 3] }
-    func report() -> [String: Any] {
-        queue.sync { file = nil }; lock.lock(); let stalled=healthyFrames>0 && monotonic()-lastCallback>3; lock.unlock(); if stalled{errors.append("Source stalled before finalization")}
+    // Whether valid capture times have reached the dictation cutoff.
+    func reached(_ end: Double) -> Bool { lock.lock(); defer { lock.unlock() }; return spans.contains { $0.end >= end } }
+    // Ends a dictation track at `end`. Audio from there on is neither coverage nor kept.
+    // Coverage is judged on capture times alone: file positions drift when buffers overlap.
+    func cut(at end: Double) {
+        lock.lock(); cutoff = end; let timed = spans.filter { $0.start < end }.sorted { $0.start < $1.start }; lock.unlock()
+        var covered = timed.first?.start; var interrupted = false
+        for span in timed { if let reached = covered { interrupted = interrupted || span.start - reached > 0.1; covered = max(reached, min(span.end, end)) } }
+        if interrupted || covered.map({ end - $0 > 0.1 }) ?? true { markFailure("Microphone audio does not continuously reach the key release; capture coverage unproven", keepWriting: true) }
+    }
+    // Audio timed after the release may already be on disk, so rewrite the track without it.
+    // Overlapping buffers can leave such audio before later kept audio, so each buffer is cut separately.
+    private func trim(savedLength: Int64) throws {
+        lock.lock(); let end = cutoff; lock.unlock()
+        guard let end = end, let format = format else { return }
+        if placed.contains(where: { $0.start == nil }) { errors.append("Microphone buffers lacked capture timestamps; capture coverage unproven") }
+        var keep: Int64 = 0; var cuts: [(from: Int64, to: Int64)] = []
+        for buffer in placed {
+            let frames: Int64
+            if let start = buffer.start { frames = min(buffer.frames, Int64(max(0, (end - start) * rate))) } else { frames = buffer.frames }
+            if frames > 0 { keep = max(keep, buffer.position + frames) }
+            if frames < buffer.frames { cuts.append((buffer.position + frames, buffer.position + buffer.frames)) }
+        }
+        cuts = cuts.filter { $0.from < keep }
+        func removed(before position: Int64) -> Int64 { cuts.reduce(0) { $0 + max(0, min($1.to, position) - $1.from) } }
+        let total = keep - removed(before: keep)
+        // A write that fell short or failed partway shifts later audio, so positions no longer locate the cutoff.
+        // A short track with nothing to trim can still be reported with unknown alignment.
+        guard savedLength == timeline || (savedLength < timeline && total == timeline) else { throw failure("Saved audio does not match captured audio; cannot remove audio after release") }
+        guard total < timeline else { return }
+        let temporary = path.deletingPathExtension().appendingPathExtension("trim.caf")
+        try autoreleasepool {
+            let input = try AVAudioFile(forReading: path, commonFormat: format.commonFormat, interleaved: format.isInterleaved)
+            let output = try AVAudioFile(forWriting: temporary, settings: format.settings, commonFormat: format.commonFormat, interleaved: format.isInterleaved)
+            guard let chunk = AVAudioPCMBuffer(pcmFormat: input.processingFormat, frameCapacity: 4096) else { throw failure("Cannot allocate trim buffer") }
+            var cursor: Int64 = 0
+            for cut in cuts + [(from: keep, to: keep)] {
+                if cut.from > cursor { input.framePosition = cursor }
+                while cursor < cut.from { try input.read(into: chunk, frameCount: AVAudioFrameCount(min(cut.from - cursor, 4096))); guard chunk.frameLength > 0 else { throw failure("Captured audio is shorter than expected") }; try output.write(from: chunk); cursor += Int64(chunk.frameLength) }
+                cursor = cut.to
+            }
+        }
+        // A short write can close without an error, so count what reached the file.
+        guard try AVAudioFile(forReading: temporary).length == total else { throw failure("Trimmed audio is incomplete") }
+        guard rename(temporary.path, path.path) == 0 else { throw failure("Cannot replace trimmed audio") }
+        var silence: Int64 = 0
+        gaps = gaps.compactMap { gap in
+            guard let start = gap["startFrame"] as? Int64, let frames = gap["frames"] as? Int64, start < keep else { return nil }
+            var moved = gap; moved["startFrame"] = start - removed(before: start); silence += frames; return moved
+        }
+        timeline = total; written = total - silence
+    }
+    // Throws when audio from after the release cannot be removed: the capture then fails and is kept for recovery.
+    func report() throws -> [String: Any] {
+        let short = try queue.sync {
+            file = nil
+            guard dictation && first != nil else { return false }
+            let savedLength = try AVAudioFile(forReading: path).length
+            let short = savedLength < timeline
+            try trim(savedLength: savedLength)
+            if short { errors.append("Saved audio is shorter than captured audio") }
+            return short
+        }
+        lock.lock(); let stalled=healthyFrames>0 && monotonic()-lastCallback>3; lock.unlock(); if stalled{errors.append("Source stalled before finalization")}
         lock.lock(); let drops = dropped; lock.unlock()
-        return ["startOffsetMs": first.map { max(0, Int(($0-origin)*1000)) } as Any? ?? NSNull(), "sampleRate": rate, "writtenFrameCount": written, "timelineFrameCount": timeline, "droppedBuffers": drops, "gaps": gaps, "errors": errors, "peakAmplitude": peak, "firstBufferReceived": first != nil]
+        // Undated or missing audio moves later samples by an unknown amount, so the track cannot be placed in the recording.
+        return ["startOffsetMs": (undatedAudio || short ? nil : first).map { max(0, Int(($0-origin)*1000)) } as Any? ?? NSNull(), "sampleRate": rate, "writtenFrameCount": written, "timelineFrameCount": timeline, "droppedBuffers": drops, "gaps": gaps, "errors": errors, "peakAmplitude": peak, "firstBufferReceived": first != nil]
     }
 }
 func copyBuffer(_ original: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
@@ -122,7 +203,20 @@ final class SystemOutput: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     func stream(_ stream: SCStream, didStopWithError error: Error) { errors.append(error.localizedDescription); emit(["event":"source_failed","source":"system","message":error.localizedDescription]) }
 }
-final class StopFlag { let lock = NSLock(); private var stopped = false; func stop() { lock.lock(); stopped = true; lock.unlock() }; func get() -> Bool { lock.lock(); defer {lock.unlock()};return stopped } }
+final class StopFlag {
+    private let lock = NSLock(); private var time: Double?
+    // The first stop wins. `at` is the key release time when the caller has one.
+    func stop(at: Double? = nil) { lock.lock(); if time == nil { time = at ?? monotonic() }; lock.unlock() }
+    func requested() -> Double? { lock.lock(); defer {lock.unlock()};return time }
+}
+// Keeps a dictation's tap running until its audio reaches the cutoff, for at most a second.
+// Meetings have no cutoff and finish at once.
+func finishCapture(_ writer: TrackWriter, cutoff: Double?) async throws {
+    guard let cutoff = cutoff else { return }
+    let deadline = monotonic() + 1
+    while !writer.reached(cutoff) && monotonic() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
+    writer.cut(at: cutoff)
+}
 func startMicrophone(_ uid:String?,_ mic:TrackWriter) async -> (AVAudioEngine?,String?,String?) {
     if let uid=uid {
         do {
@@ -131,7 +225,7 @@ func startMicrophone(_ uid:String?,_ mic:TrackWriter) async -> (AVAudioEngine?,S
             let e=AVAudioEngine();let node=e.inputNode;guard let unit=node.audioUnit else {throw failure("Microphone AudioUnit unavailable")}
             let status=AudioUnitSetProperty(unit,kAudioOutputUnitProperty_CurrentDevice,kAudioUnitScope_Global,0,&deviceID,UInt32(MemoryLayout<AudioDeviceID>.size));guard status==noErr else{throw failure("Cannot select microphone: OSStatus \(status)")}
             var actual=AudioDeviceID(0);var size=UInt32(MemoryLayout<AudioDeviceID>.size);guard AudioUnitGetProperty(unit,kAudioOutputUnitProperty_CurrentDevice,kAudioUnitScope_Global,0,&actual,&size)==noErr, actual==deviceID else{throw failure("Effective microphone differs from selected input")};let effectiveUID=stringProperty(actual,kAudioDevicePropertyDeviceUID)
-            node.installTap(onBus:0,bufferSize:4096,format:nil){buffer,time in if let copy=copyBuffer(buffer){mic.enqueue(copy,hostSeconds:time.isHostTimeValid ? AVAudioTime.seconds(forHostTime:time.hostTime):monotonic())} };e.prepare();try e.start();return (e,effectiveUID,nil)
+            node.installTap(onBus:0,bufferSize:4096,format:nil){buffer,time in if let copy=copyBuffer(buffer){mic.enqueue(copy,hostSeconds:time.isHostTimeValid ? AVAudioTime.seconds(forHostTime:time.hostTime):nil)} };e.prepare();try e.start();return (e,effectiveUID,nil)
         }catch{emit(["event":"source_failed","source":"microphone","message":error.localizedDescription]);return (nil,nil,"microphone: "+error.localizedDescription)}
     }
     return (nil,nil,nil)
@@ -150,8 +244,9 @@ func startSystemAudio(_ enabled:Bool,_ system:TrackWriter) async -> (SCStream?,S
 func record(_ o: [String: Any]) async throws -> [String: Any] {
     guard let folder = o["directory"] as? String, let sessionID = o["id"] as? String else { throw failure("Missing recording directory or ID") }
     let directory = URL(fileURLWithPath: folder);try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    let origin=monotonic();let mic=TrackWriter(source:"microphone",directory:directory,origin:origin);let system=TrackWriter(source:"system",directory:directory,origin:origin)
-    let stop=StopFlag();DispatchQueue.global().async { while let line=readLine() { if line == "stop" { stop.stop();return } };stop.stop() }
+    let dictation=o["dictation"] as? Bool ?? false
+    let origin=monotonic();let mic=TrackWriter(source:"microphone",directory:directory,origin:origin,dictation:dictation);let system=TrackWriter(source:"system",directory:directory,origin:origin)
+    let stop=StopFlag();DispatchQueue.global().async { while let line=readLine() { let words=line.split(separator:" "); if words.first == "stop" { stop.stop(at:words.count>1 ? Double(words[1]):nil);return } };stop.stop() }
     var engine: AVAudioEngine?;var stream: SCStream?;var systemOutput: SystemOutput?;var startupErrors:[String]=[];var effectiveUID:String?;let requestedUID=o["microphone_uid"] as? String
     async let microphoneStart=startMicrophone(requestedUID,mic)
     async let systemStart=startSystemAudio(o["system_audio"] as? Bool ?? false,system)
@@ -162,22 +257,25 @@ func record(_ o: [String: Any]) async throws -> [String: Any] {
     emit(["event":"capture_started","requested_microphone_uid":requestedUID as Any? ?? NSNull(),"effective_microphone_uid":effectiveUID as Any? ?? NSNull()])
     let maximum=(o["maximum_seconds"] as? Double) ?? 7200
     var lastHealth=0.0
-    while !stop.get() && monotonic()-origin<maximum {
+    func checkDevice(_ elapsed:Double) {
+        guard let active=engine,let requested=requestedUID else {return}
+        var actual=AudioDeviceID(0);var size=UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status=active.inputNode.audioUnit.map{AudioUnitGetProperty($0,kAudioOutputUnitProperty_CurrentDevice,kAudioUnitScope_Global,0,&actual,&size)} ?? kAudio_ParamError
+        let uid=status==noErr ? stringProperty(actual,kAudioDevicePropertyDeviceUID):""
+        if uid != requested {active.inputNode.removeTap(onBus:0);active.stop();engine=nil;effectiveUID=uid.isEmpty ? nil:uid;mic.markFailure("Selected microphone disconnected or effective device changed; no silent fallback accepted");startupErrors.append("Microphone device change at \(elapsed) seconds");emit(["event":"source_failed","source":"microphone","effective_microphone_uid":effectiveUID as Any? ?? NSNull(),"message":"Requested and effective input differ"]);if stream==nil{stop.stop()}}
+    }
+    while stop.requested() == nil && monotonic()-origin<maximum {
         let elapsed=monotonic()-origin
         if elapsed-lastHealth>=1 {
-            if let active=engine,let requested=requestedUID {
-                var actual=AudioDeviceID(0);var size=UInt32(MemoryLayout<AudioDeviceID>.size)
-                let status=active.inputNode.audioUnit.map{AudioUnitGetProperty($0,kAudioOutputUnitProperty_CurrentDevice,kAudioUnitScope_Global,0,&actual,&size)} ?? kAudio_ParamError
-                let uid=status==noErr ? stringProperty(actual,kAudioDevicePropertyDeviceUID):""
-                if uid != requested {active.inputNode.removeTap(onBus:0);active.stop();engine=nil;effectiveUID=uid.isEmpty ? nil:uid;mic.markFailure("Selected microphone disconnected or effective device changed; no silent fallback accepted");startupErrors.append("Microphone device change at \(elapsed) seconds");emit(["event":"source_failed","source":"microphone","effective_microphone_uid":effectiveUID as Any? ?? NSNull(),"message":"Requested and effective input differ"]);if stream==nil{stop.stop()}}
-            }
+            checkDevice(elapsed)
             let mh=mic.health();let sh=system.health();emit(["event":"health","elapsed_seconds":elapsed,"microphone":mh,"system":sh]);lastHealth=elapsed
             if elapsed>=12 && mh["first_buffer_ready"] as? Bool != true && sh["first_buffer_ready"] as? Bool != true {startupErrors.append("No source delivered usable buffers within 12 seconds");break}
         }
         try await Task.sleep(nanoseconds:100_000_000)
     }
+    if dictation { try await finishCapture(mic,cutoff:stop.requested() ?? monotonic()); checkDevice(monotonic()-origin) }
     engine?.inputNode.removeTap(onBus:0);engine?.stop();if let stream=stream{do{try await stream.stopCapture()}catch{startupErrors.append(error.localizedDescription)}}
-    let micReport=mic.report();let sysReport=system.report();let duration=Int((monotonic()-origin)*1000)
+    let micReport=try mic.report();let sysReport=try system.report();let duration=Int((monotonic()-origin)*1000)
     let report:[String:Any]=["id":sessionID,"sourceAlignment":["microphone":micReport,"system":sysReport],"elapsedDurationMs":duration,"requestedSystemAudio": o["system_audio"] as? Bool ?? false,"requestedMicrophoneUID":requestedUID as Any? ?? NSNull(),"effectiveMicrophoneUID":effectiveUID as Any? ?? NSNull(),"errors":startupErrors+(systemOutput?.errors ?? [])]
     let data=try JSONSerialization.data(withJSONObject:report,options:[.prettyPrinted,.sortedKeys]);try data.write(to:directory.appendingPathComponent("meeting-recording-metadata.json"),options:.atomic)
     let title=(o["title"] as? String) ?? "Meeting";let manifest:[String:Any]=["schema":"com.parakeet.local.capture","schemaVersion":1,"meeting":["id":sessionID,"title":title,"createdAt":o["created_at"] as? String ?? ISO8601DateFormatter().string(from:Date()),"durationMs":duration]]
@@ -198,7 +296,7 @@ final class Hotkeys {
             guard let pointer=pointer else{return Unmanaged.passUnretained(event)};let this=Unmanaged<Hotkeys>.fromOpaque(pointer).takeUnretainedValue()
             if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {this.down.removeAll();emit(["event":"cancel","reason":"event_tap_disabled"]);if let port=this.port{CGEvent.tapEnable(tap:port,enable:true)};return Unmanaged.passUnretained(event)}
             let code=event.getIntegerValueField(.keyboardEventKeycode)
-            if type == .keyUp, let owner=this.down.removeValue(forKey:code){emit(["event":"up","binding":owner]);return nil}
+            if type == .keyUp, let owner=this.down.removeValue(forKey:code){emit(["event":"up","binding":owner,"released_at":NSEvent(cgEvent:event)?.timestamp ?? monotonic()]);return nil}
             if type == .keyDown && code == 53 && !this.down.isEmpty { this.down.removeAll();emit(["event":"cancel","reason":"escape"]);return nil }
             if type == .keyDown {
                 if this.down[code] != nil{return nil}
@@ -210,6 +308,97 @@ final class Hotkeys {
         let source=CFMachPortCreateRunLoopSource(kCFAllocatorDefault,port,0);CFRunLoopAddSource(CFRunLoopGetCurrent(),source,.commonModes);CGEvent.tapEnable(tap:port,enable:true);emit(["event":"hotkeys_ready","active":bindings.count]);CFRunLoopRun()
     }
 }
+// Feeds synthetic buffers to the dictation finishing code. Opens no device and asks for no permission.
+func captureSelfTest(_ root: URL) async throws -> [String: Any] {
+    let rate = 16000.0
+    guard let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1) else { throw failure("No test format") }
+    func audio(_ milliseconds: Int) -> AVAudioPCMBuffer { let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(milliseconds * 16))!; buffer.frameLength = buffer.frameCapacity; memset(buffer.floatChannelData![0], 0, Int(buffer.frameLength) * 4); return buffer }
+    // Times are milliseconds relative to the key release.
+    let release = monotonic()
+    func at(_ milliseconds: Int) -> Double { release + Double(milliseconds) / 1000 }
+    func writer(_ name: String, dictation: Bool = true) throws -> TrackWriter {
+        let directory = root.appendingPathComponent(name); try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return TrackWriter(source: "microphone", directory: directory, origin: at(-1000), dictation: dictation)
+    }
+    func feed(_ track: TrackWriter, _ from: Int, _ to: Int) { for start in stride(from: from, to: to, by: 100) { let length = min(100, to - start); track.enqueue(audio(length), hostSeconds: at(start)) } }
+    func check(_ name: String, _ track: TrackWriter, errors: Bool, frames: Int? = nil, gaps: Bool = false, unaligned: Bool = false) throws {
+        let report = try track.report(); let found = report["errors"] as! [String]; let written = report["writtenFrameCount"] as! Int64; let timeline = report["timelineFrameCount"] as! Int64
+        guard found.isEmpty != errors, (report["gaps"] as! [[String: Any]]).isEmpty != gaps else { throw failure("\(name): unexpected report \(report)") }
+        if unaligned { guard report["startOffsetMs"] is NSNull else { throw failure("\(name): a recording offset was published for shifted audio \(report)") } }
+        if let frames = frames { let file = try AVAudioFile(forReading: track.path); guard abs(file.length - Int64(frames)) <= 2, abs(timeline - Int64(frames)) <= 2, gaps || abs(written - Int64(frames)) <= 2 else { throw failure("\(name): expected \(frames) frames, file \(file.length), report \(report)") } }
+    }
+    // Capture coverage can end early, arrive late, or have a gap before it resumes.
+    let a = try writer("outage"); feed(a, -1000, -750); try await finishCapture(a, cutoff: release); try check("outage", a, errors: true, frames: 4000)
+    let b = try writer("late-delivery"); feed(b, -1000, -200)
+    let late = Task { try await Task.sleep(nanoseconds: 400_000_000); feed(b, -200, 0) }
+    try await finishCapture(b, cutoff: release); try await late.value; try check("late-delivery", b, errors: false, frames: 16000)
+    let c = try writer("resumed"); feed(c, -1000, -700); feed(c, -300, 100); try await finishCapture(c, cutoff: release); try check("resumed", c, errors: true, frames: 16000, gaps: true)
+    let d = try writer("untimed"); for _ in 0..<7 { d.enqueue(audio(100), hostSeconds: nil) }
+    let after = Task { for _ in 0..<4 { try await Task.sleep(nanoseconds: 100_000_000); d.enqueue(audio(100), hostSeconds: nil) } }
+    try await finishCapture(d, cutoff: release); try await after.value; try check("untimed", d, errors: true)
+    let e = try writer("after-release"); feed(e, -1000, -250)
+    let next = Task { try await Task.sleep(nanoseconds: 100_000_000); feed(e, 50, 150) }
+    try await finishCapture(e, cutoff: release); try await next.value; try check("after-release", e, errors: true, frames: 12000)
+    let f = try writer("late-stop"); feed(f, -1010, -10); feed(f, -10, 90); feed(f, 90, 190); try await finishCapture(f, cutoff: release); try check("late-stop", f, errors: false, frames: 16160)
+    let g = try writer("meeting", dictation: false); feed(g, -500, 200); let before = monotonic(); try await finishCapture(g, cutoff: nil)
+    guard monotonic() - before < 0.5 else { throw failure("meeting: finishing waited") }; try check("meeting", g, errors: false, frames: 11200)
+    // An overlap must not hide a later outage.
+    let h = try writer("overlap-outage"); feed(h, -1000, -600); feed(h, -670, -570); feed(h, -420, 0); try await finishCapture(h, cutoff: release); try check("overlap-outage", h, errors: true)
+    // Buffers straddling the release overlap; the samples captured after it are marked.
+    func marked(_ from: Int, _ to: Int) -> AVAudioPCMBuffer { let buffer = audio(to - from); for frame in max(0, -from * 16)..<Int(buffer.frameLength) { buffer.floatChannelData![0][frame] = 0.5 }; return buffer }
+    func straddle(_ name: String) async throws -> TrackWriter { let track = try writer(name); feed(track, -1000, -100); track.enqueue(marked(-100, 20), hostSeconds: at(-100)); track.enqueue(marked(-30, 70), hostSeconds: at(-30)); try await finishCapture(track, cutoff: release); return track }
+    let i = try await straddle("overlap-tail"); try check("overlap-tail", i, errors: false, frames: 16480)
+    let saved = try AVAudioFile(forReading: i.path); let contents = AVAudioPCMBuffer(pcmFormat: saved.processingFormat, frameCapacity: AVAudioFrameCount(saved.length))!; try saved.read(into: contents)
+    // One frame of tolerance for each buffer's rounded cut position.
+    guard (0..<Int(contents.frameLength)).filter({ contents.floatChannelData![0][$0] != 0 }).count <= 2 else { throw failure("overlap-tail: audio after release was kept") }
+    // A track that cannot be trimmed must fail the capture rather than be published.
+    let j = try await straddle("trim-failure"); try FileManager.default.createDirectory(at: j.path.deletingPathExtension().appendingPathExtension("trim.caf"), withIntermediateDirectories: false)
+    var published = true; do { _ = try j.report() } catch { published = false }
+    guard !published else { throw failure("trim-failure: untrimmed track was reported") }
+    // Writes past a file size limit can be cut short without an error.
+    func limited(_ bytes: Int, _ body: () throws -> Void) throws {
+        var old = rlimit(); guard getrlimit(RLIMIT_FSIZE, &old) == 0 else { throw failure("Cannot read file size limit") }
+        var small = old; small.rlim_cur = rlim_t(bytes); let handler = signal(SIGXFSZ, SIG_IGN)
+        defer { setrlimit(RLIMIT_FSIZE, &old); signal(SIGXFSZ, handler) }
+        guard setrlimit(RLIMIT_FSIZE, &small) == 0 else { throw failure("Cannot set file size limit") }
+        try body()
+    }
+    let k = try await straddle("short-trim"); _ = k.health(); try await Task.sleep(nanoseconds: 200_000_000)
+    let original = try Data(contentsOf: k.path).count
+    published = true; try limited(69_600) { do { _ = try k.report() } catch { published = false } }
+    let kept = try Data(contentsOf: k.path).count
+    guard !published, kept >= original else { throw failure("short-trim: shortened track was published") }
+    // The limit falls inside the last write, which then comes up short without throwing.
+    // Audio stops short of the release so that nothing needs trimming, whatever the rounding.
+    let l = try writer("short-write"); try limited(63_000) { feed(l, -1000, -50); Thread.sleep(forTimeInterval: 0.2) }
+    try await finishCapture(l, cutoff: release); try check("short-write", l, errors: true, unaligned: true)
+    // After a short write, later audio sits at earlier positions, so the track cannot be trimmed.
+    let m = try writer("short-write-trim"); try limited(28_000) { m.enqueue(audio(500), hostSeconds: at(-500)); Thread.sleep(forTimeInterval: 0.2) }
+    m.enqueue(marked(0, 200), hostSeconds: at(0)); try await finishCapture(m, cutoff: release)
+    published = true; do { _ = try m.report() } catch { published = false }
+    let source = try AVAudioFile(forReading: m.path); let samples = AVAudioPCMBuffer(pcmFormat: source.processingFormat, frameCapacity: AVAudioFrameCount(source.length))!; try source.read(into: samples)
+    guard !published, (0..<Int(samples.frameLength)).filter({ samples.floatChannelData![0][$0] != 0 }).count == 3200 else { throw failure("short-write-trim: misaligned track was published or rewritten") }
+    // An empty buffer near the release must not stand in for the missing audio before it.
+    let n = try writer("empty-buffer"); feed(n, -1000, -140); let empty = audio(1); empty.frameLength = 0; n.enqueue(empty, hostSeconds: at(-50)); try await finishCapture(n, cutoff: release); try check("empty-buffer", n, errors: true, frames: 13760)
+    // Arrival time cannot date untimed audio, so none of it is discarded, however late it comes.
+    func nonzero(_ track: TrackWriter) throws -> Int {
+        let file = try AVAudioFile(forReading: track.path); let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4096)!
+        var count = 0
+        while file.framePosition < file.length { try file.read(into: buffer); guard buffer.frameLength > 0 else { break }; count += (0..<Int(buffer.frameLength)).filter({ buffer.floatChannelData![0][$0] != 0 }).count }
+        return count
+    }
+    let o = try writer("late-untimed"); feed(o, -1000, -500); o.enqueue(marked(0, 250), hostSeconds: nil); try await finishCapture(o, cutoff: release)
+    o.enqueue(marked(0, 100), hostSeconds: nil); try check("late-untimed", o, errors: true, frames: 13600)
+    guard try nonzero(o) == 5600 else { throw failure("late-untimed: audio was discarded") }
+    // A timed tail reaching release still cannot place an undated prefix. Both must be kept.
+    let p = try writer("untimed-first"); p.enqueue(marked(0, 100), hostSeconds: nil); feed(p, -600, 0); try await finishCapture(p, cutoff: release)
+    try check("untimed-first", p, errors: true, frames: 11200, unaligned: true)
+    guard try nonzero(p) == 1600 else { throw failure("untimed-first: undated prefix was discarded") }
+    // Undated audio must not make the timed audio before the release look out of order.
+    let q = try writer("untimed-middle"); feed(q, -1000, -600); q.enqueue(audio(250), hostSeconds: nil); let tone = audio(100); for frame in 0..<1600 { tone.floatChannelData![0][frame] = 0.5 }; q.enqueue(tone, hostSeconds: at(-510)); feed(q, -410, 100); try await finishCapture(q, cutoff: release); try check("untimed-middle", q, errors: true, unaligned: true)
+    guard try nonzero(q) == 1600 else { throw failure("untimed-middle: timed audio was discarded") }
+    return ["passed": true, "cases": 17]
+}
 @main struct Bridge {
     static func main() async {
         do {
@@ -217,6 +406,7 @@ final class Hotkeys {
             let args=CommandLine.arguments;guard args.count>=2 else{throw failure("Expected devices, permissions, target, insert, record, or hotkeys")}
             switch args[1]{
             case "clipboard-self-test":emit(try clipboardSelfTest())
+            case "capture-self-test":guard args.count==3 else{throw failure("capture self-test requires an empty scratch directory")};emit(try await captureSelfTest(URL(fileURLWithPath:args[2])))
             case "clipboard-test-child":guard args.count==4 else{throw failure("test child requires private pasteboard and directory")};try clipboardTestChild(board:args[2],directory:args[3])
             case "clipboard-recover":guard args.count==3 else{throw failure("clipboard recovery requires its own directory")};emit(try recoverClipboard(URL(fileURLWithPath:args[2])))
             case "devices":emit(["devices":try inputDevices()])
