@@ -635,10 +635,28 @@ fn writes(command: &Command) -> bool {
 fn value<T: serde::Serialize>(v: T) -> anyhow::Result<Value> {
     Ok(serde_json::to_value(v)?)
 }
+/// Reads the reservation settings; the selection itself is shared by every entry point.
+fn engine_reservation(
+    root: &std::path::Path,
+) -> Result<
+    std::sync::Arc<dyn parakeet_infrastructure::priority::PriorityReservation>,
+    parakeet_infrastructure::priority::ReservationSettingsError,
+> {
+    use parakeet_infrastructure::priority::{ADAPTER_SETTING, FAULTS_SETTING, select_reservation};
+    let setting =
+        |name: &str| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
+    select_reservation(
+        setting(ADAPTER_SETTING).as_deref(),
+        setting(FAULTS_SETTING).as_deref(),
+        !cfg!(debug_assertions),
+        root,
+    )
+}
 async fn execute(cli: Cli) -> anyhow::Result<Value> {
     let root = cli.data_root.unwrap_or_else(data_root);
     let database = cli.database.unwrap_or_else(|| root.join("parakeet.db"));
     let models = Arc::new(ModelFiles::new(root.join("models")));
+    let reservation = engine_reservation(&root)?;
     let source = Arc::new(MacParakeetArtifacts);
     let native = Arc::new(parakeet_infrastructure::native::NativeBridge::new(
         std::env::var_os("PARAKEET_NATIVE_BRIDGE")
@@ -850,7 +868,11 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
         )?),
     );
     let library = LibraryService::new(store.clone(), guarded_audio.clone(), source.clone());
-    let engine = Arc::new(LocalSpeech::new(models.clone(), model_runtime_executable()));
+    let engine = Arc::new(LocalSpeech::new(
+        models.clone(),
+        model_runtime_executable(),
+        reservation.clone(),
+    ));
     let ownership =
         Arc::new(parakeet_infrastructure::jobs::FileProcessingOwnership::for_database(&database)?);
     let recovery = parakeet_application::jobs::ProcessingRecoveryService::new(
@@ -1174,6 +1196,7 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
                 settings.clone(),
                 native.clone(),
                 store.clone(),
+                reservation,
             ));
             let listener = parakeet_application::dictation::DictationListener::new(
                 native,

@@ -25,14 +25,25 @@ fn unix_seconds() -> f64 {
         .unwrap_or_default()
         .as_secs_f64()
 }
+/// Checks the opt-in evidence directory without creating anything in it.
+pub(super) fn setting() -> anyhow::Result<Option<PathBuf>> {
+    let Some(root) = std::env::var_os("PARAKEET_PERFORMANCE_DIR") else {
+        return Ok(None);
+    };
+    let checked = || {
+        let root = PathBuf::from(root).canonicalize().ok()?;
+        let config = std::fs::read(root.join("benchmark.json")).ok()?;
+        let config: Value = serde_json::from_slice(&config).ok()?;
+        (config["protocol"] == 1).then_some(root)
+    };
+    checked().map(Some).ok_or_else(|| {
+        anyhow::anyhow!(
+            "PARAKEET_PERFORMANCE_DIR: expected a directory with a protocol 1 benchmark.json"
+        )
+    })
+}
 impl Recorder {
-    pub(super) fn from_env() -> anyhow::Result<Option<Self>> {
-        let Some(root) = std::env::var_os("PARAKEET_PERFORMANCE_DIR") else {
-            return Ok(None);
-        };
-        let root = PathBuf::from(root).canonicalize()?;
-        let config: Value = serde_json::from_slice(&std::fs::read(root.join("benchmark.json"))?)?;
-        anyhow::ensure!(config["protocol"] == 1, "unsupported performance protocol");
+    pub(super) fn start(root: PathBuf) -> anyhow::Result<Self> {
         let file = OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -91,12 +102,12 @@ impl Recorder {
             }
             writer.flush().expect("performance evidence flush failed");
         })?;
-        Ok(Some(Self {
+        Ok(Self {
             sender,
             dropped,
             stop,
             worker: Some(worker),
-        }))
+        })
     }
     fn observe(&self, sample: Value) {
         if self.sender.try_send(sample).is_err() {

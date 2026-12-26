@@ -1,7 +1,8 @@
 //! Real SQLite/filesystem/ownership adapters with deterministic inference, not model accuracy tests.
 use async_trait::async_trait;
 use parakeet_application::{
-    analysis::*, audio_locations::*, capture::*, meeting::*, processing::*, speakers::*, *,
+    analysis::*, audio_locations::*, capture::*, meeting::*, processing::*, processing_control::*,
+    speakers::*, *,
 };
 use parakeet_database::*;
 use parakeet_domain::{recognition::MatchPolicy, *};
@@ -68,10 +69,22 @@ struct Engine {
     calls: Mutex<Vec<(String, String)>>,
     fail: Mutex<Option<String>>,
     embeddings: AtomicUsize,
+    yielding_embeddings: AtomicUsize,
+    priorities: Mutex<Vec<ModelPriority>>,
     delay: AtomicBool,
 }
 #[async_trait]
 impl SpeechProcessing for Engine {
+    async fn process_controlled(
+        &self,
+        request: &RunProcessingInput,
+        track: &AudioTrack,
+        run: &ProcessingRun,
+        control: ProcessingControl,
+    ) -> Result<EngineOutput, CapabilityError> {
+        self.priorities.lock().unwrap().push(control.priority());
+        self.process(request, track, run).await
+    }
     async fn process(
         &self,
         request: &RunProcessingInput,
@@ -127,7 +140,9 @@ impl SpeechProcessing for Engine {
 }
 #[async_trait]
 impl VoiceEmbeddings for Engine {
-    async fn embed(&self, _: &EmbeddingRequest) -> Result<EmbeddingOutput, CapabilityError> {
+    async fn embed(&self, request: &EmbeddingRequest) -> Result<EmbeddingOutput, CapabilityError> {
+        self.yielding_embeddings
+            .fetch_add(request.yields_to_dictation.into(), Ordering::SeqCst);
         self.embeddings.fetch_add(1, Ordering::SeqCst);
         Ok(EmbeddingOutput {
             model: "fixture-space".into(),
@@ -306,6 +321,28 @@ async fn anonymous_analysis_preserves_evidence_and_is_idempotent() {
         f.analysis.analyze(f.input()).await,
         Err(AnalyzeMeetingError::Conflict(_))
     ));
+}
+#[tokio::test]
+async fn only_the_runs_of_an_analysis_give_way_to_dictation() {
+    let f = Fixture::new(false, true).await;
+    f.analysis.analyze(f.input()).await.unwrap();
+    let standalone = RunProcessingInput {
+        recording_id: "r".into(),
+        track_id: "system".into(),
+        model: "asr".into(),
+        word_timestamps: false,
+        start_ms: 0,
+        duration_ms: None,
+    };
+    f.processing.run(standalone).await.unwrap();
+    assert_eq!(
+        *f.engine.priorities.lock().unwrap(),
+        [
+            ModelPriority::Background,
+            ModelPriority::Background,
+            ModelPriority::Standalone
+        ]
+    );
 }
 #[tokio::test]
 async fn partial_source_resume_keeps_coherent_publication_and_no_duplicate_completed_work() {
@@ -638,6 +675,8 @@ async fn explicit_matching_can_suggest_fixture_identity_without_creating_more_ex
     });
     let done = f.analysis.analyze(input).await.unwrap();
     assert_eq!(done.suggestions.len(), 1);
+    // Analysis gives way to dictation when it embeds.
+    assert_eq!(f.engine.yielding_embeddings.load(Ordering::SeqCst), 1);
     assert_eq!(
         f.store.suggestions(Some("r")).await.unwrap()[0]
             .decision

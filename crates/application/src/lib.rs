@@ -20,6 +20,7 @@ pub mod jobs;
 pub mod meeting;
 pub mod processing;
 pub mod processing_control;
+pub mod reservation;
 pub mod settings;
 pub mod speakers;
 

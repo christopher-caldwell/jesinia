@@ -46,7 +46,19 @@ pub trait RunControlWrites: Send + Sync {
     ) -> Result<bool, PersistenceError>;
     async fn request_cancellation(&self, id: &str, at: &str) -> Result<bool, PersistenceError>;
 }
+/// How a run takes its turn at the single speech engine. Never persisted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelPriority {
+    /// Fails busy when the engine is taken.
+    Standalone,
+    /// Dictation: waits for the engine.
+    Foreground,
+    /// Meeting work: gives the engine to dictation and waits to get it back.
+    Background,
+}
 struct SharedControl {
+    priority: ModelPriority,
+    wait_abandoned: AtomicBool,
     retain_work: bool,
     cancelled: AtomicBool,
     wake: tokio::sync::Notify,
@@ -56,12 +68,14 @@ struct SharedControl {
 pub struct ProcessingControl(Arc<SharedControl>);
 impl Default for ProcessingControl {
     fn default() -> Self {
-        Self::new(true)
+        Self::new(true, ModelPriority::Standalone)
     }
 }
 impl ProcessingControl {
-    fn new(retain_work: bool) -> Self {
+    fn new(retain_work: bool, priority: ModelPriority) -> Self {
         Self(Arc::new(SharedControl {
+            priority,
+            wait_abandoned: AtomicBool::new(false),
             retain_work,
             cancelled: AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
@@ -79,7 +93,20 @@ impl ProcessingControl {
 }
 impl ProcessingControl {
     pub fn unobserved() -> Self {
-        Self::new(false)
+        Self::new(false, ModelPriority::Standalone)
+    }
+    pub fn with_priority(priority: ModelPriority) -> Self {
+        Self::new(true, priority)
+    }
+    pub fn priority(&self) -> ModelPriority {
+        self.0.priority
+    }
+    /// Stops a wait for the engine. Inference that already has it is left to finish.
+    pub fn abandon_wait(&self) {
+        self.0.wait_abandoned.store(true, Ordering::Release);
+    }
+    pub fn wait_abandoned(&self) -> bool {
+        self.0.wait_abandoned.load(Ordering::Acquire)
     }
     pub fn retains_work(&self) -> bool {
         self.0.retain_work

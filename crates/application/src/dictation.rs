@@ -2,15 +2,22 @@ use super::*;
 use crate::{
     capture::{CaptureRecordingInput, CaptureService, ReleaseTime},
     processing::ProcessingService,
+    processing_control::{ModelPriority, ProcessingControl},
+    reservation::EngineReservation,
     settings::{SettingsService, TransformResult},
 };
 use parakeet_domain::gestures::InsertionTarget;
 use std::sync::atomic::{AtomicBool, Ordering};
+/// Seconds after key release during which text may still be inserted automatically.
+const INSERTION_WINDOW_SECONDS: f64 = 10.0;
 #[derive(Clone, Default)]
 pub struct DictationControl {
     pub stop: Arc<AtomicBool>,
     pub cancelled: Arc<AtomicBool>,
     pub release: ReleaseTime,
+    /// Last instant automatic insertion may write, on the sleep-inclusive clock of the key release.
+    /// Set once, at key release; while unset nothing is inserted.
+    pub insert_before: Arc<std::sync::OnceLock<f64>>,
     cancelled_notice: Arc<tokio::sync::Notify>,
 }
 impl DictationControl {
@@ -78,6 +85,7 @@ pub trait TextInsertion: Send + Sync {
         &self,
         target: &InsertionTarget,
         text: &str,
+        expires_at: f64,
     ) -> Result<InsertionReport, CapabilityError>;
 }
 #[async_trait]
@@ -96,6 +104,7 @@ pub struct DictationService {
     settings: Arc<SettingsService>,
     insertion: Arc<dyn TextInsertion>,
     writes: Arc<dyn DictationWrites>,
+    reservation: Arc<dyn EngineReservation>,
 }
 impl DictationService {
     pub fn new(
@@ -104,6 +113,7 @@ impl DictationService {
         settings: Arc<SettingsService>,
         insertion: Arc<dyn TextInsertion>,
         writes: Arc<dyn DictationWrites>,
+        reservation: Arc<dyn EngineReservation>,
     ) -> Self {
         Self {
             capture,
@@ -111,6 +121,7 @@ impl DictationService {
             settings,
             insertion,
             writes,
+            reservation,
         }
     }
     pub fn capture_status(&self) -> Value {
@@ -123,6 +134,9 @@ impl DictationService {
     ) -> Result<DictationReceipt, DictateSpeechError> {
         let microphone_uid = input.microphone_uid;
         let target = input.target;
+        // Held until transcription ends. Without it dictation still records and
+        // waits for the engine; only its priority over meeting work is lost.
+        let mut reservation = self.reservation.reserve().await.ok();
         let bundle = self
             .capture
             .record(
@@ -151,14 +165,29 @@ impl DictationService {
         };
         if !control.cancelled.load(Ordering::SeqCst) {
             let result = async {
-                let runs = self
-                    .processing
-                    .recording(crate::processing::TranscribeRecordingInput {
+                let turn = ProcessingControl::with_priority(ModelPriority::Foreground);
+                let transcription = self.processing.dictation_recording(
+                    crate::processing::TranscribeRecordingInput {
                         id: bundle.recording.id.clone(),
                         model: "selected-asr".into(),
-                    })
-                    .await
-                    .map_err(CapabilityError::new)?;
+                    },
+                    turn.clone(),
+                );
+                tokio::pin!(transcription);
+                let runs = tokio::select! {biased;
+                    result=&mut transcription=>result,
+                    _=control.wait_cancelled()=>{turn.abandon_wait();transcription.await}
+                };
+                // AI transformation and insertion must not stall meeting work.
+                drop(reservation.take());
+                let runs = match runs {
+                    Ok(runs) => runs,
+                    Err(_) if control.cancelled.load(Ordering::SeqCst) => {
+                        receipt.status = "cancelled".into();
+                        return Ok(());
+                    }
+                    Err(error) => return Err(CapabilityError::new(error)),
+                };
                 receipt.raw = runs
                     .iter()
                     .flat_map(|r| r.result["raw"].as_array().into_iter().flatten())
@@ -199,9 +228,14 @@ impl DictationService {
                     return Ok(());
                 }
                 let text = receipt.enhanced.as_deref().unwrap_or(&receipt.raw);
+                let Some(&expires_at) = control.insert_before.get() else {
+                    return Err(CapabilityError::message(
+                        "key release time could not be verified; text retained for copying",
+                    ));
+                };
                 receipt.insertion=Some(tokio::select! {biased;
                     _=control.wait_cancelled()=>return Err(CapabilityError::message("Insertion cancelled while delivery was in progress; inspect the original target before retrying. Raw text retained.")),
-                    result=self.insertion.insert(&receipt.target,text)=>result?,
+                    result=self.insertion.insert(&receipt.target,text,expires_at)=>result?,
                 });
                 receipt.status = "inserted".into();
                 Ok::<_, CapabilityError>(())
@@ -232,6 +266,13 @@ pub enum ShortcutEvent {
         binding: String,
         #[serde(default)]
         released_at: Option<f64>,
+        /// The release instant on the clock that keeps counting during sleep.
+        #[serde(default)]
+        released_continuous: Option<f64>,
+    },
+    /// A binding was pressed but there is no usable insertion target.
+    Unavailable {
+        reason: String,
     },
     Cancel {
         reason: String,
@@ -289,6 +330,16 @@ impl DictationListener {
             observer,
         }
     }
+    // An earlier dictation has stopped recording and has not settled.
+    fn busy(current: &Option<ActiveDictation>) -> bool {
+        current
+            .as_ref()
+            .is_some_and(|active| active.control.stop.load(Ordering::SeqCst))
+    }
+    fn still_working(&self) {
+        self.observer
+            .event(json!({"state":"busy","message":"still working, not recording"}));
+    }
     pub async fn run(
         &self,
         microphone_uid: String,
@@ -319,8 +370,10 @@ impl DictationListener {
             tokio::select! {
              event=events.next_event()=>{let event=match event {Ok(Some(event))=>event,other=>{if let Some(active)=current.take(){active.cancel_and_wait().await;}return Err(other.err().unwrap_or_else(||CapabilityError::message("native shortcut stream ended")).into());}};
               match event{
-               ShortcutEvent::Down{binding,target}=>{if current.is_none()&& let gestures::GestureEffect::Start(target)=gesture.down(&binding,target,began.elapsed().as_millis() as u64){let control=DictationControl::default();let job_control=control.clone();let service=self.dictation.clone();let uid=microphone_uid.clone();let task=tokio::spawn(async move{service.dictate(DictateSpeechInput{microphone_uid:uid,target},job_control).await});current=Some(ActiveDictation {control,task});self.observer.event(json!({"state":"starting","owner":binding}));}},
-               ShortcutEvent::Up{binding,released_at}=>{if matches!(gesture.up(&binding),gestures::GestureEffect::Finish(_))&& let Some(ActiveDictation {control,..})=&current{if let Some(at)=released_at{let _=control.release.set(at);}control.stop.store(true,Ordering::SeqCst);self.observer.event(json!({"state":"transcribing"}));}},
+               ShortcutEvent::Down{binding,target}=>{if Self::busy(&current){self.still_working();}else if current.is_none()&& let gestures::GestureEffect::Start(target)=gesture.down(&binding,target,began.elapsed().as_millis() as u64){let control=DictationControl::default();let job_control=control.clone();let service=self.dictation.clone();let uid=microphone_uid.clone();let task=tokio::spawn(async move{service.dictate(DictateSpeechInput{microphone_uid:uid,target},job_control).await});current=Some(ActiveDictation {control,task});self.observer.event(json!({"state":"starting","owner":binding}));}},
+               ShortcutEvent::Up{binding,released_at,released_continuous}=>{if matches!(gesture.up(&binding),gestures::GestureEffect::Finish(_))&& let Some(ActiveDictation {control,..})=&current{if let Some(at)=released_at{let _=control.release.set(at);}
+               if let Some(at)=released_continuous{let _=control.insert_before.set(at+INSERTION_WINDOW_SECONDS);}control.stop.store(true,Ordering::SeqCst);self.observer.event(json!({"state":"transcribing"}));}},
+               ShortcutEvent::Unavailable{reason}=>{if Self::busy(&current){self.still_working();}else if current.is_none(){self.observer.event(json!({"state":"cancelled","reason":reason}));}},
                ShortcutEvent::Cancel{reason}=>{gesture.cancel();if let Some(ActiveDictation {control,..})=&current{control.cancel();}self.observer.event(json!({"state":"cancelled","reason":reason}));}
               }
              },

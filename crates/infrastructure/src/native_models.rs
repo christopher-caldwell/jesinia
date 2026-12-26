@@ -1,4 +1,4 @@
-use crate::{audio, models::ModelFiles};
+use crate::{audio, models::ModelFiles, priority::ModelTurn};
 use parakeet_application::{processing::*, *};
 use parakeet_domain::*;
 use serde_json::{Value, json};
@@ -14,6 +14,7 @@ pub struct NemotronJob<'a> {
     pub started: Instant,
     pub executable: &'a std::path::Path,
     pub control: &'a parakeet_application::processing_control::ProcessingControl,
+    pub turn: &'a mut ModelTurn,
 }
 pub fn nemotron(job: NemotronJob<'_>) -> Result<EngineOutput, CapabilityError> {
     let NemotronJob {
@@ -26,6 +27,7 @@ pub fn nemotron(job: NemotronJob<'_>) -> Result<EngineOutput, CapabilityError> {
         started,
         executable,
         control,
+        turn,
     } = job;
 
     let scratch = models.root.join("work").join(&run.id);
@@ -45,7 +47,15 @@ pub fn nemotron(job: NemotronJob<'_>) -> Result<EngineOutput, CapabilityError> {
     std::fs::write(&options,serde_json::to_vec(&json!({"directory":directory,"audio_f32":std::fs::canonicalize(&pcm).map_err(CapabilityError::new)?,"preset":if request.model=="nemotron3-offline"{"offline"}else{"fast128"}})).map_err(CapabilityError::new)?).map_err(CapabilityError::new)?;
     control.check()?;
     control.publish(ProcessingStage::LoadingModel, 0, Some(duration), 0, None);
-    let output = runtime.block_on(supervised_runtime(executable, &options, duration, control))?;
+    let output = yielding_runtime(
+        runtime,
+        turn,
+        || models.cache_identity(&request.model),
+        executable,
+        &options,
+        duration,
+        control,
+    )?;
     let raw: Value = serde_json::from_slice(&output).map_err(CapabilityError::new)?;
     let mut intervals = vec![];
     if let Some(offset) = track.meeting_offset_ms() {
@@ -105,12 +115,35 @@ pub fn nemotron(job: NemotronJob<'_>) -> Result<EngineOutput, CapabilityError> {
     })
 }
 
-async fn supervised_runtime(
+/// The child cannot pause, so dictation stops it and it runs again from the start.
+fn yielding_runtime(
+    runtime: &tokio::runtime::Handle,
+    turn: &mut ModelTurn,
+    identity: impl Fn() -> Result<String, CapabilityError>,
     executable: &std::path::Path,
     options: &std::path::Path,
     duration: i64,
     control: &parakeet_application::processing_control::ProcessingControl,
 ) -> Result<Vec<u8>, CapabilityError> {
+    loop {
+        turn.yield_to_dictation(&identity)?;
+        control.check()?;
+        if let Some(output) = runtime.block_on(supervised_runtime(
+            executable, options, duration, control, turn,
+        ))? {
+            return Ok(output);
+        }
+    }
+}
+
+/// `None` when the child was stopped to let dictation run.
+async fn supervised_runtime(
+    executable: &std::path::Path,
+    options: &std::path::Path,
+    duration: i64,
+    control: &parakeet_application::processing_control::ProcessingControl,
+    turn: &ModelTurn,
+) -> Result<Option<Vec<u8>>, CapabilityError> {
     use parakeet_application::processing_control::ProcessingStage;
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
@@ -184,9 +217,16 @@ async fn supervised_runtime(
     });
     let mut cancelled = false;
     let mut timed_out = false;
+    let mut yielded = false;
+    let dictation = async {
+        while !turn.dictation_waiting() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
     let status = tokio::select! {
         r=child.wait()=>r.map_err(CapabilityError::new)?,
         _=control.cancelled()=>{cancelled=true;child.kill().await.map_err(CapabilityError::new)?;child.wait().await.map_err(CapabilityError::new)?},
+        _=dictation=>{yielded=true;child.kill().await.map_err(CapabilityError::new)?;child.wait().await.map_err(CapabilityError::new)?},
         _=tokio::time::sleep(Duration::from_secs(600+duration as u64/500))=>{timed_out=true;child.kill().await.map_err(CapabilityError::new)?;child.wait().await.map_err(CapabilityError::new)?},
     };
     let bytes = read_output
@@ -202,6 +242,9 @@ async fn supervised_runtime(
             "owned diarization runtime stopped after cancellation",
         ));
     }
+    if yielded {
+        return Ok(None);
+    }
     if timed_out {
         return Err(CapabilityError::message(
             "owned diarization runtime timed out and stopped",
@@ -214,5 +257,81 @@ async fn supervised_runtime(
             String::from_utf8_lossy(&errors)
         )));
     }
-    Ok(bytes)
+    Ok(Some(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::priority::{PriorityReservation, select_reservation};
+    use parakeet_application::processing_control::{ModelPriority, ProcessingControl};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn dictation_stops_the_child_and_it_runs_again_afterwards() {
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("runtime.sh");
+        let runs = temp.path().join("runs");
+        // The first start blocks; the next one answers.
+        std::fs::write(
+            &executable,
+            "#!/bin/sh\necho $$ >> \"$1\"\n[ $(wc -l < \"$1\") -gt 1 ] && echo '{}' && exit 0\nexec sleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let reservation: Arc<dyn PriorityReservation> =
+            select_reservation(None, None, false, temp.path()).unwrap();
+        let models = Arc::new(ModelFiles::new(temp.path().join("models")));
+        let control = ProcessingControl::with_priority(ModelPriority::Background);
+        let runtime = tokio::runtime::Handle::current();
+        let worker = tokio::task::spawn_blocking({
+            let (reservation, models, runs) = (reservation.clone(), models.clone(), runs.clone());
+            move || {
+                let mut turn = ModelTurn::take(models, reservation, control.clone())?;
+                yielding_runtime(
+                    &runtime,
+                    &mut turn,
+                    || Ok("same".into()),
+                    &executable,
+                    &runs,
+                    1000,
+                    &control,
+                )
+            }
+        });
+        let started = async {
+            while std::fs::read_to_string(&runs).map_or(true, |s| !s.ends_with('\n')) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), started)
+            .await
+            .unwrap();
+        let claim = reservation.reserve().await.unwrap();
+        // Dictation gets the model only once the child is gone.
+        let lease = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(lease) = models.acquire() {
+                    break lease;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let first = std::fs::read_to_string(&runs).unwrap();
+        let first: i32 = first.trim().parse().unwrap();
+        assert_eq!(unsafe { libc::kill(first, 0) }, -1, "child still running");
+        assert!(!worker.is_finished());
+        drop(lease);
+        drop(claim);
+        let output = tokio::time::timeout(Duration::from_secs(10), worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(output, b"{}\n");
+        assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), 2);
+    }
 }

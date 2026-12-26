@@ -91,7 +91,12 @@ impl CaptureService {
         stop: Arc<AtomicBool>,
     ) -> Result<ImportBundle, CaptureRecordingError> {
         request.validate()?;
-        let mut bundle = self.capture.record(&request, stop).await?;
+        let mut bundle = self.capture.record(&request, stop.clone()).await?;
+        // A dictation capture can end before the key is released. Raising `stop` marks its
+        // recording as over while the rest of the work is still ahead.
+        if request.release.is_some() {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         if let Some(plan) = &request.final_transcription {
             plan.attach(&mut bundle)?;
         }

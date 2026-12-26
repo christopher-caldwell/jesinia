@@ -53,6 +53,7 @@ impl NativeBridge {
         &self,
         target: &gestures::InsertionTarget,
         text: &str,
+        expires_at: f64,
     ) -> Result<parakeet_application::dictation::InsertionReport, CapabilityError> {
         tokio::fs::create_dir_all(&self.root)
             .await
@@ -60,6 +61,8 @@ impl NativeBridge {
         let path = self.root.join(format!("insert-{}.json", new_id()));
         let mut v = serde_json::to_value(target).map_err(CapabilityError::new)?;
         v["text"] = json!(text);
+        // The helper compares this with its own clock right before writing.
+        v["expires_at"] = json!(expires_at);
         v["clipboard_recovery_directory"] = json!(self.root.join("clipboard-recovery"));
         let mut file = tokio::fs::OpenOptions::new()
             .write(true)
@@ -457,8 +460,9 @@ impl parakeet_application::dictation::TextInsertion for NativeBridge {
         &self,
         target: &gestures::InsertionTarget,
         text: &str,
+        expires_at: f64,
     ) -> Result<parakeet_application::dictation::InsertionReport, CapabilityError> {
-        NativeBridge::insert(self, target, text).await
+        NativeBridge::insert(self, target, text, expires_at).await
     }
 }
 
@@ -614,6 +618,48 @@ printf '{{"requestedMicrophoneUID":"mic","requestedSystemAudio":false,"sourceAli
             serde_json::from_slice(&std::fs::read(directory.join("session.json")).unwrap())
                 .unwrap();
         (bundle, command, session)
+    }
+
+    #[tokio::test]
+    async fn late_insert_request_carries_the_original_expiry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let helper = tmp.path().join("helper");
+        std::fs::write(
+            &helper,
+            "#!/bin/sh\ncp \"$2\" \"$(dirname \"$0\")/request.json\"\necho '{\"inserted\":true,\"method\":\"fixture\",\"verification\":\"fixture\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let bridge = NativeBridge::new(helper, tmp.path().join("data"));
+        let target = gestures::InsertionTarget {
+            bundle_id: "com.example.fixture".into(),
+            process_id: 1,
+            element_token: "fixture".into(),
+        };
+        // Long past on any running clock: the adapter must not refresh or convert it.
+        parakeet_application::dictation::TextInsertion::insert(&bridge, &target, "text", 12.5)
+            .await
+            .unwrap();
+        let request: Value =
+            serde_json::from_slice(&std::fs::read(tmp.path().join("request.json")).unwrap())
+                .unwrap();
+        assert_eq!(request["expires_at"], 12.5);
+    }
+
+    /// A misnamed field would read as absent and silently stop every insertion.
+    #[test]
+    fn key_up_line_carries_the_continuous_release_instant() {
+        let up: parakeet_application::dictation::ShortcutEvent = serde_json::from_value(
+            json!({"event":"up","binding":"f6","released_at":1.5,"released_continuous":1801.5}),
+        )
+        .unwrap();
+        assert!(matches!(
+            up,
+            parakeet_application::dictation::ShortcutEvent::Up {
+                released_continuous: Some(at),
+                ..
+            } if at == 1801.5
+        ));
     }
 
     #[tokio::test]

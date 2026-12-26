@@ -16,7 +16,23 @@ Application services have operation-specific Inputs/Results/Errors and own both 
 
 An application_id marker guards the writable database boundary. Earlier development databases are recognized only by the exact initial migration checksum. Ownership is checked through a read-only connection before enabling WAL or migrations. Foreign databases are rejected unchanged. Source reads use their own read-only snapshot adapter and do not pass through application provisioning.
 
-SQLite atomic imports, terminal run settlement and compare-and-append correction/suggestion revisions handle CLI/desktop concurrency. A single native capture lease and a single global model lease per data root prevent unsafe overlap across processes. Capture and inference leases are independent. Concurrent dictation during an owned meeting capture is currently rejected; a model-busy dictation retains its audio/text and reports failure. There is no priority queue or cross-process in-memory model server.
+SQLite atomic imports, terminal run settlement and compare-and-append correction/suggestion revisions handle CLI/desktop concurrency. A single native capture lease and a single global model lease per data root prevent unsafe overlap across processes. Capture and inference leases are independent. Concurrent dictation during an owned meeting capture is currently rejected. There is no job queue or cross-process in-memory model server.
+
+[Dictation has priority over background meeting work](#dictation-priority) on the same data root.
+
+## Dictation priority
+
+`DictationService` holds the application-owned `EngineReservation` from before capture until its transcription ends; AI transformation and insertion do not stall meeting work. Meeting finalization and analysis runs, their retries and analysis voice embeddings give way. Standalone transcription, manual retry of other runs, enrollment, suggestions and model management are unchanged and fail busy; dictation waits for them without preempting them. The one-inference guarantee is still the single model lease.
+
+The reservation is a shared `flock` on `<data-root>/dictation-priority.lock`, so the desktop and CLI (debug or release) see each other's dictation and the operating system releases a dead process's claim. Processes checking for a claim take turns on `dictation-priority.observe.lock`, so one check is never mistaken for a claim. Dictation waits for the lease with no time limit; cancelling it or stopping the listener ends the wait, while transcription that already has the engine finishes and its text is retained. Its text still expires for automatic insertion 10 seconds after key release. A failed reservation does not stop recording; only priority is lost.
+
+Meeting work checks for a claim before decoding and again after preparing each inference call (loaded model), yields at safe points and waits to get the lease back, staying cancellable as a run and refusing a model that changed meanwhile:
+
+- Whisper between 60-second chunks; completed chunks are not recomputed.
+- Nemotron by stopping its owned child, then rerunning it from the start. Frequent dictation delays it.
+- speakrs only before its engine call. **A diarization call already running cannot pause**, so dictation waits and its text is usually retained for copying rather than inserted.
+
+Debug builds default to the local adapter, which uses the same lock file and keeps a bounded record of calls; release builds default to the real adapter and refuse the local one and fault settings. `PARAKEET_RESERVATION=real|local` selects; `PARAKEET_RESERVATION_FAULTS=seed=7,latency_ms=20,reserve=0.5` injects faults in debug builds.
 
 Application-owned processing ownership and recovery ports now distinguish abandoned jobs from live owners. Per-run file leases use the canonical database path, are acquired before publishing a running row, and protect terminal settlement. Explicit recovery conditionally marks unowned protocol-aware rows interrupted; retry creates a linked new run with the same pinned model/request. Older unmanaged rows remain untouched. No schema migration was needed: the existing interrupted status and versioned JSON configuration support this behavior. See [processing recovery](processing-recovery.md).
 

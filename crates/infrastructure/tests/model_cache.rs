@@ -27,7 +27,13 @@ async fn real_model_reuse_verification_and_idle_expiry() {
     );
     let bundle = MacParakeetArtifacts.import_file(&audio).await.unwrap();
     let track = &bundle.tracks[0];
-    let engine = LocalSpeech::new(models.clone(), PathBuf::from("unused-native-helper"));
+    let reservation =
+        parakeet_infrastructure::priority::select_reservation(None, None, false, &root).unwrap();
+    let engine = LocalSpeech::new(
+        models.clone(),
+        PathBuf::from("unused-native-helper"),
+        reservation,
+    );
     let request = RunProcessingInput {
         recording_id: bundle.recording.id.clone(),
         track_id: track.id.clone(),
@@ -99,6 +105,7 @@ async fn real_model_reuse_verification_and_idle_expiry() {
         start_ms: 0,
         end_ms: track.duration_ms.unwrap().min(10_000),
         model: "speakrs-community-1-cpu".into(),
+        yields_to_dictation: false,
     };
     let ecold = engine.embed(&embedding).await.unwrap();
     let ewarm = engine.embed(&embedding).await.unwrap();

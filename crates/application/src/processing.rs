@@ -63,6 +63,8 @@ pub struct EmbeddingRequest {
     pub start_ms: i64,
     pub end_ms: i64,
     pub model: String,
+    /// Meeting analysis sets this so that dictation goes first.
+    pub yields_to_dictation: bool,
 }
 #[async_trait]
 pub trait VoiceEmbeddings: Send + Sync {
@@ -119,7 +121,7 @@ impl ProcessingService {
         }
     }
     pub async fn run(&self, request: RunProcessingInput) -> Result<ProcessingRun, ProcessingError> {
-        self.run_inner(request, None, None, None, None).await
+        self.run_inner(request, None, None, None, None, None).await
     }
     pub(crate) async fn run_meeting(
         &self,
@@ -133,6 +135,7 @@ impl ProcessingService {
             Some((finalization_id, expected_revision)),
             None,
             None,
+            None,
         )
         .await
     }
@@ -143,7 +146,7 @@ impl ProcessingService {
         revision: &str,
         group: Option<&PublicationGroup>,
     ) -> Result<ProcessingRun, ProcessingError> {
-        self.run_inner(request, None, None, group, Some((id, revision)))
+        self.run_inner(request, None, None, group, Some((id, revision)), None)
             .await
     }
     async fn run_inner(
@@ -153,7 +156,16 @@ impl ProcessingService {
         finalization: Option<(&str, &str)>,
         publication_group: Option<&PublicationGroup>,
         analysis: Option<(&str, &str)>,
+        foreground: Option<ProcessingControl>,
     ) -> Result<ProcessingRun, ProcessingError> {
+        // Meeting work, including its retries, is what gives way to dictation.
+        let control = foreground.unwrap_or_else(|| {
+            ProcessingControl::with_priority(if finalization.is_some() || analysis.is_some() {
+                ModelPriority::Background
+            } else {
+                ModelPriority::Standalone
+            })
+        });
         if request.model == "selected-asr" || request.model == "selected-diarization" {
             let selected = self.models.selection().await?;
             request.model = if request.model == "selected-asr" {
@@ -270,7 +282,6 @@ impl ProcessingService {
         // waiter must not release ownership while a blocking SDK still runs.
         tokio::spawn(async move {
             let _lease = _lease;
-            let control = ProcessingControl::default();
             let mut persistence_failure = None;
             let mut saved_sequence = None;
             let output = {
@@ -454,6 +465,7 @@ impl ProcessingService {
                 prior.configuration["meeting_analysis_id"]
                     .as_str()
                     .map(|id| (id, prior.model_revision.as_str())),
+                None,
             )
             .await?)
     }
@@ -517,6 +529,21 @@ impl ProcessingService {
         &self,
         input: TranscribeRecordingInput,
     ) -> Result<Vec<ProcessingRun>, TranscribeRecordingError> {
+        self.recording_inner(input, None).await
+    }
+    /// The dictation pass: it waits for the engine instead of failing busy.
+    pub(crate) async fn dictation_recording(
+        &self,
+        input: TranscribeRecordingInput,
+        control: ProcessingControl,
+    ) -> Result<Vec<ProcessingRun>, TranscribeRecordingError> {
+        self.recording_inner(input, Some(control)).await
+    }
+    async fn recording_inner(
+        &self,
+        input: TranscribeRecordingInput,
+        control: Option<ProcessingControl>,
+    ) -> Result<Vec<ProcessingRun>, TranscribeRecordingError> {
         let id = input.id.as_str();
         let model = input.model.as_str();
         let d = self
@@ -568,6 +595,7 @@ impl ProcessingService {
                     None,
                     Some(&group),
                     None,
+                    control.clone(),
                 )
                 .await
             {

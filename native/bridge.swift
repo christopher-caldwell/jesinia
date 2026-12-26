@@ -12,6 +12,103 @@ func emit(_ object: [String: Any]) {
 }
 func failure(_ message: String) -> NSError { NSError(domain: "ParakeetLocal", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
 func monotonic() -> Double { AVAudioTime.seconds(forHostTime: mach_absolute_time()) }
+// Unlike monotonic(), keeps counting while the system sleeps. Insertion expiry uses this clock.
+func continuous() -> Double { AVAudioTime.seconds(forHostTime: mach_continuous_time()) }
+// The difference of the two clocks grows by each sleep. `awake` is read last, so the offset was
+// already in force at that instant.
+struct ClockSample { let awake: Double; let sleepOffset: Double }
+func clockSample() -> ClockSample { let slept = continuous(); let offset = slept - monotonic(); return ClockSample(awake: monotonic(), sleepOffset: offset) }
+// A key event is stamped on the awake clock only. It converts when the release falls between a
+// sample taken at the press and a later one taken while handling it, and no sleep fell between
+// them. Callbacks can run late, so anything else is ambiguous and yields no instant, which means
+// no automatic insertion.
+func releaseOnContinuousClock(release: Double, press: ClockSample, handling: ClockSample) -> Double? {
+    guard press.awake <= release, release <= handling.awake, abs(handling.sleepOffset - press.sleepOffset) < 0.1 else { return nil }
+    return release + press.sleepOffset
+}
+func keyUpEvent(binding: String, timestamp: Double?, press: ClockSample, handling: ClockSample) -> [String: Any] {
+    var up: [String: Any] = ["event": "up", "binding": binding, "released_at": timestamp ?? handling.awake]
+    if let timestamp = timestamp, let released = releaseOnContinuousClock(release: timestamp, press: press, handling: handling) { up["released_continuous"] = released }
+    return up
+}
+// The saved app's own answer about itself: whether it is in front and what it has focused.
+struct TargetState { let frontmost: Bool; let token: String }
+func targetState(_ values: [AnyObject]) throws -> TargetState {
+    guard values.count == 2, CFGetTypeID(values[0]) == AXUIElementGetTypeID(), CFGetTypeID(values[1]) == CFBooleanGetTypeID() else { throw failure("Focused accessibility element unavailable; recognized text was retained") }
+    return TargetState(frontmost: values[1] as! Bool, token: String(CFHash(values[0])))
+}
+// Both answers come from one request, so neither can go stale while the other is fetched.
+func readTargetState(_ pid: pid_t) throws -> TargetState {
+    var values: CFArray?
+    let attributes = [kAXFocusedUIElementAttribute, kAXFrontmostAttribute] as CFArray
+    guard AXUIElementCopyMultipleAttributeValues(AXUIElementCreateApplication(pid), attributes, AXCopyMultipleAttributeOptions(), &values) == .success, let values = values else { throw failure("Focused accessibility element unavailable; recognized text was retained") }
+    return try targetState(values as [AnyObject])
+}
+// The one decision both delivery paths make immediately before writing.
+func deliveryRefusal(expiresAt: Double?, token: String, state: TargetState, now: Double) -> String? {
+    guard let expiresAt = expiresAt else { return "Key release time could not be verified; recognized text was retained" }
+    guard state.frontmost else { return "Original app is no longer in front; recognized text was retained" }
+    guard state.token == token else { return "Original focused element changed; recognized text was retained" }
+    guard now <= expiresAt else { return "Too long after key release to insert safely; recognized text was retained" }
+    return nil
+}
+// AppKit keeps its answer until the main run loop turns, so turn it first.
+func isFrontmost(_ pid: pid_t) -> Bool {
+    _ = RunLoop.main.run(mode: .default, before: Date())
+    return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+}
+// The app's reply can be out of date by the time it arrives, so the system is asked who is in front
+// after it. Both lookups can be slow, so the clock is read last.
+func checkDelivery(expiresAt: Double?, token: String, state: () throws -> TargetState, foreground: () throws -> Bool, now: () -> Double) throws {
+    let reply = try state()
+    let inFront = try foreground()
+    let current = TargetState(frontmost: reply.frontmost && inFront, token: reply.token)
+    if let refusal = deliveryRefusal(expiresAt: expiresAt, token: token, state: current, now: now()) { throw failure(refusal) }
+}
+func checkDelivery(expiresAt: Double?, pid: pid_t, token: String) throws {
+    try checkDelivery(expiresAt: expiresAt, token: token, state: { try readTargetState(pid) }, foreground: { isFrontmost(pid) }, now: continuous)
+}
+// What the clipboard fallback replaces, answered by the saved element in one request.
+// `focused` is nil when the element does not say.
+struct FieldState { let value: String?; let selection: CFRange?; let focused: Bool? }
+func fieldState(_ values: [AnyObject]) -> FieldState {
+    guard values.count == 3 else { return FieldState(value: nil, selection: nil, focused: nil) }
+    let value = values[0] as? String
+    var range = CFRange(); var selection: CFRange?
+    if CFGetTypeID(values[1]) == AXValueGetTypeID(), AXValueGetValue(values[1] as! AXValue, .cfRange, &range) { selection = range }
+    // An empty field may not report a selection.
+    else if value?.isEmpty == true { selection = CFRange(location: 0, length: 0) }
+    return FieldState(value: value, selection: selection, focused: CFGetTypeID(values[2]) == CFBooleanGetTypeID() ? (values[2] as! Bool) : nil)
+}
+func readFieldState(_ element: AXUIElement) -> FieldState {
+    var values: CFArray?
+    let attributes = [kAXValueAttribute, kAXSelectedTextRangeAttribute, kAXFocusedAttribute] as CFArray
+    guard AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &values) == .success, let values = values else { return fieldState([]) }
+    return fieldState(values as [AnyObject])
+}
+// The last check before paste events. The app and the element cannot be read in one request, so
+// they are read in turn: field, app, field, app. The second field read sees a change during the
+// first app lookup. A wrong app is the worse harm, so the app and then the system answer last.
+// The last field read and both answers must return promptly, or the field is too old to use. A
+// selection change in the same app during that last lookup goes unseen.
+let maximumFinalCheck = 0.1
+func checkPaste(expiresAt: Double?, token: String, value: String, selection: CFRange, app: () throws -> TargetState, field: () -> FieldState, foreground: () -> Bool, now: () -> Double) throws {
+    func checkField() throws {
+        let current = field()
+        guard current.focused != false else { throw failure("Original focused element changed; recognized text was retained") }
+        guard current.value == value else { throw failure("Original target changed before paste; text retained") }
+        guard let found = current.selection, found.location == selection.location, found.length == selection.length else { throw failure("Original selection changed or became unreadable before paste; text retained") }
+    }
+    try checkField()
+    _ = try app()
+    let asked = now()
+    try checkField()
+    try checkDelivery(expiresAt: expiresAt, token: token, state: app, foreground: {
+        let inFront = foreground()
+        guard now() - asked <= maximumFinalCheck else { throw failure("Original app was too slow to verify before paste; text retained") }
+        return inFront
+    }, now: now)
+}
 func stringProperty(_ device: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> String {
     var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
     var result: CFString = "" as CFString; var size = UInt32(MemoryLayout<CFString>.size)
@@ -53,9 +150,11 @@ func insert(_ options: [String: Any]) throws -> [String:Any] {
     guard NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == bundle else { throw failure("Original target process is no longer available") }
     let element = try focused(pid)
     guard String(CFHash(element)) == token else { throw failure("Original focused element changed; recognized text was retained") }
+    let expiresAt = options["expires_at"] as? Double
+    try checkDelivery(expiresAt: expiresAt, pid: pid, token: token)
     if AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFString) == .success { return ["inserted":true,"method":"accessibility","verification":"accessibility_acknowledged"] }
     guard let directory=options["clipboard_recovery_directory"] as? String else {throw failure("Target does not support direct insertion; clipboard recovery is not configured. Text retained")}
-    return try clipboardInsert(element:element,pid:pid,token:token,text:text,directory:URL(fileURLWithPath:directory))
+    return try clipboardInsert(element:element,pid:pid,token:token,expiresAt:expiresAt,text:text,directory:URL(fileURLWithPath:directory))
 }
 
 final class TrackWriter {
@@ -285,8 +384,23 @@ func record(_ o: [String: Any]) async throws -> [String: Any] {
 
 struct Binding: Decodable {let id:String;let key:String;let modifiers:[String];let enabled:Bool}
 final class Hotkeys {
-    var port: CFMachPort?;var bindings:[Binding]=[];var down:[Int64:String]=[:]
+    var port: CFMachPort?;var bindings:[Binding]=[];var down:[Int64:(binding:String,press:ClockSample)]=[:]
     let keycodes:[String:Int64]=["home":115,"end":119,"pageup":116,"pagedown":121,"f1":122,"f2":120,"f3":99,"f4":118,"f5":96,"f6":97,"f7":98,"f8":100,"f9":101,"f10":109,"f11":103,"f12":111,"space":49,"escape":53]
+    // Returns whether the event is consumed.
+    func dispatch(_ type:CGEventType,_ event:CGEvent,target:() throws->[String:Any],send:([String:Any])->Void)->Bool {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {down.removeAll();send(["event":"cancel","reason":"event_tap_disabled"]);if let port=port{CGEvent.tapEnable(tap:port,enable:true)};return false}
+        let code=event.getIntegerValueField(.keyboardEventKeycode)
+        if type == .keyUp, let owner=down.removeValue(forKey:code){send(keyUpEvent(binding:owner.binding,timestamp:NSEvent(cgEvent:event)?.timestamp,press:owner.press,handling:clockSample()));return true}
+        guard type == .keyDown else{return false}
+        if down[code] != nil{return true}
+        // Sampled before the slow focus lookup, to precede even a short hold's release.
+        let press=clockSample()
+        var modifiers:[String]=[];for (flag,name) in [(CGEventFlags.maskCommand,"cmd"),(.maskControl,"ctrl"),(.maskAlternate,"alt"),(.maskShift,"shift")]{if event.flags.contains(flag){modifiers.append(name)}}
+        if let binding=bindings.first(where:{keycodes[$0.key.lowercased()]==code && $0.modifiers.sorted()==modifiers.sorted()}){down[code]=(binding.id,press);do{send(["event":"down","binding":binding.id,"target":try target()])}catch{send(["event":"unavailable","reason":error.localizedDescription])};return true}
+        // Escape cancels only when it is not itself a configured shortcut.
+        if code == 53 && !down.isEmpty { down.removeAll();send(["event":"cancel","reason":"escape"]);return true }
+        return false
+    }
     func run(path:String) throws {
         bindings=try JSONDecoder().decode([Binding].self,from:Data(contentsOf:URL(fileURLWithPath:path))).filter(\.enabled)
         for b in bindings{guard keycodes[b.key.lowercased()] != nil else{throw failure("Unsupported native shortcut key: "+b.key)}}
@@ -294,15 +408,7 @@ final class Hotkeys {
         let pointer=Unmanaged.passUnretained(self).toOpaque()
         port=CGEvent.tapCreate(tap:.cgSessionEventTap,place:.headInsertEventTap,options:.defaultTap,eventsOfInterest:mask,callback:{_,type,event,pointer in
             guard let pointer=pointer else{return Unmanaged.passUnretained(event)};let this=Unmanaged<Hotkeys>.fromOpaque(pointer).takeUnretainedValue()
-            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {this.down.removeAll();emit(["event":"cancel","reason":"event_tap_disabled"]);if let port=this.port{CGEvent.tapEnable(tap:port,enable:true)};return Unmanaged.passUnretained(event)}
-            let code=event.getIntegerValueField(.keyboardEventKeycode)
-            if type == .keyUp, let owner=this.down.removeValue(forKey:code){emit(["event":"up","binding":owner,"released_at":NSEvent(cgEvent:event)?.timestamp ?? monotonic()]);return nil}
-            if type == .keyDown && code == 53 && !this.down.isEmpty { this.down.removeAll();emit(["event":"cancel","reason":"escape"]);return nil }
-            if type == .keyDown {
-                if this.down[code] != nil{return nil}
-                var modifiers:[String]=[];for (flag,name) in [(CGEventFlags.maskCommand,"cmd"),(.maskControl,"ctrl"),(.maskAlternate,"alt"),(.maskShift,"shift")]{if event.flags.contains(flag){modifiers.append(name)}}
-                if let binding=this.bindings.first(where:{this.keycodes[$0.key.lowercased()]==code && $0.modifiers.sorted()==modifiers.sorted()}){this.down[code]=binding.id;do{emit(["event":"down","binding":binding.id,"target":try target()])}catch{emit(["event":"cancel","reason":error.localizedDescription])};return nil}
-            };return Unmanaged.passUnretained(event)
+            return this.dispatch(type,event,target:{try target()},send:emit) ? nil:Unmanaged.passUnretained(event)
         },userInfo:pointer)
         guard let port=port else{throw failure("Cannot install event tap; Input Monitoring/Accessibility permission or a conflicting registration may be blocking it")}
         let source=CFMachPortCreateRunLoopSource(kCFAllocatorDefault,port,0);CFRunLoopAddSource(CFRunLoopGetCurrent(),source,.commonModes);CGEvent.tapEnable(tap:port,enable:true);emit(["event":"hotkeys_ready","active":bindings.count]);CFRunLoopRun()
@@ -399,6 +505,102 @@ func captureSelfTest(_ root: URL) async throws -> [String: Any] {
     guard try nonzero(q) == 1600 else { throw failure("untimed-middle: timed audio was discarded") }
     return ["passed": true, "cases": 17]
 }
+// Exercises the delivery decision with synthetic values. Touches no app, accessibility or clipboard.
+func deliverySelfTest() throws -> [String: Any] {
+    let release = 1000.0, expiry = release + 10
+    func check(_ name: String, refused: Bool, expiresAt: Double? = expiry, frontmost: Bool = true, token: String = "field", now: Double = release + 2) throws {
+        let refusal = deliveryRefusal(expiresAt: expiresAt, token: "field", state: TargetState(frontmost: frontmost, token: token), now: now)
+        guard (refusal != nil) == refused else { throw failure("\(name): \(refusal ?? "delivery allowed")") }
+    }
+    try check("in-time", refused: false)
+    try check("at-expiry", refused: false, now: expiry)
+    try check("expired", refused: true, now: expiry + 0.001)
+    try check("slept", refused: true, now: release + 2 + 1800)
+    try check("no-release", refused: true, expiresAt: nil)
+    try check("app-switched", refused: true, frontmost: false)
+    try check("focus-moved", refused: true, token: "other")
+    var clock = release + 2
+    do {
+        try checkDelivery(expiresAt: expiry, token: "field", state: { clock += 9; return TargetState(frontmost: true, token: "field") }, foreground: { true }, now: { clock })
+        throw failure("expired-during-lookup: delivery allowed")
+    } catch let error where error.localizedDescription.hasPrefix("Too long") {}
+    // The app says it is in front, but another process took over while that reply was outstanding.
+    func direct(_ name: String, refused: Bool, switched: Bool) throws {
+        var front: pid_t = 7
+        var allowed = true
+        do {
+            try checkDelivery(expiresAt: expiry, token: "field", state: { if switched { front = 8 }; return TargetState(frontmost: true, token: "field") }, foreground: { front == 7 }, now: { release + 2 })
+        } catch { allowed = false }
+        guard allowed != refused else { throw failure("\(name): delivery \(allowed ? "allowed" : "refused")") }
+    }
+    try direct("unchanged-after-reply", refused: false, switched: false)
+    try direct("switched-after-reply", refused: true, switched: true)
+    // The app's reply. Creating an element object queries nothing.
+    let element = AXUIElementCreateApplication(getpid())
+    let front = try targetState([element, kCFBooleanTrue]), back = try targetState([element, kCFBooleanFalse])
+    guard front.frontmost, !back.frontmost, front.token == String(CFHash(element)) else { throw failure("target reply misread") }
+    for reply in [[element], [kCFNull!, kCFBooleanTrue!], [element, kCFNull!]] as [[AnyObject]] {
+        if (try? targetState(reply)) != nil { throw failure("unusable target reply accepted: \(reply)") }
+    }
+    // Key-up conversion. Release is at 1001 s awake; `offset` is the total time slept so far.
+    func convert(_ name: String, press: (Double, Double), handling: (Double, Double), expect: Double?) throws {
+        let up = keyUpEvent(binding: "f6", timestamp: 1001, press: ClockSample(awake: press.0, sleepOffset: press.1), handling: ClockSample(awake: handling.0, sleepOffset: handling.1))
+        guard up["released_at"] as? Double == 1001, up["released_continuous"] as? Double == expect else { throw failure("\(name): \(up)") }
+    }
+    try convert("prompt", press: (1000, 500), handling: (1001.01, 500), expect: 1501)
+    try convert("late-handler", press: (1000, 500), handling: (1031, 500), expect: 1501)
+    try convert("release-after-handling", press: (1000, 500), handling: (1000.9, 500), expect: nil)
+    try convert("slept-between-press-and-release", press: (1000, 0), handling: (1001.01, 1800), expect: nil)
+    try convert("slept-before-late-handler", press: (1000, 0), handling: (1001.5, 1800), expect: nil)
+    try convert("both-callbacks-after-sleep", press: (1001.5, 1800), handling: (1001.6, 1800), expect: nil)
+    let untimed = keyUpEvent(binding: "f6", timestamp: nil, press: ClockSample(awake: 1000, sleepOffset: 0), handling: ClockSample(awake: 1002, sleepOffset: 0))
+    guard untimed["released_continuous"] == nil else { throw failure("untimed release: \(untimed)") }
+    // The last check before a paste. `before` runs inside the named lookup, so it stands for a
+    // change made while that request is outstanding.
+    struct Target { var field = FieldState(value: "abcd", selection: CFRange(location: 1, length: 0), focused: true); var frontmost = true; var clock = 1002.0; var fieldReads = 0; var appReads = 0; var foreground = true }
+    func paste(_ name: String, refused: Bool, start: Double = release + 2, duringApp: (inout Target) -> Void = { _ in }, duringField: (Int, inout Target) -> Void = { _, _ in }, duringForeground: (inout Target) -> Void = { _ in }) throws {
+        var target = Target(); target.clock = start
+        var allowed = true
+        do {
+            try checkPaste(expiresAt: expiry, token: "field", value: "abcd", selection: CFRange(location: 1, length: 0), app: { target.appReads += 1; duringApp(&target); return TargetState(frontmost: target.frontmost, token: "field") }, field: { target.fieldReads += 1; duringField(target.fieldReads, &target); return target.field }, foreground: { duringForeground(&target); return target.foreground }, now: { target.clock })
+        } catch { allowed = false }
+        guard allowed != refused else { throw failure("\(name): paste \(allowed ? "allowed" : "refused")") }
+    }
+    func field(_ value: String = "abcd", at: Int = 1, focused: Bool? = true) -> FieldState { FieldState(value: value, selection: CFRange(location: at, length: 0), focused: focused) }
+    try paste("paste-unchanged", refused: false)
+    try paste("paste-focus-unreported", refused: false, duringApp: { $0.field = field(focused: nil) })
+    try paste("selection-moved", refused: true, duringApp: { $0.field = field(at: 2) })
+    try paste("value-changed", refused: true, duringApp: { $0.field = field("abXd") })
+    try paste("field-lost-focus", refused: true, duringApp: { $0.field = field(focused: false) })
+    try paste("app-switched-during-field-read", refused: true, duringField: { read, target in if read == 1 { target.frontmost = false; target.field = field(focused: nil) } })
+    try paste("slow-last-field-read", refused: true, duringField: { read, target in if read == 2 { target.clock += 0.2 } })
+    try paste("app-switched-during-last-field-read", refused: true, duringField: { read, target in if read == 2 { target.frontmost = false; target.field = field(focused: nil) } })
+    try paste("slow-last-app-answer", refused: true, duringApp: { if $0.appReads == 2 { $0.clock += 0.2 } })
+    try paste("expired-during-field-read", refused: true, start: expiry - 0.01, duringField: { read, target in if read == 2 { target.clock += 0.05 } })
+    try paste("switched-after-last-app-reply", refused: true, duringApp: { if $0.appReads == 2 { $0.foreground = false; $0.clock += 0.05 } })
+    try paste("slow-foreground-check", refused: true, duringForeground: { $0.clock += 0.2 })
+    let unreported = AXValueCreate(.cfRange, [CFRange(location: 2, length: 1)])!
+    let read = fieldState(["abcd" as CFString, unreported, kCFBooleanTrue])
+    guard read.value == "abcd", read.selection?.location == 2, read.selection?.length == 1, read.focused == true, fieldState(["abcd" as CFString, kCFNull, kCFNull]).selection == nil, fieldState(["" as CFString, kCFNull, kCFNull]).selection?.location == 0 else { throw failure("field reply misread") }
+    // Shortcut dispatch with events that are built but never posted.
+    let hotkeys = Hotkeys()
+    hotkeys.bindings = [Binding(id: "f6", key: "f6", modifiers: [], enabled: true), Binding(id: "ctrl-escape", key: "escape", modifiers: ["ctrl"], enabled: true)]
+    var sent: [String] = []
+    func key(_ code: CGKeyCode, down: Bool, flags: CGEventFlags = []) throws {
+        guard let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) else { throw failure("Cannot build key event") }
+        event.flags = flags
+        _ = hotkeys.dispatch(down ? .keyDown : .keyUp, event, target: { [:] }, send: { sent.append("\($0["event"]!) \($0["binding"] ?? $0["reason"]!)") })
+    }
+    try key(97, down: true)
+    try key(53, down: true, flags: .maskControl); try key(53, down: true, flags: .maskControl); try key(53, down: false)
+    try key(97, down: false)
+    guard sent == ["down f6", "down ctrl-escape", "up ctrl-escape", "up f6"] else { throw failure("escape binding during a hold: \(sent)") }
+    sent = []; try key(97, down: true); try key(53, down: true); try key(97, down: false)
+    guard sent == ["down f6", "cancel escape"] else { throw failure("plain escape during a hold: \(sent)") }
+    let sample = clockSample()
+    guard abs(continuous() - (sample.awake + sample.sleepOffset)) < 1 else { throw failure("sleep offset does not relate the two clocks") }
+    return ["passed": true, "cases": 35]
+}
 @main struct Bridge {
     static func main() async {
         do {
@@ -406,6 +608,7 @@ func captureSelfTest(_ root: URL) async throws -> [String: Any] {
             let args=CommandLine.arguments;guard args.count>=2 else{throw failure("Expected devices, permissions, target, insert, record, or hotkeys")}
             switch args[1]{
             case "clipboard-self-test":emit(try clipboardSelfTest())
+            case "delivery-self-test":emit(try deliverySelfTest())
             case "capture-self-test":guard args.count==3 else{throw failure("capture self-test requires an empty scratch directory")};emit(try await captureSelfTest(URL(fileURLWithPath:args[2])))
             case "clipboard-test-child":guard args.count==4 else{throw failure("test child requires private pasteboard and directory")};try clipboardTestChild(board:args[2],directory:args[3])
             case "clipboard-recover":guard args.count==3 else{throw failure("clipboard recovery requires its own directory")};emit(try recoverClipboard(URL(fileURLWithPath:args[2])))

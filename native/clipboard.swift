@@ -111,27 +111,21 @@ func recoverClipboard(_ directory: URL) throws -> [String: Int] {
 private func textValue(_ element: AXUIElement) -> String? {
     var value: CFTypeRef?; guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &value) == .success else { return nil }; return value as? String
 }
-private func selection(_ element: AXUIElement) -> CFRange? {
-    var value: CFTypeRef?; guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &value) == .success, let value = value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
-    var range = CFRange(); return AXValueGetValue(value as! AXValue, .cfRange, &range) ? range : nil
-}
-func clipboardInsert(element: AXUIElement, pid: pid_t, token: String, text: String, directory: URL) throws -> [String: Any] {
+func clipboardInsert(element: AXUIElement, pid: pid_t, token: String, expiresAt: Double?, text: String, directory: URL) throws -> [String: Any] {
     let lease = try clipboardLease(); defer { flock(lease, LOCK_UN); close(lease) }
     _ = try ClipboardTransaction.recover(directory: directory, board: .general)
-    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid, String(CFHash(try focused(pid))) == token, let before = textValue(element) else { throw failure("Clipboard paste requires the original app/element in front and a readable value; text retained") }
-    let range = selection(element) ?? (before.isEmpty ? CFRange(location: 0, length: 0) : nil)
-    guard let range = range, range.location >= 0, range.length >= 0, range.location <= (before as NSString).length, range.length <= (before as NSString).length - range.location else { throw failure("Cannot verify the target selection for clipboard fallback; text retained") }
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid, String(CFHash(try focused(pid))) == token, case let initial = readFieldState(element), let before = initial.value else { throw failure("Clipboard paste requires the original app/element in front and a readable value; text retained") }
+    guard let range = initial.selection, range.location >= 0, range.length >= 0, range.location <= (before as NSString).length, range.length <= (before as NSString).length - range.location else { throw failure("Cannot verify the target selection for clipboard fallback; text retained") }
     let expected = NSMutableString(string: before); expected.replaceCharacters(in: NSRange(location: range.location, length: range.length), with: text)
     let transaction = try ClipboardTransaction(board: .general, directory: directory)
     var verified = false
     var operationError: Error?
     do {
         try transaction.begin(text)
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid, String(CFHash(try focused(pid))) == token, textValue(element) == before else { throw failure("Original target changed before paste; inspect before retrying") }
-        let current = selection(element) ?? (before.isEmpty ? CFRange(location: 0, length: 0) : nil)
-        guard let current = current, current.location == range.location, current.length == range.length else { throw failure("Original selection changed or became unreadable before paste; text retained") }
         guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true), let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false) else { throw failure("Cannot create paste events; text retained") }
-        down.flags = .maskCommand; up.flags = .maskCommand; down.postToPid(pid); up.postToPid(pid)
+        down.flags = .maskCommand; up.flags = .maskCommand
+        try checkPaste(expiresAt: expiresAt, token: token, value: before, selection: range, app: { try readTargetState(pid) }, field: { readFieldState(element) }, foreground: { isFrontmost(pid) }, now: continuous)
+        down.postToPid(pid); up.postToPid(pid)
         let deadline = Date().addingTimeInterval(1)
         repeat {
             if String(CFHash(try focused(pid))) != token { break }

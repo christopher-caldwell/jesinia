@@ -4051,6 +4051,7 @@ dependencies = [
  "parakeet-domain",
  "parakeet-infrastructure",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

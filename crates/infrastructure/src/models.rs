@@ -77,6 +77,13 @@ impl ModelFiles {
         ))
     }
     pub fn acquire(&self) -> Result<ModelLease, CapabilityError> {
+        self.try_acquire()?.ok_or_else(Self::busy)
+    }
+    pub(crate) fn busy() -> CapabilityError {
+        CapabilityError::message("another model install/inference/removal owns the model lease")
+    }
+    /// `None` when another holder has the lease.
+    pub(crate) fn try_acquire(&self) -> Result<Option<ModelLease>, CapabilityError> {
         std::fs::create_dir_all(&self.root).map_err(CapabilityError::new)?;
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -93,12 +100,11 @@ impl ModelFiles {
                 "model lock must be a single-link ordinary file",
             ));
         }
-        fs2::FileExt::try_lock_exclusive(&file).map_err(|e| {
-            CapabilityError::message(format!(
-                "another model install/inference/removal owns the model lease: {e}"
-            ))
-        })?;
-        Ok(ModelLease(file))
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => Ok(Some(ModelLease(file))),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(e) => Err(CapabilityError::new(e)),
+        }
     }
     fn inspect(&self, id: &str, full: bool) -> Result<ModelInfo, CapabilityError> {
         let (category, revision, license, _, files) = catalog(id)?;

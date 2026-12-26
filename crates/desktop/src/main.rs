@@ -24,7 +24,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::runtime::Runtime;
 use ui::*;
@@ -143,6 +143,7 @@ struct Workbench {
     dictation_stop: Option<Arc<AtomicBool>>,
     dictation_overlay: Option<WindowHandle<DictationOverlay>>,
     dictation_state: Arc<Mutex<serde_json::Value>>,
+    dictation_busy: BusyNotice,
     devices: serde_json::Value,
     audio_preferences: AudioPreferences,
     focus: FocusHandle,
@@ -1655,8 +1656,19 @@ actions!(
         Quit
     ]
 );
+/// When a press last went unrecorded. Kept apart from the latest state, which the earlier
+/// dictation can replace before the overlay next refreshes.
+type BusyNotice = Arc<Mutex<Option<Instant>>>;
+const BUSY_NOTICE: Duration = Duration::from_secs(2);
+fn overlay_state(latest: &str, busy: Option<Instant>, now: Instant) -> &str {
+    match busy {
+        Some(at) if now.saturating_duration_since(at) < BUSY_NOTICE => "busy",
+        _ => latest,
+    }
+}
 struct DictationOverlay {
     state: Arc<Mutex<serde_json::Value>>,
+    busy: BusyNotice,
 }
 impl DictationOverlay {
     fn watch(&self, cx: &mut Context<Self>) {
@@ -1681,11 +1693,17 @@ impl Render for DictationOverlay {
             .ok()
             .map(|s| s.clone())
             .unwrap_or_default();
-        let name = state["state"].as_str().unwrap_or("waiting");
+        let busy = self.busy.lock().ok().and_then(|at| *at);
+        let name = overlay_state(
+            state["state"].as_str().unwrap_or("waiting"),
+            busy,
+            Instant::now(),
+        );
         let (label, color) = match name {
             "starting" => ("Starting microphone", 0xdfbc72),
             "listening" => ("Listening", 0x7ed6ad),
             "transcribing" => ("Transcribing locally", 0xdfbc72),
+            "busy" => ("Still working, not recording", 0xdfbc72),
             "inserted" => ("Text inserted", 0x7ed6ad),
             "cancelled" => ("Cancelled", 0xa3b2bf),
             "failed" => ("Dictation failed — open Dictation", 0xef9a91),
@@ -1706,10 +1724,21 @@ impl Render for DictationOverlay {
             .child(label)
     }
 }
-struct UiDictationObserver(Arc<Mutex<serde_json::Value>>);
+struct UiDictationObserver(Arc<Mutex<serde_json::Value>>, BusyNotice);
 impl DictationObserver for UiDictationObserver {
     fn event(&self, event: serde_json::Value) {
-        if let Ok(mut state) = self.0.lock() {
+        let name = event["state"].as_str();
+        if let Ok(mut busy) = self.1.lock() {
+            match name {
+                Some("busy") => *busy = Some(Instant::now()),
+                // A new recording, or a cancellation, supersedes the notice.
+                Some("starting" | "cancelled") => *busy = None,
+                _ => {}
+            }
+        }
+        if name != Some("busy")
+            && let Ok(mut state) = self.0.lock()
+        {
             *state = event;
         }
     }
@@ -1850,6 +1879,10 @@ impl Workbench {
             *state = serde_json::json!({"state":"waiting"});
         }
         let state = self.dictation_state.clone();
+        let busy = self.dictation_busy.clone();
+        if let Ok(mut pressed) = busy.lock() {
+            *pressed = None;
+        }
         let mut bounds = Bounds::centered(None, size(px(360.), px(52.)), cx);
         if let Some(display) = cx.primary_display() {
             let visible = display.visible_bounds();
@@ -1867,7 +1900,7 @@ impl Workbench {
             },
             move |window, cx| {
                 window.set_window_title("Parakeet dictation status");
-                let view = cx.new(|_| DictationOverlay { state });
+                let view = cx.new(|_| DictationOverlay { state, busy });
                 view.update(cx, |view, cx| view.watch(cx));
                 view
             },
@@ -1892,6 +1925,23 @@ impl Workbench {
     }
 }
 
+/// Reads the reservation settings; the selection itself is shared by every entry point.
+fn engine_reservation(
+    root: &std::path::Path,
+) -> Result<
+    std::sync::Arc<dyn parakeet_infrastructure::priority::PriorityReservation>,
+    parakeet_infrastructure::priority::ReservationSettingsError,
+> {
+    use parakeet_infrastructure::priority::{ADAPTER_SETTING, FAULTS_SETTING, select_reservation};
+    let setting =
+        |name: &str| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
+    select_reservation(
+        setting(ADAPTER_SETTING).as_deref(),
+        setting(FAULTS_SETTING).as_deref(),
+        !cfg!(debug_assertions),
+        root,
+    )
+}
 fn model_runtime_executable() -> PathBuf {
     std::env::var_os("PARAKEET_MODEL_RUNTIME")
         .map(PathBuf::from)
@@ -1909,19 +1959,42 @@ fn model_runtime_executable() -> PathBuf {
             }
         })
 }
-fn main() -> anyhow::Result<()> {
-    #[cfg(feature = "performance")]
-    let performance = performance::Recorder::from_env()?;
-    #[cfg(not(feature = "performance"))]
+#[cfg(not(feature = "performance"))]
+fn performance_setting() -> anyhow::Result<()> {
     if std::env::var_os("PARAKEET_PERFORMANCE_DIR").is_some() {
-        anyhow::bail!("Performance recording requires a build with --features performance");
+        anyhow::bail!(
+            "PARAKEET_PERFORMANCE_DIR: performance recording requires a build with --features performance"
+        );
     }
+    Ok(())
+}
+#[cfg(feature = "performance")]
+use performance::setting as performance_setting;
+fn main() -> anyhow::Result<()> {
     let root = std::env::var_os("PARAKEET_DATA_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
                 .join("Library/Application Support/ParakeetLocal")
         });
+    // Every setting is checked, and all refusals named, before anything is created.
+    let (reservation, performance) = match (engine_reservation(&root), performance_setting()) {
+        (Ok(reservation), Ok(performance)) => (reservation, performance),
+        (reservation, performance) => {
+            let problems: Vec<_> = [
+                reservation.err().map(|error| error.to_string()),
+                performance.err().map(|error| error.to_string()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            anyhow::bail!(problems.join("; "));
+        }
+    };
+    #[cfg(feature = "performance")]
+    let performance = performance.map(performance::Recorder::start).transpose()?;
+    #[cfg(not(feature = "performance"))]
+    let () = performance;
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -1940,7 +2013,11 @@ fn main() -> anyhow::Result<()> {
     ));
     let source = Arc::new(MacParakeetArtifacts);
     let models = Arc::new(ModelFiles::new(root.join("models")));
-    let engine = Arc::new(LocalSpeech::new(models.clone(), model_runtime_executable()));
+    let engine = Arc::new(LocalSpeech::new(
+        models.clone(),
+        model_runtime_executable(),
+        reservation.clone(),
+    ));
     let guarded_audio = Arc::new(parakeet_infrastructure::cleanup::GuardedAudioWrites {
         gate: parakeet_infrastructure::cleanup::StorageGate::for_database(
             &root.join("parakeet.db"),
@@ -2072,19 +2149,24 @@ fn main() -> anyhow::Result<()> {
     let audio_settings = Arc::new(AudioSettingsService::new(store.clone(), store.clone()));
     let audio_preferences = runtime.block_on(audio_settings.get())?;
     let dictation_state = Arc::new(Mutex::new(serde_json::json!({"state":"idle"})));
+    let dictation_busy = BusyNotice::default();
     let dictation = Arc::new(DictationService::new(
         capture.clone(),
         processing.clone(),
         settings.clone(),
         native.clone(),
         store.clone(),
+        reservation,
     ));
     let dictation_history = Arc::new(DictationHistoryService::new(store.clone()));
     let dictation_listener = Arc::new(DictationListener::new(
         native,
         settings.clone(),
         dictation,
-        Arc::new(UiDictationObserver(dictation_state.clone())),
+        Arc::new(UiDictationObserver(
+            dictation_state.clone(),
+            dictation_busy.clone(),
+        )),
     ));
     let media = Arc::new(MediaTranscriptionService::new(
         Arc::new(MediaService::new(
@@ -2227,6 +2309,7 @@ fn main() -> anyhow::Result<()> {
                             dictation_stop: None,
                             dictation_overlay: None,
                             dictation_state,
+                            dictation_busy,
                             devices: serde_json::Value::Null,
                             audio_preferences,
                             focus,
@@ -2862,5 +2945,33 @@ impl Workbench {
             },
             cx,
         );
+    }
+}
+#[cfg(test)]
+mod tests {
+    // Named imports: a glob would also bring in gpui's `test` macro.
+    use super::{
+        Arc, BUSY_NOTICE, BusyNotice, DictationObserver, Duration, Instant, Mutex,
+        UiDictationObserver, overlay_state,
+    };
+
+    #[test]
+    fn busy_notice_outlasts_a_result_that_arrives_before_the_next_refresh() {
+        let state = Arc::new(Mutex::new(serde_json::json!({"state":"transcribing"})));
+        let busy = BusyNotice::default();
+        let observer = UiDictationObserver(state.clone(), busy.clone());
+        let shown = |after| {
+            let latest = state.lock().unwrap()["state"].as_str().unwrap().to_owned();
+            let pressed = *busy.lock().unwrap();
+            overlay_state(&latest, pressed, Instant::now() + after).to_owned()
+        };
+        for name in ["busy", "inserted"] {
+            observer.event(serde_json::json!({"state":name}));
+        }
+        assert_eq!(shown(Duration::ZERO), "busy");
+        assert_eq!(shown(BUSY_NOTICE), "inserted");
+        observer.event(serde_json::json!({"state":"busy"}));
+        observer.event(serde_json::json!({"state":"starting"}));
+        assert_eq!(shown(Duration::ZERO), "starting");
     }
 }

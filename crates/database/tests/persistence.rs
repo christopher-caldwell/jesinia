@@ -694,6 +694,7 @@ impl parakeet_application::dictation::TextInsertion for InsertionSpy {
         &self,
         _: &parakeet_domain::gestures::InsertionTarget,
         _: &str,
+        _: f64,
     ) -> Result<
         parakeet_application::dictation::InsertionReport,
         parakeet_application::CapabilityError,
@@ -775,8 +776,16 @@ async fn dictate_fixture(
         store.clone(),
     ));
     let processing = controlled_service(&tmp, store.clone(), engine, store.clone(), store.clone());
-    let service = DictationService::new(capture, processing, settings, spy.clone(), store.clone());
+    let service = DictationService::new(
+        capture,
+        processing,
+        settings,
+        spy.clone(),
+        store.clone(),
+        reservation(&tmp),
+    );
     let control = DictationControl::default();
+    control.insert_before.set(10.0).unwrap();
     if cancel {
         control.cancel();
     }
@@ -823,6 +832,76 @@ async fn uncertain_dictation_retains_text_without_ai_or_automatic_insertion() {
         store.dictations().await.unwrap()[0].raw,
         "Potentially fabricated speech"
     );
+}
+
+#[tokio::test]
+async fn refused_or_unreleased_delivery_retains_text() {
+    use parakeet_application::{capture::*, dictation::*, settings::*, *};
+    use std::sync::{Arc, Mutex};
+    // Stands in for the helper, which makes every refusal and words its own reason.
+    #[derive(Default)]
+    struct Refusing(Mutex<Vec<f64>>);
+    #[async_trait::async_trait]
+    impl TextInsertion for Refusing {
+        async fn insert(
+            &self,
+            _: &parakeet_domain::gestures::InsertionTarget,
+            _: &str,
+            expires_at: f64,
+        ) -> Result<InsertionReport, CapabilityError> {
+            self.0.lock().unwrap().push(expires_at);
+            Err(CapabilityError::message("synthetic: refused"))
+        }
+    }
+    for (expires_at, reason) in [
+        (Some(110.0), "synthetic: refused"),
+        (None, "key release time could not be verified"),
+    ] {
+        let (tmp, s) = database().await;
+        let s = Arc::new(s);
+        let settings = Arc::new(SettingsService::new(
+            s.clone(),
+            s.clone(),
+            Arc::new(InsertionSpy::default()),
+        ));
+        let helper = Arc::new(Refusing::default());
+        let service = DictationService::new(
+            Arc::new(CaptureService::new(
+                Arc::new(FixtureCapture(vec![])),
+                s.clone(),
+            )),
+            controlled_service(
+                &tmp,
+                s.clone(),
+                Arc::new(ReviewGoodEngine),
+                s.clone(),
+                s.clone(),
+            ),
+            settings,
+            helper.clone(),
+            s.clone(),
+            reservation(&tmp),
+        );
+        let control = DictationControl::default();
+        if let Some(at) = expires_at {
+            control.insert_before.set(at).unwrap();
+        }
+        let input = DictateSpeechInput {
+            microphone_uid: "fixture-device".into(),
+            target: parakeet_domain::gestures::InsertionTarget {
+                bundle_id: "com.example.fixture".into(),
+                process_id: 1,
+                element_token: "fixture".into(),
+            },
+        };
+        let receipt = service.dictate(input, control).await.unwrap();
+        let saved = s.dictation(&receipt.id).await.unwrap().unwrap();
+        assert_eq!(saved.status, "retained_after_failure");
+        assert_eq!(saved.raw, "synthetic fixture");
+        assert!(saved.failure.unwrap().contains(reason));
+        // Without a release time the helper is not asked at all.
+        assert_eq!(*helper.0.lock().unwrap(), Vec::from_iter(expires_at));
+    }
 }
 
 struct FailingEngine;
@@ -975,7 +1054,7 @@ async fn cut_capture_settles_and_the_next_hold_inserts_once() {
     struct Terminal(mpsc::UnboundedSender<String>);
     impl DictationObserver for Terminal {
         fn event(&self, event: serde_json::Value) {
-            if event.get("receipt").is_some() {
+            if event.get("receipt").is_some() || event["state"] == "busy" {
                 let _ = self.0.send(event["state"].as_str().unwrap().into());
             }
         }
@@ -991,18 +1070,38 @@ async fn cut_capture_settles_and_the_next_hold_inserts_once() {
     let up = |binding: &str| ShortcutEvent::Up {
         binding: binding.into(),
         released_at: Some(42.5),
+        released_continuous: Some(1042.5),
     };
+    #[derive(Default)]
+    struct Expiries(Mutex<Vec<f64>>);
+    #[async_trait::async_trait]
+    impl TextInsertion for Expiries {
+        async fn insert(
+            &self,
+            _: &InsertionTarget,
+            _: &str,
+            expires_at: f64,
+        ) -> Result<InsertionReport, CapabilityError> {
+            self.0.lock().unwrap().push(expires_at);
+            Ok(InsertionReport {
+                method: "fixture".into(),
+                verification: "fixture".into(),
+                clipboard_status: None,
+            })
+        }
+    }
     let (tmp, s) = database().await;
     let s = Arc::new(s);
     let spy = Arc::new(InsertionSpy::default());
+    let inserted = Arc::new(Expiries::default());
     let settings = Arc::new(SettingsService::new(s.clone(), s.clone(), spy.clone()));
     settings
-        .save_shortcuts(&[Shortcut {
-            id: "f6".into(),
-            key: "f6".into(),
+        .save_shortcuts(&["f6", "f7"].map(|key| Shortcut {
+            id: key.into(),
+            key: key.into(),
             modifiers: vec![],
             enabled: true,
-        }])
+        }))
         .await
         .unwrap();
     let capture = Arc::new(Capture::default());
@@ -1016,8 +1115,9 @@ async fn cut_capture_settles_and_the_next_hold_inserts_once() {
         Arc::new(CaptureService::new(capture.clone(), s.clone())),
         controlled_service(&tmp, s.clone(), engine, s.clone(), s.clone()),
         settings.clone(),
-        spy.clone(),
+        inserted.clone(),
         s,
+        reservation(&tmp),
     ));
     let (keys, events) = mpsc::channel(1);
     let (terminal, mut settled) = mpsc::unbounded_channel();
@@ -1036,24 +1136,43 @@ async fn cut_capture_settles_and_the_next_hold_inserts_once() {
     tokio::time::timeout(limit, async {
         keys.send(down()).await.unwrap();
         entered.acquire().await.unwrap().forget();
-        // Still settling: a whole release, press, release is ignored. The last
-        // event only proves the listener has taken the ones before it.
-        for event in [up("f6"), down(), up("f6"), up("unbound")] {
+        let other = || ShortcutEvent::Down {
+            binding: "f7".into(),
+            target: InsertionTarget {
+                bundle_id: "com.example.other".into(),
+                process_id: 2,
+                element_token: "other".into(),
+            },
+        };
+        // The capture ended by itself and f6 is still held: a press already says so.
+        keys.send(other()).await.unwrap();
+        assert_eq!(settled.recv().await.unwrap(), "busy");
+        // Released and still settling: further presses record nothing and say so.
+        let unavailable = ShortcutEvent::Unavailable {
+            reason: "synthetic: no focused element".into(),
+        };
+        for event in [up("f6"), down(), up("f6"), unavailable] {
             keys.send(event).await.unwrap();
         }
+        assert_eq!(settled.recv().await.unwrap(), "busy");
+        assert_eq!(settled.recv().await.unwrap(), "busy");
         assert_eq!(capture.calls.load(Ordering::SeqCst), 1);
         gate.add_permits(1);
         assert_eq!(settled.recv().await.unwrap(), "retained_after_failure");
-        assert_eq!(spy.0.load(Ordering::SeqCst), 0);
+        assert!(inserted.0.lock().unwrap().is_empty());
         keys.send(down()).await.unwrap();
-        keys.send(up("f6")).await.unwrap();
+        // Still recording: a second press stays ignored, without a notice.
+        for event in [other(), up("f7"), up("f6")] {
+            keys.send(event).await.unwrap();
+        }
         gate.add_permits(1);
         assert_eq!(settled.recv().await.unwrap(), "inserted");
     })
     .await
     .unwrap();
     assert_eq!(capture.calls.load(Ordering::SeqCst), 2);
-    assert_eq!(spy.0.load(Ordering::SeqCst), 1);
+    // Ten seconds after the release on the sleep-inclusive clock; audio keeps its own.
+    assert_eq!(*inserted.0.lock().unwrap(), [1052.5]);
     assert_eq!(*capture.released_at.lock().unwrap(), Some(42.5));
     shutdown.store(true, Ordering::SeqCst);
     task.await.unwrap().unwrap();
@@ -1828,6 +1947,11 @@ fn controlled_service(
         ),
         control,
     ))
+}
+fn reservation(
+    tmp: &tempfile::TempDir,
+) -> std::sync::Arc<dyn parakeet_infrastructure::priority::PriorityReservation> {
+    parakeet_infrastructure::priority::select_reservation(None, None, false, tmp.path()).unwrap()
 }
 fn controlled_request() -> parakeet_application::processing::RunProcessingInput {
     parakeet_application::processing::RunProcessingInput {
@@ -3000,6 +3124,7 @@ async fn regression_shortcut_stream_failure_must_cancel_active_capture() {
             &self,
             _: &InsertionTarget,
             _: &str,
+            _: f64,
         ) -> Result<InsertionReport, CapabilityError> {
             panic!("review never inserts into a real application")
         }
@@ -3050,6 +3175,7 @@ async fn regression_shortcut_stream_failure_must_cancel_active_capture() {
             settings.clone(),
             Arc::new(NoExternalActions),
             s,
+            reservation(&tmp),
         ));
         let listener = DictationListener::new(
             Arc::new(Keys(started, mode)),

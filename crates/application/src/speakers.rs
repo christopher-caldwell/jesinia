@@ -219,6 +219,7 @@ impl SpeakerService {
                 start_ms: input.start_ms,
                 end_ms: input.end_ms,
                 model: self.models.selection().await?.embedding,
+                yields_to_dictation: false,
             })
             .await?;
         if recognition::cosine(&output.vector, &output.vector).is_none() {
@@ -339,6 +340,7 @@ impl SpeakerService {
                 } else {
                     self.models.selection().await?.embedding
                 },
+                yields_to_dictation: model.is_some(),
             })
             .await?;
         let decision = suggest(
