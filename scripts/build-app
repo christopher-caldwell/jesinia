@@ -10,16 +10,20 @@ for option in "$@"; do
     *) echo "Usage: scripts/build-app [--release] [--performance]" >&2; exit 2 ;;
   esac
 done
-scripts/cargo build -p parakeet-cli -p parakeet-desktop $build_release $build_features
+scripts/cargo build --locked -p parakeet-cli -p parakeet-desktop $build_release $build_features
+metadata=$(scripts/cargo metadata --locked --no-deps --format-version 1)
+build_target=$(printf '%s' "$metadata" | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+version=$(printf '%s' "$metadata" | python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "parakeet-desktop"))')
 scripts/build-native
 scripts/build-model-runtime
 bundle='target/Parakeet Local.app'
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
-cp "target/$build_profile/parakeet-desktop" "$bundle/Contents/MacOS/.ParakeetLocal.new"
+cp "$build_target/$build_profile/parakeet-desktop" "$bundle/Contents/MacOS/.ParakeetLocal.new"
 mv -f "$bundle/Contents/MacOS/.ParakeetLocal.new" "$bundle/Contents/MacOS/ParakeetLocal"
+cp "$build_target/$build_profile/parakeet" "$bundle/Contents/MacOS/parakeet"
 cp target/native/parakeet-bridge "$bundle/Contents/MacOS/parakeet-bridge"
 cp target/native/parakeet-model-runtime "$bundle/Contents/MacOS/parakeet-model-runtime"
-cat > "$bundle/Contents/Info.plist" <<'PLIST'
+cat > "$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -27,8 +31,8 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>Parakeet Local</string>
 <key>CFBundleExecutable</key><string>ParakeetLocal</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>1</string>
-<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>CFBundleVersion</key><string>$version</string>
+<key>CFBundleShortVersionString</key><string>$version</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSMicrophoneUsageDescription</key><string>Record speech locally from your explicitly selected microphone.</string>
 <key>NSHighResolutionCapable</key><true/>

@@ -1,3 +1,4 @@
+use crate::executables::{media_tool, media_tool_error};
 use parakeet_application::CapabilityError;
 use parakeet_domain::AudioTrack;
 use serde_json::{Value, json};
@@ -11,7 +12,7 @@ use tokio::process::Command;
 pub async fn probe(path: &Path) -> Result<Value, CapabilityError> {
     let output = tokio::time::timeout(
         Duration::from_secs(30),
-        Command::new("ffprobe")
+        Command::new(media_tool("ffprobe", "PARAKEET_FFPROBE"))
             .args([
                 "-v",
                 "error",
@@ -30,7 +31,7 @@ pub async fn probe(path: &Path) -> Result<Value, CapabilityError> {
     )
     .await
     .map_err(CapabilityError::new)?
-    .map_err(CapabilityError::new)?;
+    .map_err(|error| media_tool_error(error, "ffprobe", "PARAKEET_FFPROBE"))?;
     if !output.status.success() {
         return Err(CapabilityError::message(format!(
             "ffprobe failed: {}",
@@ -81,7 +82,7 @@ fn decoder(
             "invalid decode interval (maximum 2 hours)",
         ));
     }
-    let mut command = Command::new("ffmpeg");
+    let mut command = Command::new(media_tool("ffmpeg", "PARAKEET_FFMPEG"));
     command
         .args([
             "-nostdin",
@@ -112,7 +113,7 @@ pub async fn decode(
 ) -> Result<Vec<f32>, CapabilityError> {
     let mut child = decoder(track, start_ms, duration_ms)?
         .spawn()
-        .map_err(CapabilityError::new)?;
+        .map_err(|error| media_tool_error(error, "ffmpeg", "PARAKEET_FFMPEG"))?;
     use tokio::io::AsyncReadExt;
     let stdout = child
         .stdout
@@ -338,7 +339,9 @@ pub(crate) async fn decode_to_file(
         .open(&partial)
         .await
         .map_err(CapabilityError::new)?;
-    let mut child = command.spawn().map_err(CapabilityError::new)?;
+    let mut child = command
+        .spawn()
+        .map_err(|error| media_tool_error(error, "ffmpeg", "PARAKEET_FFMPEG"))?;
     let mut stdout = child
         .stdout
         .take()

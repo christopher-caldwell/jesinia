@@ -1,5 +1,17 @@
 #!/bin/sh
 set -eu
+# Some Command Line Tools SDKs keep libc++ headers inside the SDK. Expose
+# them to native dependencies built through CMake, including whisper-rs.
+if [ "$(uname -s)" = Darwin ] && command -v xcrun >/dev/null 2>&1; then
+  if [ -z "${SDKROOT:-}" ]; then
+    SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+    export SDKROOT
+  fi
+  if [ -z "${CPLUS_INCLUDE_PATH:-}" ] && [ -d "$SDKROOT/usr/include/c++/v1" ]; then
+    CPLUS_INCLUDE_PATH="$SDKROOT/usr/include/c++/v1"
+    export CPLUS_INCLUDE_PATH
+  fi
+fi
 # Homebrew cargo otherwise finds an older Homebrew rustc before rustup's toolchain.
 toolchain_bin=$(dirname "$(rustup which --toolchain 1.99.1 cargo)")
 PATH="$toolchain_bin:$PATH" exec "$toolchain_bin/cargo" "$@"

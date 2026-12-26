@@ -2,6 +2,8 @@
 
 A personal Apple Silicon macOS transcription workbench: one Rust application core, a JSON CLI, and a native GPUI desktop. This is an initial working implementation, not a completed or human-validated MacParakeet replacement.
 
+See the [macOS release guide](docs/releases.md) for installing a packaged build, checking for updates, or publishing a release.
+
 ## Start on a fresh Mac
 
 Clone the repository and follow the [Mac mini development handoff](docs/mac-mini-handoff.md) to install build prerequisites, create a separate library and run the app. Each checkout starts without a library or model weights. The command examples below use `.local/app`; substitute the data root of the library you want to open.

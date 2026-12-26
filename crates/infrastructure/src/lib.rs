@@ -1,5 +1,6 @@
 pub mod artifacts;
 pub mod audio;
+pub mod executables;
 pub mod jobs;
 pub mod media;
 pub mod models;

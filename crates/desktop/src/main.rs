@@ -6,15 +6,22 @@ mod library;
 mod performance;
 mod reader;
 mod shell;
+mod startup;
 mod storage;
 mod ui;
+#[cfg(target_os = "macos")]
+mod updates;
 use gpui::{div, prelude::*, px, rgb, size, *};
 use gpui_base::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use parakeet_application::{capture::*, dictation::*, processing::*, settings::*, speakers::*, *};
 use parakeet_database::SqliteStore;
 use parakeet_domain::*;
 use parakeet_infrastructure::{
-    artifacts::MacParakeetArtifacts, audio::LocalPlayback, models::ModelFiles, speech::LocalSpeech,
+    artifacts::MacParakeetArtifacts,
+    audio::LocalPlayback,
+    executables::{media_tool, native_helper},
+    models::ModelFiles,
+    speech::LocalSpeech,
     transformation::AuthorizedCli,
 };
 use std::{
@@ -203,6 +210,9 @@ struct Workbench {
     prompt_route: String,
     status: String,
     pending: usize,
+    #[cfg(target_os = "macos")]
+    update_checking: bool,
+    update_installing: bool,
     playback_abort: Option<tokio::task::AbortHandle>,
     playback_generation: u64,
     playback_label: String,
@@ -272,6 +282,9 @@ impl Workbench {
         playback: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.update_installing {
+            return;
+        }
         self.status = label.into();
         self.pending += 1;
         self.monitor_jobs(cx);
@@ -600,6 +613,17 @@ impl Workbench {
 }
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.update_installing {
+            return div()
+                .id("installing-update")
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(BACKGROUND))
+                .text_color(rgb(TEXT))
+                .child("Installing update…");
+        }
         let began = Instant::now();
         let sidebar = self.sidebar(cx);
         let mut content = div()
@@ -1653,6 +1677,7 @@ actions!(
         ShowSpeakers,
         DismissPanels,
         SaveSegmentText,
+        CheckForUpdates,
         Quit
     ]
 );
@@ -1942,23 +1967,6 @@ fn engine_reservation(
         root,
     )
 }
-fn model_runtime_executable() -> PathBuf {
-    std::env::var_os("PARAKEET_MODEL_RUNTIME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let exe = std::env::current_exe().expect("current executable");
-            let sibling = exe.parent().unwrap().join("parakeet-model-runtime");
-            if sibling.exists() {
-                sibling
-            } else {
-                exe.parent()
-                    .unwrap()
-                    .parent()
-                    .unwrap()
-                    .join("native/parakeet-model-runtime")
-            }
-        })
-}
 #[cfg(not(feature = "performance"))]
 fn performance_setting() -> anyhow::Result<()> {
     if std::env::var_os("PARAKEET_PERFORMANCE_DIR").is_some() {
@@ -1971,12 +1979,7 @@ fn performance_setting() -> anyhow::Result<()> {
 #[cfg(feature = "performance")]
 use performance::setting as performance_setting;
 fn main() -> anyhow::Result<()> {
-    let root = std::env::var_os("PARAKEET_DATA_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-                .join("Library/Application Support/ParakeetLocal")
-        });
+    let root = startup::data_root()?;
     // Every setting is checked, and all refusals named, before anything is created.
     let (reservation, performance) = match (engine_reservation(&root), performance_setting()) {
         (Ok(reservation), Ok(performance)) => (reservation, performance),
@@ -1991,17 +1994,25 @@ fn main() -> anyhow::Result<()> {
             anyhow::bail!(problems.join("; "));
         }
     };
-    #[cfg(feature = "performance")]
-    let performance = performance.map(performance::Recorder::start).transpose()?;
-    #[cfg(not(feature = "performance"))]
-    let () = performance;
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()?,
     );
-    let pool = runtime.block_on(parakeet_database::open_existing(&root.join("parakeet.db")))?;
+    let database = root.join("parakeet.db");
+    if let Some(bundle) = startup::app_bundle() {
+        let schema = runtime.block_on(parakeet_database::library_schema(&database));
+        if !matches!(schema, Ok(parakeet_database::LibrarySchema::Ready)) {
+            startup::show_setup(root, bundle, runtime, schema.map_err(Into::into));
+            return Ok(());
+        }
+    }
+    #[cfg(feature = "performance")]
+    let performance = performance.map(performance::Recorder::start).transpose()?;
+    #[cfg(not(feature = "performance"))]
+    let () = performance;
+    let pool = runtime.block_on(parakeet_database::open_existing(&database))?;
     let store = Arc::new(SqliteStore::new(pool));
     let storage = Arc::new(parakeet_application::storage::StorageService::new(
         store.clone(),
@@ -2015,7 +2026,7 @@ fn main() -> anyhow::Result<()> {
     let models = Arc::new(ModelFiles::new(root.join("models")));
     let engine = Arc::new(LocalSpeech::new(
         models.clone(),
-        model_runtime_executable(),
+        native_helper("parakeet-model-runtime", "PARAKEET_MODEL_RUNTIME"),
         reservation.clone(),
     ));
     let guarded_audio = Arc::new(parakeet_infrastructure::cleanup::GuardedAudioWrites {
@@ -2096,23 +2107,8 @@ fn main() -> anyhow::Result<()> {
             root: root.join("playback"),
         }),
     ));
-    let bridge_executable = std::env::var_os("PARAKEET_NATIVE_BRIDGE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let exe = std::env::current_exe().unwrap();
-            let sibling = exe.parent().unwrap().join("parakeet-bridge");
-            if sibling.exists() {
-                sibling
-            } else {
-                exe.parent()
-                    .unwrap()
-                    .parent()
-                    .unwrap()
-                    .join("native/parakeet-bridge")
-            }
-        });
     let native = Arc::new(parakeet_infrastructure::native::NativeBridge::new(
-        bridge_executable,
+        native_helper("parakeet-bridge", "PARAKEET_NATIVE_BRIDGE"),
         root.clone(),
     ));
     let insertion_recovery = Arc::new(InsertionRecoveryService::new(native.clone()));
@@ -2179,7 +2175,7 @@ fn main() -> anyhow::Result<()> {
                         if bundled.exists() {
                             bundled
                         } else {
-                            PathBuf::from("yt-dlp")
+                            media_tool("yt-dlp", "PARAKEET_YT_DLP")
                         }
                     }),
                 root: root.join("media"),
@@ -2194,7 +2190,20 @@ fn main() -> anyhow::Result<()> {
     let profiles = runtime.block_on(speakers.profiles())?;
     gpui_platform::application()
         .with_assets(ui::Icons)
+        .with_restart_arguments(startup::restart_arguments(&root))
         .run(move |cx: &mut App| {
+            let mut items = Vec::new();
+            #[cfg(target_os = "macos")]
+            if updates::available() {
+                items.push(MenuItem::action("Check for Updates…", CheckForUpdates));
+                items.push(MenuItem::separator());
+            }
+            items.push(MenuItem::action("Quit Parakeet Local", Quit));
+            cx.set_menus([Menu {
+                name: "Parakeet Local".into(),
+                disabled: false,
+                items,
+            }]);
             gpui_base::init(cx);
             gpui_base::Theme::global_mut(cx).appearance = gpui_base::ThemeAppearance::Dark;
             gpui_base::Theme::global_mut(cx).tokens.colors = gpui_base::ColorTokens::dark();
@@ -2371,6 +2380,9 @@ fn main() -> anyhow::Result<()> {
                             prompt_route: "remote".into(),
                             status: startup_status,
                             pending: 0,
+                            #[cfg(target_os = "macos")]
+                            update_checking: false,
+                            update_installing: false,
                             playback_abort: None,
                             playback_generation: 0,
                             playback_label: String::new(),
@@ -2378,6 +2390,14 @@ fn main() -> anyhow::Result<()> {
                             render_count: 0,
                             segment_page: 0,
                             requested_recording: None,
+                        });
+                        #[cfg(target_os = "macos")]
+                        updates::register(view.downgrade(), window.window_handle(), cx);
+                        let closing = view.downgrade();
+                        window.on_window_should_close(cx, move |_, cx| {
+                            closing
+                                .update(cx, |workbench, _| !workbench.update_installing)
+                                .unwrap_or(true)
                         });
                         view.update(cx, |this, cx| {
                             this.start_heartbeat(cx);
