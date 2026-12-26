@@ -16,7 +16,7 @@ target/debug/parakeet --data-root "$library" db verify
 scripts/run-desktop "$library"
 ```
 
-The build creates an ad-hoc signed `target/Parakeet Local.app` alongside the CLI. Use the launcher to select the library explicitly. Opening the bundle directly uses `~/Library/Application Support/ParakeetLocal` and requires a library there. For an optimized build, use `scripts/build-app --release` and the CLI under `target/release`.
+The build creates an ad-hoc signed `target/Parakeet Local.app` alongside the CLI. Use the launcher to select the library explicitly. Opening the bundle directly uses `~/Library/Application Support/ParakeetLocal` and offers setup if the library is missing. For an optimized build, use `scripts/build-app --release` and the CLI under `target/release`.
 
 For offline transcription and diarization after setup, explicitly install the default local models. The install commands download and verify the weights for the selected library.
 

@@ -4,7 +4,11 @@ use parakeet_application::{capture::*, processing::*, settings::*, speakers::*, 
 use parakeet_database::SqliteStore;
 use parakeet_domain::{gestures::Shortcut, recognition::MatchPolicy, *};
 use parakeet_infrastructure::{
-    artifacts::MacParakeetArtifacts, media::YouTubeMedia, models::ModelFiles, speech::LocalSpeech,
+    artifacts::MacParakeetArtifacts,
+    executables::{media_tool, native_helper},
+    media::YouTubeMedia,
+    models::ModelFiles,
+    speech::LocalSpeech,
     transformation::AuthorizedCli,
 };
 use serde_json::{Value, json};
@@ -518,23 +522,6 @@ enum Benchmark {
     },
 }
 
-fn model_runtime_executable() -> PathBuf {
-    std::env::var_os("PARAKEET_MODEL_RUNTIME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let exe = std::env::current_exe().expect("current executable");
-            let sibling = exe.parent().unwrap().join("parakeet-model-runtime");
-            if sibling.exists() {
-                sibling
-            } else {
-                exe.parent()
-                    .unwrap()
-                    .parent()
-                    .unwrap()
-                    .join("native/parakeet-model-runtime")
-            }
-        })
-}
 fn home() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -545,11 +532,6 @@ fn data_root() -> PathBuf {
 }
 fn source_root() -> PathBuf {
     home().join("Library/Application Support/MacParakeet/meeting-recordings")
-}
-fn yt_dlp() -> PathBuf {
-    std::env::var_os("PARAKEET_YT_DLP")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("yt-dlp"))
 }
 fn writes(command: &Command) -> bool {
     if let Command::Capture {
@@ -659,21 +641,11 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
     let reservation = engine_reservation(&root)?;
     let source = Arc::new(MacParakeetArtifacts);
     let native = Arc::new(parakeet_infrastructure::native::NativeBridge::new(
-        std::env::var_os("PARAKEET_NATIVE_BRIDGE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::current_exe()
-                    .unwrap()
-                    .parent()
-                    .unwrap()
-                    .parent()
-                    .unwrap()
-                    .join("native/parakeet-bridge")
-            }),
+        native_helper("parakeet-bridge", "PARAKEET_NATIVE_BRIDGE"),
         root.clone(),
     ));
     let media = Arc::new(YouTubeMedia {
-        executable: yt_dlp(),
+        executable: media_tool("yt-dlp", "PARAKEET_YT_DLP"),
         root: root.join("media"),
     });
     match &cli.command {
@@ -716,7 +688,7 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
             } else {
                 json!({"initialized":false})
             };
-            let ffmpeg = tokio::process::Command::new("ffmpeg")
+            let ffmpeg = tokio::process::Command::new(media_tool("ffmpeg", "PARAKEET_FFMPEG"))
                 .arg("-version")
                 .output()
                 .await
@@ -870,7 +842,7 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
     let library = LibraryService::new(store.clone(), guarded_audio.clone(), source.clone());
     let engine = Arc::new(LocalSpeech::new(
         models.clone(),
-        model_runtime_executable(),
+        native_helper("parakeet-model-runtime", "PARAKEET_MODEL_RUNTIME"),
         reservation.clone(),
     ));
     let ownership =

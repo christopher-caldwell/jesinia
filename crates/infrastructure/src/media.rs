@@ -1,3 +1,4 @@
+use crate::executables::{media_tool, media_tool_error};
 use parakeet_application::{CapabilityError, RecordingSource};
 use parakeet_domain::ImportBundle;
 use serde_json::{Value, json};
@@ -62,7 +63,7 @@ impl YouTubeMedia {
         )
         .await
         .map_err(CapabilityError::new)?
-        .map_err(CapabilityError::new)?;
+        .map_err(|error| media_tool_error(error, "yt-dlp", "PARAKEET_YT_DLP"))?;
         if !out.status.success() {
             return Err(CapabilityError::message(format!(
                 "yt-dlp metadata failed: {}",
@@ -103,9 +104,14 @@ impl YouTubeMedia {
             )
         })?;
         let output = dir.join("source.%(ext)s");
+        let ffmpeg = media_tool("ffmpeg", "PARAKEET_FFMPEG");
+        let mut command = Command::new(&self.executable);
+        if ffmpeg.is_absolute() {
+            command.arg("--ffmpeg-location").arg(ffmpeg);
+        }
         let status = tokio::time::timeout(
             Duration::from_secs(3600),
-            Command::new(&self.executable)
+            command
                 .args([
                     "--ignore-config",
                     "--no-playlist",
@@ -116,8 +122,8 @@ impl YouTubeMedia {
                     "-x",
                     "--audio-format",
                     "m4a",
-                    "-o",
                 ])
+                .arg("-o")
                 .arg(output)
                 .args(["--", url])
                 .stdout(Stdio::null())

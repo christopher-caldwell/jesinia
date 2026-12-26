@@ -4,7 +4,7 @@
 
 `parakeet-application` owns focused feature services, capability contracts, and persistence Queries/Writes. `parakeet-database` implements SQLx operations and explicit database provisioning/migration. `parakeet-infrastructure` owns artifact/file access, FFmpeg, models, subprocesses and macOS adapters. Binary entry points explicitly compose the graph. There is no service locator or generic repository.
 
-Database lifecycle is explicit: create an empty local database, then migrate it. Ordinary reads, desktop startup, and doctor never create or migrate a database. SQLite does not have PostgreSQL owner/runtime roles; that part of Playbook migration guidance does not apply. A local single-user database uses foreign keys, WAL, a busy timeout and short atomic mutations.
+Database lifecycle is explicit. The CLI has separate create and migrate commands. An installed desktop app checks the selected library on launch and asks for confirmation before creating or updating it. Ordinary startup and `doctor` run neither operation. SQLite does not have PostgreSQL owner/runtime roles. A local single-user database uses foreign keys, WAL, a busy timeout and short atomic mutations.
 
 Imported source records have UUIDv5 identities based on original source identity; local new operations use UUIDv4. Imported snapshots are preserved, and re-import does not overwrite local title overrides or manual corrections. Original source labels are claims without confirmed identity. Source kind is never a person identity.
 

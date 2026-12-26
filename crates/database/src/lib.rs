@@ -2,6 +2,7 @@ use parakeet_application::*;
 use parakeet_domain::*;
 use sqlx::{
     SqlitePool,
+    migrate::Migrate,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
 use std::{path::Path, time::Duration};
@@ -107,6 +108,99 @@ async fn check_ownership(path: &Path) -> Result<(), sqlx::Error> {
 pub async fn open_read_only(path: &Path) -> Result<SqlitePool, sqlx::Error> {
     check_ownership(path).await?;
     raw_read_only(path).await
+}
+
+#[derive(Debug)]
+pub enum LibrarySchema {
+    Missing,
+    NeedsMigration,
+    Ready,
+}
+
+pub async fn library_schema(path: &Path) -> Result<LibrarySchema, sqlx::Error> {
+    if !path.try_exists()? {
+        return Ok(LibrarySchema::Missing);
+    }
+    let pool = open_read_only(path).await?;
+    let mut connection = pool.acquire().await?;
+    // Introspection only. A newly created library has no migrations table yet.
+    let has_migrations: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='_sqlx_migrations')",
+    )
+    .fetch_one(&mut *connection)
+    .await?;
+    if !has_migrations {
+        return Ok(LibrarySchema::NeedsMigration);
+    }
+    if let Some(version) = connection.dirty_version().await? {
+        return Err(sqlx::Error::Protocol(format!(
+            "The library has an incomplete migration at version {version}"
+        )));
+    }
+    let applied = connection.list_applied_migrations().await?;
+    let migrations = sqlx::migrate!("./migrations");
+    if applied.len() > migrations.iter().len() {
+        return Err(sqlx::Error::Protocol(
+            "This library needs a newer version of Parakeet Local".into(),
+        ));
+    }
+    for (migration, expected) in applied.iter().zip(migrations.iter()) {
+        if migration.version != expected.version || migration.checksum != expected.checksum {
+            return Err(sqlx::Error::Protocol(format!(
+                "The installed app does not recognize library migration {}",
+                migration.version
+            )));
+        }
+    }
+    if applied.len() < migrations.iter().len() {
+        Ok(LibrarySchema::NeedsMigration)
+    } else {
+        Ok(LibrarySchema::Ready)
+    }
+}
+
+#[cfg(test)]
+mod startup_schema_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn setup_check_leaves_missing_and_unmigrated_libraries_untouched() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("parakeet.db");
+        assert!(matches!(
+            library_schema(&path).await.unwrap(),
+            LibrarySchema::Missing
+        ));
+        assert!(!path.exists());
+        create_empty(&path).await.unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            library_schema(&path).await.unwrap(),
+            LibrarySchema::NeedsMigration
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        migrate(&path).await.unwrap();
+        assert!(matches!(
+            library_schema(&path).await.unwrap(),
+            LibrarySchema::Ready
+        ));
+
+        let pool = open_existing(&path).await.unwrap();
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations VALUES (999, 'future', CURRENT_TIMESTAMP, 1, X'00', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        assert!(
+            library_schema(&path)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("newer version")
+        );
+    }
 }
 pub async fn migrate(path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let pool = open_existing(path).await?;

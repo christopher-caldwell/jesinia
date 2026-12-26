@@ -1,0 +1,66 @@
+name: macOS release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.99.1 --profile minimal
+      - run: command -v cmake || brew install cmake
+      - name: Build the Apple Silicon DMG
+        env:
+          PUBLIC_KEY: ${{ vars.PARAKEET_RELEASE_PUBLIC_KEY }}
+        run: |
+          key=release.pub
+          if [[ ! -f "$key" ]]; then
+            key="$RUNNER_TEMP/release.pub"
+            printf '%s\n' "${PUBLIC_KEY:?Missing release public key}" > "$key"
+          fi
+          python3 scripts/package_macos.py build --public-key "$key"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: |
+            target/*.dmg
+            target/*.dmg.json
+          retention-days: 1
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: macos-26
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.99.1 --profile minimal
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-arm64
+          path: target
+      - run: brew install minisign
+      - name: Sign and verify the DMG
+        env:
+          SIGNING_KEY: ${{ secrets.PARAKEET_RELEASE_SIGNING_KEY }}
+        run: |
+          umask 077
+          key="$RUNNER_TEMP/release.key"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "${SIGNING_KEY:?Missing signing key}" > "$key"
+          unset SIGNING_KEY
+          bash scripts/sign_release.sh "${GITHUB_REF_NAME#v}" "$key"
+      - name: Publish the tagged build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish_release.sh "$GITHUB_REF_NAME"
