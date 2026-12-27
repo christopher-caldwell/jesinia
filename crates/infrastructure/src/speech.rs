@@ -32,6 +32,47 @@ impl LocalSpeech {
         }
     }
 }
+type WhisperSlot<'a> = std::sync::MutexGuard<'a, Option<Cached<whisper_rs::WhisperContext>>>;
+
+// Caller holds the model lease. Both preloading and inference use the same
+// verified identity and the same single context slot. Never share decoder state.
+fn whisper_context<'a>(
+    cache: &'a SpeechCache,
+    models: &ModelFiles,
+    model: &str,
+    key: &str,
+) -> Result<(WhisperSlot<'a>, bool), CapabilityError> {
+    if models.cache_identity(model)? != key {
+        return Err(CapabilityError::message(
+            "model changed during transcription; refusing to mix results",
+        ));
+    }
+    let mut cached = cache
+        .whisper
+        .lock()
+        .map_err(|_| CapabilityError::message("ASR model cache lock failed"))?;
+    let reused = cached.as_ref().is_some_and(|c| c.key == key);
+    if !reused {
+        *cached = None;
+        let file = models.directory(model)?.join(match model {
+            "whisper-base.en" => "ggml-base.en.bin",
+            "whisper-small.en" => "ggml-small.en.bin",
+            _ => return Err(CapabilityError::message("unknown Whisper model")),
+        });
+        let context = whisper_rs::WhisperContext::new_with_params(
+            file.to_str()
+                .ok_or_else(|| CapabilityError::message("invalid model path"))?,
+            whisper_rs::WhisperContextParameters::default(),
+        )
+        .map_err(CapabilityError::new)?;
+        *cached = Some(Cached {
+            key: key.to_owned(),
+            model: context,
+            last_used: Instant::now(),
+        });
+    }
+    Ok((cached, reused))
+}
 fn peak_rss_bytes() -> Option<u64> {
     // macOS reports ru_maxrss in bytes; process lifetime peak, not a per-model allocation estimate.
     #[cfg(target_os = "macos")]
@@ -47,6 +88,38 @@ fn peak_rss_bytes() -> Option<u64> {
 }
 #[async_trait]
 impl SpeechProcessing for LocalSpeech {
+    async fn warm_dictation(&self, model: &str) -> Result<PreloadState, CapabilityError> {
+        if !model.starts_with("whisper-") {
+            return Ok(PreloadState::Unsupported);
+        }
+        SpeechCache::start_cleanup(&self.cache);
+        let engine = self.clone();
+        let model = model.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let Some(_lease) = engine.models.try_acquire()? else {
+                return Ok(PreloadState::Busy);
+            };
+            if engine.reservation.held() {
+                return Ok(PreloadState::Reserved);
+            }
+            whisper_rs::install_logging_hooks();
+            let Ok(key) = engine.models.cache_identity(&model) else {
+                return Ok(PreloadState::Unverified);
+            };
+            let (mut slot, reused) = whisper_context(&engine.cache, &engine.models, &model, &key)?;
+            if let Some(entry) = slot.as_mut() {
+                entry.last_used = Instant::now();
+            }
+            Ok(if reused {
+                PreloadState::Reused
+            } else {
+                PreloadState::Loaded
+            })
+        })
+        .await
+        .map_err(CapabilityError::new)?
+    }
+
     fn cancellation_mode(&self, model: &str) -> &'static str {
         if model.starts_with("whisper-") {
             "cooperative_callback"
@@ -83,14 +156,16 @@ impl SpeechProcessing for LocalSpeech {
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move ||{
    control.check()?;control.publish(ProcessingStage::LoadingModel,0,None,0,None);
-   let mut turn=ModelTurn::take(models.clone(),reservation,control.clone())?;audio::validate_source(&track)?;let directory=models.directory(&req.model)?;
+   let waiting=Instant::now();
+   let mut turn=ModelTurn::take(models.clone(),reservation,control.clone())?;
+   let model_wait_seconds=waiting.elapsed().as_secs_f64();
+   audio::validate_source(&track)?;let directory=models.directory(&req.model)?;
    let duration=req.duration_ms.or_else(||track.duration_ms.map(|d|d-req.start_ms)).ok_or_else(||CapabilityError::message("unknown source duration; specify an explicit bounded interval"))?;
    if duration<=0 || duration>7_200_000{return Err(CapabilityError::message("processing is bounded to two hours per run; specify a shorter interval"));}
    let started=Instant::now();
    if req.model.starts_with("nemotron3-"){return crate::native_models::nemotron(crate::native_models::NemotronJob{runtime:&runtime,models:&models,request:&req,track:&track,run:&run,duration,started,executable:&model_runtime,control:&control,turn:&mut turn});}
    if req.model.starts_with("whisper-"){
     whisper_rs::install_logging_hooks();
-    let file=directory.join(if req.model=="whisper-base.en"{"ggml-base.en.bin"}else{"ggml-small.en.bin"});
     let key=models.cache_identity(&req.model)?;
     let identity=||models.cache_identity(&req.model);
     control.publish(ProcessingStage::VerifyingSource,0,Some(duration),0,None);
@@ -99,14 +174,8 @@ impl SpeechProcessing for LocalSpeech {
     let prefix=crate::whisper_resume::restore(crate::whisper_resume::ResumeInput{root:&models.root,request:&req,track:&track,run:&run,source:&source,model_key:&key,duration_ms:duration,control:&control})?;
     control.publish(ProcessingStage::LoadingModel,prefix.consumed_ms,Some(duration),prefix.chunks,None);
     // Another run may replace the cached context while this one has yielded.
-    let load=||->Result<_,CapabilityError>{
-     if identity()?!=key{return Err(CapabilityError::message("model changed during transcription; refusing to mix results"));}
-     let mut cached=cache.whisper.lock().map_err(|_|CapabilityError::message("ASR model cache lock failed"))?;
-     let reused=cached.as_ref().is_some_and(|c|c.key==key);
-     if !reused { *cached=None; let model=whisper_rs::WhisperContext::new_with_params(file.to_str().ok_or_else(||CapabilityError::message("invalid model path"))?,whisper_rs::WhisperContextParameters::default()).map_err(CapabilityError::new)?; *cached=Some(Cached{key:key.clone(),model,last_used:Instant::now()}); }
-     Ok((cached,reused))
-    };
-    let mut first_load=None;
+    let load=||whisper_context(&cache,&models,&req.model,&key);
+    let mut first_load=None;let mut inference_seconds=0.;
     turn.prepare(identity,||{let loading=Instant::now();let hit=load()?.1;first_load.get_or_insert((hit,if hit{0.}else{loading.elapsed().as_secs_f64()}));Ok(())})?;
     let (reused,load_seconds)=first_load.ok_or_else(||CapabilityError::message("ASR cache missing after initialization"))?;let resumed_ms=prefix.consumed_ms;let resumed_audio_ms=prefix.decoded_ms;let resumed_chunks=prefix.chunks;let resume_report=prefix.report;let mut segments=prefix.segments;let mut raw=prefix.raw;let mut consumed=resumed_ms;let mut decode_seconds=0.;let mut audio_seconds=resumed_audio_ms as f64/1000.;let mut chunks=resumed_chunks;
     while consumed<duration{
@@ -126,7 +195,7 @@ impl SpeechProcessing for LocalSpeech {
      let mut params=whisper_rs::FullParams::new(whisper_rs::SamplingStrategy::BeamSearch{beam_size:5,patience:-1.});params.set_language(Some("en"));params.set_token_timestamps(req.word_timestamps);params.set_n_threads(4);params.set_no_context(true);params.set_print_special(false);params.set_print_progress(false);params.set_print_realtime(false);params.set_print_timestamps(false);params.set_temperature(0.);params.set_temperature_inc(0.);params.set_suppress_blank(true);
      control.check()?;
      let callbacks=Box::new(crate::whisper_control::Callbacks{control:control.clone(),consumed,duration,chunks});
-     let inference=callbacks.run(&mut state,params,&samples);drop(callbacks);inference.map_err(CapabilityError::new)?;
+     let inferring=Instant::now();let inference=callbacks.run(&mut state,params,&samples);inference_seconds+=inferring.elapsed().as_secs_f64();drop(callbacks);inference.map_err(CapabilityError::new)?;
      for s in state.as_iter(){let ordinal=segments.len();let text=s.to_str_lossy().map_err(CapabilityError::new)?.to_string();let local_start=req.start_ms+consumed+s.start_timestamp()*10;let local_end=(req.start_ms+consumed+s.end_timestamp()*10).min(req.start_ms+consumed+actual_ms);let no_speech=s.no_speech_probability();
       let mut evidence=json!({"local_start_ms":local_start,"local_end_ms":local_end,"no_speech_probability":no_speech,"chunk_rms":rms,"uncertain_speech":rms<0.0003||no_speech>0.6,"attribution":"unknown","timing_quality":"model_segment"});
       if req.word_timestamps {
@@ -150,7 +219,7 @@ impl SpeechProcessing for LocalSpeech {
     drop(turn);
     if crate::whisper_resume::identify_source(&track,&control)?!=source{return Err(CapabilityError::message("source content changed during transcription; refusing publication"));}
     order_segments(&mut segments);let wall=started.elapsed().as_secs_f64();
-    Ok(EngineOutput{segments,intervals:vec![],raw:json!(raw),metrics:json!({"wall_seconds":wall,"model_load_seconds":load_seconds,"decode_seconds":decode_seconds,"audio_seconds":audio_seconds,"real_time_factor":wall/audio_seconds,"process_lifetime_peak_rss_bytes":peak_rss_bytes(),"model_context_reused":reused,"cache_idle_seconds":60,"runtime_configuration":"whisper-rs-0.16.0:context-cache-v1:no-context-60s","experimental_word_timestamps":req.word_timestamps,"word_timing_algorithm":if req.word_timestamps{Some("whisper-token-estimates-v1:whitespace-byte-grouping:no-interpolation")}else{None},"chunk_ms":60_000,"chunk_overlap_ms":0,"checkpoint_protocol":2,"source_sha256":source.sha256,"resume":resume_report,"inference_chunks":chunks-resumed_chunks,"inferred_audio_seconds":audio_seconds-resumed_audio_ms as f64/1000.,"threads":4,"timing_space":if track.meeting_offset_ms().is_some(){"meeting"}else{"untimed_with_track_local_evidence"}})})
+    Ok(EngineOutput{segments,intervals:vec![],raw:json!(raw),metrics:json!({"wall_seconds":wall,"model_wait_seconds":model_wait_seconds,"inference_seconds":inference_seconds,"model_load_seconds":load_seconds,"decode_seconds":decode_seconds,"audio_seconds":audio_seconds,"real_time_factor":wall/audio_seconds,"process_lifetime_peak_rss_bytes":peak_rss_bytes(),"model_context_reused":reused,"whisper_idle_evictions":cache.whisper_idle_evictions.load(std::sync::atomic::Ordering::Relaxed),"cache_idle_seconds":60,"runtime_configuration":"whisper-rs-0.16.0:context-cache-v1:no-context-60s","experimental_word_timestamps":req.word_timestamps,"word_timing_algorithm":if req.word_timestamps{Some("whisper-token-estimates-v1:whitespace-byte-grouping:no-interpolation")}else{None},"chunk_ms":60_000,"chunk_overlap_ms":0,"checkpoint_protocol":2,"source_sha256":source.sha256,"resume":resume_report,"inference_chunks":chunks-resumed_chunks,"inferred_audio_seconds":audio_seconds-resumed_audio_ms as f64/1000.,"threads":4,"timing_space":if track.meeting_offset_ms().is_some(){"meeting"}else{"untimed_with_track_local_evidence"}})})
    }else if req.model==SPEAKRS_ID || req.model=="speakrs-community-1-cpu"{
     control.publish(ProcessingStage::LoadingModel,0,Some(duration),0,None);
     let mut decode_seconds=0.;

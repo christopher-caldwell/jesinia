@@ -10,7 +10,11 @@ Clone the repository and follow the [Mac mini development handoff](docs/mac-mini
 
 The original development library lives outside version control and references original recordings in place. If you already have that library on this Mac, open it with `scripts/run-desktop .local/app`.
 
+[Meeting assistance](docs/meeting-assistance.md) explains how to enable generated titles and notes with an installed Claude Code or Codex CLI. Meeting transcript sharing is off by default.
+
 ## Useful commands
+
+See the [desktop-to-CLI action map and repeatable speech test](docs/cli-parity.md).
 
 All normal results are JSON envelopes (`schema_version: 1`, `ok`, `data` or `error`). Progress is stderr. Help/version are plain text. Exit codes: 0 success, 2 invalid input, 3 missing entity, 4 confirmation required, 5 conflict, 6 cancelled processing, 1 other failure. Use `--data-root` and optionally `--database` to isolate experiments. `--json` is accepted; JSON is already the default.
 
@@ -48,7 +52,9 @@ Speakers expose profile creation/rename/deletion, verified `enroll`, `examples`,
 
 `storage usage`, `storage policy` and `storage preview` inspect local file usage and conservative retention candidates. `storage preview --completed-scratch-days 30` is hypothetical; `storage set-policy --completed-scratch-days 30 --expected-revision N` saves only the preview threshold. Keep all is the default. No cleanup executor or automatic removal is enabled. Schema 4 requires explicit `db migrate`. See [scope, commands and protection rules](docs/storage.md).
 
-`capture devices`, `permissions` and `recoverable` are inspections. `capture record` needs an explicit microphone UID and/or `--system`; `capture recover` is restricted to this application's own capture directories. `dictation listen` starts the configured native hold bindings. `dictation history` and `dictation show ID` expose retained results. `dictation audio-settings` without flags is read-only; `--microphone-uid UID`, `--clear-microphone` and `--system true|false` change only the requested preferences. Shortcut settings accept editable JSON through `shortcuts set FILE` and are also editable in GPUI. Meeting finalization and analysis on the same data root give way to dictation at [model-specific safe points](docs/architecture.md#dictation-priority). `meetings play-segment RECORDING_ID SEGMENT_ID` resolves playback from the shared timeline service.
+**Keep dictation model loaded** is on by default in Settings → Dictation. While listening, the app prepares the selected verified Whisper model so you usually avoid loading it after releasing the key. Base English added about 170 MiB in an isolated Mac test. Turn this off to let the model unload after about a minute without use. The next dictation may take longer. The CLI shares this preference for the same data root. Use `models dictation-preload off` or `models dictation-preload on` and check `models selected`. Each process has its own cache.
+
+`capture devices`, `permissions` and `recoverable` are inspections. `capture record` accepts `--saved` or an explicit microphone UID and/or `--system`; `capture recover` is restricted to this application's own capture directories. `dictation listen` starts the configured native hold bindings. `dictation history` and `dictation show ID` expose retained results. `dictation audio-settings` without flags is read-only; `--microphone-uid UID`, `--clear-microphone` and `--system true|false` change only the requested preferences. Shortcut settings accept editable JSON through `shortcuts set FILE` and are also editable in GPUI. Meeting finalization and analysis on the same data root give way to dictation at [model-specific safe points](docs/architecture.md#dictation-priority). `meetings play-segment RECORDING_ID SEGMENT_ID` resolves playback from the shared timeline service.
 
 `prompts put FILE` saves a disabled authorization state unless `--authorize` is explicitly supplied; `prompts revoke ID` revokes it. Profiles specify an exact bundle identifier, user prompt, absolute CLI executable, argument array, declared local/remote route and timeout. `prompts test BUNDLE_ID TEXT --dry-run` resolves without execution. No remote route has been authorized during development.
 
@@ -66,6 +72,6 @@ The [native UI guide](docs/ui-ux.md) describes the persistent library/reader, so
 
 The [native performance guide](docs/ui-performance.md) follows Smaller Talk's local benchmarking approach. `scripts/build-app --release` builds an optimized ordinary bundle; add `--performance` only for explicit local observation. Repeated scrolling, input latency and resource measurements are recorded with their limits in the [numeric UI report](benchmarks/results/2026-10-27-native-ui.json).
 
-The [meeting workflow](docs/meeting-workflow.md) adds explicit automatic local transcription after Stop, durable per-source progress and resume. `meetings finalize ID` resumes saved work without repeating completed sources; `meetings pending-transcriptions` lists unfinished plans. CLI recording opts in with `capture record --transcribe`; `capture settings --transcribe-after-stop true` changes the desktop preference only.
+The [meeting workflow](docs/meeting-workflow.md) adds explicit automatic local transcription after Stop, durable per-source progress and resume. `meetings finalize ID` resumes saved work without repeating completed sources; `meetings pending-transcriptions` lists unfinished plans. CLI recording opts in with `capture record --transcribe`; `capture settings --transcribe-after-stop true` changes the preference used by the desktop and `capture record --saved`.
 
 The [reviewed cleanup guide](docs/cleanup.md) covers concrete file reviews, reversible staging and no-overwrite restore through Storage or `storage cleanup`. Staging retains all bytes and frees no space; no automatic or permanent removal is enabled.

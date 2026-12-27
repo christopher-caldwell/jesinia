@@ -1,6 +1,6 @@
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,7 @@ pub struct SpeechCache {
     pub whisper: Mutex<Option<Cached<whisper_rs::WhisperContext>>>,
     pub embedding: Mutex<Option<Cached<speakrs::inference::EmbeddingModel>>>,
     cleanup_started: AtomicBool,
+    pub whisper_idle_evictions: AtomicU64,
 }
 impl SpeechCache {
     pub fn start_cleanup(this: &Arc<Self>) {
@@ -34,6 +35,9 @@ impl SpeechCache {
                         .try_lock()
                         .ok()
                         .and_then(|mut slot| take_expired(&mut slot));
+                    if whisper.is_some() {
+                        cache.whisper_idle_evictions.fetch_add(1, Ordering::Relaxed);
+                    }
                     let embedding = cache
                         .embedding
                         .try_lock()

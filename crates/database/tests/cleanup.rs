@@ -37,6 +37,7 @@ async fn fixture_named(database_name: &str) -> Fixture {
                 source_kind: "meeting".into(),
                 source_title: "Original title".into(),
                 title_override: Some("User title".into()),
+                generated_title: None,
                 created_at: "2020-01-01".into(),
                 duration_ms: None,
                 metadata: json!({}),
@@ -325,6 +326,7 @@ async fn fresh_policy_references_and_missing_sources_block_stale_reviews() {
             _ => {
                 use parakeet_application::meeting::MeetingFinalizationWrites;
                 let plan = parakeet_application::meeting::MeetingFinalization {
+                    dismissed_at: None,
                     speaker_analysis: None,
                     version: 1,
                     id: uuid::Uuid::new_v4().to_string(),

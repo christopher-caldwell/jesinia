@@ -30,10 +30,19 @@ pub struct MeetingFinalization {
     pub track_ids: Vec<String>,
     pub completed: Vec<CompletedMeetingTrack>,
     pub failures: Vec<MeetingTrackFailure>,
+    /// Queue visibility is independent of completion and never discards checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_at: Option<String>,
     pub attempts: u32,
     pub updated_at: String,
 }
 impl MeetingFinalization {
+    pub fn needs_attention(&self, recording: &Recording) -> bool {
+        self.status != "completed"
+            || (self.speaker_analysis.is_some()
+                && recording.metadata["meeting_analysis"]["status"] != "completed")
+    }
+
     pub fn validate(&self) -> Result<(), ValidationError> {
         if self.version != 1
             || Uuid::parse_str(&self.id).is_err()
@@ -180,6 +189,17 @@ pub struct FinalizeMeetingInput {
     pub id: String,
     pub model: Option<String>,
 }
+#[derive(Debug, Clone)]
+pub enum AutomaticMeetingEvent {
+    Started(String),
+    Finished(String),
+}
+
+struct MeetingAssistanceDispatch {
+    service: Arc<crate::meeting_assistance::MeetingAssistanceService>,
+    events: Option<tokio::sync::mpsc::UnboundedSender<AutomaticMeetingEvent>>,
+}
+
 pub struct MeetingService {
     capture: Arc<CaptureService>,
     queries: Arc<dyn LibraryQueries>,
@@ -188,6 +208,7 @@ pub struct MeetingService {
     processing: Arc<ProcessingService>,
     ownership: Arc<dyn ProcessingOwnership>,
     analysis: Option<Arc<crate::analysis::MeetingAnalysisService>>,
+    assistance: Option<MeetingAssistanceDispatch>,
 }
 impl MeetingService {
     pub fn new(
@@ -206,10 +227,34 @@ impl MeetingService {
             processing,
             ownership,
             analysis: None,
+            assistance: None,
         }
     }
     pub fn with_analysis(mut self, analysis: Arc<crate::analysis::MeetingAnalysisService>) -> Self {
         self.analysis = Some(analysis);
+        self
+    }
+
+    pub fn with_assistance(
+        mut self,
+        assistance: Arc<crate::meeting_assistance::MeetingAssistanceService>,
+    ) -> Self {
+        self.assistance = Some(MeetingAssistanceDispatch {
+            service: assistance,
+            events: None,
+        });
+        self
+    }
+
+    pub fn with_background_assistance(
+        mut self,
+        assistance: Arc<crate::meeting_assistance::MeetingAssistanceService>,
+        events: tokio::sync::mpsc::UnboundedSender<AutomaticMeetingEvent>,
+    ) -> Self {
+        self.assistance = Some(MeetingAssistanceDispatch {
+            service: assistance,
+            events: Some(events),
+        });
         self
     }
 
@@ -234,6 +279,7 @@ impl MeetingService {
             track_ids: vec![],
             completed: vec![],
             failures: vec![],
+            dismissed_at: None,
             attempts: 0,
             updated_at: now(),
         })
@@ -298,18 +344,63 @@ impl MeetingService {
         })
     }
     pub async fn pending(&self) -> Result<Vec<MeetingFinalization>, ListPendingMeetingsError> {
+        Ok(self
+            .pending_recordings()
+            .await?
+            .into_iter()
+            .map(|(_, plan)| plan)
+            .collect())
+    }
+
+    pub async fn pending_recordings(
+        &self,
+    ) -> Result<Vec<(Recording, MeetingFinalization)>, ListPendingMeetingsError> {
         let mut result = vec![];
         for recording in self.queries.list(None).await? {
             if let Some(plan) = Self::read_plan(&recording)?
-                && (plan.status != "completed"
-                    || (plan.speaker_analysis.is_some()
-                        && recording.metadata["meeting_analysis"]["status"] != "completed"))
+                && plan.dismissed_at.is_none()
+                && plan.needs_attention(&recording)
             {
-                result.push(plan);
+                result.push((recording, plan));
             }
         }
         Ok(result)
     }
+
+    /// Hide or restore a queue item without marking incomplete work successful.
+    pub async fn set_dismissed(
+        &self,
+        id: &str,
+        dismissed: bool,
+    ) -> Result<MeetingFinalization, FinalizeMeetingError> {
+        let detail = self
+            .queries
+            .detail(id)
+            .await?
+            .ok_or_else(|| FinalizeMeetingError::NotFound(id.into()))?;
+        let plan = Self::read_plan(&detail.recording)?.ok_or_else(|| {
+            FinalizeMeetingError::Conflict("This recording has no pending transcript.".into())
+        })?;
+        let _lease = self.ownership.try_acquire(&plan.id).await?.ok_or_else(|| {
+            FinalizeMeetingError::Conflict(
+                "This meeting is being processed. Wait for it to finish.".into(),
+            )
+        })?;
+        if !plan.needs_attention(&detail.recording) {
+            return Err(FinalizeMeetingError::Conflict(
+                "This meeting has already finished.".into(),
+            ));
+        }
+        if plan.dismissed_at.is_some() == dismissed {
+            return Ok(plan);
+        }
+        let mut next = plan.clone();
+        next.updated_at = now();
+        next.dismissed_at = dismissed.then(|| next.updated_at.clone());
+        self.save(&plan, &next).await?;
+        Ok(next)
+    }
+
     fn read_plan(recording: &Recording) -> Result<Option<MeetingFinalization>, ValidationError> {
         let Some(value) = recording
             .metadata
@@ -417,6 +508,12 @@ impl MeetingService {
                     })
                 })
             {
+                if plan.dismissed_at.is_some() {
+                    let prior = plan.clone();
+                    plan.dismissed_at = None;
+                    plan.updated_at = now();
+                    self.save(&prior, &plan).await?;
+                }
                 return self.finish_analysis(plan).await;
             }
             return Err(FinalizeMeetingError::Conflict(
@@ -424,6 +521,7 @@ impl MeetingService {
             ));
         }
         let prior = plan.clone();
+        plan.dismissed_at = None;
         plan.status = "running".into();
         plan.attempts = plan
             .attempts
@@ -539,7 +637,43 @@ impl MeetingService {
         plan.updated_at = now();
         self.save(&prior, &plan).await?;
         if plan.status == "completed" {
-            self.finish_analysis(plan).await
+            let plan = self.finish_analysis(plan).await?;
+            // The completed plan and all source runs are already durable. Readers and
+            // subsequent calls that observe that plan never trigger provider work.
+            drop(_lease);
+            if let Some(assistance) = &self.assistance {
+                let service = assistance.service.clone();
+                let events = assistance.events.clone();
+                let completed = plan.clone();
+                let background = events.is_some();
+                let generate = async move {
+                    let ready = service.automatic_enabled().await;
+                    if matches!(ready, Ok(false)) {
+                        return;
+                    }
+                    let id = completed.recording_id.clone();
+                    if let Some(events) = &events {
+                        let _ = events.send(AutomaticMeetingEvent::Started(id.clone()));
+                    }
+                    let result = match ready {
+                        Ok(true) => service.after_finalization(&completed).await,
+                        Err(error) => Err(error),
+                        Ok(false) => unreachable!(),
+                    };
+                    if let Err(error) = result {
+                        eprintln!("Could not save automatic meeting assistance status: {error}");
+                    }
+                    if let Some(events) = events {
+                        let _ = events.send(AutomaticMeetingEvent::Finished(id));
+                    }
+                };
+                if background {
+                    tokio::spawn(generate);
+                } else {
+                    generate.await;
+                }
+            }
+            Ok(plan)
         } else {
             Err(FinalizeMeetingError::Incomplete {
                 recording_id: id.into(),

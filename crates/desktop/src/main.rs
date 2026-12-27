@@ -1,11 +1,19 @@
 mod activity;
 mod analysis;
+mod capture_view;
+mod dictation_view;
+mod display;
 mod job_control;
 mod library;
+mod meeting_assistance;
+#[cfg(target_os = "macos")]
+mod native_popup;
 #[cfg(feature = "performance")]
 mod performance;
 mod reader;
+mod settings_view;
 mod shell;
+mod speaker_view;
 mod startup;
 mod storage;
 mod ui;
@@ -13,17 +21,15 @@ mod ui;
 mod updates;
 use gpui::{div, prelude::*, px, rgb, size, *};
 use gpui_base::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_base::slider::{SliderEvent, SliderState};
 use parakeet_application::{capture::*, dictation::*, processing::*, settings::*, speakers::*, *};
 use parakeet_database::SqliteStore;
 use parakeet_domain::*;
 use parakeet_infrastructure::{
-    artifacts::MacParakeetArtifacts,
-    audio::LocalPlayback,
-    executables::{media_tool, native_helper},
-    models::ModelFiles,
-    speech::LocalSpeech,
-    transformation::AuthorizedCli,
+    artifacts::MacParakeetArtifacts, audio::LocalPlayback, executables::native_helper,
+    models::ModelFiles, speech::LocalSpeech, transformation::AuthorizedCli,
 };
+use settings_view::SettingsTab;
 use std::{
     future::Future,
     path::PathBuf,
@@ -40,12 +46,10 @@ use ui::*;
 enum Area {
     Library,
     Speakers,
-    Models,
     Dictation,
-    Privacy,
     Capture,
     Jobs,
-    Storage,
+    Settings(SettingsTab),
 }
 #[derive(Clone, Copy, PartialEq)]
 enum SpeakerMode {
@@ -54,19 +58,23 @@ enum SpeakerMode {
     Comparisons,
 }
 enum Update {
+    Assistance(Box<meeting_assistance::Change>),
+    DictationPreload(bool),
     Clusters(parakeet_application::cluster_edits::ClusterReview),
     CopyText(String),
     LibrarySearch(u64, Vec<Recording>),
     TitleSaved(reader::Document),
-    Imported(ImportReport),
+    Imported(ImportReport, Option<String>),
+    Transcribed(Result<reader::Document, String>, Option<Vec<ModelInfo>>),
     Detail(reader::Document),
     Profiles(Vec<SpeakerProfile>),
+    PersonSaved(String, Vec<SpeakerProfile>),
     Examples(String, Vec<VoiceExampleSummary>),
     Candidates(String, Vec<EnrollmentCandidate>),
     RefreshSelected,
     SegmentSaved(String),
     Models(Vec<ModelInfo>),
-    DictationStopped(String),
+    DictationStopped(Result<(), String>),
     Dictations(Vec<DictationReceipt>),
     Message(String),
     Jobs(Vec<ProcessingRun>),
@@ -96,10 +104,17 @@ enum Update {
     Suggestions(String, Vec<SpeakerSuggestion>),
     SuggestionReview(SpeakerSuggestionReview),
     Settings(Vec<gestures::Shortcut>, Vec<PromptProfile>),
-    Devices(serde_json::Value),
+    Devices(Result<serde_json::Value, String>),
+    RecentMeetings(Result<Vec<Recording>, String>),
+    AudioPreferencesSaved(Result<AudioPreferences, String>),
     Captured(Result<reader::Document, String>, Option<String>),
     MeetingFinalized(Result<reader::Document, String>, Option<String>),
-    MeetingPlans(Vec<parakeet_application::meeting::MeetingFinalization>),
+    MeetingPlans(
+        Vec<(
+            Recording,
+            parakeet_application::meeting::MeetingFinalization,
+        )>,
+    ),
 }
 struct Workbench {
     #[cfg(feature = "performance")]
@@ -139,19 +154,28 @@ struct Workbench {
     playback: Arc<PlaybackService>,
     capture: Arc<CaptureService>,
     meeting: Arc<parakeet_application::meeting::MeetingService>,
-    meeting_plans: Vec<parakeet_application::meeting::MeetingFinalization>,
+    assistance: meeting_assistance::MeetingAssistanceView,
+    meeting_plans: Vec<(
+        Recording,
+        parakeet_application::meeting::MeetingFinalization,
+    )>,
     audio_inspection: Arc<AudioInspectionService>,
     audio_settings: Arc<AudioSettingsService>,
     dictation_listener: Arc<DictationListener>,
     dictation_history: Arc<DictationHistoryService>,
     insertion_recovery: Arc<InsertionRecoveryService>,
     dictations: Vec<DictationReceipt>,
+    dictation_search: Entity<InputState>,
+    history_limit: usize,
     capture_stop: Option<Arc<AtomicBool>>,
+    dictation_preload: Option<bool>,
     dictation_stop: Option<Arc<AtomicBool>>,
     dictation_overlay: Option<WindowHandle<DictationOverlay>>,
+    feedback: Feedback,
     dictation_state: Arc<Mutex<serde_json::Value>>,
     dictation_busy: BusyNotice,
     devices: serde_json::Value,
+    capture_setup: capture_view::CaptureSetup,
     audio_preferences: AudioPreferences,
     focus: FocusHandle,
     main_window: AnyWindowHandle,
@@ -186,19 +210,22 @@ struct Workbench {
     profiles: Vec<SpeakerProfile>,
     examples: Vec<VoiceExampleSummary>,
     candidates: Vec<EnrollmentCandidate>,
-    recording_shortcut: bool,
+    recording_shortcut: Option<Instant>,
     model_list: Vec<ModelInfo>,
     shortcuts: Vec<gestures::Shortcut>,
     prompts: Vec<PromptProfile>,
     selected_track: Option<String>,
     selected_profile: Option<String>,
+    sidebar_collapsed: bool,
+    library_list_only: bool,
     search: Entity<InputState>,
     title: Entity<InputState>,
     person_name: Entity<InputState>,
+    person_form: Option<speaker_view::PersonForm>,
     start: Entity<InputState>,
     end: Entity<InputState>,
     edit_text: Entity<TextareaState>,
-    shortcut_key: Entity<InputState>,
+    held_modifier: Option<&'static str>,
     import_path: Entity<InputState>,
     media_url: Entity<InputState>,
     profile_bundle: Entity<InputState>,
@@ -206,6 +233,7 @@ struct Workbench {
     profile_prompt: Entity<TextareaState>,
     profile_executable: Entity<InputState>,
     profile_arguments: Entity<InputState>,
+    editing_prompt: bool,
     prompt_id: Option<String>,
     prompt_route: String,
     status: String,
@@ -216,6 +244,11 @@ struct Workbench {
     playback_abort: Option<tokio::task::AbortHandle>,
     playback_generation: u64,
     playback_label: String,
+    playback_position: Entity<SliderState>,
+    playing_source: Option<String>,
+    clip_start: Entity<InputState>,
+    clip_end: Entity<InputState>,
+    show_clip: bool,
     render_peak_ms: f64,
     render_count: u64,
     segment_page: usize,
@@ -268,6 +301,7 @@ impl Workbench {
         self.launch(label, Box::pin(future), true, cx);
     }
     fn stop_playback(&mut self, cx: &mut Context<Self>) {
+        self.playing_source = None;
         if let Some(handle) = self.playback_abort.take() {
             handle.abort();
             self.playback_generation += 1;
@@ -303,6 +337,7 @@ impl Workbench {
                 if playback {
                     if playback_generation != this.playback_generation { cx.notify(); return; }
                     this.playback_abort = None;
+                    this.playing_source = None;
                 }
 
                 match result {
@@ -326,14 +361,14 @@ impl Workbench {
                             Update::Jobs(jobs) => {this.pending_jobs = jobs;this.load_meeting_plans(cx);},
                             Update::MeetingPlans(plans) => this.meeting_plans = plans,
                             Update::MeetingFinalized(result, warning) => {
-                                match result {Ok(d)=>this.receive_detail(d),Err(e)=>{this.status=e.clone();this.last_error=Some(e);cx.notify();return;}}
                                 this.load_meeting_plans(cx);
+                                match result {Ok(d)=>this.receive_detail(d),Err(e)=>{this.status=e.clone();this.last_error=Some(e);cx.notify();return;}}
                                 if let Some(warning)=warning {this.status=warning.clone();this.last_error=Some(warning);cx.notify();return;}
                             },
                             Update::Recovered(report, jobs) => {
                                 this.pending_jobs = jobs;
                                 this.load_meeting_plans(cx);
-                                this.status = format!("Recovered {} interrupted jobs; {} active; {} older jobs need manual inspection",report.interrupted.len(),report.active.len(),report.unmanaged.len());
+                                this.status = format!("{} interrupted tasks recovered · {} active · {} need review",report.interrupted.len(),report.active.len(),report.unmanaged.len());
                                 cx.notify(); return;
                             }
                             Update::Suggestions(recording, suggestions) => {
@@ -360,7 +395,34 @@ impl Workbench {
                                     );
                                 }
                             }
-                            Update::Devices(d) => this.devices = d,
+                            Update::Devices(result) => {
+                                this.capture_setup.refreshing_inputs = false;
+                                match result {
+                                    Ok(devices) => {
+                                        this.devices = devices;
+                                        this.capture_setup.input_error = None;
+                                    }
+                                    Err(error) => {
+                                        this.capture_setup.input_error = Some(error);
+                                    }
+                                }
+                            }
+                            Update::RecentMeetings(result) => {
+                                this.capture_setup.receive_recent_meetings(result);
+                            }
+                            Update::AudioPreferencesSaved(result) => {
+                                this.capture_setup.saving = false;
+                                match result {
+                                    Ok(preferences) => {
+                                        this.audio_preferences = preferences;
+                                        this.capture_setup.preference_error = None;
+                                    }
+                                    Err(error) => {
+                                        this.capture_setup.preference_error =
+                                            Some(format!("Couldn’t save recording settings. {error}"));
+                                    }
+                                }
+                            }
                             Update::Captured(result, warning) => {
                                 this.capture_stop = None;
                                 match result {
@@ -372,10 +434,9 @@ impl Workbench {
                                         this.suggestions.clear();this.suggestion_review=None;
                                         this.reader_list.reset(0);
                                         this.library_filter=library::LibraryFilter::All;
-                                        let find=this.transcript_find.clone();let search=this.search.clone();
-                                        let _=cx.update_window(this.main_window,move|_,window,cx|{
-                                            find.update(cx,|input,cx|input.set_value("",window,cx));
-                                            search.update(cx,|input,cx|input.set_value("",window,cx));
+                                        let _=cx.update_window(this.main_window,|_,window,cx|{
+                                            this.reset_recording_inputs(&d.recording.id, window, cx);
+                                            this.search.update(cx,|input,cx|input.set_value("",window,cx));
                                         });
                                         this.requested_recording = Some(d.recording.id.clone());
                                         this.selected_track = d
@@ -390,22 +451,57 @@ impl Workbench {
                                         }
                                         this.receive_detail(d);
                                         this.area = Area::Library;
+                                        this.library_list_only = false;
                                         this.reload(cx);
                                         if let Some(warning)=warning {this.status=warning.clone();this.last_error=Some(warning);cx.notify();return;}
                                     }
                                     Err(e) => {
+                                        this.capture_setup.recording_error = Some(e.clone());
                                         this.status = e;
                                         cx.notify();
                                         return;
                                     }
                                 }
                             }
+                            Update::Assistance(change) => { this.status = "Ready".into(); this.receive_assistance(*change, cx); cx.notify(); return; }
                             Update::CopyText(text) => {cx.write_to_clipboard(ClipboardItem::new_string(text));this.status="Transcript copied".into();cx.notify();return;},
                             Update::LibrarySearch(generation,r) => {if generation==this.search_generation {this.records=r;}},
                             Update::TitleSaved(d) => {if let Some(row)=this.records.iter_mut().find(|r|r.id==d.recording.id){*row=d.recording.clone();}
                                 if this.requested_recording.as_deref()==Some(d.recording.id.as_str()){this.editing_title=false;this.receive_detail(d);}},
-                            Update::Imported(report) => {this.reload(cx);this.status=format!("{} imported · {} already in library{}",report.imported,report.existing,if report.warnings.is_empty(){String::new()}else{format!(" · Warnings: {}",report.warnings.join("; "))});cx.notify();return;},
+                            Update::Imported(report, previous) => {
+                                this.finish_audio_import(report, previous, cx);
+                                return;
+                            },
+                            Update::Transcribed(result, models) => {
+                                if let Some(models) = models { this.model_list = models; }
+                                match result {
+                                    Ok(detail) => {
+                                        let has_transcript = !detail.segments.is_empty();
+                                        if has_transcript && this.area == Area::Library
+                                            && this.recording_tab == library::RecordingTab::Audio
+                                            && this.requested_recording.as_ref() == Some(&detail.recording.id)
+                                        {
+                                            this.recording_tab = library::RecordingTab::Transcript;
+                                        }
+                                        this.receive_detail(detail);
+                                        this.status = if has_transcript { "Transcript ready" } else { "No speech was transcribed" }.into();
+                                    }
+                                    Err(message) => {
+                                        this.status = "Transcription couldn’t finish".into();
+                                        this.last_error = Some(message);
+                                    }
+                                }
+                                cx.notify();
+                                return;
+                            },
                             Update::Detail(d) => this.receive_detail(d),
+                            Update::PersonSaved(id, profiles) => {
+                                this.person_form = None;
+                                this.profiles = profiles;
+                                this.selected_profile = Some(id.clone());
+                                this.examples.clear();
+                                this.load_examples(id, cx);
+                            }
                             Update::Profiles(p) => {
                                 if this
                                     .selected_profile
@@ -422,7 +518,8 @@ impl Workbench {
                             }
                             Update::Models(m) => this.model_list = m,
                             Update::Dictations(receipts) => this.dictations = receipts,
-                            Update::DictationStopped(message) => {
+                            Update::DictationPreload(enabled) => this.dictation_preload = Some(enabled),
+                            Update::DictationStopped(result) => {
                                 this.dictation_stop = None;
                                 if let Ok(mut state) = this.dictation_state.lock() {
                                     *state = serde_json::json!({"state":"disabled"});
@@ -431,7 +528,13 @@ impl Workbench {
                                     let _ =
                                         overlay.update(cx, |_, window, _| window.remove_window());
                                 }
-                                this.status = message;
+                                this.status = match result {
+                                    Ok(()) => "Dictation disabled".into(),
+                                    Err(message) => {
+                                        this.last_error = Some(message.clone());
+                                        message
+                                    }
+                                };
                                 cx.notify();
                                 return;
                             }
@@ -477,8 +580,24 @@ impl Workbench {
         );
     }
     fn open(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_recording_inputs(&id, window, cx);
+        self.open_recording(id, cx);
+    }
+    fn reset_recording_inputs(&mut self, id: &str, window: &mut Window, cx: &mut App) {
+        self.reset_playback_position(window, cx);
+        self.transcript_find
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        if let Some(recording) = self.records.iter().find(|recording| recording.id == id) {
+            let title = display::title(recording);
+            self.title
+                .update(cx, |state, cx| state.set_value(title, window, cx));
+        }
+    }
+    fn open_recording(&mut self, id: String, cx: &mut Context<Self>) {
         self.area = Area::Library;
+        self.library_list_only = false;
         self.detail = None;
+        self.assistance.change_recording();
         self.reader_matches = Default::default();
         self.reader_list.reset(0);
         self.cluster_review = None;
@@ -492,16 +611,9 @@ impl Workbench {
         self.editing_segment = None;
         self.recording_tab = library::RecordingTab::Transcript;
         self.transcript_query.clear();
-        self.transcript_find
-            .update(cx, |state, cx| state.set_value("", window, cx));
         self.reset_reader_rows(true);
         self.requested_recording = Some(id.clone());
         let lib = self.library.clone();
-        if let Some(r) = self.records.iter().find(|r| r.id == id) {
-            let title = r.title().to_owned();
-            self.title
-                .update(cx, |s, cx| s.set_value(title, window, cx));
-        }
         self.task(
             "Opening recording",
             async move { Ok(Update::detail(lib.show(&id).await?)) },
@@ -509,20 +621,12 @@ impl Workbench {
         );
     }
     fn range(&self, cx: &App) -> Result<(i64, i64), String> {
-        let a = self
-            .start
-            .read(cx)
-            .value()
-            .parse::<i64>()
-            .map_err(|_| "Start must be milliseconds".to_owned())?;
-        let b = self
-            .end
-            .read(cx)
-            .value()
-            .parse::<i64>()
-            .map_err(|_| "End must be milliseconds".to_owned())?;
+        let a = speaker_view::parse_seconds(&self.start.read(cx).value())
+            .ok_or("Enter a start time in seconds.")?;
+        let b = speaker_view::parse_seconds(&self.end.read(cx).value())
+            .ok_or("Enter an end time in seconds.")?;
         if a < 0 || b <= a || b - a > 30_000 {
-            return Err("Choose a 1–30 second track-local interval".into());
+            return Err("Choose an end after the start, up to 30 seconds later.".into());
         }
         Ok((a, b))
     }
@@ -625,359 +729,93 @@ impl Render for Workbench {
                 .child("Installing update…");
         }
         let began = Instant::now();
-        let sidebar = self.sidebar(cx);
+        let compact = compact_nav(window.viewport_size().width);
+        let sidebar = self.sidebar(window.viewport_size().width, cx);
         let mut content = div()
             .id("area-content")
             .min_w_0()
-            .p_5()
+            .p(if compact { px(12.) } else { px(20.) })
             .flex()
             .flex_col()
             .gap_3();
+        if matches!(
+            self.area,
+            Area::Capture | Area::Dictation | Area::Speakers | Area::Jobs | Area::Settings(_)
+        ) {
+            content = content
+                .w_full()
+                .max_w(workspace_width() + px(40.))
+                .self_center();
+        }
+        if let Area::Settings(tab) = self.area {
+            content = content.child(self.settings_header(tab, cx));
+        }
         match self.area {
             Area::Library => {
                 content = self.library_view(window, cx).id("library-area");
             }
             Area::Speakers => {
-                content = content.child(section("Speakers", "Review anonymous voices, make corrections, and manage the examples you explicitly verified."));
-                content = content.child(
-                    div().flex().flex_wrap().gap_2().children(
-                        [
-                            (SpeakerMode::Profiles, "People and examples"),
-                            (SpeakerMode::Clusters, "Anonymous clusters"),
-                            (SpeakerMode::Comparisons, "Identity comparisons"),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, (mode, label))| {
-                            choice(("speaker-mode", index), label, self.speaker_mode == mode)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.speaker_mode = mode;
-                                    cx.notify();
-                                }))
-                        }),
-                    ),
-                );
-                if self.speaker_mode == SpeakerMode::Profiles {
-                    content=content.child(div().flex().flex_col().gap_2().child(caption("PEOPLE & VERIFIED EXAMPLES")).child(caption("A name is confirmed only when you identify the voice. Predictions never become training examples automatically.")))
-     .child(div().flex().gap_2().child(field(&self.person_name).w(px(260.))).child(button("add-person","Create person").on_click(cx.listener(|this,_,_,cx|{let name=this.person_name.read(cx).value().to_string();let service=this.speakers.clone();this.task("Creating speaker profile",async move{service.create(&name).await?;Ok(Update::Profiles(service.profiles().await?))},cx);}))));
-                    content = content.child(
-                        button("refresh-people", "Refresh people and examples")
-                            .self_start()
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh_profiles(cx))),
-                    );
-                    let mut people = div().flex().flex_wrap().gap_2();
-                    for p in &self.profiles {
-                        let id = p.id.clone();
-                        let name = p.name.clone();
-                        people = people.child(
-                            choice(
-                                p.id.clone(),
-                                p.name.clone(),
-                                self.selected_profile.as_ref() == Some(&p.id),
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.selected_profile = Some(id.clone());
-                                    this.examples.clear();
-                                    this.person_name.update(cx, |input, cx| {
-                                        input.set_value(name.clone(), window, cx)
-                                    });
-                                    this.load_examples(id.clone(), cx);
-                                    cx.notify();
-                                },
-                            )),
-                        );
-                    }
-                    content = content.child(people);
-                    content = content.child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                button("rename-person", "Rename selected person")
-                                    .disabled(self.selected_profile.is_none())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(id) = this.selected_profile.clone() {
-                                            let name =
-                                                this.person_name.read(cx).value().to_string();
-                                            let service = this.speakers.clone();
-                                            this.task(
-                                                "Renaming person",
-                                                async move {
-                                                    service
-                                                        .rename(RenameSpeakerInput {
-                                                            id: id.clone(),
-                                                            name: name.clone(),
-                                                        })
-                                                        .await?;
-                                                    Ok(Update::Profiles(service.profiles().await?))
-                                                },
-                                                cx,
-                                            );
-                                        }
-                                    })),
-                            )
-                            .child(
-                                danger("delete-person", "Delete person…")
-                                    .disabled(self.selected_profile.is_none())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(id) = this.selected_profile.clone() {
-                                            this.confirm_action =
-                                                Some(shell::ConfirmAction::DeleteProfile(id));
-                                            cx.notify();
-                                        }
-                                    })),
-                            ),
-                    );
-                    for (index, candidate) in self.candidates.iter().enumerate() {
-                        let c = candidate.clone();
-                        content = content.child(
-                            button(
-                                ("candidate", index),
-                                format!(
-                                    "Prepare {} · {:.1}–{:.1}s",
-                                    anonymous_label(&candidate.anonymous_speaker),
-                                    candidate.local_start_ms as f64 / 1000.,
-                                    candidate.local_end_ms as f64 / 1000.
-                                ),
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.selected_track = Some(c.track_id.clone());
-                                    this.start.update(cx, |s, cx| {
-                                        s.set_value(c.local_start_ms.to_string(), window, cx)
-                                    });
-                                    this.end.update(cx, |s, cx| {
-                                        s.set_value(c.local_end_ms.to_string(), window, cx)
-                                    });
-                                    cx.notify();
-                                },
-                            )),
-                        );
-                    }
-                    if let Some(detail) = &self.detail {
-                        let source = self
-                            .selected_track
-                            .as_ref()
-                            .and_then(|id| detail.tracks.iter().find(|t| &t.id == id))
-                            .map(|t| format!("{:?}", t.kind))
-                            .unwrap_or_else(|| "No source selected".into());
-                        content = content
-                            .child(caption(format!(
-                                "Prepared audio: {} · {} · track-local milliseconds",
-                                detail.recording.title(),
-                                source
-                            )))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(caption("Start ms"))
-                                    .child(field(&self.start).w(px(120.)))
-                                    .child(caption("End ms"))
-                                    .child(field(&self.end).w(px(120.))),
-                            );
-                    } else {
-                        content = content.child(caption(
-                            "Open a recording in the Library to prepare voice examples.",
-                        ));
-                    }
-                    content = content.child(
-                        button("play-enrollment", "Play prepared interval")
-                            .self_start()
-                            .disabled(self.detail.is_none() || self.selected_track.is_none())
-                            .on_click(cx.listener(|this, _, _, cx| this.play(cx))),
-                    );
-                    content = content.child(
-                        primary("enroll", "I verified this voice — enroll selected interval")
-                            .self_start()
-                            .disabled(
-                                self.detail.is_none()
-                                    || self.selected_track.is_none()
-                                    || self.selected_profile.is_none()
-                                    || self.pending > 0,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let (Some(d), Some(track), Some(profile)) = (
-                                    &this.detail,
-                                    this.selected_track.clone(),
-                                    this.selected_profile.clone(),
-                                ) else {
-                                    this.status =
-                                        "Select a recording, source, and person first".into();
-                                    cx.notify();
-                                    return;
-                                };
-                                let (a, b) = match this.range(cx) {
-                                    Ok(r) => r,
-                                    Err(e) => {
-                                        this.status = e;
-                                        cx.notify();
-                                        return;
-                                    }
-                                };
-                                let service = this.speakers.clone();
-                                let profile_id = profile.clone();
-                                let input = EnrollSpeakerInput {
-                                    profile_id: profile,
-                                    recording_id: d.recording.id.clone(),
-                                    track_id: track,
-                                    start_ms: a,
-                                    end_ms: b,
-                                    confirmed: true,
-                                };
-                                this.task(
-                                    "Extracting local verified embedding",
-                                    async move {
-                                        service.enroll(input).await?;
-                                        let examples = service.examples(Some(&profile_id)).await?;
-                                        Ok(Update::Examples(profile_id, examples))
-                                    },
-                                    cx,
-                                );
-                            })),
-                    );
-                    if self.selected_profile.is_some() {
-                        content = content.child(caption(format!(
-                            "{} verified voice {}",
-                            self.examples.len(),
-                            if self.examples.len() == 1 {
-                                "example"
-                            } else {
-                                "examples"
-                            }
-                        )));
-                    }
-                    for (index, example) in self.examples.iter().enumerate() {
-                        let e = example.clone();
-                        let remove = example.id.clone();
-                        let profile = example.profile_id.clone();
-                        content = content.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(format!(
-                                    "{} · {} · {:.1}–{:.1}s",
-                                    example.model,
-                                    example.capture_domain,
-                                    example.start_ms as f64 / 1000.,
-                                    example.end_ms as f64 / 1000.
-                                ))
-                                .child(button(("example-play", index), "Play").on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        let player = this.playback.clone();
-                                        let e = e.clone();
-                                        this.playback_task(
-                                            "Playing verified reference",
-                                            async move {
-                                                player
-                                                    .play(PlayAudioInput {
-                                                        recording_id: e.recording_id.to_string(),
-                                                        track_id: e.track_id.to_string(),
-                                                        start_ms: e.start_ms,
-                                                        duration_ms: e.end_ms - e.start_ms,
-                                                    })
-                                                    .await?;
-                                                Ok(Update::Message(
-                                                    "Reference playback completed".into(),
-                                                ))
-                                            },
-                                            cx,
-                                        );
-                                    }),
-                                ))
-                                .child(
-                                    button(("example-remove", index), "Remove incorrect example")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.confirm_action =
-                                                Some(shell::ConfirmAction::RemoveExample {
-                                                    id: remove.clone(),
-                                                    profile: profile.clone(),
-                                                });
-                                            cx.notify();
-                                        })),
-                                ),
-                        );
-                    }
-                } else if self.speaker_mode == SpeakerMode::Clusters {
-                    content = content.child(self.cluster_panel(cx));
-                } else {
-                    content = content.child(self.suggestion_panel(cx));
-                }
+                content = content.child(self.speakers_view(cx));
             }
-            Area::Storage => {
+            Area::Settings(SettingsTab::Storage) => {
                 content = content.child(self.storage_view(cx));
             }
             Area::Jobs => {
-                content=content.child(section("Background jobs","Review unfinished processing. Recovery preserves active work and original audio."))
-                    .child(button("refresh-jobs","Refresh pending jobs").self_start().on_click(cx.listener(|this,_,_,cx|{let service=this.recovery.clone();this.task("Reading pending jobs",async move{Ok(Update::Jobs(service.pending().await?))},cx); })))
-                    .child(button("recover-jobs","Recover abandoned processing jobs").self_start().on_click(cx.listener(|this,_,_,cx|{let service=this.recovery.clone();this.task("Recovering abandoned jobs",async move{let report=service.recover().await?;Ok(Update::Recovered(report,service.pending().await?))},cx); })))
-                    .child(caption(if self.pending_jobs.is_empty(){"No unfinished processing jobs. Failed or interrupted runs can be retried from their recording’s Processing tab.".into()}else{format!("{} unfinished jobs. Open a recording’s Processing tab to retry a settled failure.",self.pending_jobs.len())}));
-                content=content.child(section("Meeting transcripts", "Resume pending or failed final passes. Recover abandoned source jobs above before resuming an interrupted pass."));
-                for plan in &self.meeting_plans {
-                    let id = plan.recording_id.clone();
-                    content = content.child(
-                        div()
-                            .p_3()
-                            .bg(rgb(PANEL))
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(format!(
-                                "{} · {} · {}/{} sources",
-                                self.records
-                                    .iter()
-                                    .find(|r| r.id == id)
-                                    .map(|r| r.title())
-                                    .unwrap_or(&id),
-                                plan.status,
-                                plan.completed.len(),
-                                plan.track_ids.len()
-                            ))
-                            .child(
-                                button(format!("open-finalization-{}", plan.id), "Open recording")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open(id.clone(), window, cx);
-                                        this.recording_tab = library::RecordingTab::Processing;
-                                        cx.notify();
-                                    })),
-                            ),
-                    );
+                let actions =
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(button("refresh-jobs", "Refresh").self_start().on_click(
+                            cx.listener(|this, _, _, cx| {
+                                let service = this.recovery.clone();
+                                this.task(
+                                    "Reading pending jobs",
+                                    async move { Ok(Update::Jobs(service.pending().await?)) },
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(
+                            button("recover-jobs", "Check for interrupted work")
+                                .self_start()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let service = this.recovery.clone();
+                                    this.task(
+                                        "Checking for interrupted work",
+                                        async move {
+                                            let report = service.recover().await?;
+                                            Ok(Update::Recovered(report, service.pending().await?))
+                                        },
+                                        cx,
+                                    );
+                                })),
+                        );
+                content = content.child(page_title("Processing")).child(actions);
+                if !self.pending_jobs.is_empty() {
+                    content =
+                        content.child(caption(format!("{} in progress", self.pending_jobs.len())));
+                } else if self.meeting_plans.is_empty() {
+                    content = content.child(caption(
+                        "No work in progress. You can retry a transcript from its recording.",
+                    ));
+                }
+                if !self.meeting_plans.is_empty() {
+                    content = content.child(section_heading("Unfinished meeting transcripts"));
+                }
+                for (recording, plan) in &self.meeting_plans {
+                    content = content.child(self.meeting_card(recording, plan, true, cx));
                 }
                 for run in &self.pending_jobs {
                     content = content.child(self.processing_job(run, cx));
-                    let recording = self
-                        .records
-                        .iter()
-                        .find(|r| r.id == run.recording_id)
-                        .map(|r| r.title())
-                        .unwrap_or(run.recording_id.as_str());
-                    content = content.child(div().p_3().bg(rgb(PANEL)).child(format!(
-                        "{} · {} · {} · started {} · {} · run {}",
-                        recording,
-                        run.kind,
-                        run.model,
-                        run.started_at,
-                        if run.configuration["ownership_protocol"]
-                            == parakeet_application::jobs::OWNERSHIP_PROTOCOL
-                        {
-                            "ownership-aware"
-                        } else {
-                            "older run: ownership unknown"
-                        },
-                        run.id
-                    )));
                 }
             }
-            Area::Models => {
-                content = content.child(section("Local models","Choose separate models for transcription, speaker detection, and verified voice examples. Downloads are always explicit."));
+            Area::Settings(SettingsTab::Models) => {
+                let mut models = div().flex().flex_col().gap_3();
                 if let Some(progress) = self.models.download_progress() {
-                    content = content.child(format!(
+                    models = models.child(format!(
                         "Downloading {} · file {}/{} · {:.1} / {} MB",
-                        progress.model,
+                        model_name(&progress.model),
                         progress.file_index,
                         progress.total_files,
                         progress.downloaded_bytes as f64 / 1_000_000.,
@@ -993,16 +831,8 @@ impl Render for Workbench {
                     let select_id = m.id.clone();
                     let embedding_id = m.id.clone();
                     let remove_id = m.id.clone();
-                    content = content.child(
-                        div()
-                            .p_3()
-                            .bg(rgb(PANEL))
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(rgb(BORDER))
+                    models = models.child(
+                        settings_panel()
                             .child(
                                 div()
                                     .flex()
@@ -1028,9 +858,8 @@ impl Render for Workbench {
                                     )),
                             )
                             .child(caption(format!(
-                                "{} · {} · {}",
-                                m.id,
-                                m.category,
+                                "{} · {}",
+                                display::label(&m.category),
                                 m.bytes
                                     .map(|b| format!("{:.0} MB", b as f64 / 1_000_000.))
                                     .unwrap_or("Size not specified".into())
@@ -1063,7 +892,7 @@ impl Render for Workbench {
                                             .disabled(
                                                 !m.verified
                                                     || m.detail["selected"] == true
-                                                    || self.pending > 0,
+                                                    || self.busy(),
                                             )
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 let service = this.models.clone();
@@ -1087,7 +916,7 @@ impl Render for Workbench {
                                             .disabled(
                                                 !m.verified
                                                     || m.detail["selected_for_embeddings"] == true
-                                                    || self.pending > 0,
+                                                    || self.busy(),
                                             )
                                             .on_click(
                                                 cx.listener(move |this, _, _, cx| {
@@ -1109,7 +938,7 @@ impl Render for Workbench {
                                     })
                                     .child(
                                         danger(format!("remove-model-{}", m.id), "Remove…")
-                                            .disabled(!m.installed || self.pending > 0)
+                                            .disabled(!m.installed || self.busy())
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.confirm_action =
                                                     Some(shell::ConfirmAction::RemoveModel(
@@ -1119,8 +948,8 @@ impl Render for Workbench {
                                             })),
                                     )
                                     .child(
-                                        button(format!("install-{}", m.id), "Download")
-                                            .disabled(m.installed || self.pending > 0)
+                                        primary(format!("install-{}", m.id), "Download")
+                                            .disabled(m.installed || self.busy())
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 let service = this.models.clone();
                                                 let id = id.clone();
@@ -1136,7 +965,7 @@ impl Render for Workbench {
                                     )
                                     .child(
                                         button(format!("verify-{}", m.id), "Verify files")
-                                            .disabled(!m.installed || self.pending > 0)
+                                            .disabled(!m.installed || self.busy())
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 let service = this.models.clone();
                                                 let id = verify_id.clone();
@@ -1153,323 +982,49 @@ impl Render for Workbench {
                             ),
                     );
                 }
+                content = content.child(settings_group(
+                    "Local models",
+                    "Choose models for transcription, speaker detection and voice examples.",
+                    models,
+                ));
             }
             Area::Capture => {
-                content=content.child(section("Record a meeting","Choose your microphone and audio sources. Separate source recordings are saved for accurate review."));
-                let health = self.capture.status();
-                content = content.child(
-                    button("refresh-audio-devices", "Refresh inputs")
-                        .self_start()
-                        .on_click(cx.listener(|this, _, _, cx| this.navigate(Area::Capture, cx))),
-                );
-                content = content.child(choice("auto-final-transcription", if self.audio_preferences.transcribe_meetings_after_stop {"After Stop: transcribe locally (on)"} else {"After Stop: save audio only"},self.audio_preferences.transcribe_meetings_after_stop)
-                    .disabled(self.capture_stop.is_some()).on_click(cx.listener(|this,_,_,cx|{
-                        this.audio_preferences.transcribe_meetings_after_stop = !this.audio_preferences.transcribe_meetings_after_stop;
-                        if !this.audio_preferences.transcribe_meetings_after_stop { this.audio_preferences.analyze_meetings_after_stop=false; }
-                        let preferences=this.audio_preferences.clone();let service=this.audio_settings.clone();
-                        this.task("Saving meeting transcription preference",async move{service.save(&preferences).await?;Ok(Update::Message("Meeting transcription preference saved".into()))},cx);
-                    }))).child(caption("Uses the selected installed local ASR model. Audio is saved first; failed final transcription can be resumed."));
-                content=content.child(choice("auto-speaker-analysis",if self.audio_preferences.analyze_meetings_after_stop {"After Stop: prepare anonymous speakers (on)"}else{"After Stop: speaker analysis off"},self.audio_preferences.analyze_meetings_after_stop)
-                    .disabled(self.capture_stop.is_some()).on_click(cx.listener(|this,_,_,cx|{
-                        this.audio_preferences.analyze_meetings_after_stop = !this.audio_preferences.analyze_meetings_after_stop;
-                        if this.audio_preferences.analyze_meetings_after_stop {this.audio_preferences.transcribe_meetings_after_stop=true;}
-                        let preferences=this.audio_preferences.clone();let service=this.audio_settings.clone();
-                        this.task("Saving speaker analysis preference",async move{service.save(&preferences).await?;Ok(Update::Message("Speaker analysis preference saved".into()))},cx);
-                    }))).child(caption("Pins installed ASR and diarization models before capture. Prepares playable unknown voices; no identity comparison or enrollment."));
-                if self.devices["devices"]
-                    .as_array()
-                    .is_none_or(|devices| devices.is_empty())
-                {
-                    content = content.child(caption(if self.pending > 0 { "Checking available audio inputs…" } else { "No microphone inputs are available. Connect an input and refresh. System audio can be recorded separately." }));
-                }
-                if let Some(devices) = self.devices["devices"].as_array() {
-                    for (index, device) in devices.iter().enumerate() {
-                        let uid = device["uid"].as_str().unwrap_or_default().to_owned();
-                        let label = format!(
-                            "{}{}{}",
-                            if self.audio_preferences.microphone_uid.as_ref() == Some(&uid) {
-                                "● "
-                            } else {
-                                ""
-                            },
-                            device["name"].as_str().unwrap_or("Unknown input"),
-                            if device["is_default"] == true {
-                                " (macOS default)"
-                            } else {
-                                ""
-                            }
-                        );
-                        content = content.child(button(("device", index), label).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.audio_preferences.microphone_uid = Some(uid.clone());
-                                let preferences = this.audio_preferences.clone();
-                                let service = this.audio_settings.clone();
-                                this.task(
-                                    "Saving explicit microphone",
-                                    async move {
-                                        service.save(&preferences).await?;
-                                        Ok(Update::Message("Selected microphone saved".into()))
-                                    },
-                                    cx,
-                                );
-                            }),
-                        ));
-                    }
-                }
-                content = content
-                    .child(caption(format!("Selected microphone: {}",self.audio_preferences.microphone_uid.as_ref().and_then(|uid|self.devices["devices"].as_array().and_then(|devices|devices.iter().find(|d|d["uid"].as_str()==Some(uid.as_str())))).and_then(|d|d["name"].as_str()).unwrap_or("Choose an input above; a saved unavailable device will not be substituted silently"))))
-                    .when(self.show_status_details,|view|view.child(caption(format!("Selected input UID: {}",self.audio_preferences.microphone_uid.as_deref().unwrap_or("None")))))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(primary("record-both", "Microphone + system").disabled(self.capture_stop.is_some() || self.audio_preferences.microphone_uid.is_none()).on_click(
-                                cx.listener(|this, _, _, cx| this.start_capture(true, true, cx)),
-                            ))
-                            .child(button("record-system", "System audio only").disabled(self.capture_stop.is_some()).on_click(
-                                cx.listener(|this, _, _, cx| this.start_capture(false, true, cx)),
-                            ))
-                            .child(button("record-mic", "Microphone only").disabled(self.capture_stop.is_some() || self.audio_preferences.microphone_uid.is_none()).on_click(
-                                cx.listener(|this, _, _, cx| this.start_capture(true, false, cx)),
-                            ))
-                            .child(
-                                danger("stop-recording", "Stop & save").disabled(self.capture_stop.is_none() || health["state"] == "completed").on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        if let Some(stop) = &this.capture_stop {
-                                            stop.store(true, Ordering::SeqCst);
-                                            this.status = "Stopping and finalizing sources".into();
-                                            cx.notify();
-                                        }
-                                    },
-                                )),
-                            ),
-                    )
-                    .child(format!(
-                        "Capture state: {}",
-                        self.capture.status()["state"].as_str().unwrap_or("unknown")
-                    ));
-                if self.capture_stop.is_some() && health["state"] == "completed" {
-                    content = content.child(pill("Audio saved · finishing transcription", ACCENT));
-                }
-                if let Some(message) = health["message"].as_str() {
-                    content = content.child(format!("Capture warning: {message}"));
-                }
-                if let Some(uid) = health["effective_microphone_uid"].as_str() {
-                    content = content.child(format!("Actual effective microphone UID: {uid}"));
-                }
-                for source in ["microphone", "system"] {
-                    let h = &health[source];
-                    if !h.is_null() {
-                        content = content.child(format!(
-                            "{source}: {} · {} frames · {} Hz · peak {:.3}",
-                            if !matches!(
-                                health["state"].as_str(),
-                                Some(
-                                    "starting"
-                                        | "recording"
-                                        | "waiting_or_stalled"
-                                        | "source_failed"
-                                )
-                            ) {
-                                "not capturing"
-                            } else if (source == "microphone"
-                                && health["requested_microphone_uid"].is_null())
-                                || (source == "system" && health["requested_system_audio"] != true)
-                            {
-                                "not requested"
-                            } else if h["is_receiving"] == true {
-                                "receiving audio"
-                            } else if h["first_buffer_ready"] == true {
-                                "stalled — inspect source"
-                            } else {
-                                "waiting for first buffer"
-                            },
-                            h["written_frames"],
-                            h["sample_rate"],
-                            h["peak_amplitude"].as_f64().unwrap_or(0.)
-                        ));
-                    }
-                }
+                content = content.child(self.capture_view(cx));
+            }
+            Area::Settings(SettingsTab::Recording) => {
+                content = content.child(self.recording_settings(cx));
             }
             Area::Dictation => {
-                content=content.child(section("Dictation","Hold any active shortcut to speak. Releasing it transcribes locally for the application where you started."))
-                    .child(quiet("recover-clipboard","Recover interrupted clipboard paste").self_start().on_click(cx.listener(|this,_,_,cx|{
-                    let service=this.insertion_recovery.clone();this.task("Recovering only Parakeet-owned clipboard transactions",async move{let report=service.recover().await?;Ok(Update::Message(format!("Restored {} interrupted paste(s); {} older snapshots discarded after clipboard changed",report.restored,report.discarded)))},cx);
-                })));
-                let live = self
-                    .dictation_state
-                    .lock()
-                    .ok()
-                    .map(|v| v.clone())
-                    .unwrap_or_default();
-                if let Some(message) = live["message"].as_str() {
-                    content = content.child(format!("Dictation error: {message}"));
-                }
-                if let Some(raw) = live["receipt"]["raw"].as_str().filter(|s| !s.is_empty()) {
-                    let text = raw.to_owned();
-                    content = content.child(format!("Latest raw speech: {raw}")).child(
-                        button("copy-live-dictation", "Copy latest raw text").on_click(
-                            cx.listener(move |_, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
-                            }),
-                        ),
-                    );
-                }
-                content = content.child(
-                    button("refresh-dictations", "Refresh retained dictations")
-                        .self_start()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let service = this.dictation_history.clone();
-                            this.task(
-                                "Reading retained dictations",
-                                async move { Ok(Update::Dictations(service.list().await?)) },
-                                cx,
-                            );
-                        })),
-                );
-                for (index, receipt) in self.dictations.iter().take(10).enumerate() {
-                    let raw = receipt.raw.clone();
-                    content = content.child(
-                        div()
-                            .p_2()
-                            .bg(rgb(SIDEBAR))
-                            .child(format!(
-                                "{} · {} · {}",
-                                receipt.created_at, receipt.target.bundle_id, receipt.status
-                            ))
-                            .child(receipt.raw.clone())
-                            .when_some(receipt.insertion.clone(), |row, report| {
-                                row.child(format!(
-                                    "Insertion: {} · {} · clipboard {}",
-                                    report.method,
-                                    report.verification,
-                                    report.clipboard_status.as_deref().unwrap_or("untouched")
-                                ))
-                            })
-                            .when_some(receipt.failure.clone(), |row, error| row.child(error))
-                            .child(button(("copy-retained", index), "Copy raw text").on_click(
-                                cx.listener(move |_, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(raw.clone()))
-                                }),
-                            )),
-                    );
-                }
-                content=content.child(div().text_xl().child("Simultaneous hold shortcuts")).child("Bindings persist across keyboards. Native event delivery requires Input Monitoring permission.");
-                content = content
-                    .child(format!(
-                        "Dictation state: {}",
-                        self.dictation_state
-                            .lock()
-                            .ok()
-                            .and_then(|v| v["state"].as_str().map(str::to_owned))
-                            .unwrap_or_else(|| "idle".into())
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                primary("start-listening", "Enable dictation")
-                                    .disabled(self.dictation_stop.is_some())
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.start_dictation(cx)),
-                                    ),
-                            )
-                            .child(
-                                button("stop-listening", "Disable dictation")
-                                    .disabled(self.dictation_stop.is_none())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(stop) = this.dictation_stop.take() {
-                                            stop.store(true, Ordering::SeqCst);
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    );
-                content = content.child(button("record-shortcut", "Record a shortcut").on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.recording_shortcut = true;
-                        this.status = "Press the shortcut; Escape cancels".into();
-                        cx.notify();
-                    }),
-                ));
-                for (index, binding) in self.shortcuts.iter().enumerate() {
-                    let toggle = binding.id.clone();
-                    let remove = binding.id.clone();
-                    content = content.child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(format!(
-                                "{} {:?} · {}",
-                                binding.key,
-                                binding.modifiers,
-                                if binding.enabled {
-                                    "active"
-                                } else {
-                                    "disabled"
-                                }
-                            ))
-                            .child(
-                                button(("toggle-binding", index), "Enable / disable").on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        let mut bindings = this.shortcuts.clone();
-                                        if let Some(b) =
-                                            bindings.iter_mut().find(|b| b.id == toggle)
-                                        {
-                                            b.enabled = !b.enabled;
-                                        }
-                                        this.persist_shortcuts(bindings, cx);
-                                    }),
-                                ),
-                            )
-                            .child(button(("remove-binding", index), "Remove").on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    let bindings = this
-                                        .shortcuts
-                                        .iter()
-                                        .filter(|b| b.id != remove)
-                                        .cloned()
-                                        .collect();
-                                    this.persist_shortcuts(bindings, cx);
-                                }),
-                            )),
-                    );
-                }
-                content =
-                    content.child(div().flex().gap_2().child(field(&self.shortcut_key)).child(
-                        button("add-shortcut", "Add shortcut").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                let key = this.shortcut_key.read(cx).value().to_string();
-                                let mut bindings = this.shortcuts.clone();
-                                bindings.push(gestures::Shortcut {
-                                    id: new_id(),
-                                    key,
-                                    modifiers: vec![],
-                                    enabled: true,
-                                });
-                                this.persist_shortcuts(bindings, cx);
-                            },
-                        )),
-                    ));
+                content = content.child(self.dictation_view(cx));
             }
-            Area::Privacy => {
-                content=content.child(section("Privacy & application prompts","Transcription and speaker processing run locally. AI enhancement stays disabled until you authorize an exact route."))
-                    .child(div().p_4().rounded_lg().border_1().border_color(rgb(BORDER)).bg(rgb(PANEL)).child("Raw speech is always retained. A CLI may use a remote provider: authorize it only after reviewing the route and prompt."));
+            Area::Settings(SettingsTab::Dictation) => {
+                content = content.child(self.dictation_settings(cx));
+            }
+            Area::Settings(SettingsTab::Privacy) => {
+                content = content.child(self.meeting_assistance_settings(cx));
+                let mut profiles = settings_panel().child(caption("Your original words are saved. Check the instructions and provider before allowing a tool to send text off this Mac."));
                 for (index, p) in self.prompts.iter().enumerate() {
                     let profile = p.clone();
                     let revoke = p.clone();
-                    content = content.child(
+                    profiles = profiles.child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap_2()
                             .child(
                                 button(
                                     ("edit-prompt", index),
                                     format!(
-                                        "Edit {} · {} · authorized {}",
-                                        p.application_name, p.route, p.authorized
+                                        "Edit {} · {} · {}",
+                                        p.application_name,
+                                        display::label(&p.route),
+                                        if p.authorized && p.enabled {
+                                            "On"
+                                        } else if p.authorized {
+                                            "Off"
+                                        } else {
+                                            "Not authorized"
+                                        }
                                     ),
                                 )
                                 .on_click(cx.listener(
@@ -1477,6 +1032,7 @@ impl Render for Workbench {
                                         this.profile_prompt.update(cx, |state, cx| {
                                             state.set_value(profile.prompt.clone(), window, cx)
                                         });
+                                        this.editing_prompt = true;
                                         this.prompt_id = Some(profile.id.clone());
                                         this.prompt_route = profile.route.clone();
                                         for (entity, value) in [
@@ -1517,22 +1073,45 @@ impl Render for Workbench {
                             )),
                     );
                 }
-                content=content.child(button("new-prompt","New application profile").on_click(cx.listener(|this,_,window,cx|{
-                    this.profile_prompt.update(cx,|state,cx|state.set_value("",window,cx));
-                    this.prompt_id=None;this.prompt_route="remote".into();
-                    for entity in [&this.profile_bundle,&this.profile_name,&this.profile_executable] { entity.update(cx,|s,cx|s.set_value("",window,cx)); }
-                    this.profile_arguments.update(cx,|s,cx|s.set_value("[]",window,cx));cx.notify();
-                })))
-                .child("Application bundle identifier").child(field(&self.profile_bundle))
+                profiles =
+                    profiles.child(button("new-prompt", "Set up an app").self_start().on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.profile_prompt
+                                .update(cx, |state, cx| state.set_value("", window, cx));
+                            this.editing_prompt = true;
+                            this.prompt_id = None;
+                            this.prompt_route = "remote".into();
+                            for entity in [
+                                &this.profile_bundle,
+                                &this.profile_name,
+                                &this.profile_executable,
+                            ] {
+                                entity.update(cx, |s, cx| s.set_value("", window, cx));
+                            }
+                            this.profile_arguments
+                                .update(cx, |s, cx| s.set_value("[]", window, cx));
+                            cx.notify();
+                        }),
+                    ));
+                content = content.child(settings_group("Writing assistance", "Transcription and speaker detection run on this Mac. Choose how to rewrite dictation for each app.", profiles));
+                if self.editing_prompt {
+                    let editor = settings_panel().child("Application bundle identifier").child(field(&self.profile_bundle))
                 .child("Application name").child(field(&self.profile_name))
                 .child("Your transformation prompt").child(div().p_2().bg(rgb(SIDEBAR)).child(Textarea::new(&self.profile_prompt)))
                 .child("AI CLI executable (absolute path)").child(field(&self.profile_executable))
                 .child("CLI arguments (JSON array, no shell expansion)").child(field(&self.profile_arguments))
-                .child(button("prompt-route",format!("Route: {} · click to change",self.prompt_route)).on_click(cx.listener(|this,_,_,cx|{this.prompt_route=if this.prompt_route=="remote"{"local"}else{"remote"}.into();cx.notify();})))
+                .child(button("prompt-route",format!("Route: {} · click to change",self.prompt_route)).self_start().on_click(cx.listener(|this,_,_,cx|{this.prompt_route=if this.prompt_route=="remote"{"local"}else{"remote"}.into();cx.notify();})))
                 .child("Declare local only if you have verified that the CLI runs inference on this device. A remote route may send your transcript to its provider.")
-                .child(div().flex().gap_2()
+                .child(div().flex().flex_wrap().gap_2()
                     .child(button("save-prompt-draft","Save disabled draft").on_click(cx.listener(|this,_,_,cx|this.save_prompt(false,cx))))
-                    .child(button("authorize-prompt","Authorize this route & save").on_click(cx.listener(|this,_,_,cx|this.save_prompt(true,cx)))));
+                    .child(button("authorize-prompt","Authorize this route & save").on_click(cx.listener(|this,_,_,cx|this.save_prompt(true,cx))))
+                    .child(quiet("close-prompt","Close").on_click(cx.listener(|this,_,_,cx|{this.editing_prompt=false;cx.notify();}))));
+                    content = content.child(settings_group(
+                        "App settings",
+                        "Review how this app should handle your dictation.",
+                        editor,
+                    ));
+                }
             }
         }
         if self.area != Area::Library {
@@ -1557,23 +1136,37 @@ impl Render for Workbench {
             .on_action(cx.listener(|_, _: &PreviousFocus, window, cx| window.focus_prev(cx)))
             .on_action(cx.listener(|this, _: &SearchLibrary, window, cx| {
                 this.area = Area::Library;
+                this.library_list_only = true;
                 this.search.focus_handle(cx).focus(window, cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &SaveSegmentText, _, cx| this.save_segment_text(cx)))
             .on_action(cx.listener(|this, _: &FindText, window, cx| {
-                if this.area == Area::Library && this.detail.is_some() {
+                if this.area == Area::Dictation {
+                    this.dictation_search.focus_handle(cx).focus(window, cx);
+                } else if this.area == Area::Library
+                    && this.detail.is_some()
+                    && (!single_library_pane(window.viewport_size().width, this.sidebar_collapsed)
+                        || !this.library_list_only)
+                {
                     this.show_transcript_find = true;
                     this.transcript_find.focus_handle(cx).focus(window, cx);
                 } else {
                     this.area = Area::Library;
+                    this.library_list_only = true;
                     this.search.focus_handle(cx).focus(window, cx);
                 }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &OpenAudio, _, cx| this.choose_audio(cx)))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|this, _: &ShowLibrary, _, cx| this.navigate(Area::Library, cx)))
             .on_action(cx.listener(|this, _: &ShowCapture, _, cx| this.navigate(Area::Capture, cx)))
+            .on_action(cx.listener(|this, _: &ShowSettings, _, cx| {
+                if !matches!(this.area, Area::Settings(_)) {
+                    this.navigate(Area::Settings(SettingsTab::Recording), cx);
+                }
+            }))
             .on_action(
                 cx.listener(|this, _: &ShowDictation, _, cx| this.navigate(Area::Dictation, cx)),
             )
@@ -1581,6 +1174,13 @@ impl Render for Workbench {
                 cx.listener(|this, _: &ShowSpeakers, _, cx| this.navigate(Area::Speakers, cx)),
             )
             .on_action(cx.listener(|this, _: &DismissPanels, window, cx| {
+                if this.recording_shortcut.is_some() {
+                    this.recording_shortcut = None;
+                    this.held_modifier = None;
+                    cx.notify();
+                    return;
+                }
+                this.person_form = None;
                 this.confirm_action = None;
                 if this.show_transcript_find {
                     this.show_transcript_find = false;
@@ -1597,12 +1197,22 @@ impl Render for Workbench {
                 cx.notify();
             }))
             .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                if this.recording_shortcut.is_some()
+                    && this.area == Area::Settings(SettingsTab::Dictation)
+                {
+                    this.record_modifier(event, cx);
+                }
+            }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if !this.recording_shortcut {
+                if this.recording_shortcut.is_none()
+                    || this.area != Area::Settings(SettingsTab::Dictation)
+                {
                     return;
                 }
                 cx.stop_propagation();
-                this.recording_shortcut = false;
+                this.held_modifier = None;
+                this.recording_shortcut = None;
                 if event.keystroke.key == "escape" {
                     cx.notify();
                     return;
@@ -1619,14 +1229,7 @@ impl Render for Workbench {
                         modifiers.push(name.into());
                     }
                 }
-                let mut bindings = this.shortcuts.clone();
-                bindings.push(gestures::Shortcut {
-                    id: new_id(),
-                    key: event.keystroke.key.clone(),
-                    modifiers,
-                    enabled: true,
-                });
-                this.persist_shortcuts(bindings, cx);
+                this.add_shortcut(&event.keystroke.key, modifiers, cx);
             }))
             .size_full()
             .tab_group()
@@ -1671,8 +1274,10 @@ actions!(
         SearchLibrary,
         FindText,
         OpenAudio,
+        ToggleSidebar,
         ShowLibrary,
         ShowCapture,
+        ShowSettings,
         ShowDictation,
         ShowSpeakers,
         DismissPanels,
@@ -1691,39 +1296,46 @@ fn overlay_state(latest: &str, busy: Option<Instant>, now: Instant) -> &str {
         _ => latest,
     }
 }
-struct DictationOverlay {
-    state: Arc<Mutex<serde_json::Value>>,
-    busy: BusyNotice,
+#[derive(Default)]
+struct Feedback {
+    latest: String,
+    since: Option<Instant>,
 }
-impl DictationOverlay {
-    fn watch(&self, cx: &mut Context<Self>) {
-        cx.spawn(async move |view, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(100))
-                    .await;
-                if view.update(cx, |_, cx| cx.notify()).is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
+impl Feedback {
+    fn visible(&mut self, name: &str, now: Instant) -> bool {
+        if self.latest != name {
+            self.latest = name.to_owned();
+            self.since = Some(now);
+        }
+        match name {
+            "starting" | "listening" | "transcribing" | "busy" => true,
+            "retained_after_failure" => self.since.is_some_and(|start| {
+                now.saturating_duration_since(start) < Duration::from_secs(10)
+            }),
+            "inserted" | "cancelled" | "failed" => self
+                .since
+                .is_some_and(|start| now.saturating_duration_since(start) < Duration::from_secs(2)),
+            _ => false,
+        }
     }
+}
+fn dictation_error(message: &str) -> String {
+    let detail = message
+        .trim_start_matches("capability operation failed: ")
+        .trim();
+    // Older receipts store the native helper's full JSON error response.
+    serde_json::from_str::<serde_json::Value>(detail)
+        .ok()
+        .and_then(|v| v["message"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| detail.to_owned())
+}
+struct DictationOverlay {
+    name: String,
+    retained: Option<String>,
 }
 impl Render for DictationOverlay {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let state = self
-            .state
-            .lock()
-            .ok()
-            .map(|s| s.clone())
-            .unwrap_or_default();
-        let busy = self.busy.lock().ok().and_then(|at| *at);
-        let name = overlay_state(
-            state["state"].as_str().unwrap_or("waiting"),
-            busy,
-            Instant::now(),
-        );
+        let name = self.name.as_str();
         let (label, color) = match name {
             "starting" => ("Starting microphone", 0xdfbc72),
             "listening" => ("Listening", 0x7ed6ad),
@@ -1732,8 +1344,9 @@ impl Render for DictationOverlay {
             "inserted" => ("Text inserted", 0x7ed6ad),
             "cancelled" => ("Cancelled", 0xa3b2bf),
             "failed" => ("Dictation failed — open Dictation", 0xef9a91),
-            "retained_after_failure" => ("Needs review — open Dictation history", 0xef9a91),
-            _ => ("Hold a dictation shortcut", 0xa3b2bf),
+            "retained_after_failure" if self.retained.is_some() => ("Transcript saved", 0xdfbc72),
+            "retained_after_failure" => ("No transcript — open Dictation", 0xef9a91),
+            _ => ("Dictation", 0xa3b2bf),
         };
         div()
             .id("dictation-feedback")
@@ -1746,7 +1359,30 @@ impl Render for DictationOverlay {
             .items_center()
             .justify_center()
             .text_sm()
+            .relative()
+            .px(px(42.))
             .child(label)
+            .gap_2()
+            .when_some(self.retained.clone(), |row, text| {
+                row.child(button("copy-saved-dictation", "Copy text").on_click(
+                    move |_, window, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                        window.remove_window();
+                    },
+                ))
+            })
+            .child(
+                button("dismiss-dictation-feedback", "×")
+                    .absolute()
+                    .top(px(6.))
+                    .right(px(6.))
+                    .size(px(32.))
+                    .p_0()
+                    .text_size(px(20.))
+                    .rounded_full()
+                    .accessibility_label("Dismiss dictation status")
+                    .on_click(|_, window, _| window.remove_window()),
+            )
     }
 }
 struct UiDictationObserver(Arc<Mutex<serde_json::Value>>, BusyNotice);
@@ -1808,7 +1444,7 @@ impl Workbench {
     }
     fn persist_shortcuts(&mut self, bindings: Vec<gestures::Shortcut>, cx: &mut Context<Self>) {
         let service = self.settings.clone();
-        if let Some(stop) = self.dictation_stop.take() {
+        if let Some(stop) = &self.dictation_stop {
             stop.store(true, Ordering::SeqCst);
         }
         self.task(
@@ -1823,34 +1459,25 @@ impl Workbench {
             cx,
         );
     }
-    fn start_capture(&mut self, microphone: bool, system_audio: bool, cx: &mut Context<Self>) {
+    fn start_capture(&mut self, cx: &mut Context<Self>) {
         if self.capture_stop.is_some() {
             self.status = "A capture session is already active".into();
             cx.notify();
             return;
         }
-        let microphone_uid = if microphone {
-            match self.audio_preferences.microphone_uid.clone() {
-                Some(uid) => Some(uid),
-                None => {
-                    self.status = "Choose a microphone first".into();
-                    cx.notify();
-                    return;
-                }
+        let mut request = match parakeet_presentation::saved_meeting(
+            &self.audio_preferences,
+            format!("Meeting {}", now()),
+            7200,
+        ) {
+            Ok(request) => request,
+            Err(error) => {
+                self.status = error.to_string();
+                cx.notify();
+                return;
             }
-        } else {
-            None
         };
-        let request = CaptureRecordingInput {
-            microphone_uid,
-            system_audio,
-            title: format!("Meeting {}", now()),
-            maximum_seconds: 7200,
-            final_transcription: None,
-            release: None,
-        };
-        let transcribe = self.audio_preferences.transcribe_meetings_after_stop;
-        let analyze_speakers = self.audio_preferences.analyze_meetings_after_stop;
+        request.capture.app_fallback_title = true;
         let stop = Arc::new(AtomicBool::new(false));
         self.capture_stop = Some(stop.clone());
         let meeting = self.meeting.clone();
@@ -1858,17 +1485,7 @@ impl Workbench {
         self.task(
             "Recording — waiting for first buffers",
             async move {
-                let (id, warning) = match meeting
-                    .record(
-                        parakeet_application::meeting::RecordMeetingInput {
-                            capture: request,
-                            transcribe_after_stop: transcribe,
-                            analyze_speakers,
-                        },
-                        stop,
-                    )
-                    .await
-                {
+                let (id, warning) = match meeting.record(request, stop).await {
                     Ok(report) => (Some(report.recording_id), None),
                     Err(error) => (
                         error.retained_recording_id().map(str::to_owned),
@@ -1888,25 +1505,48 @@ impl Workbench {
             cx,
         );
     }
-    fn start_dictation(&mut self, cx: &mut Context<Self>) {
-        if self.dictation_stop.is_some() {
+    // Use the existing workbench heartbeat. No popup exists while waiting,
+    // and a dismissed popup stays closed until the next idle/active cycle.
+    fn refresh_dictation_overlay(&mut self, cx: &mut Context<Self>) {
+        // A completed dictation has already been saved by the service.
+        if let Ok(state) = self.dictation_state.lock()
+            && let Some(id) = state["receipt"]["id"].as_str()
+            && !self.dictations.iter().any(|item| item.id == id)
+            && let Ok(receipt) = serde_json::from_value(state["receipt"].clone())
+        {
+            self.dictations.insert(0, receipt);
+            self.dictations.truncate(100);
+        }
+        let now = Instant::now();
+        let busy = self.dictation_busy.lock().ok().and_then(|at| *at);
+        let (name, retained) = self
+            .dictation_state
+            .lock()
+            .ok()
+            .map(|state| {
+                let name = overlay_state(state["state"].as_str().unwrap_or("waiting"), busy, now);
+                let retained = state["receipt"]["raw"]
+                    .as_str()
+                    .filter(|s| name == "retained_after_failure" && !s.is_empty())
+                    .map(str::to_owned);
+                (name.to_owned(), retained)
+            })
+            .unwrap_or_default();
+        if self.dictation_stop.is_none() || !self.feedback.visible(&name, now) {
+            if let Some(overlay) = self.dictation_overlay.take() {
+                let _ = overlay.update(cx, |_, window, _| window.remove_window());
+            }
             return;
         }
-        let Some(uid) = self.audio_preferences.microphone_uid.clone() else {
-            self.status = "Select a microphone in Record first".into();
-            cx.notify();
+        if let Some(overlay) = self.dictation_overlay {
+            let _ = overlay.update(cx, |view, _, cx| {
+                if view.name != name || view.retained != retained {
+                    view.name = name;
+                    view.retained = retained;
+                    cx.notify();
+                }
+            });
             return;
-        };
-        let listener = self.dictation_listener.clone();
-        let stop = Arc::new(AtomicBool::new(false));
-        self.dictation_stop = Some(stop.clone());
-        if let Ok(mut state) = self.dictation_state.lock() {
-            *state = serde_json::json!({"state":"waiting"});
-        }
-        let state = self.dictation_state.clone();
-        let busy = self.dictation_busy.clone();
-        if let Ok(mut pressed) = busy.lock() {
-            *pressed = None;
         }
         let mut bounds = Bounds::centered(None, size(px(360.), px(52.)), cx);
         if let Some(display) = cx.primary_display() {
@@ -1925,9 +1565,7 @@ impl Workbench {
             },
             move |window, cx| {
                 window.set_window_title("Parakeet dictation status");
-                let view = cx.new(|_| DictationOverlay { state, busy });
-                view.update(cx, |view, cx| view.watch(cx));
-                view
+                cx.new(|_| DictationOverlay { name, retained })
             },
         ) {
             Ok(window) => self.dictation_overlay = Some(window),
@@ -1936,14 +1574,35 @@ impl Workbench {
                 cx.notify();
             }
         }
+    }
+    fn start_dictation(&mut self, cx: &mut Context<Self>) {
+        if self.dictation_stop.is_some() {
+            return;
+        }
+        let Some(uid) = self.audio_preferences.microphone_uid.clone() else {
+            self.status = "Choose a microphone in Settings → Recording".into();
+            cx.notify();
+            return;
+        };
+        self.last_error = None;
+        let listener = self.dictation_listener.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.dictation_stop = Some(stop.clone());
+        if let Ok(mut state) = self.dictation_state.lock() {
+            *state = serde_json::json!({"state":"waiting"});
+        }
+        self.feedback = Feedback::default();
+        if let Ok(mut pressed) = self.dictation_busy.lock() {
+            *pressed = None;
+        }
         self.task(
             "Listening for configured hold shortcuts",
             async move {
-                let result = listener.run(uid, stop).await;
-                Ok(Update::DictationStopped(match result {
-                    Ok(()) => "Hold dictation disabled".into(),
-                    Err(e) => format!("Hold dictation stopped: {e}"),
-                }))
+                let result = listener
+                    .run(uid, stop)
+                    .await
+                    .map_err(|error| format!("Dictation stopped. {error}"));
+                Ok(Update::DictationStopped(result))
             },
             cx,
         );
@@ -2105,6 +1764,7 @@ fn main() -> anyhow::Result<()> {
         store.clone(),
         Arc::new(LocalPlayback {
             root: root.join("playback"),
+            native_player: native_helper("parakeet-bridge", "PARAKEET_NATIVE_BRIDGE"),
         }),
     ));
     let native = Arc::new(parakeet_infrastructure::native::NativeBridge::new(
@@ -2131,6 +1791,17 @@ fn main() -> anyhow::Result<()> {
         Arc::new(parakeet_infrastructure::audio::LocalAudioIdentity),
         ownership.clone(),
     ));
+    let assistance = Arc::new(
+        parakeet_application::meeting_assistance::MeetingAssistanceService::new(
+            library.clone(),
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            Arc::new(parakeet_infrastructure::meeting_cli::InstalledMeetingCli::default()),
+        ),
+    );
+    let assistance_preferences = runtime.block_on(assistance.preferences())?;
+    let (assistance_events, mut assistance_updates) = tokio::sync::mpsc::unbounded_channel();
     let meeting = Arc::new(
         parakeet_application::meeting::MeetingService::new(
             capture.clone(),
@@ -2140,10 +1811,12 @@ fn main() -> anyhow::Result<()> {
             processing.clone(),
             ownership,
         )
-        .with_analysis(analysis.clone()),
+        .with_analysis(analysis.clone())
+        .with_background_assistance(assistance.clone(), assistance_events),
     );
     let audio_settings = Arc::new(AudioSettingsService::new(store.clone(), store.clone()));
     let audio_preferences = runtime.block_on(audio_settings.get())?;
+    let shortcuts = runtime.block_on(settings.shortcuts())?;
     let dictation_state = Arc::new(Mutex::new(serde_json::json!({"state":"idle"})));
     let dictation_busy = BusyNotice::default();
     let dictation = Arc::new(DictationService::new(
@@ -2167,17 +1840,7 @@ fn main() -> anyhow::Result<()> {
     let media = Arc::new(MediaTranscriptionService::new(
         Arc::new(MediaService::new(
             Arc::new(parakeet_infrastructure::media::YouTubeMedia {
-                executable: std::env::var_os("PARAKEET_YT_DLP")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| {
-                        let bundled = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-                            .join("Library/Application Support/MacParakeet/bin/yt-dlp");
-                        if bundled.exists() {
-                            bundled
-                        } else {
-                            media_tool("yt-dlp", "PARAKEET_YT_DLP")
-                        }
-                    }),
+                executable: parakeet_infrastructure::executables::youtube_downloader(),
                 root: root.join("media"),
             }),
             guarded_audio.clone(),
@@ -2192,7 +1855,11 @@ fn main() -> anyhow::Result<()> {
         .with_assets(ui::Icons)
         .with_restart_arguments(startup::restart_arguments(&root))
         .run(move |cx: &mut App| {
-            let mut items = Vec::new();
+            let mut items = vec![
+                MenuItem::action("Settings…", ShowSettings),
+                MenuItem::action("Toggle Sidebar", ToggleSidebar),
+                MenuItem::separator(),
+            ];
             #[cfg(target_os = "macos")]
             if updates::available() {
                 items.push(MenuItem::action("Check for Updates…", CheckForUpdates));
@@ -2218,8 +1885,10 @@ fn main() -> anyhow::Result<()> {
                 KeyBinding::new("cmd-f", FindText, None),
                 KeyBinding::new("cmd-shift-f", SearchLibrary, None),
                 KeyBinding::new("cmd-o", OpenAudio, None),
+                KeyBinding::new("cmd-b", ToggleSidebar, None),
                 KeyBinding::new("cmd-1", ShowLibrary, None),
                 KeyBinding::new("cmd-2", ShowCapture, None),
+                KeyBinding::new("cmd-,", ShowSettings, None),
                 KeyBinding::new("cmd-3", ShowDictation, None),
                 KeyBinding::new("cmd-4", ShowSpeakers, None),
                 KeyBinding::new("escape", DismissPanels, None),
@@ -2231,17 +1900,29 @@ fn main() -> anyhow::Result<()> {
                 .open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        window_min_size: Some(size(px(920.), px(640.))),
+                        window_min_size: Some(size(px(560.), px(420.))),
                         ..Default::default()
                     },
                     move |window, cx| {
-                        window.set_window_title("Parakeet Local");
+                        let development = cfg!(debug_assertions)
+                            && std::env::current_exe().is_ok_and(|path| {
+                                path.ends_with(
+                                    "Parakeet Local Dev.app/Contents/MacOS/ParakeetLocal",
+                                )
+                            });
+                        window.set_window_title(if development {
+                            "Parakeet Local Dev"
+                        } else {
+                            "Parakeet Local"
+                        });
                         let search = input(window, cx, "", "Search library");
+                        let dictation_search =
+                            input(window, cx, "", "Search recent dictations or apps");
                         let transcript_find = input(window, cx, "", "Find in this transcript");
                         let title = input(window, cx, "", "Recording title");
                         let person_name = input(window, cx, "", "Person's name");
-                        let start = input(window, cx, "0", "Start ms");
-                        let end = input(window, cx, "10000", "End ms");
+                        let start = input(window, cx, "0", "Start in seconds");
+                        let end = input(window, cx, "10", "End in seconds");
                         let edit_text = cx.new(|cx| {
                             let mut state = TextareaState::new(window, cx).auto_grow(2, 6);
                             state.set_placeholder("Correct this transcript segment", window, cx);
@@ -2249,7 +1930,7 @@ fn main() -> anyhow::Result<()> {
                         });
                         let reader_editor_focus = edit_text.focus_handle(cx);
                         let storage_days = input(window, cx, "30", "Days, 1–3650");
-                        let shortcut_key = input(window, cx, "", "Home, F6, etc.");
+
                         let import_path =
                             input(window, cx, "", "Local audio file or meeting folder");
                         let media_url = input(window, cx, "", "YouTube video URL");
@@ -2267,8 +1948,17 @@ fn main() -> anyhow::Result<()> {
                         let match_score = input(window, cx, "", "Minimum similarity (-1 to 1)");
                         let match_margin = input(window, cx, "", "Minimum separation");
                         let match_examples = input(window, cx, "", "Verified reference count");
+                        let playback_position = cx.new(|_| SliderState::new().max(1000.));
+                        let clip_start = input(window, cx, "", "0:00");
+                        let clip_end = input(window, cx, "", "Up to 0:30");
                         let focus = cx.focus_handle();
                         window.focus(&focus, cx);
+                        let assistance = meeting_assistance::MeetingAssistanceView::new(
+                            assistance,
+                            assistance_preferences,
+                            window,
+                            cx,
+                        );
                         let view = cx.new(|_| Workbench {
                             #[cfg(feature = "performance")]
                             performance,
@@ -2307,6 +1997,7 @@ fn main() -> anyhow::Result<()> {
                             playback,
                             capture,
                             meeting,
+                            assistance,
                             meeting_plans: vec![],
                             audio_inspection,
                             audio_settings,
@@ -2314,12 +2005,17 @@ fn main() -> anyhow::Result<()> {
                             dictation_history,
                             insertion_recovery,
                             dictations: vec![],
+                            dictation_search,
+                            history_limit: 10,
                             capture_stop: None,
+                            dictation_preload: None,
                             dictation_stop: None,
                             dictation_overlay: None,
+                            feedback: Feedback::default(),
                             dictation_state,
                             dictation_busy,
                             devices: serde_json::Value::Null,
+                            capture_setup: capture_view::CaptureSetup::default(),
                             audio_preferences,
                             focus,
                             main_window: window.window_handle(),
@@ -2356,19 +2052,22 @@ fn main() -> anyhow::Result<()> {
                             profiles,
                             examples: vec![],
                             candidates: vec![],
-                            recording_shortcut: false,
+                            recording_shortcut: None,
                             model_list: vec![],
-                            shortcuts: vec![],
+                            shortcuts,
                             prompts: vec![],
                             selected_track: None,
                             selected_profile: None,
+                            sidebar_collapsed: shell::saved_sidebar_state(),
+                            library_list_only: true,
                             search,
                             title,
                             person_name,
+                            person_form: None,
                             start,
                             end,
                             edit_text,
-                            shortcut_key,
+                            held_modifier: None,
                             import_path,
                             media_url,
                             profile_bundle,
@@ -2376,6 +2075,7 @@ fn main() -> anyhow::Result<()> {
                             profile_prompt,
                             profile_executable,
                             profile_arguments,
+                            editing_prompt: false,
                             prompt_id: None,
                             prompt_route: "remote".into(),
                             status: startup_status,
@@ -2386,6 +2086,11 @@ fn main() -> anyhow::Result<()> {
                             playback_abort: None,
                             playback_generation: 0,
                             playback_label: String::new(),
+                            playback_position,
+                            playing_source: None,
+                            clip_start,
+                            clip_end,
+                            show_clip: false,
                             render_peak_ms: 0.,
                             render_count: 0,
                             segment_page: 0,
@@ -2401,9 +2106,36 @@ fn main() -> anyhow::Result<()> {
                         });
                         view.update(cx, |this, cx| {
                             this.start_heartbeat(cx);
+                            cx.spawn(async move |view, cx| {
+                                while let Some(event) = assistance_updates.recv().await {
+                                    if view
+                                        .update(cx, |this, cx| {
+                                            this.receive_automatic_assistance(event, cx)
+                                        })
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            })
+                            .detach();
+
                             #[cfg(feature = "performance")]
                             this.start_performance_observer(window, cx);
                             this.subscribe_search(cx);
+                            this.refresh_models(cx);
+                            cx.subscribe(&this.playback_position, |this, _, event, cx| {
+                                if matches!(event, SliderEvent::Release(_))
+                                    && this.playing_source.is_some()
+                                    && this.playback_source().is_some_and(|track| {
+                                        Some(&track.id) == this.playing_source.as_ref()
+                                    })
+                                {
+                                    this.play_recording(cx);
+                                }
+                                cx.notify();
+                            })
+                            .detach();
                             cx.on_focus_lost(window, |this, window, cx| {
                                 this.focus.focus(window, cx)
                             })
@@ -2569,6 +2301,7 @@ impl Workbench {
                         person.name
                     ),
                 )
+                .self_start()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.selected_profile = Some(id.clone());
                     cx.notify();
@@ -2579,19 +2312,76 @@ impl Workbench {
             return panel.child("Open a recording in Library to compare or review its voices.");
         };
         let recording_id = detail.recording.id.clone();
-        panel=panel.child(format!("Recording: {} · prepared source: {}",detail.recording.title(),self.selected_track.as_deref().and_then(|id|detail.tracks.iter().find(|t|t.id==id)).map(|t|format!("{:?}",t.kind)).unwrap_or_else(||"none".into())))
-            .child("Track-local start/end in milliseconds")
-            .child(div().flex().flex_wrap().gap_2().child(field(&self.start)).child(field(&self.end)))
-            .child("Explicit comparison policy: similarity, separation from next person, verified reference count")
-            .child(div().flex().flex_wrap().gap_2()
-                .child(div().flex().flex_col().child("Similarity").child(field(&self.match_score)))
-                .child(div().flex().flex_col().child("Separation").child(field(&self.match_margin)))
-                .child(div().flex().flex_col().child("Reference count").child(field(&self.match_examples))))
-            .child(button("compare-voice","Compare prepared interval").on_click(cx.listener(|this,_,_,cx|this.compare_interval(cx))))
-            .child(button("load-suggestions","Load saved comparisons for this recording").on_click(cx.listener(move |this,_,_,cx|{
-                let service=this.speakers.clone();let id=recording_id.clone();
-                this.task("Reading saved comparison evidence",async move{Ok(Update::Suggestions(id.clone(),service.suggestions(Some(&id)).await?))},cx);
-            })));
+        panel = panel
+            .child(format!(
+                "Recording: {} · audio: {}",
+                display::title(&detail.recording),
+                self.selected_track
+                    .as_deref()
+                    .and_then(|id| detail.tracks.iter().find(|t| t.id == id))
+                    .map(|t| library::track_name(&t.kind).to_owned())
+                    .unwrap_or_else(|| "none".into())
+            ))
+            .child("Start and end in seconds from the beginning of this source")
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(field(&self.start))
+                    .child(field(&self.end)),
+            )
+            .child("Choose how closely a voice must match and how many examples to use.")
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child("Similarity")
+                            .child(field(&self.match_score)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child("Separation")
+                            .child(field(&self.match_margin)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child("Reference count")
+                            .child(field(&self.match_examples)),
+                    ),
+            )
+            .child(
+                button("compare-voice", "Compare clip")
+                    .self_start()
+                    .on_click(cx.listener(|this, _, _, cx| this.compare_interval(cx))),
+            )
+            .child(
+                button("load-suggestions", "Show saved comparisons")
+                    .self_start()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let service = this.speakers.clone();
+                        let id = recording_id.clone();
+                        this.task(
+                            "Reading saved comparison evidence",
+                            async move {
+                                Ok(Update::Suggestions(
+                                    id.clone(),
+                                    service.suggestions(Some(&id)).await?,
+                                ))
+                            },
+                            cx,
+                        );
+                    })),
+            );
         for suggestion in self.suggestions.iter().rev().take(20) {
             let id = suggestion.id.clone();
             let name = suggestion
@@ -2608,9 +2398,10 @@ impl Workbench {
                         "Review {name} · {:.1}–{:.1}s · {}",
                         suggestion.start_ms as f64 / 1000.,
                         suggestion.end_ms as f64 / 1000.,
-                        suggestion.created_at
+                        display::when(&suggestion.created_at)
                     ),
                 )
+                .self_start()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let service = this.speakers.clone();
                     let id = id.clone();
@@ -2627,7 +2418,7 @@ impl Workbench {
             );
         }
         if self.suggestions.len() > 20 {
-            panel = panel.child("Showing the 20 latest comparisons; CLI can inspect all receipts.");
+            panel = panel.child("Showing the 20 most recent comparisons.");
         }
         let Some(review) = &self.suggestion_review else {
             return panel;
@@ -2637,18 +2428,27 @@ impl Workbench {
             .resolutions
             .last()
             .is_some_and(|r| r.action != "undo");
-        panel = panel
-            .child(div().text_lg().child(format!(
-                "Selected comparison · {}",
-                suggestion.decision.reason.replace('_', " ")
-            )))
-            .child(format!(
-                "Policy {:.3} similarity / {:.3} separation / {} references · {}",
+        let proposed = suggestion
+            .decision
+            .suggested_profile
+            .as_ref()
+            .and_then(|id| self.profiles.iter().find(|p| &p.id == id));
+        let heading = if resolved {
+            "Comparison reviewed".to_owned()
+        } else if let Some(person) = proposed {
+            format!("Possible match · {}", person.name)
+        } else {
+            "No clear match".to_owned()
+        };
+        panel = panel.child(section_heading(heading));
+        if self.show_status_details {
+            panel = panel.child(caption(format!(
+                "Minimum similarity {:.3} · Minimum separation {:.3} · Minimum examples {}",
                 suggestion.policy.minimum_score,
                 suggestion.policy.minimum_margin,
-                suggestion.policy.minimum_examples,
-                if resolved { "resolved" } else { "unresolved" }
-            ));
+                suggestion.policy.minimum_examples
+            )));
+        }
         for candidate in &suggestion.decision.candidates {
             let name = self
                 .profiles
@@ -2656,7 +2456,19 @@ impl Workbench {
                 .find(|p| p.id == candidate.profile_id)
                 .map(|p| p.name.as_str())
                 .unwrap_or("Deleted profile");
-            panel=panel.child(format!("Candidate {name} · similarity {:.3} · {} compatible verified references (similarity is not a probability)",candidate.score,candidate.examples));
+            let examples = if candidate.examples == 1 {
+                "example"
+            } else {
+                "examples"
+            };
+            let mut description = format!("{name} · {} verified {examples}", candidate.examples);
+            if self.show_status_details {
+                description.push_str(&format!(
+                    " · Similarity {:.3} (not a probability)",
+                    candidate.score
+                ));
+            }
+            panel = panel.child(caption(description));
         }
         let play = PlayAudioInput {
             recording_id: suggestion.recording_id.clone(),
@@ -2665,33 +2477,35 @@ impl Workbench {
             duration_ms: suggestion.end_ms - suggestion.start_ms,
         };
         panel = panel.child(
-            button("play-comparison", "Play comparison evidence").on_click(cx.listener(
-                move |this, _, _, cx| {
+            button("play-comparison", "Play voice clip")
+                .self_start()
+                .on_click(cx.listener(move |this, _, _, cx| {
                     let service = this.playback.clone();
                     let input = play.clone();
                     this.playback_task(
-                        "Playing compared source interval",
+                        "Playing voice clip",
                         async move {
                             service.play(input).await?;
                             Ok(Update::Message("Comparison playback complete".into()))
                         },
                         cx,
                     );
-                },
-            )),
+                })),
         );
         if resolved {
             return panel.child(
                 button("undo-comparison", "Undo comparison decision")
+                    .self_start()
                     .on_click(cx.listener(|this, _, _, cx| this.resolve_review("undo", None, cx))),
             );
         }
         panel = panel.child(
             button("reject-comparison", "Reject this comparison")
+                .self_start()
                 .on_click(cx.listener(|this, _, _, cx| this.resolve_review("reject", None, cx))),
         );
         if review.eligible_segments.is_empty() {
-            panel=panel.child("No current transcript segment is fully covered by this evidence. Keep the comparison or choose another interval; individual manual corrections remain in the reader.");
+            panel=panel.child("This clip doesn’t cover a full transcript segment. Choose a longer clip or change the speaker in the transcript.");
         }
         for segment in &review.eligible_segments {
             let accept = segment.id.clone();
@@ -2704,16 +2518,17 @@ impl Workbench {
                 .bg(rgb(PANEL))
                 .child(segment.text.clone())
                 .child(if segment.evidence["uncertain_speech"] == true {
-                    "ASR flagged uncertain speech. Listen before attributing these words."
+                    "Some words may be inaccurate. Listen before choosing a speaker."
                 } else {
-                    "Model transcript; identity confirmation does not verify every word."
+                    "Confirming a speaker leaves the transcript unchanged."
                 });
             if suggestion.decision.suggested_profile.is_some() {
                 row = row.child(
                     button(
                         format!("accept-comparison-{}", segment.id),
-                        "I listened — confirm proposed identity for this speech",
+                        "I listened — confirm speaker",
                     )
+                    .self_start()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.resolve_review("accept", Some(accept.clone()), cx)
                     })),
@@ -2732,6 +2547,7 @@ impl Workbench {
                                 .unwrap_or("selected person")
                         ),
                     )
+                    .self_start()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.resolve_review("replace", Some(replace.clone()), cx)
                     })),
@@ -2770,7 +2586,7 @@ impl Workbench {
         edit: parakeet_application::cluster_edits::ClusterEdit,
         cx: &mut Context<Self>,
     ) {
-        if self.pending > 0 {
+        if self.busy() {
             self.status =
                 "Wait for the current background operation before editing clusters".into();
             cx.notify();
@@ -2812,7 +2628,7 @@ impl Workbench {
         use parakeet_application::cluster_edits::ClusterEdit;
         let mut panel=div().flex().flex_col().gap_2().mt_4().child(div().text_xl().child("Anonymous speaker clusters"))
             .child("Split or merge voices within one source. This creates a derived result and does not enroll or name a person.")
-            .child(button("inspect-clusters","Inspect latest clusters for selected source").on_click(cx.listener(|this,_,_,cx|this.inspect_clusters(cx))));
+            .child(button("inspect-clusters","Inspect latest clusters for selected source").self_start().on_click(cx.listener(|this,_,_,cx|this.inspect_clusters(cx))));
         let Some(review) = self
             .cluster_review
             .as_ref()
@@ -2829,18 +2645,17 @@ impl Workbench {
                 .tracks
                 .iter()
                 .find(|t| t.id == review.track_id)
-                .map(|t| format!("{:?}", t.kind))
+                .map(|t| library::track_name(&t.kind).to_owned())
                 .unwrap_or_else(|| "unavailable".into());
             panel = panel.child(format!(
                 "Recording: {} · source: {}",
-                detail.recording.title(),
+                display::title(&detail.recording),
                 source
             ));
         }
         panel = panel.child(format!(
-            "Model {} · run {} · {} clusters",
-            review.model,
-            review.run_id,
+            "{} · {} voices",
+            model_name(&review.model),
             review.clusters.len()
         ));
         for cluster in &review.clusters {
@@ -2862,6 +2677,7 @@ impl Workbench {
                         cluster.end_ms as f64 / 1000.
                     ),
                 )
+                .self_start()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.selected_clusters.contains(&id) {
                         this.selected_clusters.retain(|v| v != &id)
@@ -2876,8 +2692,9 @@ impl Workbench {
                 row = row.child(
                     button(
                         format!("preview-cluster-{}", cluster.id),
-                        "Play representative nonoverlapping speech",
+                        "Play a sample of this voice",
                     )
+                    .self_start()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let service = this.playback.clone();
                         let input = preview.clone();
@@ -2900,17 +2717,19 @@ impl Workbench {
         }
         panel=panel.child("Select one cluster to split at an explicit meeting time; select two or more to merge.")
             .child(field(&self.split_at))
-            .child(button("split-cluster","Split selected anonymous cluster").on_click(cx.listener(|this,_,_,cx|{
+            .child(button("split-cluster","Split selected anonymous cluster").self_start().on_click(cx.listener(|this,_,_,cx|{
                 let Some(speaker)=this.selected_clusters.first().filter(|_|this.selected_clusters.len()==1).cloned() else{this.status="Select exactly one cluster".into();cx.notify();return};
                 let Ok(at_ms)=this.split_at.read(cx).value().parse::<i64>() else{this.status="Enter a meeting-time split in milliseconds".into();cx.notify();return};
                 this.edit_clusters(ClusterEdit::Split{speaker,at_ms},cx);
             })))
-            .child(button("merge-clusters","Merge selected anonymous clusters").on_click(cx.listener(|this,_,_,cx|{this.edit_clusters(ClusterEdit::Merge{speakers:this.selected_clusters.clone()},cx)})));
+            .child(button("merge-clusters","Merge selected anonymous clusters").self_start().on_click(cx.listener(|this,_,_,cx|{this.edit_clusters(ClusterEdit::Merge{speakers:this.selected_clusters.clone()},cx)})));
         if review.can_undo {
             panel = panel.child(
-                button("undo-cluster-edit", "Undo latest cluster edit").on_click(
-                    cx.listener(|this, _, _, cx| this.edit_clusters(ClusterEdit::Undo, cx)),
-                ),
+                button("undo-cluster-edit", "Undo latest cluster edit")
+                    .self_start()
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.edit_clusters(ClusterEdit::Undo, cx)),
+                    ),
             );
         }
         panel
@@ -2975,6 +2794,38 @@ mod tests {
         UiDictationObserver, overlay_state,
     };
 
+    #[test]
+    fn legacy_dictation_failure_shows_the_message() {
+        assert_eq!(
+            super::dictation_error(
+                r#"capability operation failed: {"event":"failed","message":"Text retained"}"#
+            ),
+            "Text retained"
+        );
+        assert_eq!(super::dictation_error("No audio"), "No audio");
+    }
+
+    #[test]
+    fn overlay_is_absent_while_waiting_and_expires_after_a_result() {
+        let now = Instant::now();
+        let mut feedback = super::Feedback::default();
+        for name in ["idle", "waiting", "disabled"] {
+            assert!(!feedback.visible(name, now));
+        }
+        for name in ["starting", "listening", "transcribing", "busy"] {
+            assert!(feedback.visible(name, now));
+            assert!(feedback.visible(name, now + Duration::from_secs(30)));
+        }
+        assert!(feedback.visible("retained_after_failure", now));
+        assert!(feedback.visible("retained_after_failure", now + Duration::from_secs(9)));
+        assert!(!feedback.visible("retained_after_failure", now + Duration::from_secs(10)));
+        for name in ["inserted", "cancelled", "failed"] {
+            assert!(feedback.visible(name, now));
+            assert!(!feedback.visible(name, now + Duration::from_secs(2)));
+            assert!(!feedback.visible(name, now + Duration::from_secs(3)));
+        }
+        assert!(feedback.visible("starting", now + Duration::from_secs(4)));
+    }
     #[test]
     fn busy_notice_outlasts_a_result_that_arrives_before_the_next_refresh() {
         let state = Arc::new(Mutex::new(serde_json::json!({"state":"transcribing"})));

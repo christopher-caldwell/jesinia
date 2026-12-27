@@ -22,6 +22,7 @@ fn bundle() -> ImportBundle {
             source_kind: "meeting".into(),
             source_title: "Original title".into(),
             title_override: None,
+            generated_title: None,
             created_at: "2026-01-01".into(),
             duration_ms: Some(10000),
             metadata: json!({"read_only":true}),
@@ -1450,6 +1451,7 @@ async fn missing_unfingerprinted_audio_cannot_be_replaced_by_a_guess() {
 struct MeetingEngine {
     calls: std::sync::Mutex<Vec<String>>,
     fail_once: std::sync::Mutex<Option<String>>,
+    text: Option<&'static str>,
 }
 #[async_trait::async_trait]
 impl parakeet_application::processing::SpeechProcessing for MeetingEngine {
@@ -1457,7 +1459,7 @@ impl parakeet_application::processing::SpeechProcessing for MeetingEngine {
         &self,
         _: &parakeet_application::processing::RunProcessingInput,
         track: &AudioTrack,
-        _: &ProcessingRun,
+        run: &ProcessingRun,
     ) -> Result<parakeet_application::processing::EngineOutput, parakeet_application::CapabilityError>
     {
         self.calls.lock().unwrap().push(track.id.clone());
@@ -1469,7 +1471,22 @@ impl parakeet_application::processing::SpeechProcessing for MeetingEngine {
             ));
         }
         Ok(parakeet_application::processing::EngineOutput {
-            segments: vec![],
+            segments: self
+                .text
+                .into_iter()
+                .map(|text| TranscriptSegment {
+                    id: parakeet_application::new_id(),
+                    recording_id: track.recording_id.clone(),
+                    run_id: run.id.clone(),
+                    track_id: Some(track.id.clone()),
+                    ordinal: 0,
+                    start_ms: Some(3000),
+                    end_ms: Some(3600),
+                    text: text.into(),
+                    speaker_claim: None,
+                    evidence: json!({}),
+                })
+                .collect(),
             intervals: vec![],
             raw: json!({"simulated":true}),
             metrics: json!({}),
@@ -1526,6 +1543,7 @@ async fn meeting_capture_saves_a_durable_plan_and_finalization_is_idempotent() {
                     system_audio: true,
                     title: "Fixture capture".into(),
                     maximum_seconds: 1,
+                    app_fallback_title: false,
                     final_transcription: None,
                     release: None,
                 },
@@ -1565,8 +1583,19 @@ async fn meeting_capture_saves_a_durable_plan_and_finalization_is_idempotent() {
             .await
             .is_err()
     );
-    // Existing settings JSON decodes safely; explicit UI preference persists separately.
     use parakeet_application::settings::{AudioPreferencesQueries, AudioPreferencesWrites};
+
+    let earlier: AudioPreferences = serde_json::from_value(json!({
+        "microphone_uid": "selected-input",
+        "system_audio": false,
+        "transcribe_meetings_after_stop": false,
+        "analyze_meetings_after_stop": false
+    }))
+    .unwrap();
+    assert_eq!(
+        earlier.meeting_audio_sources,
+        MeetingAudioSources::MicrophoneAndSystem
+    );
     assert!(
         !store
             .audio_preferences()
@@ -1574,18 +1603,16 @@ async fn meeting_capture_saves_a_durable_plan_and_finalization_is_idempotent() {
             .unwrap()
             .transcribe_meetings_after_stop
     );
-    let p = AudioPreferences {
+    let preferences = AudioPreferences {
+        meeting_audio_sources: MeetingAudioSources::System,
         transcribe_meetings_after_stop: true,
-        ..Default::default()
+        ..earlier
     };
-    store.save_audio_preferences(&p).await.unwrap();
-    assert!(
-        store
-            .audio_preferences()
-            .await
-            .unwrap()
-            .transcribe_meetings_after_stop
-    );
+    store.save_audio_preferences(&preferences).await.unwrap();
+    let restored = store.audio_preferences().await.unwrap();
+    assert_eq!(restored.meeting_audio_sources, MeetingAudioSources::System);
+    assert_eq!(restored.microphone_uid.as_deref(), Some("selected-input"));
+    assert!(restored.transcribe_meetings_after_stop);
 }
 #[tokio::test]
 async fn meeting_partial_failure_resumes_only_failed_sources_and_keeps_title() {
@@ -1620,6 +1647,20 @@ async fn meeting_partial_failure_resumes_only_failed_sources_and_keeps_title() {
     assert_eq!(pending.completed.len(), 1);
     assert_eq!(pending.failures.len(), 1);
     assert_eq!(pending.track_ids.len(), 2);
+    let hidden = service.set_dismissed("r", true).await.unwrap();
+    assert_eq!(hidden.status, "failed");
+    assert_eq!(hidden.failures, pending.failures);
+    assert_eq!(hidden.completed, pending.completed);
+    assert!(hidden.dismissed_at.is_some());
+    assert!(service.pending().await.unwrap().is_empty());
+    let reopened = meeting_service(&tmp, store.clone(), engine.clone(), store.clone());
+    assert!(reopened.pending().await.unwrap().is_empty());
+    reopened.set_dismissed("r", false).await.unwrap();
+    assert_eq!(
+        service.pending().await.unwrap()[0].completed,
+        pending.completed
+    );
+    service.set_dismissed("r", true).await.unwrap();
     store.rename("r", "User title survives").await.unwrap();
     let done = service
         .finalize(parakeet_application::meeting::FinalizeMeetingInput {
@@ -1630,6 +1671,8 @@ async fn meeting_partial_failure_resumes_only_failed_sources_and_keeps_title() {
         .unwrap();
     assert_eq!(done.status, "completed");
     assert_eq!(done.attempts, 2);
+    assert!(done.dismissed_at.is_none());
+    assert!(service.set_dismissed("r", true).await.is_err());
     let calls = engine.calls.lock().unwrap().clone();
     assert_eq!(calls.iter().filter(|id| id.as_str() == "track").count(), 1);
     assert_eq!(calls.iter().filter(|id| id.as_str() == "second").count(), 2);
@@ -3381,4 +3424,150 @@ async fn coordinated_transcription_publishes_all_sources_together_and_search_ign
             .is_empty()
     );
     assert_eq!(s.list(Some("new batch token")).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn meeting_assistance_waits_for_local_success_and_does_not_hold_finalize() {
+    use parakeet_application::{
+        meeting::{AutomaticMeetingEvent, FinalizeMeetingInput},
+        meeting_assistance::*,
+        *,
+    };
+    use parakeet_domain::meeting_assistance::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::sync::{Notify, mpsc};
+
+    #[derive(Default)]
+    struct Remote {
+        entered: Notify,
+        finish: Notify,
+        calls: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl MeetingTextGeneration for Remote {
+        async fn check(&self, _: MeetingProvider) -> Result<(), CapabilityError> {
+            Ok(())
+        }
+        async fn generate(
+            &self,
+            _: &MeetingRoute,
+            _: &str,
+            data: &serde_json::Value,
+            _: &serde_json::Value,
+        ) -> Result<serde_json::Value, CapabilityError> {
+            let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+            assert!(
+                data["transcript"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("release")
+            );
+            if attempt == 0 {
+                self.entered.notify_one();
+                self.finish.notified().await;
+                return Err(CapabilityError::message(
+                    "Simulated sign-in failure. Retry manually.",
+                ));
+            }
+            Ok(
+                json!({"summary":"Prepared the release.","decisions":[],"action_items":[],"notes":[]}),
+            )
+        }
+    }
+
+    let (tmp, store) = database().await;
+    let store = Arc::new(store);
+    let engine = Arc::new(MeetingEngine {
+        text: Some("We have a release to prepare for Monday including an agreed rollback test."),
+        fail_once: std::sync::Mutex::new(Some("track".into())),
+        ..Default::default()
+    });
+    let mut source = bundle();
+    source.tracks[0].available = true;
+    store.import(&source).await.unwrap();
+    let provider = Arc::new(Remote::default());
+    let library = Arc::new(LibraryService::new(
+        store.clone(),
+        store.clone(),
+        Arc::new(parakeet_infrastructure::artifacts::MacParakeetArtifacts),
+    ));
+    let service = Arc::new(MeetingAssistanceService::new(
+        library,
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        provider.clone(),
+    ));
+    service
+        .save_preferences(MeetingAssistancePreferences {
+            authorized: true,
+            automatic_notes: true,
+            automatic_titles: true,
+            revision: 0,
+            route: Some(MeetingRoute {
+                provider: MeetingProvider::Codex,
+                model: String::new(),
+            }),
+        })
+        .await
+        .unwrap();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let meeting = meeting_service(&tmp, store.clone(), engine, store.clone())
+        .with_background_assistance(service.clone(), tx);
+    let request = FinalizeMeetingInput {
+        id: "r".into(),
+        model: None,
+    };
+    assert!(meeting.finalize(request.clone()).await.is_err());
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    assert!(service.history("r").await.unwrap().automatic.is_empty());
+    assert!(events.try_recv().is_err());
+
+    let deadline = std::time::Duration::from_secs(3);
+    let report = tokio::time::timeout(deadline, meeting.finalize(request.clone()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.status, "completed");
+    tokio::time::timeout(deadline, provider.entered.notified())
+        .await
+        .unwrap();
+    assert!(matches!(events.recv().await, Some(AutomaticMeetingEvent::Started(id)) if id == "r"));
+    let durable = store.detail("r").await.unwrap().unwrap();
+    assert_eq!(
+        durable.recording.metadata["meeting_finalization"]["status"],
+        "completed"
+    );
+    let automatic = service.history("r").await.unwrap().automatic;
+    assert_eq!(automatic.len(), 1);
+    assert_eq!(automatic[0].kind, "notes"); // Preserve the imported source title.
+    assert!(automatic[0].outcome.is_none());
+    assert_eq!(meeting.finalize(request.clone()).await.unwrap(), report);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    provider.finish.notify_one();
+    assert!(
+        matches!(tokio::time::timeout(deadline, events.recv()).await.unwrap(), Some(AutomaticMeetingEvent::Finished(id)) if id == "r")
+    );
+    let history = service.history("r").await.unwrap();
+    assert!(
+        history.automatic[0]
+            .outcome
+            .as_deref()
+            .unwrap()
+            .contains("Simulated sign-in failure")
+    );
+    assert!(history.revisions.is_empty());
+    let generated = service
+        .generate_notes(GenerateMeetingNotesInput {
+            recording_id: "r".into(),
+            template_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(generated.saved.notes.summary, "Prepared the release.");
+    assert_eq!(meeting.finalize(request).await.unwrap(), report);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
 }

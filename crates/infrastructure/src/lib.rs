@@ -23,3 +23,5 @@ mod whisper_resume;
 pub mod storage;
 
 pub mod cleanup;
+
+pub mod meeting_cli;

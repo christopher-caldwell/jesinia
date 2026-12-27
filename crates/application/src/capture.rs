@@ -7,6 +7,8 @@ pub struct CaptureRecordingInput {
     pub microphone_uid: Option<String>,
     pub system_audio: bool,
     pub title: String,
+    #[serde(default)]
+    pub app_fallback_title: bool,
     pub maximum_seconds: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_transcription: Option<crate::meeting::MeetingFinalization>,
@@ -92,6 +94,14 @@ impl CaptureService {
     ) -> Result<ImportBundle, CaptureRecordingError> {
         request.validate()?;
         let mut bundle = self.capture.record(&request, stop.clone()).await?;
+        if bundle.recording.metadata.is_object() {
+            bundle.recording.metadata["capture_mode"] = json!(if request.release.is_some() {
+                "dictation"
+            } else {
+                "meeting"
+            });
+            bundle.recording.metadata["app_fallback_title"] = json!(request.app_fallback_title);
+        }
         // A dictation capture can end before the key is released. Raising `stop` marks its
         // recording as over while the rest of the work is still ahead.
         if request.release.is_some() {

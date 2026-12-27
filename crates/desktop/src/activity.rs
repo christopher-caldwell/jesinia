@@ -24,9 +24,12 @@ impl Workbench {
                         .heartbeat_max_ms
                         .max(this.heartbeat_last.elapsed().as_secs_f64() * 1000.);
                     this.heartbeat_last = Instant::now();
+                    if this.dictation_stop.is_some() || this.dictation_overlay.is_some() {
+                        this.refresh_dictation_overlay(cx);
+                    }
                     if this.capture_stop.is_some()
                         || this.dictation_stop.is_some()
-                        || (this.area == Area::Models && this.pending > 0)
+                        || (this.area == Area::Settings(SettingsTab::Models) && this.pending > 0)
                     {
                         cx.notify();
                     }

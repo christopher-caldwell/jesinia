@@ -85,6 +85,50 @@ fn json_errors_idempotency_and_durable_title_override() {
         run(&root, &["speakers", "text", segment, "Corrected earlier"]).0,
         0
     );
+    let page = run(&root, &["meetings", "reader", id, "--search", "CORRECTED"]).1;
+    assert_eq!(page["data"]["total"], 1);
+    let row = &page["data"]["rows"][0];
+    assert_eq!(row["segment"]["id"], segment);
+    assert_eq!(row["segment"]["text"], "Earlier");
+    assert_eq!(row["text"], "Corrected earlier");
+    assert_eq!(row["correction"]["speaker"], "Unknown");
+    let next = run(
+        &root,
+        &["meetings", "reader", id, "--offset", "1", "--limit", "1"],
+    )
+    .1;
+    assert_eq!(next["data"]["total"], 2);
+    assert_eq!(next["data"]["rows"][0]["text"], "Later");
+    assert_eq!(run(&root, &["meetings", "reader", id, "--limit", "0"]).0, 2);
+    // Open the same library independently, as the desktop reader does.
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        use std::sync::Arc;
+        let pool = parakeet_database::open_existing(&root.join("parakeet.db"))
+            .await
+            .unwrap();
+        let store = Arc::new(parakeet_database::SqliteStore::new(pool.clone()));
+        let library = parakeet_application::LibraryService::new(
+            store.clone(),
+            store,
+            Arc::new(parakeet_infrastructure::artifacts::MacParakeetArtifacts),
+        );
+        let document = parakeet_presentation::Document::new(library.show(id).await.unwrap());
+        let index = document.matching("corrected")[0];
+        assert_eq!(document.text(index), row["text"]);
+        assert_eq!(document.segments[index].id, segment);
+        library
+            .rename(parakeet_application::RenameRecordingInput {
+                id: id.into(),
+                title: "Changed in second client".into(),
+            })
+            .await
+            .unwrap();
+        pool.close().await;
+    });
+    assert_eq!(
+        run(&root, &["meetings", "recent"]).1["data"][0]["title_override"],
+        "Changed in second client"
+    );
     let (code, text) = run(&root, &["meetings", "export", id, "--format", "text"]);
     assert_eq!(code, 0);
     assert_eq!(text["data"]["text"], "Corrected earlier\n\nLater");
@@ -423,6 +467,7 @@ fn cleanup_review_is_explicit_bounded_and_read_only_queries_do_not_initialize() 
                     source_kind: "meeting".into(),
                     source_title: "Fixture".into(),
                     title_override: Some("User title".into()),
+                    generated_title: None,
                     created_at: "2020-01-01".into(),
                     duration_ms: None,
                     metadata: json!({}),
@@ -604,4 +649,274 @@ fn analysis_is_explicit_and_all_matching_thresholds_are_required() {
     );
     assert_eq!(code, 0);
     assert_eq!(preferences["data"]["analyze_meetings_after_stop"], false);
+}
+
+#[test]
+fn saved_capture_uses_shared_settings_and_requires_explicit_sources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    assert_eq!(run(root, &["db", "create"]).0, 0);
+    assert_eq!(run(root, &["db", "migrate"]).0, 0);
+    for args in [
+        &["capture", "record", "--saved"][..],
+        &["dictation", "listen", "--saved"],
+        &["capture", "record", "--saved", "--system"],
+        &["capture", "settings", "--sources", "other"],
+    ] {
+        assert_eq!(run(root, args).0, 2);
+    }
+    assert!(!root.join("captures").exists());
+    assert_eq!(
+        run(
+            root,
+            &["dictation", "audio-settings", "--microphone-uid", "fixture"]
+        )
+        .0,
+        0
+    );
+    for (sources, microphone, system) in [
+        ("system", None, true),
+        ("microphone", Some("fixture"), false),
+        ("microphone_and_system", Some("fixture"), true),
+    ] {
+        assert_eq!(
+            run(
+                root,
+                &[
+                    "capture",
+                    "settings",
+                    "--sources",
+                    sources,
+                    "--analyze-after-stop",
+                    "true"
+                ]
+            )
+            .0,
+            0
+        );
+        let settings = run(root, &["capture", "settings"]).1;
+        assert_eq!(settings["data"]["meeting_audio_sources"], sources);
+        let preferences = serde_json::from_value(settings["data"].clone()).unwrap();
+        let request =
+            parakeet_presentation::saved_meeting(&preferences, "Test".into(), 30).unwrap();
+        assert_eq!(request.capture.microphone_uid.as_deref(), microphone);
+        assert_eq!(request.capture.system_audio, system);
+        assert!(request.transcribe_after_stop && request.analyze_speakers);
+    }
+}
+
+#[test]
+fn shortcut_replacement_and_prompt_drafts_round_trip_without_execution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    assert_eq!(run(root, &["db", "create"]).0, 0);
+    assert_eq!(run(root, &["db", "migrate"]).0, 0);
+    let file = root.join("input.json");
+    let path = file.to_str().unwrap();
+    let bindings = json!([{"id":"one","key":"f6","modifiers":["cmd"],"enabled":true}]);
+    std::fs::write(&file, bindings.to_string()).unwrap();
+    assert_eq!(run(root, &["shortcuts", "set", path]).0, 0);
+    assert_eq!(run(root, &["shortcuts", "list"]).1["data"], bindings);
+    std::fs::write(&file, "[]").unwrap();
+    assert_eq!(run(root, &["shortcuts", "set", path]).0, 0);
+    assert_eq!(run(root, &["shortcuts", "list"]).1["data"], json!([]));
+    let draft = json!({"id":"draft","bundle_id":"test.fixture","application_name":"Fixture",
+        "enabled":false,"prompt":"Sample","executable":"/nonexistent/fixture","arguments":[],
+        "route":"local","authorized":true,"timeout_seconds":5});
+    std::fs::write(&file, draft.to_string()).unwrap();
+    assert_eq!(run(root, &["prompts", "put", path]).0, 0);
+    assert_eq!(
+        run(root, &["prompts", "list"]).1["data"][0]["authorized"],
+        false
+    );
+    assert_eq!(
+        run(
+            root,
+            &["prompts", "test", "test.fixture", "sample", "--dry-run"]
+        )
+        .0,
+        0
+    );
+    assert_eq!(run(root, &["prompts", "revoke", "draft"]).0, 0);
+}
+
+#[test]
+fn single_key_holds_and_modified_digits_share_validation_and_persistence() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    assert_eq!(run(root, &["db", "create"]).0, 0);
+    assert_eq!(run(root, &["db", "migrate"]).0, 0);
+    let path = root.join("shortcuts.json");
+    let save = |data: &Value| {
+        std::fs::write(&path, data.to_string()).unwrap();
+        run(root, &["shortcuts", "set", path.to_str().unwrap()]).0
+    };
+    let valid = json!([
+        {"id":"a","key":"fn","modifiers":[],"enabled":true},
+        {"id":"b","key":"right_ctrl","modifiers":[],"enabled":true},
+        {"id":"c","key":"1","modifiers":["ctrl"],"enabled":true},
+        {"id":"d","key":"d","modifiers":["ctrl"],"enabled":true},
+        {"id":"e","key":"right_alt","modifiers":[],"enabled":true},
+        {"id":"f","key":"f20","modifiers":[],"enabled":true},
+        {"id":"g","key":"left","modifiers":["alt"],"enabled":true}
+    ]);
+    assert_eq!(save(&valid), 0);
+    for (key, mods) in [
+        ("d", json!([])),
+        ("d", json!(["shift"])),
+        ("left", json!([])),
+        ("right_cmd", json!(["ctrl"])),
+        ("escape", json!([])),
+        ("Escape", json!(["ctrl"])),
+        ("esc", json!([])),
+        ("1", json!([])),
+        ("fn", json!(["ctrl"])),
+        ("right_ctrl", json!(["alt"])),
+    ] {
+        assert_eq!(
+            save(&json!([{"id":"bad","key":key,"modifiers":mods,"enabled":true}])),
+            2
+        );
+    }
+    let saved = run(root, &["shortcuts", "list"]).1;
+    assert_eq!(
+        saved["data"].as_array().unwrap().len(),
+        valid.as_array().unwrap().len()
+    );
+    for item in valid.as_array().unwrap() {
+        assert!(saved["data"].as_array().unwrap().contains(item));
+    }
+}
+
+#[test]
+fn dictation_preload_defaults_on_and_preserves_existing_model_choices() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let models = root.join("models");
+    std::fs::create_dir(&models).unwrap();
+    std::fs::write(
+        models.join("selection.json"),
+        r#"{"asr":"whisper-small.en","diarization":"nemotron3-offline"}"#,
+    )
+    .unwrap();
+    let read = || run(root, &["models", "selected"]).1["data"].clone();
+    assert_eq!(read()["dictation_preload"], true);
+    for (mode, expected) in [("off", false), ("on", true)] {
+        assert_eq!(run(root, &["models", "dictation-preload", mode]).0, 0);
+        let selection = read();
+        assert_eq!(selection["dictation_preload"], expected);
+        assert_eq!(selection["asr"], "whisper-small.en");
+        assert_eq!(selection["diarization"], "nemotron3-offline");
+        assert!(!models.join("whisper-small.en").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn meeting_assistance_uses_the_installed_cli_and_shared_settings_and_history() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("app");
+    let home = tmp.path().join("home");
+    let bin = home.join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let executable = bin.join("codex");
+    std::fs::write(&executable, r#"#!/bin/sh
+case "$*" in
+    *--help*) printf '%s\n' '--ignore-user-config --ignore-rules --ephemeral --skip-git-repo-check --sandbox --json --strict-config --output-schema --model'; exit 0;;
+esac
+[ -z "${CODEX_THREAD_ID:-}" ] || exit 41
+case "$*" in *--model*) exit 42;; esac
+data="$(cat)"
+case "$data" in
+   *"example"*) reply='{\"status\":\"ready\"}';;
+   *transcript*Unknown\ speaker*Corrected\ transcript*) reply='{\"summary\":\"A test summary\",\"decisions\":[],\"action_items\":[],\"notes\":[]}';;
+   *) exit 43;;
+esac
+printf '%s\n' '{"type":"thread.started"}' '{"type":"turn.started"}' "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"$reply\"}}" '{"type":"turn.completed"}'
+"#).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(run(&root, &["db", "create"]).0, 0);
+    assert_eq!(run(&root, &["db", "migrate"]).0, 0);
+    let source = tmp.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("manifest.json"),
+        r#"{"meeting":{"id":"fixture","title":"Release Planning","createdAt":"2026-01-01"}}"#,
+    )
+    .unwrap();
+    std::fs::write(source.join("transcript.json"), r#"{"transcriptSegments":[{"startMs":0,"endMs":1000,"text":"Corrected transcript from the synthetic meeting."}]}"#).unwrap();
+    let (_, imported) = run(&root, &["meetings", "import", source.to_str().unwrap()]);
+    let id = imported["data"]["recordings"][0].as_str().unwrap();
+    let invoke = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_parakeet"))
+            .arg("--data-root")
+            .arg(&root)
+            .args(args)
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("CODEX_THREAD_ID", "synthetic-parent-session")
+            .output()
+            .unwrap();
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.success(), result)
+    };
+    let (ok, error) = invoke(&["meetings", "notes", "generate", id]);
+    assert!(!ok);
+    assert_eq!(error["error"]["kind"], "assistance_disabled");
+    assert!(invoke(&["meetings", "assistance", "test", "--provider", "codex"]).0);
+    assert!(
+        !invoke(&[
+            "meetings",
+            "assistance",
+            "configure",
+            "--provider",
+            "codex",
+            "--expected-revision",
+            "0"
+        ])
+        .0
+    );
+    let (ok, configured) = invoke(&[
+        "meetings",
+        "assistance",
+        "configure",
+        "--provider",
+        "codex",
+        "--expected-revision",
+        "0",
+        "--allow-transcript-sharing",
+    ]);
+    assert!(ok, "{configured}");
+    assert_eq!(configured["data"]["revision"], 1);
+    let (ok, notes) = invoke(&["meetings", "notes", "generate", id]);
+    assert!(ok, "{notes}");
+    assert_eq!(notes["data"]["notes"]["summary"], "A test summary");
+    assert_eq!(
+        invoke(&["meetings", "notes", "history", id]).1["data"]["revisions"][0]["stale"],
+        false
+    );
+    assert!(
+        invoke(&["meetings", "notes", "export", id]).1["data"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("A test summary")
+    );
+    assert_eq!(
+        invoke(&["meetings", "generate-title", id]).1["data"]["outcome"],
+        "preserved_title"
+    );
+    assert!(
+        invoke(&[
+            "meetings",
+            "assistance",
+            "disable",
+            "--expected-revision",
+            "1"
+        ])
+        .0
+    );
+    assert!(!invoke(&["meetings", "notes", "generate", id]).0);
+    assert!(invoke(&["meetings", "notes", "export", id]).0);
 }

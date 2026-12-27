@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO meeting_assistance_automatic(recording_id,finalization_id,kind,started_at)\nVALUES (?1,?2,?3,?4) ON CONFLICT(recording_id,finalization_id,kind) DO NOTHING\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "9f6c89a903e998988ddbb7c443374843c3f2d95afd4795bb392ed389b5422d1c"
+}

@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Opt in to a persistent, local-only signing identity for macOS debug builds."""
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+NAME = "Parakeet Local Development"
+KEYCHAIN = Path.home() / "Library/Keychains/login.keychain-db"
+PIN = Path.home() / "Library/Application Support/Parakeet Local/development-signing.sha1"
+
+
+def identities():
+    listing = subprocess.check_output(
+        ["/usr/bin/security", "find-identity", "-p", "codesigning", KEYCHAIN], text=True
+    )
+    return set(re.findall(r'([A-F0-9]{40}) "' + re.escape(NAME) + '"', listing))
+
+
+def main():
+    os.umask(0o077)
+    matches = identities()
+    if PIN.exists():
+        if PIN.read_text().strip() not in matches:
+            raise SystemExit("Pinned Parakeet development identity missing from login Keychain.")
+        print("Development signing is already configured.")
+        return
+    if not matches:
+        with tempfile.TemporaryDirectory(prefix="parakeet-sign-") as directory:
+            tmp = Path(directory)
+            config = tmp / "certificate.cnf"
+            config.write_text(f"""[req]
+prompt = no
+distinguished_name = subject
+x509_extensions = extensions
+[subject]
+CN = {NAME}
+[extensions]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = critical,codeSigning
+subjectKeyIdentifier = hash
+""")
+            key, cert = tmp / "key.pem", tmp / "certificate.pem"
+            subprocess.run(["/usr/bin/openssl", "req", "-new", "-x509", "-nodes",
+                            "-newkey", "rsa:2048", "-sha256", "-days", "3650",
+                            "-config", config, "-keyout", key, "-out", cert], check=True,
+                           stderr=subprocess.PIPE)
+            pem = tmp / "identity.pem"
+            pem.write_bytes(cert.read_bytes() + key.read_bytes())
+            subprocess.run(["/usr/bin/security", "import", pem, "-k", KEYCHAIN,
+                            "-f", "pemseq", "-x", "-T", "/usr/bin/codesign"], check=True)
+        matches = identities()
+    if len(matches) != 1:
+        raise SystemExit("Expected exactly one Parakeet development identity in login Keychain.")
+    PIN.parent.mkdir(parents=True, exist_ok=True)
+    with PIN.open("x") as stream:
+        stream.write(matches.pop() + "\n")
+    print("Pinned the development certificate. System trust settings were not changed.")
+
+
+if __name__ == "__main__":
+    main()

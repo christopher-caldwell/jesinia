@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO meeting_notes_templates(id,name,data) VALUES (?1,?2,?3)\nON CONFLICT(id) DO UPDATE SET name=excluded.name,data=excluded.data\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "a0e8b47b53662ef80836f9b333f175d6f0d5d79d9ad97b9cf40748dafca4f3ea"
+}

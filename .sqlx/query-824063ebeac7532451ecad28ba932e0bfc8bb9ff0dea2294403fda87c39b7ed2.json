@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT data FROM meeting_notes_revisions WHERE recording_id=?1 ORDER BY sequence DESC\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "data",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "824063ebeac7532451ecad28ba932e0bfc8bb9ff0dea2294403fda87c39b7ed2"
+}

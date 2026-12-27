@@ -50,6 +50,20 @@ pub struct InstalledManifest {
     pub upstream: Value,
 }
 impl ModelFiles {
+    async fn save_selection(&self, selection: &ModelSelection) -> Result<(), CapabilityError> {
+        let temporary = self.root.join("selection.json.partial");
+        tokio::fs::write(
+            &temporary,
+            serde_json::to_vec_pretty(selection).map_err(CapabilityError::new)?,
+        )
+        .await
+        .map_err(CapabilityError::new)?;
+        tokio::fs::rename(temporary, self.root.join("selection.json"))
+            .await
+            .map_err(CapabilityError::new)?;
+        Ok(())
+    }
+
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
@@ -309,18 +323,14 @@ impl LocalModels for ModelFiles {
         } else {
             selected.diarization = id.into();
         }
-        let path = self.root.join("selection.json");
-        let temporary = self.root.join("selection.json.partial");
-        tokio::fs::write(
-            &temporary,
-            serde_json::to_vec_pretty(&selected).map_err(CapabilityError::new)?,
-        )
-        .await
-        .map_err(CapabilityError::new)?;
-        tokio::fs::rename(&temporary, &path)
-            .await
-            .map_err(CapabilityError::new)?;
-        Ok(())
+        self.save_selection(&selected).await
+    }
+
+    async fn set_dictation_preload(&self, enabled: bool) -> Result<(), CapabilityError> {
+        let _lease = self.acquire()?;
+        let mut selection = self.selection().await?;
+        selection.dictation_preload = enabled;
+        self.save_selection(&selection).await
     }
 
     async fn select_embedding(&self, id: &str) -> Result<(), CapabilityError> {
@@ -328,17 +338,7 @@ impl LocalModels for ModelFiles {
         let _lease = self.acquire()?;
         let mut selection = self.selection().await?;
         selection.embedding = id.into();
-        let temporary = self.root.join("selection.json.partial");
-        tokio::fs::write(
-            &temporary,
-            serde_json::to_vec_pretty(&selection).map_err(CapabilityError::new)?,
-        )
-        .await
-        .map_err(CapabilityError::new)?;
-        tokio::fs::rename(temporary, self.root.join("selection.json"))
-            .await
-            .map_err(CapabilityError::new)?;
-        Ok(())
+        self.save_selection(&selection).await
     }
     async fn list(&self) -> Result<Vec<ModelInfo>, CapabilityError> {
         let own = self.clone();

@@ -18,6 +18,7 @@ macro_rules! operation_error {
 pub mod audio_locations;
 pub mod jobs;
 pub mod meeting;
+pub mod meeting_assistance;
 pub mod processing;
 pub mod processing_control;
 pub mod reservation;
@@ -433,6 +434,9 @@ pub trait LocalModels: Send + Sync {
         None
     }
     async fn selection(&self) -> Result<ModelSelection, CapabilityError>;
+    async fn set_dictation_preload(&self, _enabled: bool) -> Result<(), CapabilityError> {
+        Err(CapabilityError::message("Model preferences are read-only"))
+    }
     async fn select(&self, id: &str) -> Result<(), CapabilityError>;
     async fn select_embedding(&self, id: &str) -> Result<(), CapabilityError>;
     async fn list(&self) -> Result<Vec<ModelInfo>, CapabilityError>;
@@ -445,10 +449,15 @@ pub trait LocalModels: Send + Sync {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelSelection {
+    #[serde(default = "default_dictation_preload")]
+    pub dictation_preload: bool,
     pub asr: String,
     pub diarization: String,
     #[serde(default = "default_embedding_choice")]
     pub embedding: String,
+}
+fn default_dictation_preload() -> bool {
+    true
 }
 fn default_embedding_choice() -> String {
     "speakrs-community-1-coreml".into()
@@ -456,6 +465,7 @@ fn default_embedding_choice() -> String {
 impl Default for ModelSelection {
     fn default() -> Self {
         Self {
+            dictation_preload: default_dictation_preload(),
             asr: "whisper-base.en".into(),
             diarization: "nemotron3-fast128".into(),
             embedding: default_embedding_choice(),
@@ -466,6 +476,7 @@ operation_error!(ListModelsError,sources{Provider:CapabilityError=>"capability"}
 operation_error!(InstallModelError,sources{Provider:CapabilityError=>"capability"},values{});
 operation_error!(VerifyModelError,sources{Provider:CapabilityError=>"capability"},values{});
 operation_error!(RemoveModelError,sources{Provider:CapabilityError=>"capability"},values{});
+operation_error!(SetDictationPreloadError,sources{Provider:CapabilityError=>"capability"},values{});
 operation_error!(SelectModelError,sources{Provider:CapabilityError=>"capability"},values{});
 operation_error!(SelectedModelsError,sources{Provider:CapabilityError=>"capability"},values{});
 operation_error!(SelectEmbeddingModelError,sources{Provider:CapabilityError=>"capability"},values{Unsupported=>"invalid_input"});
@@ -473,6 +484,13 @@ pub struct ModelService {
     models: Arc<dyn LocalModels>,
 }
 impl ModelService {
+    pub async fn set_dictation_preload(
+        &self,
+        enabled: bool,
+    ) -> Result<ModelSelection, SetDictationPreloadError> {
+        self.models.set_dictation_preload(enabled).await?;
+        Ok(self.models.selection().await?)
+    }
     pub fn download_progress(&self) -> Option<ModelDownloadProgress> {
         self.models.download_progress()
     }
@@ -630,6 +648,7 @@ pub trait AudioPlayback: Send + Sync {
         start_ms: i64,
         duration_ms: i64,
     ) -> Result<(), CapabilityError>;
+    async fn play_from(&self, track: &AudioTrack, start_ms: i64) -> Result<(), CapabilityError>;
 }
 operation_error!(PlayAudioError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence",Source:CapabilityError=>"source"},values{NotFound=>"not_found"});
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -668,6 +687,35 @@ impl PlaybackService {
             .find(|t| t.id == track_id)
             .ok_or_else(|| PlayAudioError::NotFound(track_id.into()))?;
         self.player.play(t, start_ms, duration_ms).await?;
+        Ok(())
+    }
+
+    pub async fn play_from(
+        &self,
+        recording_id: &str,
+        track_id: &str,
+        start_ms: i64,
+    ) -> Result<(), PlayAudioError> {
+        let detail = self
+            .queries
+            .detail(recording_id)
+            .await?
+            .ok_or_else(|| PlayAudioError::NotFound(recording_id.into()))?;
+        let track = detail
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id && track.available)
+            .ok_or_else(|| PlayAudioError::NotFound(track_id.into()))?;
+        if start_ms < 0
+            || track
+                .duration_ms
+                .is_some_and(|duration| start_ms >= duration)
+        {
+            return Err(
+                ValidationError("Choose a position before the end of the audio".into()).into(),
+            );
+        }
+        self.player.play_from(track, start_ms).await?;
         Ok(())
     }
 }

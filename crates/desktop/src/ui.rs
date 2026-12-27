@@ -18,6 +18,7 @@ fn button_base(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Butt
     let label = label.into();
     Button::new(id)
         .flex_shrink_0()
+        .max_w_full()
         .accessibility_label(label.clone())
         .px_3()
         .py_1p5()
@@ -43,6 +44,13 @@ pub fn primary(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Butt
         .border_color(rgb(ACCENT))
         .text_color(rgb(0x15223a))
         .hover(|s| s.bg(rgb(0xafcbff)))
+        .styles(|s| {
+            s.disabled(|s| {
+                s.bg(rgb(ELEVATED))
+                    .border_color(rgb(BORDER))
+                    .text_color(rgb(TEXT))
+            })
+        })
 }
 pub fn quiet(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
     button_base(id, label)
@@ -90,6 +98,63 @@ pub fn caption(text: impl Into<SharedString>) -> Div {
         .text_color(rgb(MUTED))
         .child(text.into())
 }
+pub fn page_title(title: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(24.))
+        .line_height(relative(1.15))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(title.into())
+}
+pub fn page_header(title: &'static str, action: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .items_end()
+        .justify_between()
+        .gap_3()
+        .child(page_title(title))
+        .child(action)
+}
+pub fn section_heading(title: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(14.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(title.into())
+}
+/// Settings headings and guidance always sit above their controls.
+pub fn settings_panel() -> Div {
+    content_surface().p_3().flex().flex_col().gap_3()
+}
+pub fn settings_group(
+    title: &'static str,
+    description: impl Into<SharedString>,
+    controls: Div,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(settings_intro(title, description))
+        .child(controls)
+}
+
+pub fn settings_intro(title: &'static str, description: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(section_heading(title))
+        .child(caption(description))
+}
+pub fn content_surface() -> Div {
+    div()
+        .rounded_lg()
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(PANEL))
+}
+pub fn workspace_width() -> Pixels {
+    px(920.)
+}
 pub fn section(title: impl Into<SharedString>, description: impl Into<SharedString>) -> Div {
     div()
         .flex_shrink_0()
@@ -112,6 +177,7 @@ pub struct Icons;
 impl AssetSource for Icons {
     fn load(&self, path: &str) -> anyhow::Result<Option<std::borrow::Cow<'static, [u8]>>> {
         let bytes: &'static [u8] = match path {
+            "sidebar" => include_bytes!("../assets/icons/sidebar.svg"),
             "wave" => include_bytes!("../assets/icons/wave.svg"),
             "library" => include_bytes!("../assets/icons/library.svg"),
             "mic" => include_bytes!("../assets/icons/mic.svg"),
@@ -120,6 +186,7 @@ impl AssetSource for Icons {
             "models" => include_bytes!("../assets/icons/models.svg"),
             "jobs" => include_bytes!("../assets/icons/jobs.svg"),
             "shield" => include_bytes!("../assets/icons/shield.svg"),
+            "settings" => include_bytes!("../assets/icons/settings.svg"),
             "search" => include_bytes!("../assets/icons/search.svg"),
             "plus" => include_bytes!("../assets/icons/plus.svg"),
             "play" => include_bytes!("../assets/icons/play.svg"),
@@ -147,6 +214,67 @@ pub fn model_name(id: &str) -> &str {
         "speakrs-community-1-cpu" => "Community-1 · CPU",
         "nemotron3-fast128" => "Nemotron · Fast",
         "nemotron3-offline" => "Nemotron · Offline",
+        "wespeaker-voxceleb-resnet34" => "WeSpeaker · Voice matching",
+        "selected-asr" => "Selected transcription model",
+        "selected-diarization" => "Selected speaker model",
         _ => id,
+    }
+}
+
+// Leave at least 480 points for the reader after navigation and the list.
+pub fn compact_nav(width: Pixels) -> bool {
+    width < px(960.)
+}
+pub fn sidebar_width(width: Pixels, collapsed: bool) -> Pixels {
+    px(if collapsed {
+        44.
+    } else if compact_nav(width) {
+        76.
+    } else {
+        196.
+    })
+}
+
+pub fn single_library_pane(width: Pixels, collapsed: bool) -> bool {
+    width - sidebar_width(width, collapsed) < px(748.)
+}
+
+struct SidebarHint(String);
+impl Render for SidebarHint {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        content_surface()
+            .shadow_md()
+            .px_2()
+            .py_1()
+            .text_color(rgb(TEXT))
+            .text_size(px(12.))
+            .child(self.0.clone())
+    }
+}
+
+pub fn sidebar_hint(text: String) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    move |_, cx| cx.new(|_| SidebarHint(text.clone())).into()
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn reader_has_room_at_every_supported_width() {
+        for width in 560..=1240 {
+            let width = px(width as f32);
+            for collapsed in [false, true] {
+                let nav = sidebar_width(width, collapsed);
+                let list = if single_library_pane(width, collapsed) {
+                    px(0.)
+                } else {
+                    px(266.)
+                };
+                assert!(width - nav - list >= px(480.));
+            }
+        }
+        assert!(single_library_pane(px(800.), false));
+        assert!(!single_library_pane(px(800.), true));
     }
 }

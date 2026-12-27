@@ -4144,6 +4144,7 @@ dependencies = [
  "parakeet-database",
  "parakeet-domain",
  "parakeet-infrastructure",
+ "parakeet-presentation",
  "serde",
  "serde_json",
  "tempfile",
@@ -4176,10 +4177,15 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "gpui-updater-core",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "parakeet-application",
  "parakeet-database",
  "parakeet-domain",
  "parakeet-infrastructure",
+ "parakeet-presentation",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "tempfile",
@@ -4219,6 +4225,16 @@ dependencies = [
  "url",
  "uuid",
  "whisper-rs",
+]
+
+[[package]]
+name = "parakeet-presentation"
+version = "0.0.1"
+dependencies = [
+ "chrono",
+ "parakeet-application",
+ "parakeet-domain",
+ "serde_json",
 ]
 
 [[package]]
