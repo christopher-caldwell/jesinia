@@ -366,29 +366,21 @@ impl Workbench {
                         "Changing shortcuts stops dictation. Enable it again after editing.",
                     ))
                 });
-        div().flex().flex_col().gap_5()
-            .child(settings_group("Hold to dictate", "Hold a key while you speak, then release it to insert the text.", shortcuts))
-            .child(settings_group("Add a shortcut", guidance, settings_panel().child(controls)))
-            .when_some(self.dictation_preload, |view, enabled| {
-                let description = if enabled {
-                    "Dictation starts faster while listening, but uses more memory."
-                } else {
-                    "The model can unload after a minute of inactivity. The next dictation may take longer."
-                };
-                let row = div().flex().items_center().justify_between()
-                    .child(pill(if enabled {"On"} else {"Off"}, if enabled {SUCCESS} else {MUTED}))
-                    .child(button("toggle-preload", if enabled { "Turn off" } else { "Turn on" })
-                        .disabled(self.busy())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let models = this.models.clone();
-                            this.task("Saving dictation preference", async move {
-                                use parakeet_application::DictationResidency as Residency;
-                                let residency = if enabled { Residency::SaveMemory } else { Residency::Always };
-                                Ok(Update::DictationPreload(models.set_dictation_residency(residency).await?.dictation_residency == Residency::Always))
-                            }, cx);
-                        })));
-                view.child(settings_group("Keep dictation model loaded", description, settings_panel().child(row)))
-            })
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(settings_group(
+                "Hold to dictate",
+                "Hold a key while you speak, then release it to insert the text.",
+                shortcuts,
+            ))
+            .child(settings_group(
+                "Add a shortcut",
+                guidance,
+                settings_panel().child(controls),
+            ))
+            .child(self.dictation_model_section(cx))
     }
 }
 

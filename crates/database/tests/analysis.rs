@@ -20,6 +20,7 @@ struct Models {
     revision: Mutex<String>,
     wrong: AtomicBool,
     meeting_asr: Mutex<Option<String>>,
+    residency: Mutex<DictationResidency>,
 }
 #[async_trait]
 impl LocalModels for Models {
@@ -29,7 +30,7 @@ impl LocalModels for Models {
             diarization: "diari".into(),
             embedding: "embed".into(),
             meeting_asr: self.meeting_asr.lock().unwrap().clone(),
-            ..Default::default()
+            dictation_residency: *self.residency.lock().unwrap(),
         })
     }
     async fn list(&self) -> Result<Vec<ModelInfo>, CapabilityError> {
@@ -75,10 +76,19 @@ struct Engine {
     yielding_embeddings: AtomicUsize,
     priorities: Mutex<Vec<ModelPriority>>,
     meetings: Mutex<Vec<bool>>,
+    residencies: Mutex<Vec<DictationResidency>>,
+    warmed: Mutex<Vec<String>>,
     delay: AtomicBool,
 }
 #[async_trait]
 impl SpeechProcessing for Engine {
+    async fn warm_dictation(&self, model: &str) -> Result<PreloadState, CapabilityError> {
+        self.warmed.lock().unwrap().push(model.into());
+        Ok(PreloadState::Loaded)
+    }
+    fn set_dictation_residency(&self, _: &str, residency: DictationResidency) {
+        self.residencies.lock().unwrap().push(residency);
+    }
     async fn process_controlled(
         &self,
         request: &RunProcessingInput,
@@ -234,6 +244,7 @@ impl Fixture {
             revision: Mutex::new("1".into()),
             wrong: AtomicBool::new(false),
             meeting_asr: Mutex::new(None),
+            residency: Default::default(),
         });
         let engine = Arc::new(Engine::default());
         let ownership = Arc::new(FileProcessingOwnership::for_database(&db).unwrap());
@@ -913,4 +924,36 @@ async fn files_and_dictations_keep_the_dictation_model() {
             .unwrap();
         assert_eq!(f.models_used(), [used("asr", false)], "{kind}");
     }
+}
+
+#[tokio::test]
+async fn only_always_ready_warms_and_a_local_save_applies_at_once() {
+    let f = Fixture::new(false, false).await;
+    // The meeting choice never changes what dictation warms.
+    f.choose_meeting_model(Some("asr-meet"));
+    let processing = f.processing.clone();
+    let owner = tokio::spawn(async move { processing.keep_dictation_ready(|_| {}).await });
+    // Far shorter than the 30-second healthy refresh.
+    let applied = async |expected: DictationResidency| {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while f.engine.residencies.lock().unwrap().last() != Some(&expected) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    applied(DictationResidency::Always).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(*f.engine.warmed.lock().unwrap(), ["asr"]);
+    for residency in [
+        DictationResidency::TenMinutes,
+        DictationResidency::SaveMemory,
+    ] {
+        *f.models.residency.lock().unwrap() = residency;
+        f.processing.refresh_dictation_residency();
+        applied(residency).await;
+    }
+    assert_eq!(f.engine.warmed.lock().unwrap().len(), 1);
+    owner.abort();
 }

@@ -42,7 +42,8 @@ The reader searches corrected text case-insensitively. Each row includes display
 | Track, cancel, recover or retry work | `jobs pending`, `show`, `cancel`, `recover`, `retry` | ProcessingControlService, ProcessingRecoveryService and ProcessingService |
 | Import and transcribe a video | `media inspect`, `import`, `transcribe` | MediaService and MediaTranscriptionService |
 | Select inputs and record | `capture devices`, `permissions`, `settings`, `record --saved --health`, `recoverable`, `recover` | AudioInspectionService, AudioSettingsService, CaptureService and MeetingService |
-| Keep dictation model loaded | `models dictation-preload on`, `models dictation-preload off`, `models selected` | ModelService and the shared listener refresh policy |
+| Keep dictation model loaded | `models dictation-residency always|ten-minutes|save-memory`, `models dictation-preload on|off`, `models selected` | ModelService and one readiness loop per process |
+| Meeting transcription model | `models meeting-asr follow|MODEL`, `models selected`, `models list` | ModelService and `ModelSelection::meeting_asr_id` |
 | Configure and run dictation | `dictation audio-settings --microphone-uid UID`, `listen --saved`, `history`, `show`, `recover-clipboard` | DictationListener, DictationService, history and recovery services |
 | Configure shortcuts or prompt routes | `shortcuts list`, `set FILE`, `prompts list`, `put FILE`, `test --dry-run`, `revoke` | SettingsService |
 | Inspect storage or review reversible cleanup | `storage usage`, `policy`, `preview`, `set-policy`, `storage cleanup review`, `list`, `show`, `apply`, `restore` | StorageService and CleanupService |

@@ -1,5 +1,5 @@
 use crate::models::PARAKEET_ID;
-use crate::speech_cache::{AsrContext, Cached, SpeechCache};
+use crate::speech_cache::{AsrContext, Cached, SpeechCache, holds_model};
 use crate::{
     audio,
     models::{ModelFiles, SPEAKRS_ID, SPEAKRS_REV},
@@ -152,9 +152,13 @@ impl SpeechProcessing for LocalSpeech {
             }
             whisper_rs::install_logging_hooks();
             let Ok(key) = engine.models.cache_identity(&model) else {
+                // Removed or changed weights must not stay resident.
+                if let Ok(mut slot) = engine.cache.asr.lock() {
+                    slot.take_if(|cached| holds_model(&cached.key, &model));
+                }
                 return Ok(PreloadState::Unverified);
             };
-            let (mut slot, reused) = asr_context(
+            let (_, reused) = asr_context(
                 &engine.cache,
                 &engine.models,
                 &model,
@@ -162,9 +166,6 @@ impl SpeechProcessing for LocalSpeech {
                 false,
                 &mut None,
             )?;
-            if let Some(entry) = slot.as_mut().and_then(|slot| slot.as_mut()) {
-                entry.last_used = Instant::now();
-            }
             Ok(if reused {
                 PreloadState::Reused
             } else {
@@ -173,6 +174,13 @@ impl SpeechProcessing for LocalSpeech {
         })
         .await
         .map_err(CapabilityError::new)?
+    }
+
+    fn set_dictation_residency(&self, model: &str, residency: DictationResidency) {
+        SpeechCache::start_cleanup(&self.cache);
+        if let Some(obsolete) = self.cache.set_residency(model, residency) {
+            tokio::task::spawn_blocking(move || drop(obsolete));
+        }
     }
 
     fn cancellation_mode(&self, model: &str) -> &'static str {
@@ -294,7 +302,7 @@ impl SpeechProcessing for LocalSpeech {
     drop(turn);
     if crate::whisper_resume::identify_source(&track,&control)?!=source{return Err(CapabilityError::message("source content changed during transcription; refusing publication"));}
     order_segments(&mut segments);let wall=started.elapsed().as_secs_f64();
-    Ok(EngineOutput{segments,intervals:vec![],raw:json!(raw),metrics:json!({"wall_seconds":wall,"model_wait_seconds":model_wait_seconds,"inference_seconds":inference_seconds,"model_load_seconds":load_seconds,"decode_seconds":decode_seconds,"audio_seconds":audio_seconds,"real_time_factor":wall/audio_seconds,"process_lifetime_peak_rss_bytes":peak_rss_bytes(),"model_context_reused":reused,"temporary_model_context":temporary_context,"asr_idle_evictions":cache.asr_idle_evictions.load(std::sync::atomic::Ordering::Relaxed),"whisper_idle_evictions":cache.whisper_idle_evictions.load(std::sync::atomic::Ordering::Relaxed),"cache_idle_seconds":60,"runtime_configuration":if parakeet{crate::parakeet::RUNTIME}else{"whisper-rs-0.16.0:context-cache-v1:no-context-60s"},"experimental_word_timestamps":req.word_timestamps,"word_timing_algorithm":if req.word_timestamps{Some(if parakeet{"parakeet-tdt-token-estimates-v1:no-interpolation"}else{"whisper-token-estimates-v1:whitespace-byte-grouping:no-interpolation"})}else{None},"chunk_ms":chunk_ms,"chunk_overlap_ms":0,"checkpoint_protocol":2,"source_sha256":source.sha256,"resume":resume_report,"inference_chunks":chunks-resumed_chunks,"inferred_audio_seconds":audio_seconds-resumed_audio_ms as f64/1000.,"threads":4,"timing_space":if track.meeting_offset_ms().is_some(){"meeting"}else{"untimed_with_track_local_evidence"}})})
+    Ok(EngineOutput{segments,intervals:vec![],raw:json!(raw),metrics:json!({"wall_seconds":wall,"model_wait_seconds":model_wait_seconds,"inference_seconds":inference_seconds,"model_load_seconds":load_seconds,"decode_seconds":decode_seconds,"audio_seconds":audio_seconds,"real_time_factor":wall/audio_seconds,"process_lifetime_peak_rss_bytes":peak_rss_bytes(),"model_context_reused":reused,"temporary_model_context":temporary_context,"asr_idle_evictions":cache.asr_idle_evictions.load(std::sync::atomic::Ordering::Relaxed),"whisper_idle_evictions":cache.whisper_idle_evictions.load(std::sync::atomic::Ordering::Relaxed),"cache_idle_seconds":cache.idle_limit(&key).map(|limit|limit.as_secs()),"runtime_configuration":if parakeet{crate::parakeet::RUNTIME}else{"whisper-rs-0.16.0:context-cache-v1:no-context-60s"},"experimental_word_timestamps":req.word_timestamps,"word_timing_algorithm":if req.word_timestamps{Some(if parakeet{"parakeet-tdt-token-estimates-v1:no-interpolation"}else{"whisper-token-estimates-v1:whitespace-byte-grouping:no-interpolation"})}else{None},"chunk_ms":chunk_ms,"chunk_overlap_ms":0,"checkpoint_protocol":2,"source_sha256":source.sha256,"resume":resume_report,"inference_chunks":chunks-resumed_chunks,"inferred_audio_seconds":audio_seconds-resumed_audio_ms as f64/1000.,"threads":4,"timing_space":if track.meeting_offset_ms().is_some(){"meeting"}else{"untimed_with_track_local_evidence"}})})
    }else if req.model==SPEAKRS_ID || req.model=="speakrs-community-1-cpu"{
     control.publish(ProcessingStage::LoadingModel,0,Some(duration),0,None);
     let mut decode_seconds=0.;

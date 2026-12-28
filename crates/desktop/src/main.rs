@@ -5,6 +5,7 @@ mod dictation_view;
 mod display;
 mod job_control;
 mod library;
+mod local_models;
 mod meeting_assistance;
 #[cfg(target_os = "macos")]
 mod native_popup;
@@ -59,7 +60,7 @@ enum SpeakerMode {
 }
 enum Update {
     Assistance(Box<meeting_assistance::Change>),
-    DictationPreload(bool),
+    Preferences(ModelSelection, Vec<ModelInfo>),
     Clusters(parakeet_application::cluster_edits::ClusterReview),
     CopyText(String),
     LibrarySearch(u64, Vec<Recording>),
@@ -168,7 +169,7 @@ struct Workbench {
     dictation_search: Entity<InputState>,
     history_limit: usize,
     capture_stop: Option<Arc<AtomicBool>>,
-    dictation_preload: Option<bool>,
+    model_selection: Option<ModelSelection>,
     dictation_stop: Option<Arc<AtomicBool>>,
     dictation_overlay: Option<WindowHandle<DictationOverlay>>,
     feedback: Feedback,
@@ -518,7 +519,10 @@ impl Workbench {
                             }
                             Update::Models(m) => this.model_list = m,
                             Update::Dictations(receipts) => this.dictations = receipts,
-                            Update::DictationPreload(enabled) => this.dictation_preload = Some(enabled),
+                            Update::Preferences(selection, models) => {
+                                this.model_selection = Some(selection);
+                                this.model_list = models;
+                            }
                             Update::DictationStopped(result) => {
                                 this.dictation_stop = None;
                                 if let Ok(mut state) = this.dictation_state.lock() {
@@ -811,182 +815,7 @@ impl Render for Workbench {
                 }
             }
             Area::Settings(SettingsTab::Models) => {
-                let mut models = div().flex().flex_col().gap_3();
-                if let Some(progress) = self.models.download_progress() {
-                    models = models.child(format!(
-                        "Downloading {} · file {}/{} · {:.1} / {} MB",
-                        model_name(&progress.model),
-                        progress.file_index,
-                        progress.total_files,
-                        progress.downloaded_bytes as f64 / 1_000_000.,
-                        progress
-                            .total_bytes
-                            .map(|n| format!("{:.1}", n as f64 / 1_000_000.))
-                            .unwrap_or_else(|| "unknown".into())
-                    ));
-                }
-                for m in &self.model_list {
-                    let id = m.id.clone();
-                    let verify_id = m.id.clone();
-                    let select_id = m.id.clone();
-                    let embedding_id = m.id.clone();
-                    let remove_id = m.id.clone();
-                    models = models.child(
-                        settings_panel()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .text_size(px(15.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(ui::model_name(&m.id).to_owned()),
-                                    )
-                                    .child(pill(
-                                        if m.verified {
-                                            "Ready offline"
-                                        } else if m.installed {
-                                            "Needs verification"
-                                        } else {
-                                            "Not downloaded"
-                                        },
-                                        if m.verified { SUCCESS } else { MUTED },
-                                    )),
-                            )
-                            .child(caption(format!(
-                                "{} · {}",
-                                display::label(&m.category),
-                                m.bytes
-                                    .map(|b| format!("{:.0} MB", b as f64 / 1_000_000.))
-                                    .unwrap_or("Size not specified".into())
-                            )))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .when(m.detail["selected"] == true, |row| {
-                                        row.child(pill("Selected for processing", ACCENT))
-                                    })
-                                    .when(m.detail["selected_for_embeddings"] == true, |row| {
-                                        row.child(pill("Selected for voice examples", SUCCESS))
-                                    }),
-                            )
-                            .when(self.show_status_details, |row| {
-                                row.child(caption(format!(
-                                    "Revision {} · {}",
-                                    m.revision, m.license
-                                )))
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .child(
-                                        primary(format!("select-{}", m.id), "Use model")
-                                            .disabled(
-                                                !m.verified
-                                                    || m.detail["selected"] == true
-                                                    || self.busy(),
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let service = this.models.clone();
-                                                let id = select_id.clone();
-                                                this.task(
-                                                    "Selecting model",
-                                                    async move {
-                                                        service.select(&id).await?;
-                                                        Ok(Update::Models(service.list().await?))
-                                                    },
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .when(m.detail["provides_voice_embeddings"] == true, |row| {
-                                        row.child(
-                                            button(
-                                                format!("embedding-{}", m.id),
-                                                "Use for voice examples",
-                                            )
-                                            .disabled(
-                                                !m.verified
-                                                    || m.detail["selected_for_embeddings"] == true
-                                                    || self.busy(),
-                                            )
-                                            .on_click(
-                                                cx.listener(move |this, _, _, cx| {
-                                                    let service = this.models.clone();
-                                                    let id = embedding_id.clone();
-                                                    this.task(
-                                                        "Selecting embedding model",
-                                                        async move {
-                                                            service.select_embedding(&id).await?;
-                                                            Ok(Update::Models(
-                                                                service.list().await?,
-                                                            ))
-                                                        },
-                                                        cx,
-                                                    );
-                                                }),
-                                            ),
-                                        )
-                                    })
-                                    .child(
-                                        danger(format!("remove-model-{}", m.id), "Remove…")
-                                            .disabled(!m.installed || self.busy())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.confirm_action =
-                                                    Some(shell::ConfirmAction::RemoveModel(
-                                                        remove_id.clone(),
-                                                    ));
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        primary(format!("install-{}", m.id), "Download")
-                                            .disabled(m.installed || self.busy())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let service = this.models.clone();
-                                                let id = id.clone();
-                                                this.task(
-                                                    "Downloading local model",
-                                                    async move {
-                                                        service.install(&id).await?;
-                                                        Ok(Update::Models(service.list().await?))
-                                                    },
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        button(format!("verify-{}", m.id), "Verify files")
-                                            .disabled(!m.installed || self.busy())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let service = this.models.clone();
-                                                let id = verify_id.clone();
-                                                this.task(
-                                                    "Verifying model files",
-                                                    async move {
-                                                        service.verify(&id).await?;
-                                                        Ok(Update::Models(service.list().await?))
-                                                    },
-                                                    cx,
-                                                );
-                                            })),
-                                    ),
-                            ),
-                    );
-                }
-                content = content.child(settings_group(
-                    "Local models",
-                    "Choose models for transcription, speaker detection and voice examples.",
-                    models,
-                ));
+                content = content.child(self.local_models(cx));
             }
             Area::Capture => {
                 content = content.child(self.capture_view(cx));
@@ -1828,15 +1657,24 @@ fn main() -> anyhow::Result<()> {
         reservation,
     ));
     let dictation_history = Arc::new(DictationHistoryService::new(store.clone()));
-    let dictation_listener = Arc::new(DictationListener::new(
-        native,
-        settings.clone(),
-        dictation,
-        Arc::new(UiDictationObserver(
-            dictation_state.clone(),
-            dictation_busy.clone(),
-        )),
-    ));
+    // One owner keeps the dictation model ready, with or without shortcuts.
+    // Dropping the runtime at quit stops it; another library is another process.
+    runtime.spawn({
+        let processing = processing.clone();
+        async move { processing.keep_dictation_ready(|_| {}).await }
+    });
+    let dictation_listener = Arc::new(
+        DictationListener::new(
+            native,
+            settings.clone(),
+            dictation,
+            Arc::new(UiDictationObserver(
+                dictation_state.clone(),
+                dictation_busy.clone(),
+            )),
+        )
+        .following_residency_owner(),
+    );
     let media = Arc::new(MediaTranscriptionService::new(
         Arc::new(MediaService::new(
             Arc::new(parakeet_infrastructure::media::YouTubeMedia {
@@ -2008,7 +1846,7 @@ fn main() -> anyhow::Result<()> {
                             dictation_search,
                             history_limit: 10,
                             capture_stop: None,
-                            dictation_preload: None,
+                            model_selection: None,
                             dictation_stop: None,
                             dictation_overlay: None,
                             feedback: Feedback::default(),

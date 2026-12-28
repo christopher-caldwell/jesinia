@@ -353,6 +353,7 @@ pub struct DictationListener {
     settings: Arc<SettingsService>,
     dictation: Arc<DictationService>,
     observer: Arc<dyn DictationObserver>,
+    follows_residency_owner: bool,
 }
 impl DictationListener {
     pub fn new(
@@ -366,7 +367,13 @@ impl DictationListener {
             settings,
             dictation,
             observer,
+            follows_residency_owner: false,
         }
+    }
+    /// For a process that already runs `keep_dictation_ready` for its library.
+    pub fn following_residency_owner(mut self) -> Self {
+        self.follows_residency_owner = true;
+        self
     }
     // An earlier dictation has stopped recording and has not settled.
     fn busy(current: &Option<ActiveDictation>) -> bool {
@@ -398,20 +405,25 @@ impl DictationListener {
         let mut events = self.shortcuts.listen(&bindings).await?;
         let (status, preload) = tokio::sync::watch::channel(None);
         let mut previous = None;
-        let warmup = self
-            .dictation
-            .processing
-            .keep_dictation_ready(|diagnostic| {
-                status.send_replace(Some(diagnostic));
-                // Report transitions without printing a line for every periodic refresh.
-                if (diagnostic.state != crate::processing::PreloadState::Preparing
-                    || previous.is_none())
-                    && previous != Some(diagnostic.state)
-                {
-                    self.observer.preload(diagnostic);
-                    previous = Some(diagnostic.state);
-                }
-            });
+        let report = |diagnostic: PreloadDiagnostic| {
+            status.send_replace(Some(diagnostic));
+            // Report transitions without printing a line for every periodic refresh.
+            if (diagnostic.state != crate::processing::PreloadState::Preparing
+                || previous.is_none())
+                && previous != Some(diagnostic.state)
+            {
+                self.observer.preload(diagnostic);
+                previous = Some(diagnostic.state);
+            }
+        };
+        let processing = &self.dictation.processing;
+        let warmup = async {
+            if self.follows_residency_owner {
+                processing.follow_dictation_readiness(report).await
+            } else {
+                processing.keep_dictation_ready(report).await
+            }
+        };
         tokio::pin!(warmup);
         let mut gesture = gestures::HoldGesture::default();
         let began = std::time::Instant::now();
@@ -425,7 +437,7 @@ impl DictationListener {
                 return Ok(());
             }
             tokio::select! {
-             _=&mut warmup=>unreachable!("dictation cache refresh runs until listener shutdown"),
+             _=&mut warmup=>unreachable!("dictation readiness is reported until listener shutdown"),
              event=events.next_event()=>{let event=match event {Ok(Some(event))=>event,other=>{if let Some(active)=current.take(){active.cancel_and_wait().await;}return Err(other.err().unwrap_or_else(||CapabilityError::message("native shortcut stream ended")).into());}};
               match event{
                ShortcutEvent::Down{binding,target}=>{if Self::busy(&current){self.still_working();}else if current.is_none()&& let gestures::GestureEffect::Start(target)=gesture.down(&binding,target,began.elapsed().as_millis() as u64){let control=DictationControl{preload_at_press:*preload.borrow(),..Default::default()};let job_control=control.clone();let service=self.dictation.clone();let uid=microphone_uid.clone();let task=tokio::spawn(async move{service.dictate(DictateSpeechInput{microphone_uid:uid,target},job_control).await});current=Some(ActiveDictation {control,task});self.observer.event(json!({"state":"starting","owner":binding}));}},

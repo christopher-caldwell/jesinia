@@ -72,6 +72,8 @@ pub trait SpeechProcessing: Send + Sync {
     async fn warm_dictation(&self, _model: &str) -> Result<PreloadState, CapabilityError> {
         Ok(PreloadState::Unsupported)
     }
+    /// How long this process keeps the dictation model once it is loaded.
+    fn set_dictation_residency(&self, _model: &str, _residency: DictationResidency) {}
     fn cancellation_mode(&self, _model: &str) -> &'static str {
         "at_engine_boundary"
     }
@@ -133,6 +135,8 @@ pub struct ProcessingService {
     runs: Arc<dyn ProcessingQueries>,
     ownership: Arc<dyn ProcessingOwnership>,
     control_writes: Arc<dyn RunControlWrites>,
+    readiness: tokio::sync::watch::Sender<Option<PreloadDiagnostic>>,
+    residency_changed: tokio::sync::Notify,
 }
 impl ProcessingService {
     pub fn new(
@@ -152,6 +156,8 @@ impl ProcessingService {
             runs,
             ownership,
             control_writes,
+            readiness: tokio::sync::watch::Sender::new(None),
+            residency_changed: tokio::sync::Notify::new(),
         }
     }
     /// Meetings follow their own choice. Dictations and files use the dictation model.
@@ -581,37 +587,66 @@ impl ProcessingService {
     ) -> Result<Vec<ProcessingRun>, TranscribeRecordingError> {
         self.recording_inner(input, None).await
     }
-    /// Polled by the listener alongside keyboard input. Dropping the listener
-    /// stops all refreshes. The actual run still resolves and verifies its model.
-    pub(crate) async fn keep_dictation_ready(
-        &self,
-        mut report: impl FnMut(PreloadDiagnostic) + Send,
-    ) {
+    /// Keeps the chosen residency in effect until dropped. A process runs one of
+    /// these: the desktop library session, or a CLI listener for its lifetime.
+    pub async fn keep_dictation_ready(&self, mut report: impl FnMut(PreloadDiagnostic) + Send) {
+        let mut publish = |diagnostic| {
+            self.readiness.send_replace(Some(diagnostic));
+            report(diagnostic);
+        };
         loop {
             let start = std::time::Instant::now();
-            report(PreloadDiagnostic {
+            publish(PreloadDiagnostic {
                 state: PreloadState::Preparing,
                 elapsed_seconds: None,
                 next_check_seconds: None,
             });
             let state = match self.models.selection().await {
-                Ok(selected) if selected.dictation_residency != DictationResidency::Always => {
-                    PreloadState::Disabled
+                Ok(selected) => {
+                    self.engine
+                        .set_dictation_residency(&selected.asr, selected.dictation_residency);
+                    if selected.dictation_residency == DictationResidency::Always {
+                        self.engine
+                            .warm_dictation(&selected.asr)
+                            .await
+                            .unwrap_or(PreloadState::Failed)
+                    } else {
+                        PreloadState::Disabled
+                    }
                 }
-                Ok(selected) => self
-                    .engine
-                    .warm_dictation(&selected.asr)
-                    .await
-                    .unwrap_or(PreloadState::Failed),
                 Err(_) => PreloadState::SelectionFailed,
             };
             let seconds = state.refresh_seconds();
-            report(PreloadDiagnostic {
+            publish(PreloadDiagnostic {
                 state,
                 elapsed_seconds: Some(start.elapsed().as_secs_f64()),
                 next_check_seconds: Some(seconds),
             });
-            tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+            // Changes from other processes are seen at the next refresh.
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(seconds)) => {}
+                _ = self.residency_changed.notified() => {}
+            }
+        }
+    }
+    /// Applies a preference saved by this process without waiting for a refresh.
+    pub fn refresh_dictation_residency(&self) {
+        self.residency_changed.notify_one();
+    }
+    /// Observes the loop owned elsewhere in this process, without starting one.
+    pub(crate) async fn follow_dictation_readiness(
+        &self,
+        mut report: impl FnMut(PreloadDiagnostic) + Send,
+    ) {
+        let mut updates = self.readiness.subscribe();
+        loop {
+            let latest = *updates.borrow_and_update();
+            if let Some(diagnostic) = latest {
+                report(diagnostic);
+            }
+            if updates.changed().await.is_err() {
+                return std::future::pending().await;
+            }
         }
     }
 

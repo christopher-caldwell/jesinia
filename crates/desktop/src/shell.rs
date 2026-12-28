@@ -72,7 +72,10 @@ impl Workbench {
                     self.refresh_recording_inputs(cx);
                 }
             }
-            Area::Settings(SettingsTab::Recording) => self.refresh_recording_inputs(cx),
+            Area::Settings(SettingsTab::Recording) => {
+                self.refresh_recording_inputs(cx);
+                self.refresh_models(cx);
+            }
             Area::Speakers => {
                 self.refresh_profiles(cx);
                 if let Some(d) = &self.detail {
@@ -103,18 +106,7 @@ impl Workbench {
                 if area == Area::Settings(SettingsTab::Privacy) {
                     self.refresh_assistance_settings(cx);
                 } else {
-                    let models = self.models.clone();
-                    self.dictation_preload = None;
-                    self.task(
-                        "Reading dictation preference",
-                        async move {
-                            Ok(Update::DictationPreload(
-                                models.selection().await?.dictation_residency
-                                    == parakeet_application::DictationResidency::Always,
-                            ))
-                        },
-                        cx,
-                    );
+                    self.refresh_models(cx);
                 }
                 let service = self.settings.clone();
                 self.task(
