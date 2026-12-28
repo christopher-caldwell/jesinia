@@ -132,6 +132,25 @@ fn json_errors_idempotency_and_durable_title_override() {
     let (code, text) = run(&root, &["meetings", "export", id, "--format", "text"]);
     assert_eq!(code, 0);
     assert_eq!(text["data"]["text"], "Corrected earlier\n\nLater");
+    let (code, profile) = run(&root, &["speakers", "create", "Fixture speaker"]);
+    assert_eq!(code, 0);
+    let profile = profile["data"]["id"].as_str().unwrap();
+    let later = next["data"]["rows"][0]["segment"]["id"].as_str().unwrap();
+    assert_eq!(run(&root, &["speakers", "assign", later, profile]).0, 0);
+    let (code, exported) = run(&root, &["meetings", "export", id, "--format", "jsonl"]);
+    assert_eq!(code, 0);
+    let turns: Vec<Value> = exported["data"]["jsonl"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0]["start"], "00:01.000");
+    assert_eq!(turns[0]["speaker"], "Unknown");
+    assert_eq!(turns[0]["text"], "Corrected earlier");
+    assert_eq!(turns[1]["speaker"], "Fixture speaker");
+    assert_eq!(turns[1]["text"], "Later");
     assert_eq!(run(&root, &["speakers", "undo", segment]).0, 0);
     assert_eq!(
         run(&root, &["meetings", "export", id, "--format", "text"]).1["data"]["text"],

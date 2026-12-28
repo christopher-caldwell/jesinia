@@ -1437,7 +1437,11 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
                 "json" => value(library.show(&id).await?),
                 "markdown" => Ok(json!({"markdown":library.export_markdown(&id).await?})),
                 "text" => Ok(json!({"text":library.export_text(&id).await?})),
-                _ => anyhow::bail!("format must be json, markdown or text"),
+                "jsonl" => {
+                    let profiles = speakers.profiles().await?;
+                    Ok(json!({"jsonl":library.export_jsonl(&id, &profiles).await?}))
+                }
+                _ => anyhow::bail!("format must be json, jsonl, markdown or text"),
             },
             Meetings::Discover { .. } => unreachable!(),
         },

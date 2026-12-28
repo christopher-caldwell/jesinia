@@ -24,6 +24,8 @@ pub mod processing_control;
 pub mod reservation;
 pub mod settings;
 pub mod speakers;
+mod transcript_export;
+pub use transcript_export::ExportJsonlError;
 
 #[derive(Debug, thiserror::Error)]
 #[error("persistence operation failed: {source}")]
