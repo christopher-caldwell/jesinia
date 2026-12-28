@@ -170,7 +170,7 @@ impl MeetingAnalysisService {
     pub(crate) async fn prepare_recipe(&self) -> Result<AnalysisRecipe, AnalyzeMeetingError> {
         let selected = self.models.selection().await?;
         Ok(AnalysisRecipe {
-            asr: self.pin(&selected.asr, "asr").await?,
+            asr: self.pin(selected.meeting_asr_id(), "asr").await?,
             diarization: self.pin(&selected.diarization, "diarization").await?,
             embedding: None,
         })
@@ -268,7 +268,7 @@ impl MeetingAnalysisService {
             } else {
                 let selected = self.models.selection().await?;
                 AnalysisRecipe {
-                    asr: self.pin(&selected.asr, "asr").await?,
+                    asr: self.pin(selected.meeting_asr_id(), "asr").await?,
                     diarization: self.pin(&selected.diarization, "diarization").await?,
                     embedding: if input.matching_policy.is_some() {
                         Some(self.pin(&selected.embedding, "embedding").await?)

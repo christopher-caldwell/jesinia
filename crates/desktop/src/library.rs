@@ -1,5 +1,6 @@
 use super::*;
 use gpui_base::{Slider, SliderIndicator, SliderThumb, SliderTrack};
+use parakeet_application::meeting_assistance::is_meeting;
 use parakeet_domain::corrections::{self, SpeakerOverride};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -178,7 +179,12 @@ impl Workbench {
         let models = self.models.clone();
         self.task(
             "Checking transcription models",
-            async move { Ok(Update::Models(models.list().await?)) },
+            async move {
+                Ok(Update::Preferences(
+                    models.selection().await?,
+                    models.list().await?,
+                ))
+            },
             cx,
         );
     }
@@ -367,11 +373,16 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Div {
         let pinned = detail.recording.metadata["meeting_finalization"]["model"].as_str();
+        let selected = if is_meeting(&detail.recording) {
+            "selected_for_meetings"
+        } else {
+            "selected"
+        };
         let model = self.model_list.iter().find(|model| {
             model.category == "asr"
                 && match (track, pinned) {
                     (None, Some(id)) => model.id == id,
-                    _ => model.detail["selected"] == true,
+                    _ => model.detail[selected] == true,
                 }
         });
         let Some(model) = model else {

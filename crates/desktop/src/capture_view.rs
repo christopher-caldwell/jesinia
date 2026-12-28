@@ -348,6 +348,7 @@ impl Workbench {
                     )),
             ))
             .child(self.after_recording_section(active, cx))
+            .child(self.meeting_model_section(cx))
             .when(self.capture_setup.saving, |view| {
                 view.child(caption("Saving recording settings…"))
             })
@@ -648,7 +649,7 @@ impl Workbench {
     }
 }
 
-fn recording_radio(
+pub(super) fn recording_radio(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     selected: bool,
@@ -677,7 +678,7 @@ fn recording_radio(
         })
 }
 
-fn radio_mark(selected: bool) -> Div {
+pub(super) fn radio_mark(selected: bool) -> Div {
     div()
         .size(px(13.))
         .flex_shrink_0()
@@ -692,7 +693,7 @@ fn radio_mark(selected: bool) -> Div {
         })
 }
 
-fn radio_listener(
+pub(super) fn radio_listener(
     cx: &Context<Workbench>,
     handler: impl Fn(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
 ) -> impl Fn(bool, &ClickEvent, &mut Window, &mut App) + 'static {

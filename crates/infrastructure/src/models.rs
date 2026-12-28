@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use parakeet_application::{
-    CapabilityError, LocalModels, ModelDownloadProgress, ModelInfo, ModelSelection,
+    CapabilityError, DictationResidency, LocalModels, ModelDownloadProgress, ModelInfo,
+    ModelSelection,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -71,6 +72,17 @@ impl ModelFiles {
             root,
             progress: Default::default(),
         }
+    }
+    pub(crate) fn read_selection(&self) -> Result<ModelSelection, CapabilityError> {
+        match std::fs::read(self.root.join("selection.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(CapabilityError::new),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ModelSelection::default()),
+            Err(e) => Err(CapabilityError::new(e)),
+        }
+    }
+    /// The verified weights dictation would load now.
+    pub(crate) fn dictation_identity(&self) -> Option<String> {
+        self.cache_identity(&self.read_selection().ok()?.asr).ok()
     }
     pub fn directory(&self, id: &str) -> Result<PathBuf, CapabilityError> {
         catalog(id)?;
@@ -320,12 +332,7 @@ impl LocalModels for ModelFiles {
         self.progress.lock().ok().and_then(|p| p.clone())
     }
     async fn selection(&self) -> Result<ModelSelection, CapabilityError> {
-        let path = self.root.join("selection.json");
-        if !path.exists() {
-            return Ok(ModelSelection::default());
-        }
-        serde_json::from_slice(&tokio::fs::read(path).await.map_err(CapabilityError::new)?)
-            .map_err(CapabilityError::new)
+        self.read_selection()
     }
     async fn select(&self, id: &str) -> Result<(), CapabilityError> {
         let _lease = self.acquire()?;
@@ -339,10 +346,24 @@ impl LocalModels for ModelFiles {
         self.save_selection(&selected).await
     }
 
-    async fn set_dictation_preload(&self, enabled: bool) -> Result<(), CapabilityError> {
+    async fn set_dictation_residency(
+        &self,
+        residency: DictationResidency,
+    ) -> Result<(), CapabilityError> {
         let _lease = self.acquire()?;
         let mut selection = self.selection().await?;
-        selection.dictation_preload = enabled;
+        selection.dictation_residency = residency;
+        self.save_selection(&selection).await
+    }
+
+    async fn set_meeting_asr(&self, id: Option<&str>) -> Result<(), CapabilityError> {
+        let _lease = self.acquire()?;
+        // Another process may have removed the weights since the service checked.
+        if let Some(id) = id {
+            self.cache_identity(id)?;
+        }
+        let mut selection = self.selection().await?;
+        selection.meeting_asr = id.map(str::to_owned);
         self.save_selection(&selection).await
     }
 
@@ -541,6 +562,29 @@ fn file_fingerprints(directory: &Path, files: &[String]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn meeting_write_rechecks_weights_under_lease_and_preserves_preferences() {
+        let temp = tempfile::tempdir().unwrap();
+        let models = ModelFiles::new(temp.path().join("models"));
+        models
+            .set_dictation_residency(DictationResidency::TenMinutes)
+            .await
+            .unwrap();
+        let before = models.selection().await.unwrap();
+        let lease = models.acquire().unwrap();
+        assert!(models.set_meeting_asr(None).await.is_err());
+        drop(lease);
+        assert!(
+            models
+                .set_meeting_asr(Some("whisper-small.en"))
+                .await
+                .is_err()
+        );
+        assert_eq!(models.selection().await.unwrap(), before);
+        models.set_meeting_asr(None).await.unwrap();
+        assert_eq!(models.selection().await.unwrap(), before);
+    }
+
     #[tokio::test]
     async fn failed_hash_check_invalidates_old_verification_receipt() {
         let temp = tempfile::tempdir().unwrap();

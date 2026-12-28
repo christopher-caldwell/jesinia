@@ -274,3 +274,39 @@ async fn preload_reports_contention_and_never_installs_missing_weights() {
     }
     assert_eq!(PreloadState::Reused.refresh_seconds(), 30);
 }
+
+#[tokio::test]
+#[ignore = "requires verified Whisper Base (selected) and Small, plus explicit speech audio"]
+async fn meeting_context_leaves_dictation_warm() {
+    use parakeet_application::processing_control::{ModelPriority, ProcessingControl};
+    let root = PathBuf::from(std::env::var_os("PARAKEET_MODEL_PROBE_ROOT").unwrap());
+    let audio = PathBuf::from(std::env::var_os("PARAKEET_MODEL_PROBE_AUDIO").unwrap());
+    let models = Arc::new(ModelFiles::new(root));
+    let (engine, track, mut request, mut run) = probe(models.clone(), &audio).await;
+    assert_eq!(models.selection().await.unwrap().asr, request.model);
+    assert_eq!(
+        engine.warm_dictation(&request.model).await.unwrap(),
+        PreloadState::Loaded
+    );
+    for (model, reused) in [
+        ("whisper-base.en", true),
+        ("whisper-small.en", false),
+        ("whisper-small.en", false),
+        ("whisper-base.en", true),
+    ] {
+        request.model = model.into();
+        run.model = model.into();
+        run.id = parakeet_application::new_id();
+        let control = ProcessingControl::for_meeting(ModelPriority::Background);
+        let output = engine
+            .process_controlled(&request, &track, &run, control)
+            .await
+            .unwrap();
+        assert!(!output.segments.is_empty());
+        assert_eq!(output.metrics["model_context_reused"], reused, "{model}");
+    }
+    assert_eq!(
+        engine.warm_dictation(&request.model).await.unwrap(),
+        PreloadState::Reused
+    );
+}

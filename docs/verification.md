@@ -364,3 +364,21 @@ The locked offline workspace suite passed 187 tests with six opt-in checks skipp
 `scripts/prepare-sql`, workspace Clippy and formatting passed. A separate help-only compatibility check found Claude Code 2.1.358 and Codex 0.167.2 and confirmed both advertised the required flags. This receipt covers synthetic provider execution and installed CLI help checks. Live sign-in, real provider inference and provider isolation during authenticated execution were left unverified.
 
 Independent review upgraded a disposable version 6 library to version 7, checked SQLite integrity and verified that the original synthetic transcript remained readable. A fake Claude tool event was rejected and only the subsequent valid result produced a saved revision. With sharing disabled again, the native Notes tab displayed that revision and its copy and export controls. The setup link opened Privacy & AI and allowed switching providers without enabling sharing. The signed development bundle passed strict signature verification. Visual checks used a separately identified, ad hoc signed copy of that build to avoid interacting with the running development library. The plain-text clipboard formatter and Markdown escaping were tested separately.
+
+### Meeting model and dictation residency, December 27, 2026
+
+The automated checks below used deterministic engines, real SQLite and filesystem adapters, and disposable libraries without weights.
+
+- CLI contract tests cover follow by default, refusal of an unavailable meeting model, clearing a saved unavailable choice, the three residency values and the legacy preload field.
+- Service tests cover meeting finalization with a pinned model after a later change, after-stop analysis, standalone analysis, explicit retranscription, and the unchanged dictation model for files and dictations.
+- Adapter tests cover a distinct meeting context leaving the shared slot in place through reuse and a failed load, sharing when the identities match, and expiry per residency with supplied instants.
+- A service test covers one readiness loop warming only under Always ready and applying a local save without waiting for a refresh.
+- Desktop unit tests cover the meeting picker options and role labels.
+
+`scripts/cargo fmt --all -- --check`, `scripts/cargo test --workspace` and `scripts/cargo clippy --workspace --all-targets -- -D warnings` passed.
+
+**Review checks on Apple Silicon.** In a disposable desktop library, the wide Local models view showed the missing Base download and both roles. After installing verified Whisper Base and Small, the Recording picker saved Small for meetings while Base remained selected for dictation. The narrow view showed separate role badges. The CLI confirmed both choices and the ten-minute setting saved in the desktop. These UI checks preceded minor wording edits. A regression test checks that the adapter rejects missing weights under the write lease and preserves existing preferences.
+
+The opt-in `meeting_context_leaves_dictation_warm` test passed with real Whisper weights and synthetic speech. Base was preloaded, a matching meeting call reused it, two Small calls each loaded a temporary context, and a final Base call and readiness check both reported reuse.
+
+Remaining checks include Parakeet with a second model, process memory under each policy, dictation latency during meeting processing, startup warming with shortcuts off, keyboard navigation, VoiceOver and physical microphone and shortcut behavior. Cancellation and errors release the temporary context by ownership; no test interrupts a real inference. No fake-provider test was added for notes after a model change; the meeting assistance workflow is unchanged.

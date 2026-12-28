@@ -72,6 +72,8 @@ pub trait SpeechProcessing: Send + Sync {
     async fn warm_dictation(&self, _model: &str) -> Result<PreloadState, CapabilityError> {
         Ok(PreloadState::Unsupported)
     }
+    /// How long this process keeps the dictation model once it is loaded.
+    fn set_dictation_residency(&self, _model: &str, _residency: DictationResidency) {}
     fn cancellation_mode(&self, _model: &str) -> &'static str {
         "at_engine_boundary"
     }
@@ -133,6 +135,8 @@ pub struct ProcessingService {
     runs: Arc<dyn ProcessingQueries>,
     ownership: Arc<dyn ProcessingOwnership>,
     control_writes: Arc<dyn RunControlWrites>,
+    readiness: tokio::sync::watch::Sender<Option<PreloadDiagnostic>>,
+    residency_changed: tokio::sync::Notify,
 }
 impl ProcessingService {
     pub fn new(
@@ -152,7 +156,18 @@ impl ProcessingService {
             runs,
             ownership,
             control_writes,
+            readiness: tokio::sync::watch::Sender::new(None),
+            residency_changed: tokio::sync::Notify::new(),
         }
+    }
+    /// Meetings follow their own choice. Dictations and files use the dictation model.
+    async fn selected_asr(&self, recording: &Recording) -> Result<String, CapabilityError> {
+        let selected = self.models.selection().await?;
+        Ok(if crate::meeting_assistance::is_meeting(recording) {
+            selected.meeting_asr_id().to_owned()
+        } else {
+            selected.asr
+        })
     }
     pub async fn run(&self, request: RunProcessingInput) -> Result<ProcessingRun, ProcessingError> {
         self.run_inner(request, None, None, None, None, None).await
@@ -192,22 +207,6 @@ impl ProcessingService {
         analysis: Option<(&str, &str)>,
         foreground: Option<ProcessingControl>,
     ) -> Result<ProcessingRun, ProcessingError> {
-        // Meeting work, including its retries, is what gives way to dictation.
-        let control = foreground.unwrap_or_else(|| {
-            ProcessingControl::with_priority(if finalization.is_some() || analysis.is_some() {
-                ModelPriority::Background
-            } else {
-                ModelPriority::Standalone
-            })
-        });
-        if request.model == "selected-asr" || request.model == "selected-diarization" {
-            let selected = self.models.selection().await?;
-            request.model = if request.model == "selected-asr" {
-                selected.asr
-            } else {
-                selected.diarization
-            };
-        }
         if request.start_ms < 0 || request.duration_ms.is_some_and(|d| d <= 0 || d > 7_200_000) {
             return Err(ValidationError("processing interval must be positive, <=2 hours, and start at a nonnegative position".into()).into());
         }
@@ -216,6 +215,27 @@ impl ProcessingService {
             .detail(&request.recording_id)
             .await?
             .ok_or_else(|| ProcessingError::NotFound(request.recording_id.clone()))?;
+        let meeting_work = finalization.is_some()
+            || analysis.is_some()
+            || crate::meeting_assistance::is_meeting(&d.recording);
+        // Meeting processing, including its retries, is what gives way to dictation.
+        let control = foreground.unwrap_or_else(|| {
+            let priority = if finalization.is_some() || analysis.is_some() {
+                ModelPriority::Background
+            } else {
+                ModelPriority::Standalone
+            };
+            if meeting_work {
+                ProcessingControl::for_meeting(priority)
+            } else {
+                ProcessingControl::with_priority(priority)
+            }
+        });
+        if request.model == "selected-asr" {
+            request.model = self.selected_asr(&d.recording).await?;
+        } else if request.model == "selected-diarization" {
+            request.model = self.models.selection().await?.diarization;
+        }
         let track = d
             .tracks
             .iter()
@@ -567,35 +587,66 @@ impl ProcessingService {
     ) -> Result<Vec<ProcessingRun>, TranscribeRecordingError> {
         self.recording_inner(input, None).await
     }
-    /// Polled by the listener alongside keyboard input. Dropping the listener
-    /// stops all refreshes. The actual run still resolves and verifies its model.
-    pub(crate) async fn keep_dictation_ready(
-        &self,
-        mut report: impl FnMut(PreloadDiagnostic) + Send,
-    ) {
+    /// Keeps the chosen residency in effect until dropped. A process runs one of
+    /// these: the desktop library session, or a CLI listener for its lifetime.
+    pub async fn keep_dictation_ready(&self, mut report: impl FnMut(PreloadDiagnostic) + Send) {
+        let mut publish = |diagnostic| {
+            self.readiness.send_replace(Some(diagnostic));
+            report(diagnostic);
+        };
         loop {
             let start = std::time::Instant::now();
-            report(PreloadDiagnostic {
+            publish(PreloadDiagnostic {
                 state: PreloadState::Preparing,
                 elapsed_seconds: None,
                 next_check_seconds: None,
             });
             let state = match self.models.selection().await {
-                Ok(selected) if !selected.dictation_preload => PreloadState::Disabled,
-                Ok(selected) => self
-                    .engine
-                    .warm_dictation(&selected.asr)
-                    .await
-                    .unwrap_or(PreloadState::Failed),
+                Ok(selected) => {
+                    self.engine
+                        .set_dictation_residency(&selected.asr, selected.dictation_residency);
+                    if selected.dictation_residency == DictationResidency::Always {
+                        self.engine
+                            .warm_dictation(&selected.asr)
+                            .await
+                            .unwrap_or(PreloadState::Failed)
+                    } else {
+                        PreloadState::Disabled
+                    }
+                }
                 Err(_) => PreloadState::SelectionFailed,
             };
             let seconds = state.refresh_seconds();
-            report(PreloadDiagnostic {
+            publish(PreloadDiagnostic {
                 state,
                 elapsed_seconds: Some(start.elapsed().as_secs_f64()),
                 next_check_seconds: Some(seconds),
             });
-            tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+            // Changes from other processes are seen at the next refresh.
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(seconds)) => {}
+                _ = self.residency_changed.notified() => {}
+            }
+        }
+    }
+    /// Applies a preference saved by this process without waiting for a refresh.
+    pub fn refresh_dictation_residency(&self) {
+        self.residency_changed.notify_one();
+    }
+    /// Observes the loop owned elsewhere in this process, without starting one.
+    pub(crate) async fn follow_dictation_readiness(
+        &self,
+        mut report: impl FnMut(PreloadDiagnostic) + Send,
+    ) {
+        let mut updates = self.readiness.subscribe();
+        loop {
+            let latest = *updates.borrow_and_update();
+            if let Some(diagnostic) = latest {
+                report(diagnostic);
+            }
+            if updates.changed().await.is_err() {
+                return std::future::pending().await;
+            }
         }
     }
 
@@ -629,6 +680,14 @@ impl ProcessingService {
                 "no authoritative source audio".into(),
             ));
         }
+        // One choice for every source, even if the setting changes meanwhile.
+        let model = if model == "selected-asr" {
+            self.selected_asr(&d.recording)
+                .await
+                .map_err(ProcessingError::Engine)?
+        } else {
+            model.to_owned()
+        };
         let mut results = vec![];
         let mut failures: Vec<SourceProcessingFailure> = d
             .tracks
@@ -654,7 +713,7 @@ impl ProcessingService {
                     RunProcessingInput {
                         recording_id: id.into(),
                         track_id: track.id.clone(),
-                        model: model.into(),
+                        model: model.clone(),
                         start_ms: 0,
                         duration_ms: None,
                         word_timestamps: false,

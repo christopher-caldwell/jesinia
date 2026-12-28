@@ -19,15 +19,18 @@ use std::{
 struct Models {
     revision: Mutex<String>,
     wrong: AtomicBool,
+    meeting_asr: Mutex<Option<String>>,
+    residency: Mutex<DictationResidency>,
 }
 #[async_trait]
 impl LocalModels for Models {
     async fn selection(&self) -> Result<ModelSelection, CapabilityError> {
         Ok(ModelSelection {
-            dictation_preload: true,
             asr: "asr".into(),
             diarization: "diari".into(),
             embedding: "embed".into(),
+            meeting_asr: self.meeting_asr.lock().unwrap().clone(),
+            dictation_residency: *self.residency.lock().unwrap(),
         })
     }
     async fn list(&self) -> Result<Vec<ModelInfo>, CapabilityError> {
@@ -48,7 +51,7 @@ impl LocalModels for Models {
     async fn verify(&self, id: &str) -> Result<ModelInfo, CapabilityError> {
         Ok(ModelInfo {
             id: id.into(),
-            category: if id == "asr" || self.wrong.load(Ordering::SeqCst) {
+            category: if id.starts_with("asr") || self.wrong.load(Ordering::SeqCst) {
                 "asr"
             } else {
                 "diarization"
@@ -72,10 +75,20 @@ struct Engine {
     embeddings: AtomicUsize,
     yielding_embeddings: AtomicUsize,
     priorities: Mutex<Vec<ModelPriority>>,
+    meetings: Mutex<Vec<bool>>,
+    residencies: Mutex<Vec<DictationResidency>>,
+    warmed: Mutex<Vec<String>>,
     delay: AtomicBool,
 }
 #[async_trait]
 impl SpeechProcessing for Engine {
+    async fn warm_dictation(&self, model: &str) -> Result<PreloadState, CapabilityError> {
+        self.warmed.lock().unwrap().push(model.into());
+        Ok(PreloadState::Loaded)
+    }
+    fn set_dictation_residency(&self, _: &str, residency: DictationResidency) {
+        self.residencies.lock().unwrap().push(residency);
+    }
     async fn process_controlled(
         &self,
         request: &RunProcessingInput,
@@ -84,6 +97,7 @@ impl SpeechProcessing for Engine {
         control: ProcessingControl,
     ) -> Result<EngineOutput, CapabilityError> {
         self.priorities.lock().unwrap().push(control.priority());
+        self.meetings.lock().unwrap().push(control.is_meeting());
         self.process(request, track, run).await
     }
     async fn process(
@@ -108,7 +122,7 @@ impl SpeechProcessing for Engine {
             .sha256;
         let offset = track.start_offset_ms.unwrap();
         Ok(EngineOutput {
-            segments: if request.model == "asr" {
+            segments: if request.model.starts_with("asr") {
                 vec![TranscriptSegment {
                     id: format!("{}-s", run.id),
                     recording_id: run.recording_id.clone(),
@@ -229,6 +243,8 @@ impl Fixture {
         let models = Arc::new(Models {
             revision: Mutex::new("1".into()),
             wrong: AtomicBool::new(false),
+            meeting_asr: Mutex::new(None),
+            residency: Default::default(),
         });
         let engine = Arc::new(Engine::default());
         let ownership = Arc::new(FileProcessingOwnership::for_database(&db).unwrap());
@@ -555,6 +571,7 @@ impl AudioCapture for Capture {
 #[tokio::test]
 async fn after_stop_intent_preflights_and_completes_shared_workflow() {
     let f = Fixture::new(false, false).await;
+    f.choose_meeting_model(Some("asr-meet"));
     let service = f.meeting();
     let report = service
         .record(
@@ -581,7 +598,11 @@ async fn after_stop_intent_preflights_and_completes_shared_workflow() {
         "completed"
     );
     assert!(service.pending().await.unwrap().is_empty());
-    assert_eq!(f.engine.calls.lock().unwrap().len(), 2); // Existing pinned ASR reused.
+    // The existing pinned ASR is reused.
+    assert_eq!(
+        f.models_used(),
+        [used("asr-meet", true), used("diari", true)]
+    );
     assert_eq!(
         service
             .finalize(FinalizeMeetingInput {
@@ -822,4 +843,117 @@ async fn abandoned_source_requires_owned_recovery_before_analysis_resume() {
         vec![abandoned.id]
     );
     assert_eq!(f.analysis.analyze(f.input()).await.unwrap().id, plan.id);
+}
+
+impl Fixture {
+    fn models_used(&self) -> Vec<(String, bool)> {
+        let calls = self.engine.calls.lock().unwrap();
+        let meetings = self.engine.meetings.lock().unwrap();
+        calls
+            .iter()
+            .map(|(_, model)| model.clone())
+            .zip(meetings.iter().copied())
+            .collect()
+    }
+    fn choose_meeting_model(&self, id: Option<&str>) {
+        *self.models.meeting_asr.lock().unwrap() = id.map(str::to_owned);
+    }
+}
+
+fn used(model: &str, meeting: bool) -> (String, bool) {
+    (model.into(), meeting)
+}
+
+#[tokio::test]
+async fn meeting_paths_use_the_meeting_model_and_a_saved_plan_stays_pinned() {
+    let f = Fixture::new(true, true).await;
+    f.choose_meeting_model(Some("asr-meet"));
+    *f.engine.fail.lock().unwrap() = Some("mic:asr-meet".into());
+    let finalize = || FinalizeMeetingInput {
+        id: "r".into(),
+        model: None,
+    };
+    assert!(f.meeting().finalize(finalize()).await.is_err());
+    // A later choice does not move the saved plan.
+    f.choose_meeting_model(Some("asr-later"));
+    *f.engine.fail.lock().unwrap() = None;
+    let plan = f.meeting().finalize(finalize()).await.unwrap();
+    assert_eq!(plan.model, "asr-meet");
+    assert!(
+        f.models_used()
+            .iter()
+            .all(|call| *call == used("asr-meet", true))
+    );
+}
+
+#[tokio::test]
+async fn analysis_and_explicit_retranscription_follow_the_meeting_choice() {
+    let f = Fixture::new(false, true).await;
+    f.choose_meeting_model(Some("asr-meet"));
+    let analysis = f.analysis.analyze(f.input()).await.unwrap();
+    assert_eq!(analysis.asr.id, "asr-meet");
+    assert_eq!(
+        f.models_used(),
+        [used("asr-meet", true), used("diari", true)]
+    );
+    f.choose_meeting_model(None);
+    f.processing
+        .recording(TranscribeRecordingInput {
+            id: "r".into(),
+            model: "selected-asr".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(f.models_used().last(), Some(&used("asr", true)));
+}
+
+#[tokio::test]
+async fn files_and_dictations_keep_the_dictation_model() {
+    for (kind, capture_mode) in [("file", "meeting"), ("meeting", "dictation")] {
+        let mut f = Fixture::new(false, false).await;
+        f.bundle.recording.source_kind = kind.into();
+        f.bundle.recording.metadata = json!({"capture_mode":capture_mode});
+        f.store.import(&f.bundle).await.unwrap();
+        f.choose_meeting_model(Some("asr-meet"));
+        f.processing
+            .recording(TranscribeRecordingInput {
+                id: "r".into(),
+                model: "selected-asr".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(f.models_used(), [used("asr", false)], "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn only_always_ready_warms_and_a_local_save_applies_at_once() {
+    let f = Fixture::new(false, false).await;
+    // The meeting choice never changes what dictation warms.
+    f.choose_meeting_model(Some("asr-meet"));
+    let processing = f.processing.clone();
+    let owner = tokio::spawn(async move { processing.keep_dictation_ready(|_| {}).await });
+    // Far shorter than the 30-second healthy refresh.
+    let applied = async |expected: DictationResidency| {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while f.engine.residencies.lock().unwrap().last() != Some(&expected) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    applied(DictationResidency::Always).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(*f.engine.warmed.lock().unwrap(), ["asr"]);
+    for residency in [
+        DictationResidency::TenMinutes,
+        DictationResidency::SaveMemory,
+    ] {
+        *f.models.residency.lock().unwrap() = residency;
+        f.processing.refresh_dictation_residency();
+        applied(residency).await;
+    }
+    assert_eq!(f.engine.warmed.lock().unwrap().len(), 1);
+    owner.abort();
 }
