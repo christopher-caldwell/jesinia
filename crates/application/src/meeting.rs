@@ -260,13 +260,13 @@ impl MeetingService {
 
     async fn plan(&self, model: &str) -> Result<MeetingFinalization, FinalizeMeetingError> {
         let id = if model == "selected-asr" {
-            self.models.selection().await?.asr
+            self.models.selection().await?.meeting_asr_id().to_owned()
         } else {
             model.to_owned()
         };
         let model = self.models.readiness(&id).await?;
         if model.category != "asr" || !model.verified {
-            return Err(ValidationError("automatic final transcription requires an installed, verified ASR model; record without it or install/verify a model explicitly".into()).into());
+            return Err(ValidationError(format!("meeting transcription requires an installed, verified ASR model, and {id} is not one; record without it, install/verify it, or choose another meeting model")).into());
         }
         Ok(MeetingFinalization {
             speaker_analysis: None,

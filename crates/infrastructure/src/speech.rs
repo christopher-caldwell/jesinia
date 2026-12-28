@@ -41,51 +41,85 @@ pub(crate) struct DecodedSegment {
     pub evidence: Value,
 }
 
-type AsrSlot<'a> = std::sync::MutexGuard<'a, Option<Cached<AsrContext>>>;
+type Slot<'a, T> = std::sync::MutexGuard<'a, Option<Cached<T>>>;
+/// The locked shared slot, or `None` for a temporary one, and whether it was reused.
+type Held<'a, T> = (Option<Slot<'a, T>>, bool);
 
-// Caller holds the model lease. Both preloading and inference use the same
-// verified identity and the same single context slot. Never share decoder state.
+fn load_asr(models: &ModelFiles, model: &str) -> Result<AsrContext, CapabilityError> {
+    if model == PARAKEET_ID {
+        return Ok(AsrContext::Parakeet(crate::parakeet::load(
+            &models.directory(model)?,
+        )?));
+    }
+    let file = models.directory(model)?.join(match model {
+        "whisper-base.en" => "ggml-base.en.bin",
+        "whisper-small.en" => "ggml-small.en.bin",
+        _ => return Err(CapabilityError::message("unknown Whisper model")),
+    });
+    let context = whisper_rs::WhisperContext::new_with_params(
+        file.to_str()
+            .ok_or_else(|| CapabilityError::message("invalid model path"))?,
+        whisper_rs::WhisperContextParameters::default(),
+    )
+    .map_err(CapabilityError::new)?;
+    Ok(AsrContext::Whisper(context))
+}
+
+/// Caller holds the model lease. Preloading, dictation, files and meetings using
+/// the dictation weights share one slot. Decoder state is never shared.
 fn asr_context<'a>(
     cache: &'a SpeechCache,
     models: &ModelFiles,
     model: &str,
     key: &str,
-) -> Result<(AsrSlot<'a>, bool), CapabilityError> {
+    meeting: bool,
+    temporary: &mut Option<Cached<AsrContext>>,
+) -> Result<Held<'a, AsrContext>, CapabilityError> {
     if models.cache_identity(model)? != key {
         return Err(CapabilityError::message(
             "model changed during transcription; refusing to mix results",
         ));
     }
-    let mut cached = cache
-        .asr
-        .lock()
-        .map_err(|_| CapabilityError::message("ASR model cache lock failed"))?;
-    let reused = cached.as_ref().is_some_and(|c| c.key == key);
+    let share = !meeting || models.dictation_identity().as_deref() == Some(key);
+    context_in(&cache.asr, temporary, share, key, || {
+        load_asr(models, model)
+    })
+}
+
+/// Returns the shared slot, or `None` when the context is in `temporary`, which
+/// leaves the shared slot untouched.
+fn context_in<'a, T>(
+    shared: &'a std::sync::Mutex<Option<Cached<T>>>,
+    temporary: &mut Option<Cached<T>>,
+    share: bool,
+    key: &str,
+    load: impl FnOnce() -> Result<T, CapabilityError>,
+) -> Result<Held<'a, T>, CapabilityError> {
+    let mut guard = if share {
+        // Do not keep a second copy of weights that are now shared.
+        *temporary = None;
+        Some(
+            shared
+                .lock()
+                .map_err(|_| CapabilityError::message("ASR model cache lock failed"))?,
+        )
+    } else {
+        None
+    };
+    let slot = match guard.as_mut() {
+        Some(guard) => &mut **guard,
+        None => temporary,
+    };
+    let reused = slot.as_ref().is_some_and(|c| c.key == key);
     if !reused {
-        *cached = None;
-        let context = if model == PARAKEET_ID {
-            AsrContext::Parakeet(crate::parakeet::load(&models.directory(model)?)?)
-        } else {
-            let file = models.directory(model)?.join(match model {
-                "whisper-base.en" => "ggml-base.en.bin",
-                "whisper-small.en" => "ggml-small.en.bin",
-                _ => return Err(CapabilityError::message("unknown Whisper model")),
-            });
-            let context = whisper_rs::WhisperContext::new_with_params(
-                file.to_str()
-                    .ok_or_else(|| CapabilityError::message("invalid model path"))?,
-                whisper_rs::WhisperContextParameters::default(),
-            )
-            .map_err(CapabilityError::new)?;
-            AsrContext::Whisper(context)
-        };
-        *cached = Some(Cached {
+        *slot = None;
+        *slot = Some(Cached {
             key: key.to_owned(),
-            model: context,
+            model: load()?,
             last_used: Instant::now(),
         });
     }
-    Ok((cached, reused))
+    Ok((guard, reused))
 }
 fn peak_rss_bytes() -> Option<u64> {
     // macOS reports ru_maxrss in bytes; process lifetime peak, not a per-model allocation estimate.
@@ -120,8 +154,15 @@ impl SpeechProcessing for LocalSpeech {
             let Ok(key) = engine.models.cache_identity(&model) else {
                 return Ok(PreloadState::Unverified);
             };
-            let (mut slot, reused) = asr_context(&engine.cache, &engine.models, &model, &key)?;
-            if let Some(entry) = slot.as_mut() {
+            let (mut slot, reused) = asr_context(
+                &engine.cache,
+                &engine.models,
+                &model,
+                &key,
+                false,
+                &mut None,
+            )?;
+            if let Some(entry) = slot.as_mut().and_then(|slot| slot.as_mut()) {
                 entry.last_used = Instant::now();
             }
             Ok(if reused {
@@ -190,9 +231,11 @@ impl SpeechProcessing for LocalSpeech {
     let prefix=crate::whisper_resume::restore(crate::whisper_resume::ResumeInput{root:&models.root,request:&req,track:&track,run:&run,source:&source,model_key:&key,duration_ms:duration,control:&control})?;
     control.publish(ProcessingStage::LoadingModel,prefix.consumed_ms,Some(duration),prefix.chunks,None);
     // Another run may replace the cached context while this one has yielded.
-    let load=||asr_context(&cache,&models,&req.model,&key);
+    // Holds a meeting's own weights until this source returns, fails or is cancelled.
+    let mut temporary=None;let meeting=control.is_meeting();
+    let load=|temporary:&mut Option<Cached<AsrContext>>|->Result<_,CapabilityError>{asr_context(&cache,&models,&req.model,&key,meeting,temporary)};
     let mut first_load=None;let mut inference_seconds=0.;
-    turn.prepare(identity,||{let loading=Instant::now();let hit=load()?.1;first_load.get_or_insert((hit,if hit{0.}else{loading.elapsed().as_secs_f64()}));Ok(())})?;
+    turn.prepare(identity,||{let loading=Instant::now();let hit=load(&mut temporary)?.1;first_load.get_or_insert((hit,if hit{0.}else{loading.elapsed().as_secs_f64()}));Ok(())})?;
     let (reused,load_seconds)=first_load.ok_or_else(||CapabilityError::message("ASR cache missing after initialization"))?;let resumed_ms=prefix.consumed_ms;let resumed_audio_ms=prefix.decoded_ms;let resumed_chunks=prefix.chunks;let resume_report=prefix.report;let mut segments=prefix.segments;let mut raw=prefix.raw;let mut consumed=resumed_ms;let mut decode_seconds=0.;let mut audio_seconds=resumed_audio_ms as f64/1000.;let mut chunks=resumed_chunks;
     while consumed<duration{
      control.check()?;control.publish(ProcessingStage::Decoding,consumed,Some(duration),chunks,None);let first_segment=segments.len();let first_raw=raw.len();
@@ -200,10 +243,10 @@ impl SpeechProcessing for LocalSpeech {
      // The cache guard is taken only now: dictation in this process needs the cache as well as the lease.
      let (samples,mut cached)=turn.decode_then_prepare(identity,||{
       let decoded=Instant::now();let samples=runtime.block_on(async {tokio::select!{r=audio::decode(&track,req.start_ms+consumed,length)=>r,_=control.cancelled()=>Err(CapabilityError::message("decoding cancelled"))}})?;decode_seconds+=decoded.elapsed().as_secs_f64();Ok(samples)
-     },||Ok(load()?.0))?;
+     },||Ok(load(&mut temporary)?.0))?;
      let actual_ms=samples.len() as i64/16;audio_seconds+=samples.len() as f64/16000.;
      let rms=(samples.iter().map(|s|(*s as f64).powi(2)).sum::<f64>()/samples.len() as f64).sqrt();
-     let context=&mut cached.as_mut().ok_or_else(||CapabilityError::message("ASR cache missing after initialization"))?.model;
+     let context=&mut match cached.as_mut(){Some(slot)=>slot.as_mut(),None=>temporary.as_mut()}.ok_or_else(||CapabilityError::message("ASR cache missing after initialization"))?.model;
      let decoded_segments=match context {
       AsrContext::Parakeet(engine)=>{
        control.check()?;
@@ -240,17 +283,18 @@ impl SpeechProcessing for LocalSpeech {
       // Low-energy recognition stays inspectable; it is never silently turned into a named speaker.
       segments.push(TranscriptSegment{id:stable_id("segment",&format!("{}:{ordinal}",run.id)),recording_id:run.recording_id.clone(),run_id:run.id.clone(),track_id:Some(track.id.clone()),ordinal,start_ms:track.meeting_offset_ms().map(|o|o+local_start),end_ms:track.meeting_offset_ms().map(|o|o+local_end.max(local_start)),text,speaker_claim:None,evidence});
      }
-     if let Some(c)=cached.as_mut(){c.last_used=Instant::now();}
+     if let Some(c)=cached.as_mut().and_then(|slot|slot.as_mut()){c.last_used=Instant::now();}
      let completed=(consumed+actual_ms).min(duration);
      if control.retains_work(){crate::whisper_resume::retain_chunk(&models.root,crate::whisper_resume::ChunkEvidence{request:&req,track:&track,run:&run,source:&source,model_key:&key,index:chunks,start_ms:req.start_ms+consumed,completed_ms:completed,decoded_ms:actual_ms,segments:&segments[first_segment..],raw:&raw[first_raw..]})?;}
      chunks+=1;control.publish(ProcessingStage::Transcribing,completed,Some(duration),chunks,None);
      consumed+=length;if actual_ms<length-100{break;}
     }
     // No inference follows; dictation need not wait for the source check.
+    let temporary_context=temporary.take().is_some();
     drop(turn);
     if crate::whisper_resume::identify_source(&track,&control)?!=source{return Err(CapabilityError::message("source content changed during transcription; refusing publication"));}
     order_segments(&mut segments);let wall=started.elapsed().as_secs_f64();
-    Ok(EngineOutput{segments,intervals:vec![],raw:json!(raw),metrics:json!({"wall_seconds":wall,"model_wait_seconds":model_wait_seconds,"inference_seconds":inference_seconds,"model_load_seconds":load_seconds,"decode_seconds":decode_seconds,"audio_seconds":audio_seconds,"real_time_factor":wall/audio_seconds,"process_lifetime_peak_rss_bytes":peak_rss_bytes(),"model_context_reused":reused,"asr_idle_evictions":cache.asr_idle_evictions.load(std::sync::atomic::Ordering::Relaxed),"whisper_idle_evictions":cache.whisper_idle_evictions.load(std::sync::atomic::Ordering::Relaxed),"cache_idle_seconds":60,"runtime_configuration":if parakeet{crate::parakeet::RUNTIME}else{"whisper-rs-0.16.0:context-cache-v1:no-context-60s"},"experimental_word_timestamps":req.word_timestamps,"word_timing_algorithm":if req.word_timestamps{Some(if parakeet{"parakeet-tdt-token-estimates-v1:no-interpolation"}else{"whisper-token-estimates-v1:whitespace-byte-grouping:no-interpolation"})}else{None},"chunk_ms":chunk_ms,"chunk_overlap_ms":0,"checkpoint_protocol":2,"source_sha256":source.sha256,"resume":resume_report,"inference_chunks":chunks-resumed_chunks,"inferred_audio_seconds":audio_seconds-resumed_audio_ms as f64/1000.,"threads":4,"timing_space":if track.meeting_offset_ms().is_some(){"meeting"}else{"untimed_with_track_local_evidence"}})})
+    Ok(EngineOutput{segments,intervals:vec![],raw:json!(raw),metrics:json!({"wall_seconds":wall,"model_wait_seconds":model_wait_seconds,"inference_seconds":inference_seconds,"model_load_seconds":load_seconds,"decode_seconds":decode_seconds,"audio_seconds":audio_seconds,"real_time_factor":wall/audio_seconds,"process_lifetime_peak_rss_bytes":peak_rss_bytes(),"model_context_reused":reused,"temporary_model_context":temporary_context,"asr_idle_evictions":cache.asr_idle_evictions.load(std::sync::atomic::Ordering::Relaxed),"whisper_idle_evictions":cache.whisper_idle_evictions.load(std::sync::atomic::Ordering::Relaxed),"cache_idle_seconds":60,"runtime_configuration":if parakeet{crate::parakeet::RUNTIME}else{"whisper-rs-0.16.0:context-cache-v1:no-context-60s"},"experimental_word_timestamps":req.word_timestamps,"word_timing_algorithm":if req.word_timestamps{Some(if parakeet{"parakeet-tdt-token-estimates-v1:no-interpolation"}else{"whisper-token-estimates-v1:whitespace-byte-grouping:no-interpolation"})}else{None},"chunk_ms":chunk_ms,"chunk_overlap_ms":0,"checkpoint_protocol":2,"source_sha256":source.sha256,"resume":resume_report,"inference_chunks":chunks-resumed_chunks,"inferred_audio_seconds":audio_seconds-resumed_audio_ms as f64/1000.,"threads":4,"timing_space":if track.meeting_offset_ms().is_some(){"meeting"}else{"untimed_with_track_local_evidence"}})})
    }else if req.model==SPEAKRS_ID || req.model=="speakrs-community-1-cpu"{
     control.publish(ProcessingStage::LoadingModel,0,Some(duration),0,None);
     let mut decode_seconds=0.;
@@ -370,6 +414,51 @@ fn normalize_vector(mut vector: Vec<f32>) -> Result<Vec<f32>, CapabilityError> {
         *v = (*v as f64 / norm) as f32;
     }
     Ok(vector)
+}
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+    use std::{cell::Cell, sync::Mutex};
+
+    #[test]
+    fn a_different_meeting_model_never_replaces_the_dictation_context() {
+        let shared = Mutex::new(Some(Cached {
+            key: "dictation".to_owned(),
+            model: (),
+            last_used: Instant::now(),
+        }));
+        let loads = Cell::new(0);
+        let load = || {
+            loads.set(loads.get() + 1);
+            Ok(())
+        };
+        let held = |shared: &Mutex<Option<Cached<()>>>| {
+            shared.lock().unwrap().as_ref().unwrap().key.clone()
+        };
+        let mut temporary = None;
+        for reused in [false, true] {
+            let (guard, hit) = context_in(&shared, &mut temporary, false, "meeting", load).unwrap();
+            assert!(guard.is_none());
+            assert_eq!(hit, reused);
+        }
+        assert_eq!((loads.get(), held(&shared).as_str()), (1, "dictation"));
+        // Failure and success alike leave the shared context in place.
+        let mut failed = None;
+        assert!(
+            context_in(&shared, &mut failed, false, "other", || {
+                Err::<(), _>(CapabilityError::message("load failed"))
+            })
+            .is_err()
+        );
+        assert_eq!(held(&shared), "dictation");
+        // Dictation now selects the meeting's weights: share them, keep one copy.
+        let (guard, hit) = context_in(&shared, &mut temporary, true, "meeting", load).unwrap();
+        assert!(guard.is_some() && !hit && temporary.is_none());
+        drop(guard);
+        let (_, hit) = context_in(&shared, &mut temporary, true, "meeting", load).unwrap();
+        assert!(hit);
+        assert_eq!(loads.get(), 2);
+    }
 }
 #[cfg(test)]
 mod embedding_tests {

@@ -58,6 +58,7 @@ pub enum ModelPriority {
 }
 struct SharedControl {
     priority: ModelPriority,
+    meeting: bool,
     wait_abandoned: AtomicBool,
     retain_work: bool,
     cancelled: AtomicBool,
@@ -68,13 +69,14 @@ struct SharedControl {
 pub struct ProcessingControl(Arc<SharedControl>);
 impl Default for ProcessingControl {
     fn default() -> Self {
-        Self::new(true, ModelPriority::Standalone)
+        Self::new(true, ModelPriority::Standalone, false)
     }
 }
 impl ProcessingControl {
-    fn new(retain_work: bool, priority: ModelPriority) -> Self {
+    fn new(retain_work: bool, priority: ModelPriority, meeting: bool) -> Self {
         Self(Arc::new(SharedControl {
             priority,
+            meeting,
             wait_abandoned: AtomicBool::new(false),
             retain_work,
             cancelled: AtomicBool::new(false),
@@ -93,10 +95,17 @@ impl ProcessingControl {
 }
 impl ProcessingControl {
     pub fn unobserved() -> Self {
-        Self::new(false, ModelPriority::Standalone)
+        Self::new(false, ModelPriority::Standalone, false)
     }
     pub fn with_priority(priority: ModelPriority) -> Self {
-        Self::new(true, priority)
+        Self::new(true, priority, false)
+    }
+    /// Work on a meeting recording, which must leave the dictation model in place.
+    pub fn for_meeting(priority: ModelPriority) -> Self {
+        Self::new(true, priority, true)
+    }
+    pub fn is_meeting(&self) -> bool {
+        self.0.meeting
     }
     pub fn priority(&self) -> ModelPriority {
         self.0.priority

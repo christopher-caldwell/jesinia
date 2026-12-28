@@ -154,6 +154,15 @@ impl ProcessingService {
             control_writes,
         }
     }
+    /// Meetings follow their own choice. Dictations and files use the dictation model.
+    async fn selected_asr(&self, recording: &Recording) -> Result<String, CapabilityError> {
+        let selected = self.models.selection().await?;
+        Ok(if crate::meeting_assistance::is_meeting(recording) {
+            selected.meeting_asr_id().to_owned()
+        } else {
+            selected.asr
+        })
+    }
     pub async fn run(&self, request: RunProcessingInput) -> Result<ProcessingRun, ProcessingError> {
         self.run_inner(request, None, None, None, None, None).await
     }
@@ -192,22 +201,6 @@ impl ProcessingService {
         analysis: Option<(&str, &str)>,
         foreground: Option<ProcessingControl>,
     ) -> Result<ProcessingRun, ProcessingError> {
-        // Meeting work, including its retries, is what gives way to dictation.
-        let control = foreground.unwrap_or_else(|| {
-            ProcessingControl::with_priority(if finalization.is_some() || analysis.is_some() {
-                ModelPriority::Background
-            } else {
-                ModelPriority::Standalone
-            })
-        });
-        if request.model == "selected-asr" || request.model == "selected-diarization" {
-            let selected = self.models.selection().await?;
-            request.model = if request.model == "selected-asr" {
-                selected.asr
-            } else {
-                selected.diarization
-            };
-        }
         if request.start_ms < 0 || request.duration_ms.is_some_and(|d| d <= 0 || d > 7_200_000) {
             return Err(ValidationError("processing interval must be positive, <=2 hours, and start at a nonnegative position".into()).into());
         }
@@ -216,6 +209,27 @@ impl ProcessingService {
             .detail(&request.recording_id)
             .await?
             .ok_or_else(|| ProcessingError::NotFound(request.recording_id.clone()))?;
+        let meeting_work = finalization.is_some()
+            || analysis.is_some()
+            || crate::meeting_assistance::is_meeting(&d.recording);
+        // Meeting processing, including its retries, is what gives way to dictation.
+        let control = foreground.unwrap_or_else(|| {
+            let priority = if finalization.is_some() || analysis.is_some() {
+                ModelPriority::Background
+            } else {
+                ModelPriority::Standalone
+            };
+            if meeting_work {
+                ProcessingControl::for_meeting(priority)
+            } else {
+                ProcessingControl::with_priority(priority)
+            }
+        });
+        if request.model == "selected-asr" {
+            request.model = self.selected_asr(&d.recording).await?;
+        } else if request.model == "selected-diarization" {
+            request.model = self.models.selection().await?.diarization;
+        }
         let track = d
             .tracks
             .iter()
@@ -631,6 +645,14 @@ impl ProcessingService {
                 "no authoritative source audio".into(),
             ));
         }
+        // One choice for every source, even if the setting changes meanwhile.
+        let model = if model == "selected-asr" {
+            self.selected_asr(&d.recording)
+                .await
+                .map_err(ProcessingError::Engine)?
+        } else {
+            model.to_owned()
+        };
         let mut results = vec![];
         let mut failures: Vec<SourceProcessingFailure> = d
             .tracks
@@ -656,7 +678,7 @@ impl ProcessingService {
                     RunProcessingInput {
                         recording_id: id.into(),
                         track_id: track.id.clone(),
-                        model: model.into(),
+                        model: model.clone(),
                         start_ms: 0,
                         duration_ms: None,
                         word_timestamps: false,

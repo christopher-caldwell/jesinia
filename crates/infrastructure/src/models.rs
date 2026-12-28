@@ -73,6 +73,17 @@ impl ModelFiles {
             progress: Default::default(),
         }
     }
+    pub(crate) fn read_selection(&self) -> Result<ModelSelection, CapabilityError> {
+        match std::fs::read(self.root.join("selection.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(CapabilityError::new),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ModelSelection::default()),
+            Err(e) => Err(CapabilityError::new(e)),
+        }
+    }
+    /// The verified weights dictation would load now.
+    pub(crate) fn dictation_identity(&self) -> Option<String> {
+        self.cache_identity(&self.read_selection().ok()?.asr).ok()
+    }
     pub fn directory(&self, id: &str) -> Result<PathBuf, CapabilityError> {
         catalog(id)?;
         Ok(self.root.join(id))
@@ -321,12 +332,7 @@ impl LocalModels for ModelFiles {
         self.progress.lock().ok().and_then(|p| p.clone())
     }
     async fn selection(&self) -> Result<ModelSelection, CapabilityError> {
-        let path = self.root.join("selection.json");
-        if !path.exists() {
-            return Ok(ModelSelection::default());
-        }
-        serde_json::from_slice(&tokio::fs::read(path).await.map_err(CapabilityError::new)?)
-            .map_err(CapabilityError::new)
+        self.read_selection()
     }
     async fn select(&self, id: &str) -> Result<(), CapabilityError> {
         let _lease = self.acquire()?;
