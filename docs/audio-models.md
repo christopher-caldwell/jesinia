@@ -6,6 +6,7 @@ Weights are deliberately installed from pinned HTTPS model revisions, hashed aga
 |---|---|---|---:|
 | whisper-base.en | whisper-rs 0.16.0 / whisper.cpp Metal | 5359861c739e955e79d9a303bcbc70fb988958b1 | 147,964,211 |
 | whisper-small.en | same runtime | same revision | 487,614,201 |
+| parakeet-tdt-0.6b-v3 | parakeet-rs 0.5.0 / ONNX Runtime CPU INT8 | 14bad591109f9512ad41f964d38c55b3c5d4a67e | 660,024,212 |
 | speakrs-community-1-coreml | speakrs 0.7.0 Core ML | 67f963b6a1d94fcd4678948237b3cc8bd69bf1d8 | 272,600,614 |
 | speakrs-community-1-cpu | speakrs 0.7.0 native CPU | same revision | 32,692,756 |
 | nemotron3-fast128 | selected FluidAudio source subset / Core ML CPU+GPU | 1b0b133f6f8820292010afd776d8f9fbc9fca17e | 199,096,435 |
@@ -28,3 +29,22 @@ Expanded fixed-model public measurements and cache-probe limits are in [verifica
 Nemotron normalization now streams FFmpeg output through a fixed 64 KiB buffer into a private disk-backed PCM file, validating finite sample values and interval bounds. A `.partial` file is retained on failure; the final path is published without replacing an existing file only after successful decoding/flush. Successful inference cleans only its own derived scratch. The helper still maps/uses its input and has independent memory requirements; speakrs still uses a whole bounded PCM interval.
 
 The [workflow/resource report](../benchmarks/results/2026-10-27-meeting-workflow.json) records a decoder-only 30-minute synthetic-silence probe: both paths produced 28.8 million samples (115.2 MB), with `/usr/bin/time -l` peak RSS approximately 231.5 MiB for the vector path versus 15.6 MiB for disk streaming. Sequential timing/cache/host conditions limit throughput comparisons. These figures do not establish whole-application/Core ML memory bounds. Ordinary adapter tests compare byte-for-byte PCM on a nonconstant offset slice, protect existing/input files, and reject malformed and nonfinite output. A real 11-second public-file Nemotron regression produced the same three intervals through both paths; no accuracy improvement is inferred.
+
+
+## Parakeet v3
+
+[NVIDIA Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) uses the [INT8 ONNX conversion by istupakov](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/tree/14bad591109f9512ad41f964d38c55b3c5d4a67e) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The app downloads the quantized encoder, joint decoder and vocabulary unchanged from that conversion. It checks all three against pinned hashes. Inference runs locally with automatic language recognition. Whisper Base English remains the fresh-library default.
+
+The same single ASR cache serves preparation and recognition. Switching models replaces the cached context on the next load. Parakeet runs on mono 16 kHz audio in independent windows of up to 20 seconds. It checks cancellation around each inference call. Segment boundaries use token times and punctuation or pauses. Optional word timing groups token estimates without interpolating absent times. Model times need not match human annotations. Recognition quality around chunk boundaries and for other languages requires separate evaluation.
+
+### Short English clips, December 27, 2026
+
+Development build on a 16 GiB M2 Pro. I used all 55 clips lasting 1–8 seconds from the [LibriSpeech clean validation sample](https://huggingface.co/datasets/hf-internal-testing/librispeech_asr_dummy/tree/5be91486e11a2d616f4ec5db8d3fd248585ac07a) by Panayotov et al. The clips total 262.19 seconds and 623 reference words. The temporary replay used a fresh process per model, prepared it twice, checked reuse on every call to `LocalSpeech::process`, and checked word timing separately on the first clip. Scoring lowercased English words and digits, preserved internal apostrophes and counted word-level edits per clip before pooling.
+
+| Model | Errors | WER | Warm inference median / p95 | Median engine call including decode | Process peak footprint |
+|---|---:|---:|---:|---:|---:|
+| Whisper Base English | 63 | 10.11% | 153 / 222 ms | 196 ms | 276 MiB |
+| Whisper Small English | 41 | 6.58% | 379 / 492 ms | 428 ms | 720 MiB |
+| Parakeet v3 INT8 | 28 | 4.49% | 189 / 279 ms | 221 ms | 672 MiB |
+
+This is clean read speech from a small sample. It does not measure microphone quality, spontaneous dictation, editor insertion latency or idle memory. A separate 59.45-second concatenation of the first 12 clips ran through the signed development bundle’s CLI with the selected model and word timing. It saved three checkpoints, 13 segments and 152 words with times.

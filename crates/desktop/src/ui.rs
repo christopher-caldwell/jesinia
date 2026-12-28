@@ -208,6 +208,7 @@ impl AssetSource for Icons {
 
 pub fn model_name(id: &str) -> &str {
     match id {
+        "parakeet-tdt-0.6b-v3" => "Parakeet v3 · Multilingual",
         "whisper-base.en" => "Whisper Base · English",
         "whisper-small.en" => "Whisper Small · English",
         "speakrs-community-1-coreml" => "Community-1 · Core ML",

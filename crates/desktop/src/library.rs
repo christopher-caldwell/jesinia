@@ -1730,7 +1730,7 @@ impl Workbench {
             }
             view=view.child(div().mt_3().p_4().rounded_lg().border_1().border_color(rgb(BORDER)).flex().flex_col().gap_2()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("Experimental word timing"))
-                .child(caption("Whisper can retain estimated word times for speaker review. These estimates are not verified alignments."))
+                .child(caption("Whisper and Parakeet can retain estimated word times for speaker review. These estimates are not verified alignments."))
                 .child(button("transcribe-estimated-words","Transcribe with word estimates").self_start().disabled(!track.available||self.busy()).on_click(cx.listener(|this,_,_,cx|this.process(false,true,cx)))));
         }
         div()

@@ -15,6 +15,8 @@ use std::{
 };
 use tokio::process::Command;
 
+pub const PARAKEET_ID: &str = "parakeet-tdt-0.6b-v3";
+const PARAKEET_REV: &str = "14bad591109f9512ad41f964d38c55b3c5d4a67e";
 pub const WHISPER_REV: &str = "5359861c739e955e79d9a303bcbc70fb988958b1";
 pub const SPEAKRS_REV: &str = "67f963b6a1d94fcd4678948237b3cc8bd69bf1d8";
 pub const NEMOTRON_REV: &str = "1b0b133f6f8820292010afd776d8f9fbc9fca17e";
@@ -142,7 +144,7 @@ impl ModelFiles {
             && cache
                 .as_ref()
                 .is_some_and(|c| c["revision"] == revision && c["files"] == fingerprints);
-        let mut detail = json!({"runtime":if category=="asr"{"whisper-rs 0.16.0 / whisper.cpp"}else if id.starts_with("nemotron3-"){"FluidAudio Nemotron subset 1b0ed50d / CoreML CPU+GPU"}else if id.ends_with("-cpu"){"speakrs 0.7.0 / native CPU"}else{"speakrs 0.7.0 / CoreML"},"offline_processing":true,"required_files":files.len(),"verification_basis":if full{"sha256_against_pinned_catalog"}else{"cached_sha256_plus_file_size_and_mtime"},"provides_voice_embeddings":id==SPEAKRS_ID||id=="speakrs-community-1-cpu","speaker_capacity":if id.starts_with("nemotron3-"){Some(8)}else{None}});
+        let mut detail = json!({"runtime":if id==PARAKEET_ID{"parakeet-rs 0.5.0 / ONNX Runtime CPU INT8"}else if category=="asr"{"whisper-rs 0.16.0 / whisper.cpp"}else if id.starts_with("nemotron3-"){"FluidAudio Nemotron subset 1b0ed50d / CoreML CPU+GPU"}else if id.ends_with("-cpu"){"speakrs 0.7.0 / native CPU"}else{"speakrs 0.7.0 / CoreML"},"offline_processing":true,"required_files":files.len(),"verification_basis":if full{"sha256_against_pinned_catalog"}else{"cached_sha256_plus_file_size_and_mtime"},"provides_voice_embeddings":id==SPEAKRS_ID||id=="speakrs-community-1-cpu","speaker_capacity":if id.starts_with("nemotron3-"){Some(8)}else{None}});
         if full {
             // A failed explicit check must invalidate an older verification receipt.
             match std::fs::remove_file(directory.join("verified.json")) {
@@ -177,7 +179,7 @@ impl ModelFiles {
             }
         }
         Ok(ModelInfo {
-            experimental_word_timestamps: id.starts_with("whisper-"),
+            experimental_word_timestamps: id == PARAKEET_ID || id.starts_with("whisper-"),
             id: id.into(),
             category: category.into(),
             revision: revision.into(),
@@ -206,6 +208,17 @@ fn catalog(
     CapabilityError,
 > {
     match id {
+        PARAKEET_ID => Ok((
+            "asr",
+            PARAKEET_REV,
+            "CC-BY-4.0 · NVIDIA Parakeet TDT v3, INT8 ONNX conversion by istupakov",
+            "istupakov/parakeet-tdt-0.6b-v3-onnx",
+            vec![
+                "encoder-model.int8.onnx".into(),
+                "decoder_joint-model.int8.onnx".into(),
+                "vocab.txt".into(),
+            ],
+        )),
         "whisper-base.en" => Ok((
             "asr",
             WHISPER_REV,
@@ -346,6 +359,7 @@ impl LocalModels for ModelFiles {
             [
                 "whisper-base.en",
                 "whisper-small.en",
+                PARAKEET_ID,
                 SPEAKRS_ID,
                 "speakrs-community-1-cpu",
                 "nemotron3-fast128",

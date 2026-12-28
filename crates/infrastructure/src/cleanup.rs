@@ -351,14 +351,7 @@ fn known_path<'a>(relative: &'a str, run_id: &str) -> io::Result<Vec<&'a str>> {
     }
     let valid = match p.as_slice() {
         [_, _, _, "audio.f32" | "request.json"] => true,
-        [_, _, _, "whisper-chunks", name] => name
-            .strip_prefix("chunk-")
-            .and_then(|v| v.strip_suffix(".json"))
-            .is_some_and(|v| {
-                v.len() == 4
-                    && v.bytes().all(|b| b.is_ascii_digit())
-                    && v.parse::<usize>().is_ok_and(|v| v < 120)
-            }),
+        [_, _, _, folder, name] => crate::whisper_resume::is_checkpoint(folder, name),
         _ => false,
     };
     if !valid {

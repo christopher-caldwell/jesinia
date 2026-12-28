@@ -239,7 +239,7 @@ enum PreloadMode {
 }
 #[derive(Subcommand)]
 enum Models {
-    /// Refresh the selected Whisper model while listening. Off allows idle eviction.
+    /// Refresh the selected transcription model while listening. Off allows idle eviction.
     DictationPreload {
         #[arg(value_enum)]
         mode: PreloadMode,

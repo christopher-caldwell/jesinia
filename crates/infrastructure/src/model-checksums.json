@@ -21,6 +21,15 @@
       "monolithic/v2/Nemotron3Diarizer_offline.mlmodelc/weights/weight.bin": "bab76e5f190d0e4a4e174e7fcb1e9beea58c6b2be56e665e2cac8fba6d10f7f1"
     }
   },
+  "parakeet-tdt-0.6b-v3": {
+    "bytes": 660024212,
+    "revision": "14bad591109f9512ad41f964d38c55b3c5d4a67e",
+    "sha256": {
+      "decoder_joint-model.int8.onnx": "4a4a463225c6fb65618ce2d26b4a38e825a372a170b7dcbc1cd23a3e6d6dc5b0",
+      "encoder-model.int8.onnx": "9aae7296cc0207f48dab8f983a8a359ec21cf7bdc224d0e70af1a817681cc441",
+      "vocab.txt": "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"
+    }
+  },
   "speakrs-community-1-coreml": {
     "bytes": 272600614,
     "revision": "67f963b6a1d94fcd4678948237b3cc8bd69bf1d8",

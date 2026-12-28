@@ -920,3 +920,29 @@ printf '%s\n' '{"type":"thread.started"}' '{"type":"turn.started"}' "{\"type\":\
     assert!(!invoke(&["meetings", "notes", "generate", id]).0);
     assert!(invoke(&["meetings", "notes", "export", id]).0);
 }
+
+#[test]
+fn parakeet_is_downloadable_but_not_implicitly_installed_or_selected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let id = "parakeet-tdt-0.6b-v3";
+    let (status, listed) = run(root, &["models", "list"]);
+    assert_eq!(status, 0);
+    let model = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == id)
+        .unwrap();
+    assert_eq!(model["category"], "asr");
+    assert_eq!(model["bytes"], 660_024_212);
+    assert_eq!(model["installed"], false);
+    assert_eq!(model["verified"], false);
+    assert_eq!(model["detail"]["required_files"], 3);
+    assert_ne!(run(root, &["models", "select", id]).0, 0);
+    assert_eq!(
+        run(root, &["models", "selected"]).1["data"]["asr"],
+        "whisper-base.en"
+    );
+    assert!(!root.join("models").join(id).exists());
+}
