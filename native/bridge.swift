@@ -80,11 +80,41 @@ func fieldState(_ values: [AnyObject]) -> FieldState {
     else if value?.isEmpty == true { selection = CFRange(location: 0, length: 0) }
     return FieldState(value: value, selection: selection, focused: CFGetTypeID(values[2]) == CFBooleanGetTypeID() ? (values[2] as! Bool) : nil)
 }
+// Some custom editors expose text ranges but omit AXValue. Require an actual
+// string reply even for a zero-length range. Missing data never means empty.
+func verifiedRangeText(_ result: AnyObject?, length: Int) -> String? {
+    guard let text = result as? String, text.utf16.count == length else { return nil }
+    return text
+}
+func fieldText(_ element: AXUIElement) -> String? {
+    func attribute(_ name: String) -> AnyObject? {
+        var result: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, name as CFString, &result) == .success else { return nil }
+        return result
+    }
+    if let text = attribute(kAXValueAttribute) as? String { return text }
+    guard let count = attribute(kAXNumberOfCharactersAttribute) as? NSNumber,
+          let length = Int(exactly: count), (0...1_000_000).contains(length) else { return nil }
+    var range = CFRange(location: 0, length: length)
+    var result: CFTypeRef?
+    guard let axRange = AXValueCreate(.cfRange, &range),
+          AXUIElementCopyParameterizedAttributeValue(element, kAXStringForRangeParameterizedAttribute as CFString, axRange, &result) == .success else { return nil }
+    return verifiedRangeText(result, length: length)
+}
 func readFieldState(_ element: AXUIElement) -> FieldState {
     var values: CFArray?
-    let attributes = [kAXValueAttribute, kAXSelectedTextRangeAttribute, kAXFocusedAttribute] as CFArray
-    guard AXUIElementCopyMultipleAttributeValues(element, attributes, AXCopyMultipleAttributeOptions(), &values) == .success, let values = values else { return fieldState([]) }
-    return fieldState(values as [AnyObject])
+    let attributes = [kAXValueAttribute, kAXSelectedTextRangeAttribute, kAXFocusedAttribute]
+    let status = AXUIElementCopyMultipleAttributeValues(element, attributes as CFArray, AXCopyMultipleAttributeOptions(), &values)
+    var reply = (values as? [AnyObject]) ?? []
+    if status != .success || reply.count != 3 {
+        reply = attributes.map { name in
+            var result: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, name as CFString, &result) == .success, let result else { return kCFNull }
+            return result
+        }
+    }
+    if !(reply[0] is String), let text = fieldText(element) { reply[0] = text as NSString }
+    return fieldState(reply)
 }
 // The last check before paste events. The app and the element cannot be read in one request, so
 // they are read in turn: field, app, field, app. The second field read sees a change during the
@@ -280,9 +310,14 @@ final class TrackWriter {
             return short
         }
         lock.lock(); let stalled=healthyFrames>0 && monotonic()-lastCallback>3; lock.unlock(); if stalled{errors.append("Source stalled before finalization")}
-        lock.lock(); let drops = dropped; lock.unlock()
+        lock.lock(); let drops = dropped; let lastWrite = lastCallback; let release = cutoff; lock.unlock()
         // Undated or missing audio moves later samples by an unknown amount, so the track cannot be placed in the recording.
-        return ["startOffsetMs": (undatedAudio || short ? nil : first).map { max(0, Int(($0-origin)*1000)) } as Any? ?? NSNull(), "sampleRate": rate, "writtenFrameCount": written, "timelineFrameCount": timeline, "droppedBuffers": drops, "gaps": gaps, "errors": errors, "peakAmplitude": peak, "firstBufferReceived": first != nil]
+        var result: [String: Any] = ["startOffsetMs": (undatedAudio || short ? nil : first).map { max(0, Int(($0-origin)*1000)) } as Any? ?? NSNull(), "sampleRate": rate, "writtenFrameCount": written, "timelineFrameCount": timeline, "droppedBuffers": drops, "gaps": gaps, "errors": errors, "peakAmplitude": peak, "firstBufferReceived": first != nil]
+        if let release = release {
+            if lastWrite > 0 { result["lastBufferWriteRelativeToCutoffSeconds"] = lastWrite - release }
+            result["reportRelativeToCutoffSeconds"] = monotonic() - release
+        }
+        return result
     }
 }
 func copyBuffer(_ original: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
@@ -370,7 +405,9 @@ func record(_ o: [String: Any]) async throws -> [String: Any] {
             let mh=mic.health();let sh=system.health();emit(["event":"health","elapsed_seconds":elapsed,"microphone":mh,"system":sh]);lastHealth=elapsed
             if elapsed>=12 && mh["first_buffer_ready"] as? Bool != true && sh["first_buffer_ready"] as? Bool != true {startupErrors.append("No source delivered usable buffers within 12 seconds");break}
         }
-        try await Task.sleep(nanoseconds:100_000_000)
+        // Detect the stop command promptly. finishCapture still waits for the
+        // microphone buffers covering the actual key release.
+        try await Task.sleep(nanoseconds: dictation ? 15_000_000 : 100_000_000)
     }
     if dictation { try await finishCapture(mic,cutoff:stop.requested() ?? monotonic()); checkDevice(monotonic()-origin) }
     engine?.inputNode.removeTap(onBus:0);engine?.stop();if let stream=stream{do{try await stream.stopCapture()}catch{startupErrors.append(error.localizedDescription)}}
@@ -385,32 +422,89 @@ func record(_ o: [String: Any]) async throws -> [String: Any] {
 struct Binding: Decodable {let id:String;let key:String;let modifiers:[String];let enabled:Bool}
 final class Hotkeys {
     var port: CFMachPort?;var bindings:[Binding]=[];var down:[Int64:(binding:String,press:ClockSample)]=[:]
-    let keycodes:[String:Int64]=["home":115,"end":119,"pageup":116,"pagedown":121,"f1":122,"f2":120,"f3":99,"f4":118,"f5":96,"f6":97,"f7":98,"f8":100,"f9":101,"f10":109,"f11":103,"f12":111,"space":49,"escape":53]
+    let keycodes:[String:Int64]=["home":115,"end":119,"pageup":116,"pagedown":121,"f1":122,"f2":120,"f3":99,"f4":118,"f5":96,"f6":97,"f7":98,"f8":100,"f9":101,"f10":109,"f11":103,"f12":111,"space":49,
+        "f13":105,"f14":107,"f15":113,"f16":106,"f17":64,"f18":79,"f19":80,"f20":90,
+        "left":123,"right":124,"up":126,"down":125,"tab":48,"enter":36,"backspace":51,"delete":117,
+        "right_cmd":54,"right_alt":61,"right_shift":60,"fn":63,"right_ctrl":62,"1":18,"2":19,"3":20,"4":21,"5":23,"6":22,"7":26,"8":28,"9":25,"0":29]
     // Returns whether the event is consumed.
     func dispatch(_ type:CGEventType,_ event:CGEvent,target:() throws->[String:Any],send:([String:Any])->Void)->Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {down.removeAll();send(["event":"cancel","reason":"event_tap_disabled"]);if let port=port{CGEvent.tapEnable(tap:port,enable:true)};return false}
         let code=event.getIntegerValueField(.keyboardEventKeycode)
-        if type == .keyUp, let owner=down.removeValue(forKey:code){send(keyUpEvent(binding:owner.binding,timestamp:NSEvent(cgEvent:event)?.timestamp,press:owner.press,handling:clockSample()));return true}
-        guard type == .keyDown else{return false}
+        // Modifier keys have no ordinary keyDown/keyUp pair. Inspect the
+        // changed physical key, never the Fn flag on an arrow or F-key event.
+        let pressed: Bool
+        switch (type, code) {
+        case (.flagsChanged, 63):
+            pressed = event.flags.contains(.maskSecondaryFn)
+        case (.flagsChanged, 54), (.flagsChanged, 60...62):
+            // Device-specific NX masks identify a release while the opposite side stays down.
+            let masks: (UInt64, UInt64, CGEventFlags)
+            switch code {
+            case 54: masks = (0x18, 0x10, .maskCommand)
+            case 60: masks = (0x06, 0x04, .maskShift)
+            case 61: masks = (0x60, 0x40, .maskAlternate)
+            default: masks = (0x2001, 0x2000, .maskControl)
+            }
+            let sides = event.flags.rawValue & masks.0
+            pressed = sides == 0 ? event.flags.contains(masks.2) : sides & masks.1 != 0
+        case (.flagsChanged, _): return false
+        case (.keyDown, _): pressed = true
+        case (.keyUp, _): pressed = false
+        default: return false
+        }
+        if !pressed {
+            guard let owner = down.removeValue(forKey: code) else { return false }
+            send(keyUpEvent(binding: owner.binding, timestamp: NSEvent(cgEvent: event)?.timestamp,
+                            press: owner.press, handling: clockSample()))
+            return true
+        }
+        if code == 53 {
+            guard !down.isEmpty else { return false }
+            down.removeAll()
+            send(["event":"cancel","reason":"escape"])
+            return true
+        }
         if down[code] != nil{return true}
+        // Holding the key after Escape must not restart a cancelled dictation.
+        if type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return false }
         // Sampled before the slow focus lookup, to precede even a short hold's release.
         let press=clockSample()
         var modifiers:[String]=[];for (flag,name) in [(CGEventFlags.maskCommand,"cmd"),(.maskControl,"ctrl"),(.maskAlternate,"alt"),(.maskShift,"shift")]{if event.flags.contains(flag){modifiers.append(name)}}
-        if let binding=bindings.first(where:{keycodes[$0.key.lowercased()]==code && $0.modifiers.sorted()==modifiers.sorted()}){down[code]=(binding.id,press);do{send(["event":"down","binding":binding.id,"target":try target()])}catch{send(["event":"unavailable","reason":error.localizedDescription])};return true}
-        // Escape cancels only when it is not itself a configured shortcut.
-        if code == 53 && !down.isEmpty { down.removeAll();send(["event":"cancel","reason":"escape"]);return true }
+        if let own = [54:"cmd", 60:"shift", 61:"alt", 62:"ctrl"][code] {
+            modifiers.removeAll { $0 == own }
+        }
+        // Resolve only modified letter candidates using the current keyboard layout.
+        // Releases still use the physical key that owned the press.
+        var letter: String?
+        if type == .keyDown && modifiers.contains(where: { $0 != "shift" })
+            && bindings.contains(where: { isLetter($0.key) && $0.modifiers.sorted() == modifiers.sorted() }) {
+            letter = NSEvent(cgEvent: event)?.characters(byApplyingModifiers: [])?.lowercased()
+        }
+        if let binding=bindings.first(where:{(keycodes[$0.key.lowercased()]==code || letter == $0.key.lowercased()) && $0.modifiers.sorted()==modifiers.sorted()}){down[code]=(binding.id,press);do{send(["event":"down","binding":binding.id,"target":try target()])}catch{send(["event":"unavailable","reason":error.localizedDescription])};return true}
         return false
+    }
+    private func isLetter(_ key: String) -> Bool {
+        key.count == 1 && key.first?.isASCII == true && key.first?.isLetter == true
     }
     func run(path:String) throws {
         bindings=try JSONDecoder().decode([Binding].self,from:Data(contentsOf:URL(fileURLWithPath:path))).filter(\.enabled)
-        for b in bindings{guard keycodes[b.key.lowercased()] != nil else{throw failure("Unsupported native shortcut key: "+b.key)}}
-        let mask=CGEventMask(1<<CGEventType.keyDown.rawValue | 1<<CGEventType.keyUp.rawValue)
+        for b in bindings{guard keycodes[b.key.lowercased()] != nil || isLetter(b.key) else{throw failure("Unsupported native shortcut key: "+b.key)}}
+        let mask=CGEventMask(1<<CGEventType.keyDown.rawValue | 1<<CGEventType.keyUp.rawValue | 1<<CGEventType.flagsChanged.rawValue)
         let pointer=Unmanaged.passUnretained(self).toOpaque()
         port=CGEvent.tapCreate(tap:.cgSessionEventTap,place:.headInsertEventTap,options:.defaultTap,eventsOfInterest:mask,callback:{_,type,event,pointer in
             guard let pointer=pointer else{return Unmanaged.passUnretained(event)};let this=Unmanaged<Hotkeys>.fromOpaque(pointer).takeUnretainedValue()
             return this.dispatch(type,event,target:{try target()},send:emit) ? nil:Unmanaged.passUnretained(event)
         },userInfo:pointer)
-        guard let port=port else{throw failure("Cannot install event tap; Input Monitoring/Accessibility permission or a conflicting registration may be blocking it")}
+        guard let port = port else {
+            var missing: [String] = []
+            if !AXIsProcessTrusted() { missing.append("Accessibility") }
+            if !CGPreflightListenEventAccess() { missing.append("Input Monitoring") }
+            if !missing.isEmpty {
+                let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "Parakeet Local"
+                throw failure("Enable " + name + " under Privacy & Security → " + missing.joined(separator: " and ") + ". Reopen the app and retry.")
+            }
+            throw failure("macOS could not start the shortcut listener. Check for another app using the same shortcuts and retry.")
+        }
         let source=CFMachPortCreateRunLoopSource(kCFAllocatorDefault,port,0);CFRunLoopAddSource(CFRunLoopGetCurrent(),source,.commonModes);CGEvent.tapEnable(tap:port,enable:true);emit(["event":"hotkeys_ready","active":bindings.count]);CFRunLoopRun()
     }
 }
@@ -438,6 +532,10 @@ func captureSelfTest(_ root: URL) async throws -> [String: Any] {
     let b = try writer("late-delivery"); feed(b, -1000, -200)
     let late = Task { try await Task.sleep(nanoseconds: 400_000_000); feed(b, -200, 0) }
     try await finishCapture(b, cutoff: release); try await late.value; try check("late-delivery", b, errors: false, frames: 16000)
+    let lateReport = try b.report()
+    guard let lastWrite = lateReport["lastBufferWriteRelativeToCutoffSeconds"] as? Double,
+          let reported = lateReport["reportRelativeToCutoffSeconds"] as? Double,
+          reported >= lastWrite, lastWrite > 0 else { throw failure("missing late buffer timings") }
     let c = try writer("resumed"); feed(c, -1000, -700); feed(c, -300, 100); try await finishCapture(c, cutoff: release); try check("resumed", c, errors: true, frames: 16000, gaps: true)
     let d = try writer("untimed"); for _ in 0..<7 { d.enqueue(audio(100), hostSeconds: nil) }
     let after = Task { for _ in 0..<4 { try await Task.sleep(nanoseconds: 100_000_000); d.enqueue(audio(100), hostSeconds: nil) } }
@@ -582,6 +680,10 @@ func deliverySelfTest() throws -> [String: Any] {
     let unreported = AXValueCreate(.cfRange, [CFRange(location: 2, length: 1)])!
     let read = fieldState(["abcd" as CFString, unreported, kCFBooleanTrue])
     guard read.value == "abcd", read.selection?.location == 2, read.selection?.length == 1, read.focused == true, fieldState(["abcd" as CFString, kCFNull, kCFNull]).selection == nil, fieldState(["" as CFString, kCFNull, kCFNull]).selection?.location == 0 else { throw failure("field reply misread") }
+    guard verifiedRangeText(nil, length: 0) == nil,
+          verifiedRangeText("" as NSString, length: 0) == "",
+          verifiedRangeText("😀" as NSString, length: 2) == "😀",
+          verifiedRangeText("abc" as NSString, length: 4) == nil else { throw failure("invalid accessibility range text") }
     // Shortcut dispatch with events that are built but never posted.
     let hotkeys = Hotkeys()
     hotkeys.bindings = [Binding(id: "f6", key: "f6", modifiers: [], enabled: true), Binding(id: "ctrl-escape", key: "escape", modifiers: ["ctrl"], enabled: true)]
@@ -594,19 +696,74 @@ func deliverySelfTest() throws -> [String: Any] {
     try key(97, down: true)
     try key(53, down: true, flags: .maskControl); try key(53, down: true, flags: .maskControl); try key(53, down: false)
     try key(97, down: false)
-    guard sent == ["down f6", "down ctrl-escape", "up ctrl-escape", "up f6"] else { throw failure("escape binding during a hold: \(sent)") }
+    guard sent == ["down f6", "cancel escape"] else { throw failure("escape binding during a hold: \(sent)") }
     sent = []; try key(97, down: true); try key(53, down: true); try key(97, down: false)
     guard sent == ["down f6", "cancel escape"] else { throw failure("plain escape during a hold: \(sent)") }
+    guard let repeatKey = CGEvent(keyboardEventSource: nil, virtualKey: 97, keyDown: true) else { throw failure("Cannot create repeat") }
+    repeatKey.flags = []
+    repeatKey.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+    let consumed = hotkeys.dispatch(.keyDown, repeatKey, target: { [:] }, send: { _ in sent.append("unexpected repeat") })
+    guard !consumed && sent == ["down f6", "cancel escape"] else { throw failure("repeat restarted cancelled hold") }
+    hotkeys.bindings = [Binding(id: "right", key: "right_ctrl", modifiers: [], enabled: true),
+                        Binding(id: "fn", key: "fn", modifiers: [], enabled: true),
+                        Binding(id: "number", key: "1", modifiers: ["ctrl"], enabled: true)]
+    func flags(_ code: CGKeyCode, _ flags: CGEventFlags) throws {
+        guard let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true) else { throw failure("Cannot create flags event") }
+        event.type = .flagsChanged
+        event.flags = flags
+        _ = hotkeys.dispatch(.flagsChanged, event, target: { [:] }, send: {
+            sent.append("\($0["event"]!) \($0["binding"]!)")
+        })
+    }
+    sent = []
+    try flags(59, .maskControl)
+    try key(18, down: true, flags: .maskControl)
+    try flags(59, [])
+    try key(18, down: false)
+    guard sent == ["down number", "up number"] else { throw failure("Left Control + 1") }
+    sent = []
+    try flags(62, [.maskControl, CGEventFlags(rawValue: 0x2000)])
+    try flags(62, .maskControl)
+    try flags(59, .maskControl)
+    try flags(62, [.maskControl, CGEventFlags(rawValue: 1)])
+    guard sent == ["down right", "up right"] else { throw failure("Right Control hold") }
+    sent = []
+    try key(126, down: true, flags: .maskSecondaryFn)
+    try flags(63, .maskSecondaryFn)
+    try flags(63, [])
+    guard sent == ["down fn", "up fn"] else { throw failure("Fn hold") }
+    for (code, name, mask) in [(54, "right_cmd", CGEventFlags.maskCommand), (60, "right_shift", .maskShift), (61, "right_alt", .maskAlternate)] {
+        hotkeys.bindings = [Binding(id: name, key: name, modifiers: [], enabled: true)]
+        sent = []
+        try flags(CGKeyCode(code), mask)
+        try flags(CGKeyCode(code), [])
+        guard sent == ["down " + name, "up " + name] else { throw failure(name + " hold") }
+    }
     let sample = clockSample()
     guard abs(continuous() - (sample.awake + sample.sleepOffset)) < 1 else { throw failure("sleep offset does not relate the two clocks") }
-    return ["passed": true, "cases": 35]
+    return ["passed": true, "cases": 43]
 }
+@MainActor
+func playSource(_ path: String, startMs: Int64) async throws {
+    let player = try AVAudioPlayer(contentsOf: URL(fileURLWithPath: path))
+    let start = Double(startMs) / 1000
+    guard start >= 0, start < player.duration else { throw failure("Choose a position before the end of the audio") }
+    player.currentTime = start
+    guard player.play() else { throw failure("Couldn’t start audio playback") }
+    while player.isPlaying {
+        try await Task.sleep(nanoseconds: 75_000_000)
+    }
+}
+
 @main struct Bridge {
     static func main() async {
         do {
             let parent=getppid();if parent==1{exit(1)};let watchdog=DispatchSource.makeTimerSource(queue:DispatchQueue.global());watchdog.schedule(deadline:.now()+1,repeating:1);watchdog.setEventHandler{if getppid() != parent{exit(1)}};watchdog.resume();defer{watchdog.cancel()}
             let args=CommandLine.arguments;guard args.count>=2 else{throw failure("Expected devices, permissions, target, insert, record, or hotkeys")}
             switch args[1]{
+            case "play-source":
+                guard args.count == 4, let startMs = Int64(args[3]) else { throw failure("Playback needs a file and a start time") }
+                try await playSource(args[2], startMs: startMs)
             case "clipboard-self-test":emit(try clipboardSelfTest())
             case "delivery-self-test":emit(try deliverySelfTest())
             case "capture-self-test":guard args.count==3 else{throw failure("capture self-test requires an empty scratch directory")};emit(try await captureSelfTest(URL(fileURLWithPath:args[2])))

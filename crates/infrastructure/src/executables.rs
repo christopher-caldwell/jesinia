@@ -21,6 +21,20 @@ pub fn native_helper(name: &str, setting: &str) -> PathBuf {
     name.into()
 }
 
+pub fn youtube_downloader() -> PathBuf {
+    if let Some(path) = env::var_os("PARAKEET_YT_DLP") {
+        return path.into();
+    }
+    if let Some(home) = env::var_os("HOME") {
+        let bundled =
+            PathBuf::from(home).join("Library/Application Support/MacParakeet/bin/yt-dlp");
+        if executable(&bundled) {
+            return bundled;
+        }
+    }
+    media_tool("yt-dlp", "PARAKEET_YT_DLP")
+}
+
 pub fn media_tool(name: &str, setting: &str) -> PathBuf {
     if let Some(path) = env::var_os(setting) {
         return path.into();
@@ -49,7 +63,7 @@ pub(crate) fn media_tool_error(
     parakeet_application::CapabilityError::new(error)
 }
 
-fn executable(path: &Path) -> bool {
+pub(crate) fn executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|metadata| {
         #[cfg(unix)]
         {

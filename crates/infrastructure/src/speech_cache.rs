@@ -1,6 +1,6 @@
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -10,11 +10,17 @@ pub struct Cached<T> {
     pub model: T,
     pub last_used: Instant,
 }
+pub enum AsrContext {
+    Whisper(whisper_rs::WhisperContext),
+    Parakeet(Box<parakeet_rs::ParakeetTDT>),
+}
 #[derive(Default)]
 pub struct SpeechCache {
-    pub whisper: Mutex<Option<Cached<whisper_rs::WhisperContext>>>,
+    pub asr: Mutex<Option<Cached<AsrContext>>>,
     pub embedding: Mutex<Option<Cached<speakrs::inference::EmbeddingModel>>>,
     cleanup_started: AtomicBool,
+    pub whisper_idle_evictions: AtomicU64,
+    pub asr_idle_evictions: AtomicU64,
 }
 impl SpeechCache {
     pub fn start_cleanup(this: &Arc<Self>) {
@@ -29,17 +35,23 @@ impl SpeechCache {
                 let _ = tokio::task::spawn_blocking(move || {
                     // Never wait for inference, and drop SDK resources off the UI
                     // thread and outside the cache locks.
-                    let whisper = cache
-                        .whisper
+                    let asr = cache
+                        .asr
                         .try_lock()
                         .ok()
                         .and_then(|mut slot| take_expired(&mut slot));
+                    if matches!(asr.as_ref().map(|c| &c.model), Some(AsrContext::Whisper(_))) {
+                        cache.whisper_idle_evictions.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if asr.is_some() {
+                        cache.asr_idle_evictions.fetch_add(1, Ordering::Relaxed);
+                    }
                     let embedding = cache
                         .embedding
                         .try_lock()
                         .ok()
                         .and_then(|mut slot| take_expired(&mut slot));
-                    drop((whisper, embedding));
+                    drop((asr, embedding));
                 })
                 .await;
             }

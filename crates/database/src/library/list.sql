@@ -1,5 +1,5 @@
-SELECT id, source_key, source_kind, source_title, title_override, created_at, duration_ms, metadata FROM recordings
-WHERE ?1 IS NULL OR instr(lower(COALESCE(title_override,source_title)),lower(?1))>0
+SELECT id, source_key, source_kind, source_title, title_override, generated_title, created_at, duration_ms, metadata FROM recordings
+WHERE ?1 IS NULL OR instr(lower(COALESCE(title_override,generated_title,source_title)),lower(?1))>0
  OR id IN (
  SELECT s.recording_id FROM current_transcript_segments s
  -- Every correction publication stores the effective text snapshot, including

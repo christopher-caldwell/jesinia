@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO meeting_notes_revisions(id,recording_id,data) VALUES (?1,?2,?3)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "f0b76ff7e7683007b17d4fc079c7540590368a5c13ffc33fe02deccf341f0dbb"
+}

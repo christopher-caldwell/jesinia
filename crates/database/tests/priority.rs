@@ -57,11 +57,18 @@ fn log(root: &Path) -> Vec<String> {
         .collect()
 }
 
-struct Models;
+struct Models(PathBuf);
 #[async_trait]
 impl LocalModels for Models {
     async fn selection(&self) -> Result<ModelSelection, CapabilityError> {
-        Ok(Default::default())
+        let off = self.0.join("preload-off").exists();
+        if off {
+            std::fs::write(self.0.join("off-observed"), []).unwrap();
+        }
+        Ok(ModelSelection {
+            dictation_preload: !off,
+            ..Default::default()
+        })
     }
     async fn list(&self) -> Result<Vec<ModelInfo>, CapabilityError> {
         Ok(vec![])
@@ -102,6 +109,11 @@ struct Engine {
 }
 #[async_trait]
 impl SpeechProcessing for Engine {
+    async fn warm_dictation(&self, model: &str) -> Result<PreloadState, CapabilityError> {
+        std::fs::write(self.root.join("warming"), model).unwrap();
+        // Even a stalled preload must not prevent key handling or shutdown.
+        std::future::pending().await
+    }
     async fn process(
         &self,
         _: &RunProcessingInput,
@@ -217,6 +229,7 @@ impl AudioCapture for Capture {
                 source_kind: "meeting".into(),
                 source_title: "Synthetic".into(),
                 title_override: None,
+                generated_title: None,
                 created_at: "2026-01-01".into(),
                 duration_ms: Some(1000),
                 metadata: json!({}),
@@ -304,7 +317,7 @@ async fn compose(root: &Path, reservation: Arc<dyn PriorityReservation>) -> App 
     }
     let store = Arc::new(SqliteStore::new(open_existing(&database).await.unwrap()));
     let ownership = Arc::new(FileProcessingOwnership::for_database(&database).unwrap());
-    let models = Arc::new(Models);
+    let models = Arc::new(Models(root.into()));
     let engine = Arc::new(Engine {
         root: root.into(),
         reservation: reservation.clone(),
@@ -365,6 +378,7 @@ fn meeting_input() -> RecordMeetingInput {
             system_audio: true,
             title: "Synthetic meeting".into(),
             maximum_seconds: 1,
+            app_fallback_title: false,
             final_transcription: None,
             release: None,
         },
@@ -561,6 +575,10 @@ async fn dictation_waits_past_the_insertion_limit_and_keeps_the_text() {
         .unwrap();
     assert_eq!(receipt.status, "retained_after_failure");
     assert_eq!(receipt.raw, WORDS);
+    assert!(receipt.timings.transcription_seconds.unwrap() >= 0.3);
+    assert!(receipt.timings.transform_seconds.is_some());
+    assert!(receipt.timings.insertion_seconds.is_some());
+    assert!(receipt.timings.release_to_outcome_seconds.is_none());
     assert!(receipt.failure.unwrap().contains("expired"));
     assert!(app.delivery.inserted.lock().unwrap().is_empty());
 }
@@ -630,6 +648,11 @@ async fn stopping_the_listener_ends_the_wait_for_the_model() {
     let stop = Arc::new(AtomicBool::new(false));
     let signal = stop.clone();
     let listening = tokio::spawn(async move { listener.run("synthetic".into(), signal).await });
+    until("listener warming selected model", async || {
+        std::fs::read_to_string(tmp.path().join("warming")).ok()
+            == Some(ModelSelection::default().asr)
+    })
+    .await;
     keys.send(ShortcutEvent::Down {
         binding: "f6".into(),
         target: target(),
@@ -653,7 +676,19 @@ async fn stopping_the_listener_ends_the_wait_for_the_model() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(app.store.dictations().await.unwrap()[0].status, "cancelled");
+    let receipt = app.store.dictations().await.unwrap().remove(0);
+    assert_eq!(receipt.status, "cancelled");
+    let timings = &receipt.timings;
+    assert!(timings.release_to_outcome_seconds.unwrap() >= timings.transcription_seconds.unwrap());
+    assert_eq!(
+        timings.preload_at_press.unwrap().state,
+        PreloadState::Preparing
+    );
+    assert!(timings.insertion_seconds.is_none());
+    let mut legacy = serde_json::to_value(receipt).unwrap();
+    legacy.as_object_mut().unwrap().remove("timings");
+    let restored: DictationReceipt = serde_json::from_value(legacy).unwrap();
+    assert!(restored.timings.transcription_seconds.is_none());
     assert!(app.delivery.inserted.lock().unwrap().is_empty());
 }
 
@@ -705,4 +740,41 @@ async fn a_failed_reservation_still_records_and_waits_for_the_model() {
         .unwrap()
         .unwrap();
     assert_eq!(receipt.status, "inserted", "{:?}", receipt.failure);
+}
+
+#[tokio::test]
+async fn disabled_preload_skips_the_engine_and_stops_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = app(tmp.path()).await;
+    std::fs::write(tmp.path().join("preload-off"), []).unwrap();
+    app.settings
+        .save_shortcuts(&[Shortcut {
+            id: "f6".into(),
+            key: "f6".into(),
+            modifiers: vec![],
+            enabled: true,
+        }])
+        .await
+        .unwrap();
+    let (_keys, events) = tokio::sync::mpsc::channel(2);
+    let listener = DictationListener::new(
+        Arc::new(Keys(Mutex::new(Some(events)))),
+        app.settings,
+        app.dictation,
+        Arc::new(Silent),
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let signal = stop.clone();
+    let task = tokio::spawn(async move { listener.run("synthetic".into(), signal).await });
+    until("read disabled preference", async || {
+        tmp.path().join("off-observed").exists()
+    })
+    .await;
+    stop.store(true, Ordering::SeqCst);
+    tokio::time::timeout(LIMIT, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!tmp.path().join("warming").exists());
 }

@@ -191,6 +191,21 @@ impl Drop for PlaybackScratch {
 #[derive(Clone)]
 pub struct LocalPlayback {
     pub root: std::path::PathBuf,
+    pub native_player: std::path::PathBuf,
+}
+impl LocalPlayback {
+    async fn play_file(&self, path: &Path, start_ms: i64) -> Result<bool, CapabilityError> {
+        let status = Command::new(&self.native_player)
+            .arg("play-source")
+            .arg(path)
+            .arg(start_ms.to_string())
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .status()
+            .await
+            .map_err(CapabilityError::new)?;
+        Ok(status.success())
+    }
 }
 #[async_trait::async_trait]
 impl parakeet_application::AudioPlayback for LocalPlayback {
@@ -243,6 +258,47 @@ impl parakeet_application::AudioPlayback for LocalPlayback {
             return Err(CapabilityError::message("audio playback failed"));
         }
         Ok(())
+    }
+
+    async fn play_from(&self, track: &AudioTrack, start_ms: i64) -> Result<(), CapabilityError> {
+        validate_source(track)?;
+        if self.play_file(Path::new(&track.path), start_ms).await? {
+            return Ok(());
+        }
+
+        // Fall back to a small local audio file for formats AVAudioPlayer cannot open.
+        tokio::fs::create_dir_all(&self.root)
+            .await
+            .map_err(CapabilityError::new)?;
+        let scratch = PlaybackScratch(
+            self.root
+                .join(format!("{}.m4a", parakeet_application::new_id())),
+        );
+        let status = Command::new(media_tool("ffmpeg", "PARAKEET_FFMPEG"))
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-ss",
+            ])
+            .arg(format!("{:.3}", start_ms as f64 / 1000.))
+            .arg("-i")
+            .arg(&track.path)
+            .args(["-map", "0:a:0", "-vn", "-c:a", "aac", "-b:a", "96k", "-n"])
+            .arg(&scratch.0)
+            .kill_on_drop(true)
+            .status()
+            .await
+            .map_err(|error| media_tool_error(error, "ffmpeg", "PARAKEET_FFMPEG"))?;
+        if status.success() && self.play_file(&scratch.0, 0).await? {
+            Ok(())
+        } else {
+            Err(CapabilityError::message(
+                "Couldn’t play this source from the selected position",
+            ))
+        }
     }
 }
 

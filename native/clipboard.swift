@@ -108,13 +108,14 @@ func recoverClipboard(_ directory: URL) throws -> [String: Int] {
     let lease = try clipboardLease(); defer { flock(lease, LOCK_UN); close(lease) }
     return try ClipboardTransaction.recover(directory: directory, board: .general)
 }
-private func textValue(_ element: AXUIElement) -> String? {
-    var value: CFTypeRef?; guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &value) == .success else { return nil }; return value as? String
-}
 func clipboardInsert(element: AXUIElement, pid: pid_t, token: String, expiresAt: Double?, text: String, directory: URL) throws -> [String: Any] {
     let lease = try clipboardLease(); defer { flock(lease, LOCK_UN); close(lease) }
     _ = try ClipboardTransaction.recover(directory: directory, board: .general)
-    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid, String(CFHash(try focused(pid))) == token, case let initial = readFieldState(element), let before = initial.value else { throw failure("Clipboard paste requires the original app/element in front and a readable value; text retained") }
+    try checkDelivery(expiresAt: expiresAt, pid: pid, token: token)
+    let initial = readFieldState(element)
+    guard let before = initial.value else {
+        throw failure("The focused field does not expose readable text. Copy the saved transcript and paste it manually.")
+    }
     guard let range = initial.selection, range.location >= 0, range.length >= 0, range.location <= (before as NSString).length, range.length <= (before as NSString).length - range.location else { throw failure("Cannot verify the target selection for clipboard fallback; text retained") }
     let expected = NSMutableString(string: before); expected.replaceCharacters(in: NSRange(location: range.location, length: range.length), with: text)
     let transaction = try ClipboardTransaction(board: .general, directory: directory)
@@ -129,7 +130,7 @@ func clipboardInsert(element: AXUIElement, pid: pid_t, token: String, expiresAt:
         let deadline = Date().addingTimeInterval(1)
         repeat {
             if String(CFHash(try focused(pid))) != token { break }
-            if textValue(element) == (expected as String) { verified = true; break }
+            if fieldText(element) == (expected as String) { verified = true; break }
             usleep(20_000)
         } while Date() < deadline
     } catch { operationError = error }

@@ -24,6 +24,7 @@ struct Models {
 impl LocalModels for Models {
     async fn selection(&self) -> Result<ModelSelection, CapabilityError> {
         Ok(ModelSelection {
+            dictation_preload: true,
             asr: "asr".into(),
             diarization: "diari".into(),
             embedding: "embed".into(),
@@ -201,6 +202,7 @@ impl Fixture {
                 source_kind: "meeting".into(),
                 source_title: "Synthetic meeting".into(),
                 title_override: Some("My title".into()),
+                generated_title: None,
                 created_at: now(),
                 duration_ms: Some(9250),
                 metadata: json!({"original":true}),
@@ -562,6 +564,7 @@ async fn after_stop_intent_preflights_and_completes_shared_workflow() {
                     system_audio: true,
                     title: "Synthetic meeting".into(),
                     maximum_seconds: 1,
+                    app_fallback_title: false,
                     final_transcription: None,
                     release: None,
                 },
@@ -606,6 +609,7 @@ async fn after_stop_analysis_failure_can_resume_through_finalization() {
                     system_audio: true,
                     title: "Synthetic meeting".into(),
                     maximum_seconds: 1,
+                    app_fallback_title: false,
                     final_transcription: None,
                     release: None,
                 },
@@ -700,6 +704,7 @@ async fn wrong_model_role_refuses_capture_and_pending_analysis_protects_processi
                         system_audio: true,
                         title: "Synthetic meeting".into(),
                         maximum_seconds: 1,
+                        app_fallback_title: false,
                         final_transcription: None,
                         release: None,
                     },
@@ -724,6 +729,7 @@ async fn wrong_model_role_refuses_capture_and_pending_analysis_protects_processi
                         system_audio: true,
                         title: "Synthetic meeting".into(),
                         maximum_seconds: 1,
+                        app_fallback_title: false,
                         final_transcription: None,
                         release: None,
                     },

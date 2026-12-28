@@ -5,6 +5,7 @@ use uuid::Uuid;
 pub mod corrections;
 pub mod evaluation;
 pub mod gestures;
+pub mod meeting_assistance;
 pub mod recognition;
 pub mod speaker_wer;
 pub mod word_timing;
@@ -28,13 +29,18 @@ pub struct Recording {
     pub source_kind: String,
     pub source_title: String,
     pub title_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_title: Option<String>,
     pub created_at: String,
     pub duration_ms: Option<i64>,
     pub metadata: Value,
 }
 impl Recording {
     pub fn title(&self) -> &str {
-        self.title_override.as_deref().unwrap_or(&self.source_title)
+        self.title_override
+            .as_deref()
+            .or(self.generated_title.as_deref())
+            .unwrap_or(&self.source_title)
     }
     pub fn validate_title(title: &str) -> Result<(), ValidationError> {
         if title.trim().is_empty() || title.chars().count() > 500 || title.contains('\0') {
@@ -297,6 +303,7 @@ mod tests {
             source_kind: "youtube".into(),
             source_title: "video".into(),
             title_override: Some("mine".into()),
+            generated_title: None,
             created_at: "".into(),
             duration_ms: None,
             metadata: Value::Null,
@@ -306,10 +313,30 @@ mod tests {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MeetingAudioSources {
+    #[default]
+    MicrophoneAndSystem,
+    Microphone,
+    System,
+}
+impl MeetingAudioSources {
+    pub fn includes_microphone(self) -> bool {
+        self != Self::System
+    }
+
+    pub fn includes_system(self) -> bool {
+        self != Self::Microphone
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AudioPreferences {
     pub microphone_uid: Option<String>,
     pub system_audio: bool,
+    #[serde(default)]
+    pub meeting_audio_sources: MeetingAudioSources,
     #[serde(default)]
     pub transcribe_meetings_after_stop: bool,
     #[serde(default)]

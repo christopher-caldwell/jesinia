@@ -21,12 +21,51 @@ impl Shortcut {
             ));
         }
         let key = self.key.to_lowercase();
+        if matches!(key.as_str(), "escape" | "esc") {
+            return Err(crate::ValidationError(
+                "Escape is reserved for cancelling dictation. Remove it from your shortcuts."
+                    .into(),
+            ));
+        }
         let supported = [
-            "home", "end", "pageup", "pagedown", "space", "escape", "f1", "f2", "f3", "f4", "f5",
-            "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+            "home", "end", "pageup", "pagedown", "space", "f1", "f2", "f3", "f4", "f5", "f6", "f7",
+            "f8", "f9", "f10", "f11", "f12", "f13", "f14", "f15", "f16", "f17", "f18", "f19",
+            "f20",
         ];
-        if !supported.contains(&key.as_str()) {
-            return Err(crate::ValidationError("native shortcuts currently support Home/End/PageUp/PageDown/Space/Escape and F1–F12".into()));
+        if matches!(
+            key.as_str(),
+            "fn" | "right_ctrl" | "right_alt" | "right_cmd" | "right_shift"
+        ) {
+            if !self.modifiers.is_empty() {
+                return Err(crate::ValidationError(
+                    "Use a standalone modifier on its own.".into(),
+                ));
+            }
+        } else if key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic() {
+            if !self
+                .modifiers
+                .iter()
+                .any(|m| matches!(m.as_str(), "cmd" | "ctrl" | "alt"))
+            {
+                return Err(crate::ValidationError(
+                    "Add Control, Option or Command to a letter so normal typing stays available."
+                        .into(),
+                ));
+            }
+        } else if matches!(
+            key.as_str(),
+            "left" | "right" | "up" | "down" | "tab" | "enter" | "backspace" | "delete"
+        ) || key.len() == 1 && key.as_bytes()[0].is_ascii_digit()
+        {
+            if self.modifiers.is_empty() {
+                return Err(crate::ValidationError(
+                    "Add a modifier to this key, such as Control + 1.".into(),
+                ));
+            }
+        } else if !supported.contains(&key.as_str()) {
+            return Err(crate::ValidationError(
+                "Try Fn, a right-side modifier, F1–F20 or a combination like Control + D.".into(),
+            ));
         }
         if self
             .modifiers

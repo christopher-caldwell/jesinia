@@ -1,5 +1,11 @@
 # Parakeet Local development
 
+## Releases
+
+The maintainer publishes through an agent. For a requested version, start at the [agent release runbook](docs/releases.md#agent-release-runbook) and follow it through public download and update verification. Build and publish from the local Apple Silicon Mac, following Smaller Talk’s release flow. Local signing uses the existing **Parakeet Local release signing key** Document in the personal 1Password Private vault via `scripts/sign_release.sh`. The runbook gives the item reference path and recovery steps. Use a disposable library for installer and update checks.
+
+## Development
+
 Read `docs/requirements.md`, `docs/architecture.md`, and `docs/verification.md` before substantial changes. Follow the installed current Rust Playbook. Keep Domain and Application separate, application-owned capability/Queries/Writes ports, SQLx persistence and native/model adapters outside the core. Compose at CLI/desktop entry points. Do not add HTTP, Electron, a second business core, or unrelated Smaller Talk features.
 
 Use `scripts/cargo` (the pinned Rust toolchain), `scripts/build-app`, and `scripts/run-desktop <existing-data-root>`. Runtime state is explicitly selected. Do not silently initialize/migrate storage or install weights. SQL stays in feature-local external files; `.sqlx` is committed and SQLX_OFFLINE defaults true. Regenerate with `scripts/prepare-sql` after query/schema changes.

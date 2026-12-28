@@ -273,14 +273,7 @@ fn classify(
     let recognized = run_id.is_some()
         && match parts.as_slice() {
             [_, _, _, "audio.f32" | "request.json"] => true,
-            [_, _, _, "whisper-chunks", name] => name
-                .strip_prefix("chunk-")
-                .and_then(|s| s.strip_suffix(".json"))
-                .is_some_and(|s| {
-                    s.len() == 4
-                        && s.bytes().all(|b| b.is_ascii_digit())
-                        && s.parse::<usize>().is_ok_and(|n| n < 120)
-                }),
+            [_, _, _, folder, name] => crate::whisper_resume::is_checkpoint(folder, name),
             _ => false,
         };
     (area, run_id, recognized)
@@ -300,6 +293,7 @@ mod tests {
             "audio.f32",
             "request.json",
             "whisper-chunks/chunk-0000.json",
+            "parakeet-chunks/chunk-0359.json",
         ] {
             let p = PathBuf::from(format!("models/work/{id}/{name}"));
             assert!(classify(&p, &p, &db).2);
@@ -308,6 +302,8 @@ mod tests {
             "audio.f32.partial",
             "whisper-chunks/chunk-0000.json.partial",
             "whisper-chunks/chunk-evil.json",
+            "parakeet-chunks/chunk-0360.json",
+            "whisper-chunks/chunk-0120.json",
             "original.m4a",
             "nested/audio.f32",
         ] {

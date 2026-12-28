@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/domain", "crates/application", "crates/database", "crates/infrastructure", "crates/cli", "crates/desktop"]
+members = ["crates/domain", "crates/application", "crates/database", "crates/infrastructure", "crates/presentation", "crates/cli", "crates/desktop"]
 exclude = ["vendor/gpui", "vendor/gpui-apple", "vendor/gpui-base", "vendor/taffy"]
 
 [workspace.package]
@@ -10,6 +10,7 @@ rust-version = "1.99"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
+parakeet-presentation = { path = "crates/presentation" }
 parakeet-domain = { path = "crates/domain" }
 parakeet-application = { path = "crates/application" }
 parakeet-database = { path = "crates/database" }

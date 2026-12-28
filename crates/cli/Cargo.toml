@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+parakeet-presentation.workspace = true
 parakeet-domain.workspace = true
 parakeet-application.workspace = true
 parakeet-database.workspace = true

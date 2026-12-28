@@ -108,6 +108,7 @@ fn parse_folder(folder: &Path) -> Result<ImportBundle, CapabilityError> {
         source_kind: "meeting".into(),
         source_title: title,
         title_override: None,
+        generated_title: None,
         created_at: meeting["createdAt"]
             .as_str()
             .or_else(|| transcript["createdAt"].as_str())
@@ -341,6 +342,7 @@ impl RecordingSource for MacParakeetArtifacts {
                     .to_string_lossy()
                     .to_string(),
                 title_override: None,
+                generated_title: None,
                 created_at: now(),
                 duration_ms: track.duration_ms,
                 metadata: json!({"path":path,"probe":probe}),
@@ -483,6 +485,7 @@ impl LegacyNormalization for MacParakeetArtifacts {
                 source_kind: source.source_type.clone(),
                 source_title: source.title.clone(),
                 title_override: None,
+                generated_title: None,
                 created_at: source.created_at.clone(),
                 duration_ms: source.duration_ms,
                 metadata: json!({"source_id":source.source_id,"source_url":source.original["sourceURL"],"channel":source.original["channelName"],"origin":"macparakeet_database_read_only"}),

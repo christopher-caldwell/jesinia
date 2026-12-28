@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO meeting_assistance_preferences(singleton,revision,data)\nSELECT 1,?1+1,?2\nWHERE ?1=0 OR EXISTS (SELECT 1 FROM meeting_assistance_preferences WHERE singleton=1 AND revision=?1)\nON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision,data=excluded.data\nWHERE meeting_assistance_preferences.revision=?1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "823ca297b79fcec0bfc6d70f7789a28c9e3195d6dfc79539bb38efbe31f6de1b"
+}

@@ -1,5 +1,7 @@
 # Parakeet Local macOS release plan
 
+For a release you are about to publish, start with the [agent release runbook](releases.md#agent-release-runbook).
+
 Mirror Smaller Talk’s release flow. Build an ad-hoc signed Apple Silicon drag-to-Applications DMG on a Mac, sign the DMG with Minisign, and publish it through a GitHub release draft. In the installed app, **Parakeet Local → Check for Updates…** looks for a newer stable release, and **Install and Restart** replaces the verified app bundle after a separate confirmation. Package the two required Swift helpers with the app so they update with it. Library setup, schema migration and model installation remain explicit operations.
 
 ## What Smaller Talk ships

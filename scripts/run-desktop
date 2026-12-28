@@ -10,5 +10,13 @@ if [ ! -f "$parakeet_root/parakeet.db" ]; then
   echo 'No library database. Run parakeet db create, then parakeet db migrate with this data root.' >&2
   exit 1
 fi
-parakeet_bundle=${PARAKEET_APP_BUNDLE:-target/Parakeet Local.app}
+default_bundle='target/Parakeet Local.app'
+if [ -f "$HOME/Library/Application Support/Parakeet Local/development-signing.sha1" ]; then
+  default_bundle='target/Parakeet Local Dev.app'
+  # Launch through macOS so privacy prompts belong to the signed app.
+  if [ -z "${PARAKEET_APP_BUNDLE:-}" ]; then
+    exec /usr/bin/open -n -W "$default_bundle" --args --data-root "$parakeet_root"
+  fi
+fi
+parakeet_bundle=${PARAKEET_APP_BUNDLE:-$default_bundle}
 PARAKEET_DATA_ROOT="$parakeet_root" exec "$parakeet_bundle/Contents/MacOS/ParakeetLocal"

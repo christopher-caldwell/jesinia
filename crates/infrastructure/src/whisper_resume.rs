@@ -16,6 +16,20 @@ use std::{
 // changes; a compatible weight revision alone is not enough for chunk reuse.
 const RUNTIME: &str =
     "whisper-rs-0.16.0:en:beam5:threads4:temp0:no-context:60000ms:no-overlap:token-whitespace-v1";
+pub fn chunk_ms(model: &str) -> i64 {
+    if model == crate::models::PARAKEET_ID {
+        crate::parakeet::CHUNK_MS
+    } else {
+        60_000
+    }
+}
+fn runtime(model: &str) -> &'static str {
+    if model == crate::models::PARAKEET_ID {
+        crate::parakeet::RUNTIME
+    } else {
+        RUNTIME
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SourceIdentity {
     pub sha256: String,
@@ -111,15 +125,34 @@ pub struct ChunkEvidence<'a> {
     pub segments: &'a [TranscriptSegment],
     pub raw: &'a [Value],
 }
-fn directory(root: &Path, run_id: &str) -> Result<PathBuf, CapabilityError> {
+pub fn is_checkpoint(folder: &str, name: &str) -> bool {
+    let limit = match folder {
+        "whisper-chunks" => 120,
+        "parakeet-chunks" => 7_200_000 / crate::parakeet::CHUNK_MS,
+        _ => return false,
+    };
+    name.strip_prefix("chunk-")
+        .and_then(|v| v.strip_suffix(".json"))
+        .is_some_and(|v| {
+            v.len() == 4
+                && v.bytes().all(|b| b.is_ascii_digit())
+                && v.parse::<i64>().is_ok_and(|i| i < limit)
+        })
+}
+fn directory(root: &Path, run_id: &str, model: &str) -> Result<PathBuf, CapabilityError> {
     let id = uuid::Uuid::parse_str(run_id)
         .map_err(CapabilityError::new)?
         .to_string();
-    Ok(root.join("work").join(id).join("whisper-chunks"))
+    let folder = if model == crate::models::PARAKEET_ID {
+        "parakeet-chunks"
+    } else {
+        "whisper-chunks"
+    };
+    Ok(root.join("work").join(id).join(folder))
 }
 pub fn retain_chunk(root: &Path, e: ChunkEvidence<'_>) -> Result<(), CapabilityError> {
     let chunk = Chunk {
-        runtime: RUNTIME.into(),
+        runtime: runtime(&e.request.model).into(),
         request: e.request.clone(),
         track: e.track.clone(),
         run_id: e.run.id.clone(),
@@ -139,7 +172,7 @@ pub fn retain_chunk(root: &Path, e: ChunkEvidence<'_>) -> Result<(), CapabilityE
         sha256: hex::encode(Sha256::digest(payload.get().as_bytes())),
         payload,
     };
-    let directory = directory(root, &e.run.id)?;
+    let directory = directory(root, &e.run.id, &e.request.model)?;
     std::fs::create_dir_all(&directory).map_err(CapabilityError::new)?;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
@@ -244,7 +277,8 @@ pub fn restore(input: ResumeInput<'_>) -> Result<Prefix, CapabilityError> {
         )?;
         // FFmpeg can trim a few codec-padding milliseconds without changing
         // the next requested window origin. Preserve both clocks exactly.
-        prefix.consumed_ms += (input.duration_ms - prefix.consumed_ms).min(60000);
+        prefix.consumed_ms +=
+            (input.duration_ms - prefix.consumed_ms).min(chunk_ms(&input.request.model));
         prefix.decoded_ms += chunk.decoded_ms;
         prefix.chunks += 1;
         prefix.segments.extend(chunk.segments);
@@ -257,11 +291,11 @@ pub fn restore(input: ResumeInput<'_>) -> Result<Prefix, CapabilityError> {
             None,
         );
     }
-    prefix.report = json!({"status":"reused","source_run_id":prior,"reused_chunks":prefix.chunks,"reused_audio_ms":prefix.decoded_ms,"reused_timeline_ms":prefix.consumed_ms,"source_sha256":input.source.sha256,"protocol":2,"runtime":RUNTIME});
+    prefix.report = json!({"status":"reused","source_run_id":prior,"reused_chunks":prefix.chunks,"reused_audio_ms":prefix.decoded_ms,"reused_timeline_ms":prefix.consumed_ms,"source_sha256":input.source.sha256,"protocol":2,"runtime":runtime(&input.request.model)});
     Ok(prefix)
 }
 fn read_compatible(input: &ResumeInput<'_>, prior: &str) -> Result<Vec<Chunk>, CapabilityError> {
-    let directory = directory(input.root, prior)?;
+    let directory = directory(input.root, prior, &input.request.model)?;
     let entries = match std::fs::read_dir(&directory) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -283,7 +317,7 @@ fn read_compatible(input: &ResumeInput<'_>, prior: &str) -> Result<Vec<Chunk>, C
             ));
         }
         files.push(entry.path());
-        if files.len() > 120 {
+        if files.len() as i64 > 7_200_000 / chunk_ms(&input.request.model) {
             return Err(CapabilityError::message(
                 "Checkpoint count exceeds two-hour bound",
             ));
@@ -337,9 +371,9 @@ fn read_compatible(input: &ResumeInput<'_>, prior: &str) -> Result<Vec<Chunk>, C
         }
         let chunk: Chunk =
             serde_json::from_str(envelope.payload.get()).map_err(CapabilityError::new)?;
-        let length = (input.duration_ms - consumed).min(60000);
+        let length = (input.duration_ms - consumed).min(chunk_ms(&input.request.model));
         if length <= 0
-            || chunk.runtime != RUNTIME
+            || chunk.runtime != runtime(&input.request.model)
             || chunk.run_id != prior
             || chunk.chunk_index != index
             || chunk.model_revision != input.run.model_revision
@@ -454,7 +488,8 @@ mod tests {
             }
         }
         fn save(&self, index: usize) -> Result<(), CapabilityError> {
-            let start = self.request.start_ms + index as i64 * 60000;
+            let length = chunk_ms(&self.request.model);
+            let start = self.request.start_ms + index as i64 * length;
             let evidence = json!({"local_start_ms":start,"local_end_ms":start+1000,"attribution":"unknown","no_speech_probability":1.8694359837923002e-8});
             let text = format!("Chunk {index} café");
             let segment = TranscriptSegment {
@@ -479,8 +514,8 @@ mod tests {
                     model_key: "key",
                     index,
                     start_ms: start,
-                    completed_ms: (index as i64 + 1) * 60000,
-                    decoded_ms: 60000,
+                    completed_ms: (index as i64 + 1) * length,
+                    decoded_ms: length,
                     segments: &[segment],
                     raw: &[json!({"text":text,"evidence":evidence})],
                 },
@@ -508,7 +543,7 @@ mod tests {
             .unwrap()
         }
         fn path(&self, index: usize) -> PathBuf {
-            directory(self.tmp.path(), &self.old.id)
+            directory(self.tmp.path(), &self.old.id, &self.request.model)
                 .unwrap()
                 .join(format!("chunk-{index:04}.json"))
         }
@@ -521,6 +556,20 @@ mod tests {
         envelope.sha256 = hex::encode(Sha256::digest(envelope.payload.get().as_bytes()));
         std::fs::write(path, serde_json::to_vec(&envelope).unwrap()).unwrap();
     }
+    #[test]
+    fn parakeet_resumes_at_its_own_chunk_boundary() {
+        let mut f = Fixture::new(Some(1200));
+        f.request.model = crate::models::PARAKEET_ID.into();
+        f.old.model = f.request.model.clone();
+        f.save(0).unwrap();
+        f.save(1).unwrap();
+        let next = f.next();
+        let prefix = f.restore(&next);
+        assert_eq!(prefix.consumed_ms, 40_000);
+        assert_eq!(prefix.report["runtime"], crate::parakeet::RUNTIME);
+        assert_eq!(prefix.segments[1].start_ms, Some(22_200));
+    }
+
     #[test]
     fn private_durable_chunks_resume_with_new_ids_and_survive_another_interruption() {
         use std::os::unix::fs::PermissionsExt;
@@ -560,7 +609,7 @@ mod tests {
         assert_eq!(f.restore(&second).chunks, 2);
         assert!(f.save(0).is_err());
         assert_eq!(std::fs::read(f.path(0)).unwrap(), original);
-        assert!(directory(f.tmp.path(), "../outside").is_err());
+        assert!(directory(f.tmp.path(), "../outside", &f.request.model).is_err());
     }
     #[test]
     fn checksums_model_source_settings_timing_and_ownership_are_required() {

@@ -16,7 +16,20 @@ build_target=$(printf '%s' "$metadata" | python3 -c 'import json, sys; print(jso
 version=$(printf '%s' "$metadata" | python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "parakeet-desktop"))')
 scripts/build-native
 scripts/build-model-runtime
-bundle='target/Parakeet Local.app'
+name='Parakeet Local'
+identifier=dev.caldwell.parakeet-local
+identity=-
+pin="$HOME/Library/Application Support/Parakeet Local/development-signing.sha1"
+if [ "$build_profile" = debug ] && [ -f "$pin" ]; then
+  identity=$(cat "$pin")
+  printf '%s' "$identity" | grep -Eq '^[A-F0-9]{40}$' && [ "${#identity}" -eq 40 ] || {
+    echo "Invalid Parakeet development signing fingerprint" >&2
+    exit 1
+  }
+  name='Parakeet Local Dev'
+  identifier="$identifier.debug"
+fi
+bundle="target/$name.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp "$build_target/$build_profile/parakeet-desktop" "$bundle/Contents/MacOS/.ParakeetLocal.new"
 mv -f "$bundle/Contents/MacOS/.ParakeetLocal.new" "$bundle/Contents/MacOS/ParakeetLocal"
@@ -27,8 +40,8 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>dev.caldwell.parakeet-local</string>
-<key>CFBundleName</key><string>Parakeet Local</string>
+<key>CFBundleIdentifier</key><string>$identifier</string>
+<key>CFBundleName</key><string>$name</string>
 <key>CFBundleExecutable</key><string>ParakeetLocal</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>$version</string>
@@ -53,4 +66,14 @@ for item in [bundle, *bundle.rglob('*')]:
         if attribute in attributes:
             subprocess.run(['/usr/bin/xattr', '-d', attribute, str(item)], check=True)
 PY
-codesign --force --deep --sign - "$bundle"
+if [ "$identity" = - ]; then
+  codesign --force --deep --sign - "$bundle"
+else
+  # Sign nested executables first. Linker ad-hoc signatures change on every rebuild.
+  for helper in parakeet parakeet-bridge parakeet-model-runtime; do
+    codesign --force --timestamp=none --sign "$identity" --identifier "$identifier.$helper" "$bundle/Contents/MacOS/$helper"
+  done
+  codesign --force --timestamp=none --sign "$identity" "$bundle"
+  codesign --verify --deep --strict -R="identifier \"$identifier\" and certificate leaf = H\"$identity\"" "$bundle"
+fi
+printf 'Built %s\n' "$bundle"

@@ -36,8 +36,42 @@ pub struct EngineOutput {
     pub raw: Value,
     pub metrics: Value,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreloadState {
+    Preparing,
+    Disabled,
+    Unsupported,
+    Busy,
+    Reserved,
+    Unverified,
+    Failed,
+    SelectionFailed,
+    Loaded,
+    Reused,
+}
+impl PreloadState {
+    pub fn refresh_seconds(self) -> u64 {
+        match self {
+            Self::Loaded | Self::Reused | Self::Unsupported => 30,
+            _ => 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct PreloadDiagnostic {
+    pub state: PreloadState,
+    pub elapsed_seconds: Option<f64>,
+    pub next_check_seconds: Option<u64>,
+}
+
 #[async_trait]
 pub trait SpeechProcessing: Send + Sync {
+    /// Best-effort cache preparation. Never install weights or wait behind active work.
+    async fn warm_dictation(&self, _model: &str) -> Result<PreloadState, CapabilityError> {
+        Ok(PreloadState::Unsupported)
+    }
     fn cancellation_mode(&self, _model: &str) -> &'static str {
         "at_engine_boundary"
     }
@@ -219,7 +253,9 @@ impl ProcessingService {
                     .max_by(|a, b| a.started_at.cmp(&b.started_at).then(a.id.cmp(&b.id)))
             })
         });
+        let checking = std::time::Instant::now();
         let model = self.models.readiness(&request.model).await?;
+        let readiness_seconds = checking.elapsed().as_secs_f64();
         if request.word_timestamps && !model.experimental_word_timestamps {
             return Err(ValidationError(
                 "selected model does not support experimental word timestamps".into(),
@@ -264,7 +300,7 @@ impl ProcessingService {
             status: "running".into(),
             started_at: now(),
             completed_at: None,
-            configuration: json!({"request":request,"track":track,"receipt":receipt(),"ownership_protocol":OWNERSHIP_PROTOCOL,"control_protocol":CONTROL_PROTOCOL,"cancellation_mode":self.engine.cancellation_mode(&request.model),"retry_of_run_id":retry_of.map(|r| &r.id),"meeting_finalization_id":finalization.map(|(id,_)|id),"publication_group":publication_group,"meeting_analysis_id":analysis.map(|(id,_)|id)}),
+            configuration: json!({"model_readiness_seconds":readiness_seconds,"request":request,"track":track,"receipt":receipt(),"ownership_protocol":OWNERSHIP_PROTOCOL,"control_protocol":CONTROL_PROTOCOL,"cancellation_mode":self.engine.cancellation_mode(&request.model),"retry_of_run_id":retry_of.map(|r| &r.id),"meeting_finalization_id":finalization.map(|(id,_)|id),"publication_group":publication_group,"meeting_analysis_id":analysis.map(|(id,_)|id)}),
             result: Value::Null,
             error: None,
         };
@@ -531,6 +567,38 @@ impl ProcessingService {
     ) -> Result<Vec<ProcessingRun>, TranscribeRecordingError> {
         self.recording_inner(input, None).await
     }
+    /// Polled by the listener alongside keyboard input. Dropping the listener
+    /// stops all refreshes. The actual run still resolves and verifies its model.
+    pub(crate) async fn keep_dictation_ready(
+        &self,
+        mut report: impl FnMut(PreloadDiagnostic) + Send,
+    ) {
+        loop {
+            let start = std::time::Instant::now();
+            report(PreloadDiagnostic {
+                state: PreloadState::Preparing,
+                elapsed_seconds: None,
+                next_check_seconds: None,
+            });
+            let state = match self.models.selection().await {
+                Ok(selected) if !selected.dictation_preload => PreloadState::Disabled,
+                Ok(selected) => self
+                    .engine
+                    .warm_dictation(&selected.asr)
+                    .await
+                    .unwrap_or(PreloadState::Failed),
+                Err(_) => PreloadState::SelectionFailed,
+            };
+            let seconds = state.refresh_seconds();
+            report(PreloadDiagnostic {
+                state,
+                elapsed_seconds: Some(start.elapsed().as_secs_f64()),
+                next_check_seconds: Some(seconds),
+            });
+            tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+        }
+    }
+
     /// The dictation pass: it waits for the engine instead of failing busy.
     pub(crate) async fn dictation_recording(
         &self,

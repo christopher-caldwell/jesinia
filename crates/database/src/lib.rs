@@ -7,6 +7,7 @@ use sqlx::{
 };
 use std::{path::Path, time::Duration};
 mod library;
+mod meeting_assistance;
 mod meetings;
 mod runs;
 mod settings;

@@ -19,6 +19,24 @@ pub fn words(
     chunk_duration: i64,
     meeting_offset: Option<i64>,
 ) -> Vec<RecognizedWord> {
+    timed_words(
+        text,
+        tokens,
+        chunk_origin,
+        chunk_duration,
+        meeting_offset,
+        "experimental_whisper_token_estimate",
+    )
+}
+
+pub fn timed_words(
+    text: &str,
+    tokens: &[TokenTiming],
+    chunk_origin: i64,
+    chunk_duration: i64,
+    meeting_offset: Option<i64>,
+    quality: &str,
+) -> Vec<RecognizedWord> {
     let mut groups: Vec<WordGroup> = vec![];
     let mut bytes = vec![];
     let mut range = None;
@@ -89,12 +107,7 @@ pub fn words(
                 local_end_ms: local.map(|x| x.1),
                 start_ms: common.map(|x| x.0),
                 end_ms: common.map(|x| x.1),
-                timing_quality: if local.is_some() {
-                    "experimental_whisper_token_estimate"
-                } else {
-                    "untimed"
-                }
-                .into(),
+                timing_quality: if local.is_some() { quality } else { "untimed" }.into(),
             }
         })
         .collect()

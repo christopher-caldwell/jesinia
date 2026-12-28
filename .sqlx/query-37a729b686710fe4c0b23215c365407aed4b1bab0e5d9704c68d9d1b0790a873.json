@@ -1,0 +1,68 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id, source_key, source_kind, source_title, title_override, generated_title, created_at, duration_ms, metadata FROM recordings\nWHERE ?1 IS NULL OR instr(lower(COALESCE(title_override,generated_title,source_title)),lower(?1))>0\n OR id IN (\n SELECT s.recording_id FROM current_transcript_segments s\n -- Every correction publication stores the effective text snapshot, including\n -- inherited text on identity changes and the prior text on Undo.\n LEFT JOIN corrections c ON c.sequence=(SELECT MAX(n.sequence) FROM corrections n WHERE n.segment_id=s.id)\n WHERE instr(lower(coalesce(json_extract(c.data,'$.replacement_text'),json_extract(s.data,'$.text'))),lower(?1))>0\n )\nORDER BY created_at DESC,id\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "source_key",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "source_kind",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "source_title",
+        "ordinal": 3,
+        "type_info": "Text"
+      },
+      {
+        "name": "title_override",
+        "ordinal": 4,
+        "type_info": "Text"
+      },
+      {
+        "name": "generated_title",
+        "ordinal": 5,
+        "type_info": "Text"
+      },
+      {
+        "name": "created_at",
+        "ordinal": 6,
+        "type_info": "Text"
+      },
+      {
+        "name": "duration_ms",
+        "ordinal": 7,
+        "type_info": "Integer"
+      },
+      {
+        "name": "metadata",
+        "ordinal": 8,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "37a729b686710fe4c0b23215c365407aed4b1bab0e5d9704c68d9d1b0790a873"
+}

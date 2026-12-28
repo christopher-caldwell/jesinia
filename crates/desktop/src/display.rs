@@ -1,0 +1,170 @@
+//! Display-only formatting. Keep stored titles, identifiers and CLI receipts intact.
+use chrono::{DateTime, Local, NaiveDate};
+use parakeet_domain::Recording;
+
+pub fn when(raw: &str) -> String {
+    let (day, time) = day_time(raw);
+    if time.is_empty() {
+        day
+    } else {
+        format!("{day} at {time}")
+    }
+}
+
+pub fn day_time(raw: &str) -> (String, String) {
+    let Ok(date) = DateTime::parse_from_rfc3339(raw) else {
+        return (
+            NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+                .map(|d| d.format("%b %-d, %Y").to_string())
+                .unwrap_or_else(|_| "Date unavailable".into()),
+            String::new(),
+        );
+    };
+    let local = date.with_timezone(&Local);
+    let today = Local::now().date_naive();
+    let day = match (today - local.date_naive()).num_days() {
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
+        _ => local.format("%b %-d, %Y").to_string(),
+    };
+    (day, local.format("%-I:%M %p").to_string())
+}
+
+pub fn generated_title(title: &str) -> Option<String> {
+    let (kind, stamp) = title.split_once(' ')?;
+    if !matches!(kind, "Meeting" | "Dictation") {
+        return None;
+    }
+    let local = DateTime::parse_from_rfc3339(stamp)
+        .ok()?
+        .with_timezone(&Local);
+    Some(format!("{kind} at {}", local.format("%-I:%M %p")))
+}
+
+pub fn title(r: &Recording) -> String {
+    r.title_override
+        .clone()
+        .or_else(|| r.generated_title.clone())
+        .or_else(|| generated_title(&r.source_title))
+        .unwrap_or_else(|| r.source_title.clone())
+}
+
+pub fn label(raw: &str) -> String {
+    match raw {
+        "asr" | "transcription" | "transcribe" => "Transcription",
+        "diarization" | "diarize" => "Speaker detection",
+        "embedding" | "embeddings" | "voice_embedding" => "Voice matching",
+        "system" | "system_audio" => "System audio",
+        "completed" | "complete" => "Complete",
+        "running" => "In progress",
+        "pending" => "Waiting",
+        "failed" => "Couldn’t finish",
+        "interrupted" => "Interrupted",
+        "cancelled" => "Cancelled",
+        "loading_model" => "Loading the model",
+        "verifying_source" => "Checking the audio",
+        "decoding" => "Preparing audio",
+        "transcribing" => "Transcribing",
+        "diarizing" => "Separating speakers",
+        "waiting_for_dictation" => "Waiting for dictation to finish",
+        _ => {
+            let mut text = raw.replace('_', " ");
+            if let Some(first) = text.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            return text;
+        }
+    }
+    .into()
+}
+
+pub fn app_name(bundle: &str) -> String {
+    // Launch Services can find an app even after it has quit. Cache lookups off
+    // the 100 ms feedback update path.
+    thread_local! {
+        static NAMES: std::cell::RefCell<std::collections::HashMap<String,String>> = Default::default();
+    }
+    NAMES.with(|names| {
+        names
+            .borrow_mut()
+            .entry(bundle.to_owned())
+            .or_insert_with(|| {
+                #[cfg(target_os = "macos")]
+                if let Some(name) = objc2_app_kit::NSWorkspace::sharedWorkspace()
+                    .URLForApplicationWithBundleIdentifier(&objc2_foundation::NSString::from_str(
+                        bundle,
+                    ))
+                    .and_then(|url| url.lastPathComponent())
+                {
+                    return name.to_string().trim_end_matches(".app").to_owned();
+                }
+                match bundle {
+                    "com.christophercaldwell.smallertalk" => "Smaller Talk",
+                    "com.apple.TextEdit" => "TextEdit",
+                    _ => "Other app",
+                }
+                .into()
+            })
+            .clone()
+    })
+}
+
+/// The original diagnostic remains available under Details.
+pub fn problem(error: &str) -> String {
+    let message = error
+        .trim_start_matches("Failed: ")
+        .trim_start_matches("Dictation stopped. ")
+        .trim_start_matches("capability operation failed: ");
+    let lower = message.to_lowercase();
+    if lower.contains("privacy & security") {
+        return message.to_owned();
+    }
+    if lower.contains("no shortcut received") || lower.contains("escape is reserved") {
+        return message.to_owned();
+    }
+    if lower.contains("microphone") && (lower.contains("denied") || lower.contains("permission")) {
+        return "Allow microphone access in System Settings, then try again.".into();
+    }
+    if lower.contains("model") && (lower.contains("busy") || lower.contains("lease")) {
+        return "Another task is using the model. Try again when it finishes.".into();
+    }
+    if lower.contains("model") && (lower.contains("verif") || lower.contains("install")) {
+        return "Check the selected model in Settings → Local models.".into();
+    }
+    if lower.contains("no speech") || lower.contains("no text") {
+        return "No speech was detected. Check the audio and try again.".into();
+    }
+    if lower.contains("cancelled") {
+        return "Processing was cancelled.".into();
+    }
+    if message.len() > 160
+        || message.contains(['{', '}', '_', '/'])
+        || message.split_whitespace().any(|part| part.len() > 32)
+        || lower.contains("sql")
+        || lower.contains("os error")
+        || lower.contains("operation failed")
+    {
+        return "Open Details for more information about what went wrong.".into();
+    }
+    message.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn friendly_dates_and_generated_titles() {
+        let stamp = Local::now().to_rfc3339();
+        assert!(when(&stamp).starts_with("Today at "));
+        assert_eq!(when("2026-01-02"), "Jan 2, 2026");
+        assert_eq!(when("unknown"), "Date unavailable");
+        assert!(
+            generated_title(&format!("Dictation {stamp}"))
+                .unwrap()
+                .starts_with("Dictation at ")
+        );
+        assert!(generated_title("Meeting with Sarah").is_none());
+        assert!(generated_title("Notes 2026-12-27T16:47:02Z").is_none());
+        assert_eq!(label("loading_model"), "Loading the model");
+    }
+}

@@ -3,6 +3,7 @@ use parakeet_application::{capture::*, *};
 use parakeet_domain::*;
 use serde_json::{Value, json};
 use std::{
+    os::unix::process::ExitStatusExt,
     path::PathBuf,
     process::Stdio,
     sync::{
@@ -15,6 +16,16 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command,
 };
+
+fn capture_failure(status: std::process::ExitStatus, microphone: bool) -> &'static str {
+    // An abort may come from TCC before the bridge can emit an event. The
+    // signal alone cannot distinguish a privacy violation from another crash.
+    if microphone && status.signal() == Some(libc::SIGABRT) {
+        "Microphone capture aborted. Check the macOS crash report. If it mentions NSMicrophoneUsageDescription, launch Parakeet Local from Finder or run the CLI in Terminal so macOS can request microphone access"
+    } else {
+        "native capture failed"
+    }
+}
 
 #[derive(Clone)]
 pub struct NativeBridge {
@@ -88,12 +99,14 @@ impl NativeBridge {
         let output = output
             .map_err(CapabilityError::new)?
             .map_err(CapabilityError::new)?;
+        let result: Value = serde_json::from_slice(&output.stdout).map_err(CapabilityError::new)?;
         if !output.status.success() {
             return Err(CapabilityError::message(
-                String::from_utf8_lossy(&output.stdout).to_string(),
+                result["message"].as_str().unwrap_or(
+                    "Could not verify insertion. Inspect the original field before pasting.",
+                ),
             ));
         }
-        let result: Value = serde_json::from_slice(&output.stdout).map_err(CapabilityError::new)?;
         if result["inserted"] != true {
             return Err(CapabilityError::message(
                 "insertion did not report success; inspect original target before retrying",
@@ -276,6 +289,14 @@ impl AudioCapture for NativeBridge {
             .warnings
             .push("Recovered partial capture; timeline gaps may be unknown".into());
         bundle.recording.metadata["state"] = json!("recovered_partial");
+        bundle.recording.metadata["capture_mode"] = json!(if options["dictation"] == true {
+            "dictation"
+        } else {
+            "meeting"
+        });
+        if let Some(is_fallback) = options["app_fallback_title"].as_bool() {
+            bundle.recording.metadata["app_fallback_title"] = json!(is_fallback);
+        }
         bundle.recording.metadata["requested_final_transcription"] =
             options["final_transcription"].clone();
         Ok(bundle)
@@ -307,7 +328,7 @@ impl AudioCapture for NativeBridge {
             .map_err(CapabilityError::new)?;
         let options = directory.join("session.json");
         let created_at = now();
-        let value = json!({"id":id,"created_at":created_at,"directory":directory,"title":request.title,"microphone_uid":request.microphone_uid,"system_audio":request.system_audio,"maximum_seconds":request.maximum_seconds,"final_transcription":request.final_transcription,"dictation":request.release.is_some(),"state":"starting"});
+        let value = json!({"id":id,"created_at":created_at,"directory":directory,"title":request.title,"microphone_uid":request.microphone_uid,"system_audio":request.system_audio,"maximum_seconds":request.maximum_seconds,"final_transcription":request.final_transcription,"app_fallback_title":request.app_fallback_title,"dictation":request.release.is_some(),"state":"starting"});
         tokio::fs::write(
             &options,
             serde_json::to_vec_pretty(&value).map_err(CapabilityError::new)?,
@@ -315,6 +336,8 @@ impl AudioCapture for NativeBridge {
         .await
         .map_err(CapabilityError::new)?;
         let mut child = Command::new(&self.executable)
+            // Terminal Ctrl-C must reach the controller first so the writer can finalize.
+            .process_group(0)
             .arg("record")
             .arg(&options)
             .stdin(Stdio::piped())
@@ -331,6 +354,7 @@ impl AudioCapture for NativeBridge {
             .stdout
             .take()
             .ok_or_else(|| CapabilityError::message("capture event pipe unavailable"))?;
+        let dictating = request.release.is_some();
         let event_path = directory.join("events.jsonl");
         let state = self.state.clone();
         let events = tokio::spawn(async move {
@@ -376,12 +400,18 @@ impl AudioCapture for NativeBridge {
                     merged.insert("state".into(), json!(state));
                     *latest = Value::Object(merged);
                 }
-                eprintln!("capture: {line}");
+                // Dictation reports can contain device identifiers and helper errors.
+                // Keep them in the private capture directory, out of stderr.
+                if !dictating {
+                    eprintln!("capture: {line}");
+                }
             }
             Ok::<_, std::io::Error>(())
         });
         let deadline =
             tokio::time::Instant::now() + Duration::from_secs(request.maximum_seconds + 20);
+        // Dictation has a short release-to-insert budget. Keep meeting polling
+        // unchanged and wake immediately when the dictation helper exits.
         let mut stopping = None;
         let status = loop {
             if let Some(status) = child.try_wait().map_err(CapabilityError::new)? {
@@ -405,7 +435,14 @@ impl AudioCapture for NativeBridge {
                     directory.display()
                 )));
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            if dictating {
+                tokio::select! {
+                    result = child.wait() => break result.map_err(CapabilityError::new)?,
+                    _ = tokio::time::sleep(Duration::from_millis(15)) => {}
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         };
         events
             .await
@@ -417,7 +454,9 @@ impl AudioCapture for NativeBridge {
                 .lock()
                 .ok()
                 .and_then(|s| s["message"].as_str().map(str::to_owned))
-                .unwrap_or_else(|| "native capture failed".into());
+                .unwrap_or_else(|| {
+                    capture_failure(status, request.microphone_uid.is_some()).into()
+                });
             return Err(CapabilityError::message(format!(
                 "{explanation} ({status}); retained session in {}",
                 directory.display()
@@ -548,11 +587,23 @@ impl parakeet_application::dictation::GlobalShortcuts for NativeBridge {
         }))
     }
 }
+// The full event is for the local UI. Never mirror text, field snapshots or
+// arbitrary helper errors into terminal logs.
+fn dictation_diagnostic(event: &Value) -> Value {
+    let timings = serde_json::from_value::<parakeet_application::dictation::DictationTimings>(
+        event["receipt"]["timings"].clone(),
+    )
+    .ok();
+    json!({"state":event["state"],"timings":timings})
+}
 #[derive(Default)]
 pub struct StderrDictationObserver;
 impl parakeet_application::dictation::DictationObserver for StderrDictationObserver {
+    fn preload(&self, diagnostic: parakeet_application::processing::PreloadDiagnostic) {
+        eprintln!("dictation: {}", json!({"preload": diagnostic}));
+    }
     fn event(&self, event: Value) {
-        eprintln!("dictation: {event}");
+        eprintln!("dictation: {}", dictation_diagnostic(&event));
     }
 }
 
@@ -560,6 +611,27 @@ impl parakeet_application::dictation::DictationObserver for StderrDictationObser
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn diagnostics_exclude_private_fields() {
+        let event = json!({"state":"inserted","message":"PRIVATE","receipt":{
+            "raw":"PRIVATE","target":"PRIVATE","timings":{"insertion_seconds":0.1,"extra":"PRIVATE"}
+        }});
+        let safe = dictation_diagnostic(&event);
+        assert_eq!(safe["timings"]["insertion_seconds"], 0.1);
+        assert!(!safe.to_string().contains("PRIVATE"));
+    }
+
+    #[test]
+    fn microphone_abort_offers_privacy_diagnostics_only_for_the_matching_signal() {
+        use std::process::ExitStatus;
+        let abort = ExitStatus::from_raw(libc::SIGABRT);
+        assert!(capture_failure(abort, true).contains("NSMicrophoneUsageDescription"));
+        assert_eq!(capture_failure(abort, false), "native capture failed");
+        assert_eq!(
+            capture_failure(ExitStatus::from_raw(1 << 8), true),
+            "native capture failed"
+        );
+    }
 
     // A shell script stands in for the helper: it keeps the stop command and writes its report.
     async fn record(
@@ -603,6 +675,7 @@ printf '{{"requestedMicrophoneUID":"mic","requestedSystemAudio":false,"sourceAli
             system_audio: false,
             title: "Synthetic".into(),
             maximum_seconds: 5,
+            app_fallback_title: false,
             final_transcription: None,
             release,
         };
