@@ -946,3 +946,41 @@ fn parakeet_is_downloadable_but_not_implicitly_installed_or_selected() {
     );
     assert!(!root.join("models").join(id).exists());
 }
+
+#[test]
+fn meeting_model_and_residency_preferences_work_without_weights() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let selected = || run(root, &["models", "selected"]).1["data"].clone();
+    assert_eq!(selected()["meeting_asr"], Value::Null);
+    assert_eq!(selected()["effective_meeting_asr"], "whisper-base.en");
+    for mode in ["ten-minutes", "save-memory", "always"] {
+        assert_eq!(run(root, &["models", "dictation-residency", mode]).0, 0);
+        assert_eq!(selected()["dictation_residency"], mode);
+        assert_eq!(selected()["dictation_preload"], mode == "always");
+    }
+    // An unavailable model is refused and nothing changes.
+    for model in ["whisper-small.en", "nemotron3-offline", "unknown"] {
+        assert_ne!(run(root, &["models", "meeting-asr", model]).0, 0);
+        assert_eq!(selected()["meeting_asr"], Value::Null);
+    }
+    // A saved but unavailable choice is reported, then cleared without weights.
+    std::fs::write(
+        root.join("models/selection.json"),
+        r#"{"asr":"whisper-base.en","meeting_asr":"whisper-small.en","diarization":"nemotron3-offline"}"#,
+    )
+    .unwrap();
+    assert_eq!(selected()["effective_meeting_asr"], "whisper-small.en");
+    let listed = run(root, &["models", "list"]).1["data"].clone();
+    let small = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "whisper-small.en")
+        .unwrap();
+    assert_eq!(small["detail"]["selected_for_meetings"], true);
+    assert_eq!(small["detail"]["selected"], false);
+    assert_eq!(run(root, &["models", "meeting-asr", "follow"]).0, 0);
+    assert_eq!(selected()["meeting_asr"], Value::Null);
+    assert_eq!(selected()["diarization"], "nemotron3-offline");
+}

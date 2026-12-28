@@ -237,9 +237,24 @@ enum PreloadMode {
     On,
     Off,
 }
+#[derive(Clone, clap::ValueEnum)]
+enum ResidencyMode {
+    Always,
+    TenMinutes,
+    SaveMemory,
+}
 #[derive(Subcommand)]
 enum Models {
-    /// Refresh the selected transcription model while listening. Off allows idle eviction.
+    /// Choose the model for meeting transcripts, or `follow` to match dictation.
+    MeetingAsr {
+        model: String,
+    },
+    /// How long the dictation model stays in memory.
+    DictationResidency {
+        #[arg(value_enum)]
+        mode: ResidencyMode,
+    },
+    /// Alias: on is `always`, off is `save-memory`.
     DictationPreload {
         #[arg(value_enum)]
         mode: PreloadMode,
@@ -683,6 +698,12 @@ fn home() -> PathBuf {
 fn data_root() -> PathBuf {
     home().join("Library/Application Support/ParakeetLocal")
 }
+fn selected(selection: ModelSelection) -> anyhow::Result<Value> {
+    let meeting = selection.meeting_asr_id().to_owned();
+    let mut out = serde_json::to_value(selection)?;
+    out["effective_meeting_asr"] = meeting.into();
+    Ok(out)
+}
 fn source_root() -> PathBuf {
     home().join("Library/Application Support/MacParakeet/meeting-recordings")
 }
@@ -887,14 +908,33 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
             let service = ModelService::new(models.clone());
             return match command {
                 Models::List => value(service.list().await?),
-                Models::SelectEmbedding { model } => value(service.select_embedding(model).await?),
-                Models::DictationPreload { mode } => value(
+                Models::SelectEmbedding { model } => {
+                    selected(service.select_embedding(model).await?)
+                }
+                Models::MeetingAsr { model } => selected(
                     service
-                        .set_dictation_preload(matches!(mode, PreloadMode::On))
+                        .select_meeting_asr((model != "follow").then_some(model.as_str()))
                         .await?,
                 ),
-                Models::Selected => value(service.selection().await?),
-                Models::Select { model } => value(service.select(model).await?),
+                Models::DictationResidency { mode } => selected(
+                    service
+                        .set_dictation_residency(match mode {
+                            ResidencyMode::Always => DictationResidency::Always,
+                            ResidencyMode::TenMinutes => DictationResidency::TenMinutes,
+                            ResidencyMode::SaveMemory => DictationResidency::SaveMemory,
+                        })
+                        .await?,
+                ),
+                Models::DictationPreload { mode } => selected(
+                    service
+                        .set_dictation_residency(match mode {
+                            PreloadMode::On => DictationResidency::Always,
+                            PreloadMode::Off => DictationResidency::SaveMemory,
+                        })
+                        .await?,
+                ),
+                Models::Selected => selected(service.selection().await?),
+                Models::Select { model } => selected(service.select(model).await?),
                 Models::Install { model } => {
                     let install = service.install(model);
                     tokio::pin!(install);
@@ -1921,7 +1961,8 @@ fn kind(error: &anyhow::Error) -> &'static str {
             VerifyModelError,
             RemoveModelError,
             SelectModelError,
-            SetDictationPreloadError,
+            SetDictationResidencyError,
+            SelectMeetingModelError,
             SelectEmbeddingModelError,
             SelectedModelsError,
             TranscribeRecordingError,

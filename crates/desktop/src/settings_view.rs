@@ -382,7 +382,9 @@ impl Workbench {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let models = this.models.clone();
                             this.task("Saving dictation preference", async move {
-                                Ok(Update::DictationPreload(models.set_dictation_preload(!enabled).await?.dictation_preload))
+                                use parakeet_application::DictationResidency as Residency;
+                                let residency = if enabled { Residency::SaveMemory } else { Residency::Always };
+                                Ok(Update::DictationPreload(models.set_dictation_residency(residency).await?.dictation_residency == Residency::Always))
                             }, cx);
                         })));
                 view.child(settings_group("Keep dictation model loaded", description, settings_panel().child(row)))

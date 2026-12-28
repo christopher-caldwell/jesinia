@@ -109,7 +109,8 @@ impl Workbench {
                         "Reading dictation preference",
                         async move {
                             Ok(Update::DictationPreload(
-                                models.selection().await?.dictation_preload,
+                                models.selection().await?.dictation_residency
+                                    == parakeet_application::DictationResidency::Always,
                             ))
                         },
                         cx,

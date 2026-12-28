@@ -434,7 +434,14 @@ pub trait LocalModels: Send + Sync {
         None
     }
     async fn selection(&self) -> Result<ModelSelection, CapabilityError>;
-    async fn set_dictation_preload(&self, _enabled: bool) -> Result<(), CapabilityError> {
+    async fn set_dictation_residency(
+        &self,
+        _residency: DictationResidency,
+    ) -> Result<(), CapabilityError> {
+        Err(CapabilityError::message("Model preferences are read-only"))
+    }
+    /// `None` makes meetings follow the dictation model.
+    async fn set_meeting_asr(&self, _id: Option<&str>) -> Result<(), CapabilityError> {
         Err(CapabilityError::message("Model preferences are read-only"))
     }
     async fn select(&self, id: &str) -> Result<(), CapabilityError>;
@@ -447,17 +454,83 @@ pub trait LocalModels: Send + Sync {
     }
     async fn remove(&self, id: &str) -> Result<(), CapabilityError>;
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// How long the dictation model stays in memory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DictationResidency {
+    #[default]
+    Always,
+    TenMinutes,
+    SaveMemory,
+}
+impl DictationResidency {
+    /// `None` never expires while something keeps the model ready.
+    pub fn idle_timeout(self) -> Option<std::time::Duration> {
+        match self {
+            Self::Always => None,
+            Self::TenMinutes => Some(std::time::Duration::from_secs(600)),
+            Self::SaveMemory => Some(std::time::Duration::from_secs(60)),
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "StoredSelection", into = "StoredSelection")]
 pub struct ModelSelection {
-    #[serde(default = "default_dictation_preload")]
-    pub dictation_preload: bool,
+    pub dictation_residency: DictationResidency,
+    /// Dictation and files.
     pub asr: String,
+    /// `None` follows `asr`. An explicit choice stays, even when equal to it.
+    pub meeting_asr: Option<String>,
     pub diarization: String,
-    #[serde(default = "default_embedding_choice")]
     pub embedding: String,
 }
-fn default_dictation_preload() -> bool {
-    true
+impl ModelSelection {
+    pub fn meeting_asr_id(&self) -> &str {
+        self.meeting_asr.as_deref().unwrap_or(&self.asr)
+    }
+}
+/// The `selection.json` shape. `dictation_preload` is written for older builds,
+/// which drop the newer fields if they rewrite the file.
+#[derive(Serialize, Deserialize)]
+struct StoredSelection {
+    #[serde(default)]
+    dictation_preload: Option<bool>,
+    #[serde(default)]
+    dictation_residency: Option<DictationResidency>,
+    asr: String,
+    #[serde(default)]
+    meeting_asr: Option<String>,
+    diarization: String,
+    #[serde(default = "default_embedding_choice")]
+    embedding: String,
+}
+impl From<StoredSelection> for ModelSelection {
+    fn from(stored: StoredSelection) -> Self {
+        let legacy = if stored.dictation_preload == Some(false) {
+            DictationResidency::SaveMemory
+        } else {
+            DictationResidency::Always
+        };
+        Self {
+            dictation_residency: stored.dictation_residency.unwrap_or(legacy),
+            asr: stored.asr,
+            meeting_asr: stored.meeting_asr,
+            diarization: stored.diarization,
+            embedding: stored.embedding,
+        }
+    }
+}
+impl From<ModelSelection> for StoredSelection {
+    fn from(selection: ModelSelection) -> Self {
+        Self {
+            dictation_preload: Some(selection.dictation_residency == DictationResidency::Always),
+            dictation_residency: Some(selection.dictation_residency),
+            asr: selection.asr,
+            meeting_asr: selection.meeting_asr,
+            diarization: selection.diarization,
+            embedding: selection.embedding,
+        }
+    }
 }
 fn default_embedding_choice() -> String {
     "speakrs-community-1-coreml".into()
@@ -465,8 +538,9 @@ fn default_embedding_choice() -> String {
 impl Default for ModelSelection {
     fn default() -> Self {
         Self {
-            dictation_preload: default_dictation_preload(),
+            dictation_residency: DictationResidency::Always,
             asr: "whisper-base.en".into(),
+            meeting_asr: None,
             diarization: "nemotron3-fast128".into(),
             embedding: default_embedding_choice(),
         }
@@ -476,7 +550,8 @@ operation_error!(ListModelsError,sources{Provider:CapabilityError=>"capability"}
 operation_error!(InstallModelError,sources{Provider:CapabilityError=>"capability"},values{});
 operation_error!(VerifyModelError,sources{Provider:CapabilityError=>"capability"},values{});
 operation_error!(RemoveModelError,sources{Provider:CapabilityError=>"capability"},values{});
-operation_error!(SetDictationPreloadError,sources{Provider:CapabilityError=>"capability"},values{});
+operation_error!(SetDictationResidencyError,sources{Provider:CapabilityError=>"capability"},values{});
+operation_error!(SelectMeetingModelError,sources{Provider:CapabilityError=>"capability"},values{Unsupported=>"invalid_input"});
 operation_error!(SelectModelError,sources{Provider:CapabilityError=>"capability"},values{});
 operation_error!(SelectedModelsError,sources{Provider:CapabilityError=>"capability"},values{});
 operation_error!(SelectEmbeddingModelError,sources{Provider:CapabilityError=>"capability"},values{Unsupported=>"invalid_input"});
@@ -484,11 +559,27 @@ pub struct ModelService {
     models: Arc<dyn LocalModels>,
 }
 impl ModelService {
-    pub async fn set_dictation_preload(
+    pub async fn set_dictation_residency(
         &self,
-        enabled: bool,
-    ) -> Result<ModelSelection, SetDictationPreloadError> {
-        self.models.set_dictation_preload(enabled).await?;
+        residency: DictationResidency,
+    ) -> Result<ModelSelection, SetDictationResidencyError> {
+        self.models.set_dictation_residency(residency).await?;
+        Ok(self.models.selection().await?)
+    }
+    /// `None` follows dictation and needs no weights.
+    pub async fn select_meeting_asr(
+        &self,
+        id: Option<&str>,
+    ) -> Result<ModelSelection, SelectMeetingModelError> {
+        if let Some(id) = id {
+            let model = self.models.readiness(id).await?;
+            if model.category != "asr" || !model.installed || !model.verified {
+                return Err(SelectMeetingModelError::Unsupported(
+                    "Choose an installed, verified transcription model for meetings".into(),
+                ));
+            }
+        }
+        self.models.set_meeting_asr(id).await?;
         Ok(self.models.selection().await?)
     }
     pub fn download_progress(&self) -> Option<ModelDownloadProgress> {
@@ -531,6 +622,7 @@ impl ModelService {
         let mut list = self.models.list().await?;
         for m in &mut list {
             m.detail["selected"] = json!(selected.asr == m.id || selected.diarization == m.id);
+            m.detail["selected_for_meetings"] = json!(selected.meeting_asr_id() == m.id);
             m.detail["selected_for_embeddings"] = json!(selected.embedding == m.id);
         }
         Ok(list)
@@ -793,6 +885,8 @@ pub mod dictation;
 mod consent_tests;
 #[cfg(test)]
 mod coverage_tests;
+#[cfg(test)]
+mod selection_tests;
 
 operation_error!(TranscribeMediaError,sources{Import:MediaImportError=>"nested"},values{});
 #[derive(Debug, Clone)]

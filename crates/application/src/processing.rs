@@ -581,7 +581,9 @@ impl ProcessingService {
                 next_check_seconds: None,
             });
             let state = match self.models.selection().await {
-                Ok(selected) if !selected.dictation_preload => PreloadState::Disabled,
+                Ok(selected) if selected.dictation_residency != DictationResidency::Always => {
+                    PreloadState::Disabled
+                }
                 Ok(selected) => self
                     .engine
                     .warm_dictation(&selected.asr)

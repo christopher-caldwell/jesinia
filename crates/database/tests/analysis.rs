@@ -24,10 +24,10 @@ struct Models {
 impl LocalModels for Models {
     async fn selection(&self) -> Result<ModelSelection, CapabilityError> {
         Ok(ModelSelection {
-            dictation_preload: true,
             asr: "asr".into(),
             diarization: "diari".into(),
             embedding: "embed".into(),
+            ..Default::default()
         })
     }
     async fn list(&self) -> Result<Vec<ModelInfo>, CapabilityError> {

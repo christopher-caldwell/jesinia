@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use parakeet_application::{
-    CapabilityError, LocalModels, ModelDownloadProgress, ModelInfo, ModelSelection,
+    CapabilityError, DictationResidency, LocalModels, ModelDownloadProgress, ModelInfo,
+    ModelSelection,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -339,10 +340,23 @@ impl LocalModels for ModelFiles {
         self.save_selection(&selected).await
     }
 
-    async fn set_dictation_preload(&self, enabled: bool) -> Result<(), CapabilityError> {
+    async fn set_dictation_residency(
+        &self,
+        residency: DictationResidency,
+    ) -> Result<(), CapabilityError> {
         let _lease = self.acquire()?;
         let mut selection = self.selection().await?;
-        selection.dictation_preload = enabled;
+        selection.dictation_residency = residency;
+        self.save_selection(&selection).await
+    }
+
+    async fn set_meeting_asr(&self, id: Option<&str>) -> Result<(), CapabilityError> {
+        if let Some(id) = id {
+            catalog(id)?;
+        }
+        let _lease = self.acquire()?;
+        let mut selection = self.selection().await?;
+        selection.meeting_asr = id.map(str::to_owned);
         self.save_selection(&selection).await
     }
 

@@ -66,7 +66,11 @@ impl LocalModels for Models {
             std::fs::write(self.0.join("off-observed"), []).unwrap();
         }
         Ok(ModelSelection {
-            dictation_preload: !off,
+            dictation_residency: if off {
+                parakeet_application::DictationResidency::SaveMemory
+            } else {
+                Default::default()
+            },
             ..Default::default()
         })
     }
