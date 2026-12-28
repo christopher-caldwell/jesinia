@@ -357,10 +357,11 @@ impl LocalModels for ModelFiles {
     }
 
     async fn set_meeting_asr(&self, id: Option<&str>) -> Result<(), CapabilityError> {
-        if let Some(id) = id {
-            catalog(id)?;
-        }
         let _lease = self.acquire()?;
+        // Another process may have removed the weights since the service checked.
+        if let Some(id) = id {
+            self.cache_identity(id)?;
+        }
         let mut selection = self.selection().await?;
         selection.meeting_asr = id.map(str::to_owned);
         self.save_selection(&selection).await
@@ -561,6 +562,29 @@ fn file_fingerprints(directory: &Path, files: &[String]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn meeting_write_rechecks_weights_under_lease_and_preserves_preferences() {
+        let temp = tempfile::tempdir().unwrap();
+        let models = ModelFiles::new(temp.path().join("models"));
+        models
+            .set_dictation_residency(DictationResidency::TenMinutes)
+            .await
+            .unwrap();
+        let before = models.selection().await.unwrap();
+        let lease = models.acquire().unwrap();
+        assert!(models.set_meeting_asr(None).await.is_err());
+        drop(lease);
+        assert!(
+            models
+                .set_meeting_asr(Some("whisper-small.en"))
+                .await
+                .is_err()
+        );
+        assert_eq!(models.selection().await.unwrap(), before);
+        models.set_meeting_asr(None).await.unwrap();
+        assert_eq!(models.selection().await.unwrap(), before);
+    }
+
     #[tokio::test]
     async fn failed_hash_check_invalidates_old_verification_receipt() {
         let temp = tempfile::tempdir().unwrap();

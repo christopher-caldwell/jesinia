@@ -6,7 +6,7 @@ use parakeet_application::DictationResidency;
 /// A model preference saved from Settings.
 #[derive(Clone)]
 pub(super) enum ModelChange {
-    Dictation(String),
+    Primary(String),
     Meeting(Option<String>),
     Residency(DictationResidency),
 }
@@ -21,7 +21,6 @@ struct MeetingOption {
 
 /// Following dictation, each ready model, and a saved choice that is not ready.
 fn meeting_options(selection: &ModelSelection, models: &[ModelInfo]) -> Vec<MeetingOption> {
-    let ready = |id: &str| models.iter().any(|m| m.id == id && m.verified);
     let mut options = vec![MeetingOption {
         id: None,
         label: format!("Same as dictation ({})", model_name(&selection.asr)),
@@ -33,7 +32,7 @@ fn meeting_options(selection: &ModelSelection, models: &[ModelInfo]) -> Vec<Meet
         if model.verified || checked {
             options.push(MeetingOption {
                 id: Some(model.id.clone()),
-                label: if ready(&model.id) {
+                label: if model.verified {
                     model_name(&model.id).to_owned()
                 } else {
                     format!("{} (not ready)", model_name(&model.id))
@@ -54,7 +53,7 @@ fn residency_choice(residency: DictationResidency) -> (&'static str, &'static st
         ),
         DictationResidency::TenMinutes => (
             "Keep for 10 minutes",
-            "Loads at first use and unloads after 10 minutes without dictation.",
+            "Loads at first use and unloads after 10 minutes without use.",
         ),
         DictationResidency::SaveMemory => (
             "Save memory",
@@ -155,7 +154,7 @@ impl Workbench {
             "Saving model preference",
             async move {
                 match change {
-                    ModelChange::Dictation(id) => {
+                    ModelChange::Primary(id) => {
                         models.select(&id).await?;
                     }
                     ModelChange::Meeting(id) => {
@@ -243,7 +242,7 @@ impl Workbench {
             .when(unavailable || follows_missing, |panel| {
                 panel.child(
                     caption(
-                        "The chosen model is not ready. Recordings are still saved; download or verify the model, or choose another.",
+                        "The chosen model is not ready. Download or verify it, choose another model, or select Save audio only.",
                     )
                     .text_color(rgb(WARNING)),
                 )
@@ -356,7 +355,7 @@ impl Workbench {
                 } else {
                     "Use for speaker detection"
                 };
-                let change = ModelChange::Dictation(m.id.clone());
+                let change = ModelChange::Primary(m.id.clone());
                 actions = actions.child(
                     primary(format!("select-{}", m.id), action)
                         .disabled(busy)

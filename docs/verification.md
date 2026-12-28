@@ -367,7 +367,7 @@ Independent review upgraded a disposable version 6 library to version 7, checked
 
 ### Meeting model and dictation residency, December 27, 2026
 
-All of this is **simulated logic**: deterministic engines, real SQLite and filesystem adapters, and disposable libraries with no weights.
+The automated checks below used deterministic engines, real SQLite and filesystem adapters, and disposable libraries without weights.
 
 - CLI contract tests cover follow by default, refusal of an unavailable meeting model, clearing a saved unavailable choice, the three residency values and the legacy preload field.
 - Service tests cover meeting finalization with a pinned model after a later change, after-stop analysis, standalone analysis, explicit retranscription, and the unchanged dictation model for files and dictations.
@@ -377,4 +377,8 @@ All of this is **simulated logic**: deterministic engines, real SQLite and files
 
 `scripts/cargo fmt --all -- --check`, `scripts/cargo test --workspace` and `scripts/cargo clippy --workspace --all-targets -- -D warnings` passed.
 
-Not checked: real Whisper or Parakeet inference with two models, memory use of the three residency choices or of two loaded models, dictation latency while a meeting processes, launch-time warming in the running app, narrow and wide layout of the new controls, radio keyboard and VoiceOver behavior, hardware, microphone and keyboard behavior. The opt-in model probes were not run. Cancellation and errors release the temporary context by ownership; no test interrupts a real inference. No fake-provider test was added for notes after a model change; the meeting assistance workflow is unchanged.
+**Review checks on Apple Silicon.** In a disposable desktop library, the wide Local models view showed the missing Base download and both roles. After installing verified Whisper Base and Small, the Recording picker saved Small for meetings while Base remained selected for dictation. The narrow view showed separate role badges. The CLI confirmed both choices and the ten-minute setting saved in the desktop. These UI checks preceded minor wording edits. A regression test checks that the adapter rejects missing weights under the write lease and preserves existing preferences.
+
+The opt-in `meeting_context_leaves_dictation_warm` test passed with real Whisper weights and synthetic speech. Base was preloaded, a matching meeting call reused it, two Small calls each loaded a temporary context, and a final Base call and readiness check both reported reuse.
+
+Remaining checks include Parakeet with a second model, process memory under each policy, dictation latency during meeting processing, startup warming with shortcuts off, keyboard navigation, VoiceOver and physical microphone and shortcut behavior. Cancellation and errors release the temporary context by ownership; no test interrupts a real inference. No fake-provider test was added for notes after a model change; the meeting assistance workflow is unchanged.
