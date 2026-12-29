@@ -1,8 +1,8 @@
-# Parakeet Local core implementation plan
+# Jesinia core implementation plan
 
 December 28, 2026 · Implementation in progress · Six milestones
 
-**Goal.** Make Parakeet Local dependable as an always-available macOS dictation and meeting utility. Users must be able to start the next meeting, recover interrupted work, try a model safely, control local retention and hear a complete conversation. Agents must be able to inspect and operate the same library through the CLI.
+**Goal.** Make Jesinia dependable as an always-available macOS dictation and meeting utility. Users must be able to start the next meeting, recover interrupted work, try a model safely, control local retention and hear a complete conversation. Agents must be able to inspect and operate the same library through the CLI.
 
 **Starting point.** Reviewed at `e0fc8a8` plus the uncommitted desktop redesign, model routing, CLI provider, native and benchmark changes. That commit alone does not contain the reviewed product. Before dispatch, identify the actual baseline containing those changes, preserve unrelated edits and record the revision and working-tree differences. This document does not launch work, authorize deletion of personal data, or register an Orchestrate Build.
 

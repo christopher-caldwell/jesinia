@@ -10,7 +10,7 @@ import ApplicationServices
 func emit(_ object: [String: Any]) {
     if let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]), let string = String(data: data, encoding: .utf8) { print(string); fflush(stdout) }
 }
-func failure(_ message: String) -> NSError { NSError(domain: "ParakeetLocal", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
+func failure(_ message: String) -> NSError { NSError(domain: "Jesinia", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
 func monotonic() -> Double { AVAudioTime.seconds(forHostTime: mach_absolute_time()) }
 // Unlike monotonic(), keeps counting while the system sleeps. Insertion expiry uses this clock.
 func continuous() -> Double { AVAudioTime.seconds(forHostTime: mach_continuous_time()) }
@@ -1114,7 +1114,7 @@ final class Hotkeys {
             if !AXIsProcessTrusted() { missing.append("Accessibility") }
             if !CGPreflightListenEventAccess() { missing.append("Input Monitoring") }
             if !missing.isEmpty {
-                let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "Parakeet Local"
+                let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "Jesinia"
                 throw failure("Enable " + name + " under Privacy & Security → " + missing.joined(separator: " and ") + ". Reopen the app and retry.")
             }
             throw failure("macOS could not start the shortcut listener. Check for another app using the same shortcuts and retry.")

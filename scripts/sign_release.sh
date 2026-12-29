@@ -4,7 +4,7 @@ set -euo pipefail
 version=${1:?expected a release version}
 key=${2:-}
 public_key=$(python3 scripts/package_macos.py verify "$version")
-image="target/Parakeet-Local-$version-macos-arm64.dmg"
+image="target/Jesinia-$version-macos-arm64.dmg"
 work=$(mktemp -d "target/.release-sign.XXXXXX")
 signature="$work/release.minisig"
 key_dir=

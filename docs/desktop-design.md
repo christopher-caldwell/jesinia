@@ -1,4 +1,4 @@
-# Parakeet desktop design system
+# Jesinia desktop design system
 
 This is the target for the native GPUI redesign. [UI workflows](ui-ux.md) defines the behavior to preserve. Record actual results separately in verification.md.
 

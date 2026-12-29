@@ -1,6 +1,6 @@
-# Parakeet Local release measurement
+# Jesinia release measurement
 
-Run from the Parakeet repository root on a Mac with a display and Metal. Follow the project's storage limits. Check free space before a cold build and reuse compatible artifacts. Preserve any release candidate already in the target directory.
+Run from the Jesinia repository root on a Mac with a display and Metal. Follow the project's storage limits. Check free space before a cold build and reuse compatible artifacts. Preserve any release candidate already in the target directory.
 
 ## Routine check
 

@@ -27,7 +27,7 @@ final class ClipboardTransaction {
         var original: [ClipboardDatum] = []; var size = 0
         for type in board.types ?? [] {
             if type.rawValue.hasPrefix(pasteMarkerPrefix) {
-                guard board.data(forType: type) == restoredMarker else { throw failure("An interrupted Parakeet clipboard transaction needs recovery first") }
+                guard board.data(forType: type) == restoredMarker else { throw failure("An interrupted Jesinia clipboard transaction needs recovery first") }
                 continue
             }
             guard original.count < 64, let data = board.data(forType: type) else { throw failure("Clipboard contains unsupported promised data; text retained") }
@@ -101,7 +101,7 @@ func clipboardLease() throws -> Int32 {
     let path = NSTemporaryDirectory() + "dev.caldwell.parakeet-clipboard-\(getuid()).lock"
     let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
     guard fd >= 0 else { throw failure("Cannot open clipboard ownership lock") }
-    guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { close(fd); throw failure("Another Parakeet paste/recovery is active; text retained") }
+    guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { close(fd); throw failure("Another Jesinia paste/recovery is active; text retained") }
     return fd
 }
 func recoverClipboard(_ directory: URL) throws -> [String: Int] {

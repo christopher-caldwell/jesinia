@@ -3,10 +3,10 @@
 CLI and GPUI use the same application-owned control service. `jobs show RUN_ID` is read-only; `jobs cancel RUN_ID` records an idempotent cancellation request. Ordinary inspection does not create/migrate a database or initialize model storage. Speech runs advertise `processing-control-v1` and their cancellation mode. Older unmanaged runs refuse cancellation rather than guessing which process to terminate.
 
 ```sh
-parakeet --data-root <existing-root> jobs pending
-parakeet --data-root <existing-root> jobs show <run-id>
-parakeet --data-root <existing-root> jobs cancel <run-id>
-parakeet --data-root <existing-root> jobs retry <interrupted-run-id>
+jesinia --data-root <existing-root> jobs pending
+jesinia --data-root <existing-root> jobs show <run-id>
+jesinia --data-root <existing-root> jobs cancel <run-id>
+jesinia --data-root <existing-root> jobs retry <interrupted-run-id>
 ```
 
 A successful cancellation command means the request was saved. The run remains `running` until its worker exits. The original processing command then exits with code **6**, error kind `cancelled`, and the retained run ID. Terminal cancellation returns `requested: false`. Progress is durable JSON under `result.progress`: sequence, stage, audio completed/total milliseconds when known, saved chunk count, current Whisper chunk percentage when available, and observation time. These are engine observations, not an ETA or a claim of transcription accuracy. No streaming progress is mixed into JSON stdout.

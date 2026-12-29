@@ -16,33 +16,47 @@ build_target=$(printf '%s' "$metadata" | python3 -c 'import json, sys; print(jso
 version=$(printf '%s' "$metadata" | python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "parakeet-desktop"))')
 scripts/build-native
 scripts/build-model-runtime
-name='Parakeet Local'
+name='Jesinia'
 identifier=dev.caldwell.parakeet-local
 identity=-
 pin="$HOME/Library/Application Support/Parakeet Local/development-signing.sha1"
 if [ "$build_profile" = debug ] && [ -f "$pin" ]; then
   identity=$(cat "$pin")
   printf '%s' "$identity" | grep -Eq '^[A-F0-9]{40}$' && [ "${#identity}" -eq 40 ] || {
-    echo "Invalid Parakeet development signing fingerprint" >&2
+    echo "Invalid Jesinia development signing fingerprint" >&2
     exit 1
   }
-  name='Parakeet Local Dev'
+  name='Jesinia Dev'
   identifier="$identifier.debug"
 fi
 bundle="target/$name.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
-cp "$build_target/$build_profile/parakeet-desktop" "$bundle/Contents/MacOS/.ParakeetLocal.new"
-mv -f "$bundle/Contents/MacOS/.ParakeetLocal.new" "$bundle/Contents/MacOS/ParakeetLocal"
-cp "$build_target/$build_profile/parakeet" "$bundle/Contents/MacOS/parakeet"
+cp "$build_target/$build_profile/parakeet-desktop" "$bundle/Contents/MacOS/.JesiniaDesktop.new"
+mv -f "$bundle/Contents/MacOS/.JesiniaDesktop.new" "$bundle/Contents/MacOS/JesiniaDesktop"
+cp "$build_target/$build_profile/jesinia" "$bundle/Contents/MacOS/jesinia"
 cp target/native/parakeet-bridge "$bundle/Contents/MacOS/parakeet-bridge"
 cp target/native/parakeet-model-runtime "$bundle/Contents/MacOS/parakeet-model-runtime"
+iconset=$(mktemp -d target/jesinia-icon.XXXXXXXX)
+trap 'rm -rf "$iconset"' EXIT
+mkdir "$iconset/Jesinia.iconset"
+for size in 16 32 128 256 512; do
+  for scale in 1 2; do
+    pixels=$((size * scale))
+    suffix=''
+    if [ "$scale" = 2 ]; then suffix='@2x'; fi
+    sips -z "$pixels" "$pixels" assets/Jesinia.png --out "$iconset/Jesinia.iconset/icon_${size}x${size}$suffix.png" >/dev/null
+  done
+done
+iconutil -c icns "$iconset/Jesinia.iconset" -o "$bundle/Contents/Resources/Jesinia.icns"
 cat > "$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>$identifier</string>
 <key>CFBundleName</key><string>$name</string>
-<key>CFBundleExecutable</key><string>ParakeetLocal</string>
+<key>CFBundleDisplayName</key><string>$name</string>
+<key>CFBundleIconFile</key><string>Jesinia.icns</string>
+<key>CFBundleExecutable</key><string>JesiniaDesktop</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>$version</string>
 <key>CFBundleShortVersionString</key><string>$version</string>
@@ -70,7 +84,7 @@ if [ "$identity" = - ]; then
   codesign --force --deep --sign - "$bundle"
 else
   # Sign nested executables first. Linker ad-hoc signatures change on every rebuild.
-  for helper in parakeet parakeet-bridge parakeet-model-runtime; do
+  for helper in jesinia parakeet-bridge parakeet-model-runtime; do
     codesign --force --timestamp=none --sign "$identity" --identifier "$identifier.$helper" "$bundle/Contents/MacOS/$helper"
   done
   codesign --force --timestamp=none --sign "$identity" "$bundle"

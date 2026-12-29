@@ -165,7 +165,7 @@ impl Workbench {
                     .justify_center()
                     .mb_1()
                     .when(full, |header| {
-                        header.child(section_heading("Parakeet Local").flex_1().pl_2())
+                        header.child(section_heading("Jesinia").flex_1().pl_2())
                     })
                     .child(toggle),
             );

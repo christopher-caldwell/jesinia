@@ -49,11 +49,11 @@ pub(super) fn resolve_root(
         Some(option) if option == "--data-root" => {
             PathBuf::from(arguments.next().context("--data-root needs a directory")?)
         }
-        Some(_) => anyhow::bail!("Usage: ParakeetLocal [--data-root DIRECTORY]"),
+        Some(_) => anyhow::bail!("Usage: JesiniaDesktop [--data-root DIRECTORY]"),
     };
     anyhow::ensure!(
         !root.as_os_str().is_empty() && arguments.next().is_none(),
-        "Usage: ParakeetLocal [--data-root DIRECTORY]"
+        "Usage: JesiniaDesktop [--data-root DIRECTORY]"
     );
     Ok(LaunchRoot {
         root: std::path::absolute(root)?,
@@ -213,7 +213,7 @@ pub(super) fn app_bundle() -> Option<PathBuf> {
     (bundle
         .extension()
         .is_some_and(|extension| extension == "app")
-        && executable.ends_with("Contents/MacOS/ParakeetLocal"))
+        && executable.ends_with("Contents/MacOS/JesiniaDesktop"))
     .then(|| bundle.to_owned())
 }
 
@@ -302,7 +302,7 @@ pub(super) fn maybe_show_setup(
                     ..Default::default()
                 },
                 |window, cx| {
-                    window.set_window_title("Parakeet Local");
+                    window.set_window_title("Jesinia");
                     cx.new(|_| Setup { review })
                 },
             ) else {
@@ -357,7 +357,7 @@ async fn setup(
 ) -> Result<bool> {
     let (title, detail, action, create) = match schema? {
         LibrarySchema::Missing => (
-            "Set up Parakeet Local",
+            "Set up Jesinia",
             format!("Create a new local library at {}?", root.display()),
             "Set Up",
             true,
@@ -365,7 +365,7 @@ async fn setup(
         LibrarySchema::NeedsMigration => (
             "This library needs an update",
             format!(
-                "Quit any other Parakeet processes and back up {} before updating its database.",
+                "Quit any other Jesinia processes and back up {} before updating its database.",
                 root.display()
             ),
             "Update Database",

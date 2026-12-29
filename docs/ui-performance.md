@@ -8,7 +8,7 @@ Build with `CARGO_BUILD_JOBS=2 scripts/build-app --release --performance`. The d
 python3 scripts/ui-performance.py prepare --out .local/performance/trial
 PARAKEET_PERFORMANCE_DIR="$PWD/.local/performance/trial" scripts/run-desktop <isolated-existing-data-root>
 python3 scripts/ui-performance.py record --out .local/performance/trial \
-  --pid <app-pid> --binary '<absolute-bundle>/Contents/MacOS/ParakeetLocal' \
+  --pid <app-pid> --binary '<absolute-bundle>/Contents/MacOS/JesiniaDesktop' \
   --data-root <isolated-existing-data-root> --label baseline
 python3 scripts/ui-performance.py phase --out .local/performance/trial --kind idle idle
 python3 scripts/ui-performance.py phase --out .local/performance/trial --kind scroll long-transcript-scroll
@@ -74,8 +74,8 @@ The performance build can replay a fixed workload inside its own GPUI window. It
 ```sh
 CARGO_BUILD_JOBS=4 scripts/build-app --release --performance
 trial=$(mktemp -d "$PWD/.local/navigation.XXXXXX")
-bundle="$PWD/target/Parakeet Local.app"
-cli="$bundle/Contents/MacOS/parakeet"
+bundle="$PWD/target/Jesinia.app"
+cli="$bundle/Contents/MacOS/jesinia"
 "$cli" --data-root "$trial/lib" db create
 "$cli" --data-root "$trial/lib" db migrate
 for count in 60 2000; do
@@ -89,7 +89,7 @@ PARAKEET_APP_BUNDLE="$bundle" PARAKEET_PERFORMANCE_DIR="$trial/run" \
 pid=$!
 sleep 1
 python3 scripts/ui-performance.py record --out "$trial/run" --pid "$pid" \
-  --binary "$bundle/Contents/MacOS/ParakeetLocal" --data-root "$trial/lib" --label navigation
+  --binary "$bundle/Contents/MacOS/JesiniaDesktop" --data-root "$trial/lib" --label navigation
 wait "$pid"
 python3 scripts/ui-performance.py report --out "$trial/run"
 ```
@@ -121,12 +121,12 @@ After optimization the instrumented process tree settled at 72.3, 80.0 and 80.0 
 | Ordinary release executable | Launches | Idle MB | Idle CPU |
 | --- | ---: | ---: | ---: |
 | Smaller Talk 0.9.3, offline benchmark startup | 3 | 71.47 | 0.646% |
-| Earlier Parakeet bundle, empty Library | 2 | 67.81 | 0.643% |
-| Current Parakeet, empty Library | 3 | 72.43 | 0.792% |
+| Earlier Jesinia bundle, empty Library | 2 | 67.81 | 0.643% |
+| Current Jesinia, empty Library | 3 | 72.43 | 0.792% |
 
-The Smaller Talk benchmark window used its local playback fixture, seeded history and unsent draft. No provider request was submitted. Parakeet used the default window with no loaded model or active listener. The earlier local bundle predates the day's integration changes. The current build used pinned Cargo release settings without the performance feature, packaged separately. The toolchain reported a debug-symbol stripping warning. Default window sizes and initial screens differ. Host activity was uncontrolled. These short samples measure startup idle only.
+The Smaller Talk benchmark window used its local playback fixture, seeded history and unsent draft. No provider request was submitted. Jesinia used the default window with no loaded model or active listener. The earlier local bundle predates the day's integration changes. The current build used pinned Cargo release settings without the performance feature, packaged separately. The toolchain reported a debug-symbol stripping warning. Default window sizes and initial screens differ. Host activity was uncontrolled. These short samples measure startup idle only.
 
-Parakeet's two main Metal surfaces each requested 17,252,352 bytes in both builds. The macOS footprint snapshots attributed about 33 MiB to IOSurface in both, compared with about 27 MiB for Smaller Talk. Parakeet's small-allocation footprint rose from roughly 16 to 20 MiB. Separate allocation traces showed more SQLite schema and cache allocations and more ColorSync curve allocations. These are allocation sizes, so they cannot be summed to explain physical footprint exactly. Keep the two-drawable limit, compare the same window dimensions, and check repeated navigation before attributing growth to retained content.
+Jesinia's two main Metal surfaces each requested 17,252,352 bytes in both builds. The macOS footprint snapshots attributed about 33 MiB to IOSurface in both, compared with about 27 MiB for Smaller Talk. Jesinia's small-allocation footprint rose from roughly 16 to 20 MiB. Separate allocation traces showed more SQLite schema and cache allocations and more ColorSync curve allocations. These are allocation sizes, so they cannot be summed to explain physical footprint exactly. Keep the two-drawable limit, compare the same window dimensions, and check repeated navigation before attributing growth to retained content.
 
 ### Retained memory after navigation
 

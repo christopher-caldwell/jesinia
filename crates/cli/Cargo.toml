@@ -23,7 +23,7 @@ hmac = "0.12"
 sha2 = "0.10"
 
 [[bin]]
-name = "parakeet"
+name = "jesinia"
 path = "src/main.rs"
 
 [dev-dependencies]

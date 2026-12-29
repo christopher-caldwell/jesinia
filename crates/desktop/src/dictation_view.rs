@@ -21,7 +21,7 @@ fn outcome(
         "insertion_unverified" if verification == Some("paste_dispatched") => (
             "Paste shortcut sent",
             ACCENT,
-            OutcomeHint::Tooltip("Parakeet couldn’t verify the text in the editor."),
+            OutcomeHint::Tooltip("Jesinia couldn’t verify the text in the editor."),
         ),
         "inserted" | "insertion_unverified" => (
             "Insertion unverified",
@@ -360,7 +360,7 @@ mod tests {
             (
                 "Paste shortcut sent",
                 ACCENT,
-                OutcomeHint::Tooltip("Parakeet couldn’t verify the text in the editor.")
+                OutcomeHint::Tooltip("Jesinia couldn’t verify the text in the editor.")
             )
         );
     }

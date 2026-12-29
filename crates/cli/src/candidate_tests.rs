@@ -98,7 +98,7 @@ async fn cli_direct_whole_and_retry_use_explicit_candidate_settlement() {
     std::fs::write(&audio, &wave).unwrap();
     let engine = Arc::new(SpeechFixture::default());
     let command = |args: &[&str]| {
-        let mut argv = vec!["parakeet", "--data-root", tmp.path().to_str().unwrap()];
+        let mut argv = vec!["jesinia", "--data-root", tmp.path().to_str().unwrap()];
         argv.extend(args);
         execute(Cli::try_parse_from(argv).unwrap(), Some(engine.clone()))
     };

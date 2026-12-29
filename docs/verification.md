@@ -2,6 +2,8 @@
 
 This is a working initial implementation with real local processing, not a completed or human-accepted replacement. No private audio, transcripts, embeddings or model weights are committed. Complete private receipts remain in ignored `.local/`; the portable public numeric report is [here](../benchmarks/results/2026-10-27-public-summary.json).
 
+Historical checks below retain the application and binary names used at the time. For current Jesinia commands see the [README](../README.md).
+
 ## Delivered surfaces
 
 Six Rust packages implement Domain, Application, SQLx Database, Infrastructure, JSON CLI and GPUI Desktop boundaries. CLI and desktop compose the same application services. The working surfaces cover import/library/search/title overrides/export/playback, versioned local ASR and diarization, model installation and verification, speaker profiles and confirmed examples, conservative suggestions and correction history, derived cluster edits, capture and recovery, multi-binding dictation, retained insertion failures, disabled-by-default prompt routes and YouTube metadata/download/transcription.
@@ -254,7 +256,7 @@ The first rehearsal used a disposable key. Verification logs are in `.local/rele
 
 ## Published v0.0.2
 
-[Release v0.0.2](https://github.com/christopher-caldwell/parakeet_local/releases/tag/v0.0.2) points to `1cdb173bb28127346de8bb755041a375246b58c1`. Both public files matched the local pair byte for byte. Minisign verified the trusted comment `version:0.0.2` against the existing public key. The Apple Silicon app passed strict ad-hoc signature checks and remains unnotarized.
+[Release v0.0.2](https://github.com/christopher-caldwell/jesinia/releases/tag/v0.0.2) points to `1cdb173bb28127346de8bb755041a375246b58c1`. Both public files matched the local pair byte for byte. Minisign verified the trusted comment `version:0.0.2` against the existing public key. The Apple Silicon app passed strict ad-hoc signature checks and remains unnotarized.
 
 A disposable v0.0.1 installation downloaded the update through **Install and Restart** and reopened its selected library. After migration to schema 28, the reader showed the synthetic transcript and title override. Recording identity, SQLite integrity and foreign keys checked out. A second check reported v0.0.2 was current.
 
@@ -262,7 +264,7 @@ The clean release benchmark measured 73.1 MB median idle footprint and 1.03% of 
 
 ## Published v0.0.1
 
-The [first public release](https://github.com/christopher-caldwell/parakeet_local/releases/tag/v0.0.1) was built from the merged release PR at `c3153ed75f8cb80207c2427ad4a8affa633df411`. The local draft-first publish flow promoted it to latest. Both public downloads matched the local artifacts byte for byte. Minisign verified the DMG and the `version:0.0.1` trusted comment with the tracked public key. The mounted app passed strict ad-hoc signature verification.
+The [first public release](https://github.com/christopher-caldwell/jesinia/releases/tag/v0.0.1) was built from the merged release PR at `c3153ed75f8cb80207c2427ad4a8affa633df411`. The local draft-first publish flow promoted it to latest. Both public downloads matched the local artifacts byte for byte. Minisign verified the DMG and the `version:0.0.1` trusted comment with the tracked public key. The mounted app passed strict ad-hoc signature verification.
 
 A disposable local `0.0.0` build found `0.0.1` through **Check for Updates…**, installed the public DMG and restarted with the same selected library. SQLite integrity and the recording metadata, including a title override, matched after the update. A second check in the updated app reported **Parakeet Local is up to date**. Private receipts are in `.local/v0.0.1-release/`.
 

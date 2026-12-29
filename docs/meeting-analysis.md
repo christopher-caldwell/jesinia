@@ -6,15 +6,15 @@ CLI and GPUI now use `MeetingAnalysisService` for the same durable ASR → diari
 
 ```sh
 # Uses deliberately installed/verified selections; downloads nothing.
-parakeet --data-root /existing/root meetings analyze RECORDING_ID
+jesinia --data-root /existing/root meetings analyze RECORDING_ID
 # Inspect without running or initializing storage.
-parakeet --data-root /existing/root meetings analysis RECORDING_ID
+jesinia --data-root /existing/root meetings analysis RECORDING_ID
 # Optional comparison, only after deliberately choosing all three thresholds:
-parakeet --data-root /existing/root meetings analyze RECORDING_ID --new-run \
+jesinia --data-root /existing/root meetings analyze RECORDING_ID --new-run \
   --minimum-score SCORE --minimum-margin MARGIN --minimum-examples COUNT
 # Automatic anonymous analysis after a future recording:
-parakeet --data-root /existing/root capture record --system --analyze-speakers
-parakeet --data-root /existing/root capture settings --analyze-after-stop true
+jesinia --data-root /existing/root capture record --system --analyze-speakers
+jesinia --data-root /existing/root capture settings --analyze-after-stop true
 ```
 
 The score/margin/count above are placeholders, not an approved personal policy. No numerical default is supplied. Default analysis makes no embedding requests or comparisons. An explicit policy yields saved suggestions or Unknown, never verified examples. Existing human-confirmed examples are unchanged.

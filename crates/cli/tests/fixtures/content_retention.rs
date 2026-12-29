@@ -137,7 +137,7 @@ async fn content_commands_are_discoverable_bounded_and_revision_checked() {
     failure(command(&absent, &["preview"]), 1, "persistence");
     assert_eq!(fs::read(absent.join("parakeet.db")).unwrap(), before);
 
-    let help = Command::new(env!("CARGO_BIN_EXE_parakeet"))
+    let help = Command::new(env!("CARGO_BIN_EXE_jesinia"))
         .args(["storage", "content", "--help"])
         .output()
         .unwrap();

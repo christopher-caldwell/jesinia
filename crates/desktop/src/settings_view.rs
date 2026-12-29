@@ -433,7 +433,7 @@ impl Workbench {
         }
         settings_group(
             "Startup",
-            "Choose whether macOS opens Parakeet Local at login and whether this library restores dictation on restart.",
+            "Choose whether macOS opens Jesinia at login and whether this library restores dictation on restart.",
             group(rows),
         )
     }

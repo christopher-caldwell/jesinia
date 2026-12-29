@@ -27,7 +27,7 @@ use transcript_commands::{TranscriptCommand, add_publication};
 
 #[derive(Parser)]
 #[command(
-    name = "parakeet",
+    name = "jesinia",
     version,
     about = "Local speech workbench. JSON stdout; progress stderr. Database setup is explicit."
 )]

@@ -7,16 +7,16 @@ Both entry points open the same SQLite library and call the same Rust applicatio
 Build with `scripts/cargo build -p parakeet-cli`. These commands assume an existing library and a verified transcription model. Replace the paths and IDs with your own. Each successful command returns its value under `data`.
 
 ```sh
-parakeet_cli() { target/debug/parakeet --data-root "$library" "$@"; }
+jesinia_cli() { target/debug/jesinia --data-root "$library" "$@"; }
 library=/path/to/library
-parakeet_cli meetings import /path/to/speech.wav
+jesinia_cli meetings import /path/to/speech.wav
 # Use data.recordings[0] from import.
-parakeet_cli meetings finalize RECORDING_ID
-parakeet_cli meetings reader RECORDING_ID --search bicycle --offset 0 --limit 40
+jesinia_cli meetings finalize RECORDING_ID
+jesinia_cli meetings reader RECORDING_ID --search bicycle --offset 0 --limit 40
 # Use data.rows[0].segment.id from the reader.
-parakeet_cli speakers text SEGMENT_ID "Edited wording"
-parakeet_cli meetings export RECORDING_ID --format text
-parakeet_cli speakers undo SEGMENT_ID
+jesinia_cli speakers text SEGMENT_ID "Edited wording"
+jesinia_cli meetings export RECORDING_ID --format text
+jesinia_cli speakers undo SEGMENT_ID
 ```
 
 Use `meetings export RECORDING_ID --format jsonl` or `--format xml` for a [structured transcript](transcript-export.md). The CLI returns the string as `data.jsonl` or `data.xml`.
@@ -61,11 +61,11 @@ Use `capture settings --sources microphone_and_system`, `microphone` or `system`
 ## Conversation playback
 
 ```sh
-parakeet_cli meetings play RECORDING --plan
-parakeet_cli meetings play RECORDING
-parakeet_cli meetings play RECORDING --start-ms 105000
-parakeet_cli meetings play RECORDING --segment SEGMENT_ID
-parakeet_cli meetings play RECORDING --track TRACK_ID --start-ms 2000 --to-end
+jesinia_cli meetings play RECORDING --plan
+jesinia_cli meetings play RECORDING
+jesinia_cli meetings play RECORDING --start-ms 105000
+jesinia_cli meetings play RECORDING --segment SEGMENT_ID
+jesinia_cli meetings play RECORDING --track TRACK_ID --start-ms 2000 --to-end
 ```
 
 Without a track selection, playback uses the complete recording clock where there is a valid mix or aligned original audio. `--plan` returns the selected sources, their verified-for-playback offsets and durations, omitted tracks and the time basis without starting output. When only an unaligned original can play, the clock is source-local and segment seeking is unavailable. `--duration-ms` bounds a conversation interval. The existing `--track` and `play-segment` commands retain track-local playback and the source-linked clip behavior.
@@ -74,19 +74,19 @@ Without a track selection, playback uses the complete recording clock where ther
 
 ## Delete transcript
 
-Use `parakeet storage delete-transcript review RECORDING` to review a native meeting or dictation. Confirm with `parakeet storage delete-transcript confirm RECORDING --review-id REVIEW --operation-id OPERATION --expected-revision REVISION --confirm` using the exact values from the review. The same IDs work with `cancel` before erasure starts. After interruption, use `status RECORDING` to recover the selection and repeat the exact confirmation. A committed retry returns the original receipt.
+Use `jesinia storage delete-transcript review RECORDING` to review a native meeting or dictation. Confirm with `jesinia storage delete-transcript confirm RECORDING --review-id REVIEW --operation-id OPERATION --expected-revision REVISION --confirm` using the exact values from the review. The same IDs work with `cancel` before erasure starts. After interruption, use `status RECORDING` to recover the selection and repeat the exact confirmation. A committed retry returns the original receipt.
 
 Deletion clears Original, Current, Preview, edits, generated notes and attributable copies. The recording, audio and user title remain. The command requires an explicit schema 0026 migration. External and unresolved source evidence can block this action. [Verification](verification.md#delete-transcript--native-meetings-and-dictations)
 
 ## Delete recording
 
-Use `parakeet storage delete-recording review RECORDING` for a native meeting or dictation. Confirm the exact review with `parakeet storage delete-recording confirm RECORDING --review-id REVIEW --operation-id OPERATION --expected-revision REVISION --confirm`. Use `cancel` with the same selection before erasure starts. If interrupted, obtain the active selection with `status RECORDING` and retry the exact confirmation. The command requires explicit schema 0027 migration.
+Use `jesinia storage delete-recording review RECORDING` for a native meeting or dictation. Confirm the exact review with `jesinia storage delete-recording confirm RECORDING --review-id REVIEW --operation-id OPERATION --expected-revision REVISION --confirm`. Use `cancel` with the same selection before erasure starts. If interrupted, obtain the active selection with `status RECORDING` and retry the exact confirmation. The command requires explicit schema 0027 migration.
 
 The review lists the recording content and totals for owned audio and other attributable files. Confirmation deletes the recording, its owned audio and transcript copies, and retires its terminal removal receipts. Independent profiles, other recordings, and external originals stay. A minimal receipt and capture exclusion survive for exact retry and to prevent the same capture from being recovered. [Verification](verification.md#delete-recording--native-meetings-and-dictations)
 
 ## Automatic retention
 
-After explicit schema 0028 migration, `parakeet storage content automatic status` shows whether saved rules are active. Use a current `storage content preview` of the saved settings, then run `storage content automatic enable --policy-revision POLICY --evidence-revision EVIDENCE --confirm` with the preview revisions. Saving rules returns to preview-only mode. Use `storage content automatic disable` at any time.
+After explicit schema 0028 migration, `jesinia storage content automatic status` shows whether saved rules are active. Use a current `storage content preview` of the saved settings, then run `storage content automatic enable --policy-revision POLICY --evidence-revision EVIDENCE --confirm` with the preview revisions. Saving rules returns to preview-only mode. Use `storage content automatic disable` at any time.
 
 `storage content automatic run` examines up to four recordings under the current saved rules. Pass the returned `next` as `--after` to continue the sweep with fresh evidence. Results distinguish removal, preservation, changed evidence, and operations needing attention. The command uses the same guarded audio and transcript operations as desktop. It preserves whole recording rows. [Verification and limits](verification.md#automatic-retention--opt-in-maintenance)
 
@@ -95,11 +95,11 @@ After explicit schema 0028 migration, `parakeet storage content automatic status
 Run `storage content --help` to discover the commands. Existing libraries need the explicit schema 0017 migration to use preview cursors. Select the same library and storage root throughout. Content commands use the usual schema-version-1 JSON envelope. The policy read returns `data.policy` and `data.revision`.
 
 ```sh
-parakeet_cli storage content policy
-parakeet_cli storage content preview --limit 20
-parakeet_cli storage content preview --policy-file retention.json --at-ms 1798416000000
-parakeet_cli storage content preview --cursor "$next_cursor"
-parakeet_cli storage content set-policy --policy-file retention.json --expected-revision "$revision"
+jesinia_cli storage content policy
+jesinia_cli storage content preview --limit 20
+jesinia_cli storage content preview --policy-file retention.json --at-ms 1798416000000
+jesinia_cli storage content preview --cursor "$next_cursor"
+jesinia_cli storage content set-policy --policy-file retention.json --expected-revision "$revision"
 ```
 
 Use the full `data.policy` shape for the JSON file. For example, this proposes outcome-based audio retention for meetings and file imports, 90-day transcript retention by default, and indefinite audio retention for dictation.
@@ -128,10 +128,10 @@ Malformed or modified cursors and invalid policy files return `invalid_input` wi
 Use `storage audio` with the recording ID from the Library or `dictation history`. Run `status RECORDING` to read item protection and any live or settled removal. `review RECORDING` returns either blockers or an ordered list of reviewed track IDs and file sizes, with `selection.plan_id`, `selection.digest` and `selection.revision`. These receipts omit paths, inode numbers and file hashes. Review leaves every file in place.
 
 ```sh
-parakeet_cli storage audio status RECORDING
-parakeet_cli storage audio protect RECORDING --keep-indefinitely true --expected-revision PROTECTION_REVISION
-parakeet_cli storage audio review RECORDING
-parakeet_cli storage audio confirm PLAN --review-digest DIGEST --expected-policy-revision POLICY --expected-evidence-revision EVIDENCE --confirm
+jesinia_cli storage audio status RECORDING
+jesinia_cli storage audio protect RECORDING --keep-indefinitely true --expected-revision PROTECTION_REVISION
+jesinia_cli storage audio review RECORDING
+jesinia_cli storage audio confirm PLAN --review-digest DIGEST --expected-policy-revision POLICY --expected-evidence-revision EVIDENCE --confirm
 ```
 
 Use the revision under `status.data.protection` for `protect`. Pass `false` to return to saved rules. Use both revision fields from the saved review or operation for `confirm`, `cancel`, `resume`, and `restore`. `cancel` takes the same review flags without `--confirm`. `resume` requires `--confirm` and can only continue an already committed operation. `restore` returns pending staged files before locator settlement. At most 40 pending intents are returned per page. Pass `next_after_plan_id` to `pending --after-plan-id`, then use `show PLAN` to reopen an exact receipt.
@@ -141,11 +141,11 @@ A blocked review is a successful diagnostic read. A stale confirmation returns `
 ## Transcript inspection and decisions
 
 ```sh
-parakeet_cli meetings transcript inspect RECORDING_ID
-parakeet_cli meetings transcript inspect RECORDING_ID --offset 40 --limit 40
-parakeet_cli meetings transcript accept RECORDING_ID CANDIDATE_ID --expected-revision REVISION
-parakeet_cli meetings transcript discard RECORDING_ID CANDIDATE_ID --expected-revision REVISION
-parakeet_cli meetings transcript restore-original RECORDING_ID --expected-revision REVISION
+jesinia_cli meetings transcript inspect RECORDING_ID
+jesinia_cli meetings transcript inspect RECORDING_ID --offset 40 --limit 40
+jesinia_cli meetings transcript accept RECORDING_ID CANDIDATE_ID --expected-revision REVISION
+jesinia_cli meetings transcript discard RECORDING_ID CANDIDATE_ID --expected-revision REVISION
+jesinia_cli meetings transcript restore-original RECORDING_ID --expected-revision REVISION
 ```
 
 Read `data.selection.revision` for the expected revision and `data.preview.candidate.id` for the exact Preview. The selection also reports `correction_sequence`, availability and ambiguity. `current` and `original` summarize the exact selected evidence and active corrections. `preview.candidate` gives the pinned model, base revision, readiness state and authoritative source slots with their attached attempt IDs. `preview.blockers` names the impediments to Accept. `preview.attempts` includes each attached run's request and receipt even if that attempt has no segments on the current page. `restore` is `ready`, `already_selected`, `preview_pending` or `original_absent`.
@@ -163,12 +163,12 @@ Successful generation can add `transcript_publication` to the existing result sh
 Pass the same `--data-root` to every command. Use the canonical native session UUID from discovery for these operations. The recording ID is available after recovery and is used with `meetings show`.
 
 ```sh
-parakeet_cli capture recoverable
-parakeet_cli capture inspect SESSION_ID
-parakeet_cli capture recover --session-id SESSION_ID
-parakeet_cli capture dismiss ANOTHER_SESSION_ID
-parakeet_cli capture recoverable --dismissed
-parakeet_cli capture restore ANOTHER_SESSION_ID
+jesinia_cli capture recoverable
+jesinia_cli capture inspect SESSION_ID
+jesinia_cli capture recover --session-id SESSION_ID
+jesinia_cli capture dismiss ANOTHER_SESSION_ID
+jesinia_cli capture recoverable --dismissed
+jesinia_cli capture restore ANOTHER_SESSION_ID
 ```
 
 All commands use the existing JSON envelope with `schema_version: 1`.

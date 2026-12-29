@@ -17,16 +17,16 @@ Manual generation is unavailable for a recording while content removal is prepar
 The commands use the selected library and the same service as the desktop. Fetch the preference revision before updating settings. Set either automatic switch with its corresponding flag when configuring the route.
 
 ```sh
-parakeet --data-root "$library" meetings assistance show
-parakeet --data-root "$library" meetings assistance providers
-parakeet --data-root "$library" meetings assistance test --provider claude
-parakeet --data-root "$library" meetings assistance configure --provider codex \
+jesinia --data-root "$library" meetings assistance show
+jesinia --data-root "$library" meetings assistance providers
+jesinia --data-root "$library" meetings assistance test --provider claude
+jesinia --data-root "$library" meetings assistance configure --provider codex \
   --allow-transcript-sharing --expected-revision 0
-parakeet --data-root "$library" meetings generate-title "$meeting_id"
-parakeet --data-root "$library" meetings notes generate "$meeting_id"
-parakeet --data-root "$library" meetings notes history "$meeting_id"
-parakeet --data-root "$library" meetings notes export "$meeting_id" --revision "$revision_id"
-parakeet --data-root "$library" meetings notes save-template \
+jesinia --data-root "$library" meetings generate-title "$meeting_id"
+jesinia --data-root "$library" meetings notes generate "$meeting_id"
+jesinia --data-root "$library" meetings notes history "$meeting_id"
+jesinia --data-root "$library" meetings notes export "$meeting_id" --revision "$revision_id"
+jesinia --data-root "$library" meetings notes save-template \
   --name "Release review" --instructions "Include unresolved rollout risks."
 ```
 
@@ -42,6 +42,6 @@ The adapters disable tools, hooks, plug-ins, MCP, project configuration and sess
 
 When a generation process fails or its event stream is rejected, the CLI and desktop replace `meeting-cli-last-error.json` in the selected library. Check its timestamp against the failed attempt. A successful test leaves the last failure in place. The file records the provider and process failure or the rejected event number, recognized type and reason. Unknown labels are redacted. It excludes prompts, transcripts, model names and raw CLI output.
 
-The title, notes, template and attempt records live in the local library. Schema 7 adds these records and a generated title field. Use the desktop’s explicit library update or `parakeet db migrate` after backing up the library. The application does not migrate a source database.
+The title, notes, template and attempt records live in the local library. Schema 7 adds these records and a generated title field. Use the desktop’s explicit library update or `jesinia db migrate` after backing up the library. The application does not migrate a source database.
 
 [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference) · [Claude Code artifact controls](https://code.claude.com/docs/en/artifacts#disable-artifacts) · [Codex CLI reference](https://developers.openai.com/codex/cli/reference)

@@ -251,7 +251,7 @@ impl Workbench {
                     window.prompt(
                         PromptLevel::Warning,
                         "Finish recording before quitting?",
-                        Some("Parakeet Local will wait for the recording to save before quitting."),
+                        Some("Jesinia will wait for the recording to save before quitting."),
                         &[
                             PromptButton::cancel("Cancel"),
                             PromptButton::ok("Stop and Save"),
@@ -305,7 +305,7 @@ impl Workbench {
                 let answer = self.main_window.update(cx, |_, window, cx| {
                     window.prompt(
                         PromptLevel::Critical,
-                        "Parakeet Local stayed open",
+                        "Jesinia stayed open",
                         Some(&error),
                         &["OK"],
                         cx,

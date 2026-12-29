@@ -137,7 +137,7 @@ if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Run without -O so assertions are enabled.")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, default=Path("target/debug/parakeet"))
+    parser.add_argument("--binary", type=Path, default=Path("target/debug/jesinia"))
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--model-dir", type=Path, help="Existing installed whisper-base.en directory")
     source.add_argument("--install", action="store_true", help="Download Whisper into the temporary library")

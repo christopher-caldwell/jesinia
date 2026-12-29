@@ -5,11 +5,11 @@ Storage now offers a reversible cleanup step for completed processing scratch. A
 The desktop Storage screen and CLI invoke the same application service. First preview an age threshold, then choose **Review up to 40 eligible files**. Inspect the concrete list and choose **Move reviewed files to recovery…**; a separate confirmation names that review. Recent reviews can be reopened and their retained files restored. Refresh reads current saved reviews. These actions do not enable recurring cleanup or change the saved preview policy.
 
 ```sh
-parakeet --data-root <existing-root> storage cleanup review --completed-scratch-days 30
-parakeet --data-root <existing-root> storage cleanup list
-parakeet --data-root <existing-root> storage cleanup show <review-id>
-parakeet --data-root <existing-root> storage cleanup apply <review-id> --review-digest <digest-from-review> --confirm
-parakeet --data-root <existing-root> storage cleanup restore <review-id>
+jesinia --data-root <existing-root> storage cleanup review --completed-scratch-days 30
+jesinia --data-root <existing-root> storage cleanup list
+jesinia --data-root <existing-root> storage cleanup show <review-id>
+jesinia --data-root <existing-root> storage cleanup apply <review-id> --review-digest <digest-from-review> --confirm
+jesinia --data-root <existing-root> storage cleanup restore <review-id>
 ```
 
 `list`/`show` are read-only and do not create lease files, initialize storage, migrate it, or install models. Review persists a concrete list and can create ownership files. `--completed-scratch-days` is a one-time policy override, including when the saved policy is Keep all; it authorizes no move by itself. Without it, review uses the saved policy. A null `review` means no files qualified within the bounds. Reviews contain at most 128 files (`--limit`, desktop 40) and 512 MiB total; larger files and files beyond the batch bounds are skipped. This is deliberately bounded, not a large-file cleanup facility.

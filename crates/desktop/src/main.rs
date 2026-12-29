@@ -1083,7 +1083,7 @@ impl Render for Workbench {
         div()
             .id("workbench-root")
             .role(Role::Application)
-            .aria_label("Parakeet Local")
+            .aria_label("Jesinia")
             .track_focus(&self.focus)
             .on_action(cx.listener(|_, _: &NextFocus, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &PreviousFocus, window, cx| window.focus_prev(cx)))
@@ -1233,7 +1233,7 @@ fn input(window: &mut Window, cx: &mut App, value: &str, placeholder: &str) -> E
 }
 
 actions!(
-    parakeet_local,
+    jesinia,
     [
         NextFocus,
         PreviousFocus,
@@ -1561,7 +1561,7 @@ impl Workbench {
                 ..Default::default()
             },
             move |window, cx| {
-                window.set_window_title("Parakeet dictation status");
+                window.set_window_title("Jesinia dictation status");
                 cx.new(|_| DictationOverlay { name, retained })
             },
         ) {
@@ -2078,9 +2078,9 @@ fn prepare_desktop(
                 items.push(MenuItem::action("Check for Updates…", CheckForUpdates));
                 items.push(MenuItem::separator());
             }
-            items.push(MenuItem::action("Quit Parakeet Local", Quit));
+            items.push(MenuItem::action("Quit Jesinia", Quit));
             cx.set_menus([Menu {
-                name: "Parakeet Local".into(),
+                name: "Jesinia".into(),
                 disabled: false,
                 items,
             }]);
@@ -2120,14 +2120,12 @@ fn prepare_desktop(
                     move |window, cx| {
                         let development = cfg!(debug_assertions)
                             && std::env::current_exe().is_ok_and(|path| {
-                                path.ends_with(
-                                    "Parakeet Local Dev.app/Contents/MacOS/ParakeetLocal",
-                                )
+                                path.ends_with("Jesinia Dev.app/Contents/MacOS/JesiniaDesktop")
                             });
                         window.set_window_title(if development {
-                            "Parakeet Local Dev"
+                            "Jesinia Dev"
                         } else {
-                            "Parakeet Local"
+                            "Jesinia"
                         });
                         let search = input(window, cx, "", "Search library");
                         let dictation_search =
@@ -2417,13 +2415,13 @@ fn prepare_desktop(
                         cx.new(|cx| gpui_base::Root::new(view, window, cx))
                     },
                 )
-                .expect("open Parakeet Local window");
+                .expect("open Jesinia window");
             let view = main_window
                 .read_with(cx, |root, _| {
                     root.view().clone().downcast::<Workbench>().ok()
                 })
-                .expect("read Parakeet Local window")
-                .expect("read Parakeet Local workbench");
+                .expect("read Jesinia window")
+                .expect("read Jesinia workbench");
             Desktop::register(
                 view,
                 main_window.into(),

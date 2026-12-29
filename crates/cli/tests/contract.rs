@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use std::{path::Path, process::Command};
 fn run(root: &Path, args: &[&str]) -> (i32, Value) {
-    let output = Command::new(env!("CARGO_BIN_EXE_parakeet"))
+    let output = Command::new(env!("CARGO_BIN_EXE_jesinia"))
         .arg("--data-root")
         .arg(root)
         .args(args)
@@ -31,7 +31,7 @@ fn capture_record_keeps_synchronous_json_and_retains_audio_if_finalization_fails
     std::fs::write(&bridge, helper).unwrap();
     std::fs::set_permissions(&bridge, std::fs::Permissions::from_mode(0o700)).unwrap();
     let capture = |additional: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_parakeet"))
+        let output = Command::new(env!("CARGO_BIN_EXE_jesinia"))
             .arg("--data-root")
             .arg(&root)
             .args(["capture", "record", "--system", "--seconds", "1"])
@@ -78,7 +78,7 @@ fn capture_record_keeps_synchronous_json_and_retains_audio_if_finalization_fails
         run(&root, &["capture", "settings", "--sources", "system"]).0,
         0
     );
-    let saved = Command::new(env!("CARGO_BIN_EXE_parakeet"))
+    let saved = Command::new(env!("CARGO_BIN_EXE_jesinia"))
         .arg("--data-root")
         .arg(&root)
         .args(["capture", "record", "--saved", "--seconds", "7"])
@@ -1056,7 +1056,7 @@ printf '%s\n' '{"type":"thread.started"}' '{"type":"turn.started"}' "{\"type\":\
     let (_, imported) = run(&root, &["meetings", "import", source.to_str().unwrap()]);
     let id = imported["data"]["recordings"][0].as_str().unwrap();
     let invoke = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_parakeet"))
+        let output = Command::new(env!("CARGO_BIN_EXE_jesinia"))
             .arg("--data-root")
             .arg(&root)
             .args(args)
@@ -1771,7 +1771,7 @@ mod transcript_contract {
         let root = temp.path().join("library");
         assert_ne!(command(&root, &["inspect", RECORDING]).0, 0);
         assert!(!root.exists());
-        let help = Command::new(env!("CARGO_BIN_EXE_parakeet"))
+        let help = Command::new(env!("CARGO_BIN_EXE_jesinia"))
             .args(["meetings", "transcript", "--help"])
             .output()
             .unwrap();
@@ -1780,7 +1780,7 @@ mod transcript_contract {
         for action in ["inspect", "accept", "discard", "restore-original"] {
             assert!(help.contains(action));
         }
-        let reminder = Command::new(env!("CARGO_BIN_EXE_parakeet"))
+        let reminder = Command::new(env!("CARGO_BIN_EXE_jesinia"))
             .args(["meetings", "restore-transcription", "--help"])
             .output()
             .unwrap();
@@ -2207,7 +2207,7 @@ async fn conversation_playback_imports_read_only_and_sends_aligned_audio_offline
 
     let helper = sink(tmp.path());
     let playing = |id: &str, args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_parakeet"))
+        let output = Command::new(env!("CARGO_BIN_EXE_jesinia"))
             .args([
                 "--data-root",
                 root.to_str().unwrap(),
@@ -2458,7 +2458,7 @@ async fn delete_transcript_cli_keeps_playable_native_audio_and_replays_receipt()
     let recovered = ok(run(&root, &["capture", "recover", "--session-id", session]));
     assert_eq!(recovered["outcome"], "already_imported");
     assert!(!native.directory.join("transcript.json").exists());
-    let playback = Command::new(env!("CARGO_BIN_EXE_parakeet"))
+    let playback = Command::new(env!("CARGO_BIN_EXE_jesinia"))
         .arg("--data-root")
         .arg(&root)
         .args(["meetings", "play", id])
@@ -2787,7 +2787,7 @@ async fn automatic_retention_cli_requires_opt_in_and_retires_only_due_content() 
             .any(|row| row["id"] == video.recording)
     );
     let bridge = sink(&root);
-    let playback = Command::new(env!("CARGO_BIN_EXE_parakeet"))
+    let playback = Command::new(env!("CARGO_BIN_EXE_jesinia"))
         .arg("--data-root")
         .arg(&root)
         .args([

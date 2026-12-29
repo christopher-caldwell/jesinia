@@ -146,15 +146,13 @@ impl Activity {
     #[cfg(target_os = "macos")]
     pub(super) fn status_title(self) -> &'static str {
         match (self.meeting, self.dictation) {
-            (MeetingStatus::Recording, _) | (_, DictationStatus::Recording) => {
-                "Parakeet · Recording"
-            }
-            (MeetingStatus::Saving, _) | (_, DictationStatus::Saving) => "Parakeet · Saving",
-            (MeetingStatus::Starting, _) | (_, DictationStatus::Starting) => "Parakeet · Starting",
-            _ if self.needs_attention() => "Parakeet · Attention",
-            (_, DictationStatus::Listening) => "Parakeet · Listening",
-            (_, DictationStatus::Stopping) => "Parakeet · Stopping",
-            _ => "Parakeet",
+            (MeetingStatus::Recording, _) | (_, DictationStatus::Recording) => "Recording",
+            (MeetingStatus::Saving, _) | (_, DictationStatus::Saving) => "Saving",
+            (MeetingStatus::Starting, _) | (_, DictationStatus::Starting) => "Starting",
+            _ if self.needs_attention() => "Attention",
+            (_, DictationStatus::Listening) => "Listening",
+            (_, DictationStatus::Stopping) => "Stopping",
+            _ => "",
         }
     }
 }

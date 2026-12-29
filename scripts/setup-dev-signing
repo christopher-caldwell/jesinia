@@ -23,7 +23,7 @@ def main():
     matches = identities()
     if PIN.exists():
         if PIN.read_text().strip() not in matches:
-            raise SystemExit("Pinned Parakeet development identity missing from login Keychain.")
+            raise SystemExit("Pinned Jesinia development identity missing from login Keychain.")
         print("Development signing is already configured.")
         return
     if not matches:
@@ -53,7 +53,7 @@ subjectKeyIdentifier = hash
                             "-f", "pemseq", "-x", "-T", "/usr/bin/codesign"], check=True)
         matches = identities()
     if len(matches) != 1:
-        raise SystemExit("Expected exactly one Parakeet development identity in login Keychain.")
+        raise SystemExit("Expected exactly one Jesinia development identity in login Keychain.")
     PIN.parent.mkdir(parents=True, exist_ok=True)
     with PIN.open("x") as stream:
         stream.write(matches.pop() + "\n")

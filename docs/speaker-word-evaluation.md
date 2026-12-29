@@ -5,7 +5,7 @@ Ordinary WER can be low while words are assigned to the wrong voices. The shared
 ## Read-only scoring
 
 ```sh
-target/debug/parakeet benchmark score-speakers reference.json prediction.json --normalization english_case_punctuation
+target/debug/jesinia benchmark score-speakers reference.json prediction.json --normalization english_case_punctuation
 ```
 
 Each file declares `dataset`, `labels`, `audio_sha256`, `streams` (distinct nonempty `speaker` plus already-concatenated chronological `text`) and optional `provenance`. References must declare `verified_public`, `verified_personal` or `synthetic`; unverified personal predictions are refused as ground truth. Both documents must declare the same valid audio hash. This checks their declared identity, not the existence or correctness of external ground truth. The adapter hashes the exact parsed bytes, bounds each file to 8 MiB and does not initialize storage. Domain scoring supports at most 64 streams per side, 20,000 words per side and 25 million pairwise word cells. Larger inputs return a structured error. Existing diarization-file scoring also now goes through this application-owned reader/service.

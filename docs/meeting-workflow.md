@@ -7,11 +7,11 @@ The shared `MeetingService` drives both desktop recording and CLI `capture recor
 `MeetingService::capture_and_save` returns `SavedMeeting { recording_id, pending_work, stop_reason, warnings }` after the native helper has closed its writers, the bridge has synced the available meeting audio and sidecars and SQLite has committed the recording, tracks and any pending plan under the capture lease. The lease is released before finalization. `pending_work` indicates that the import included a plan. Audio-only capture returns `false`. A partial capture can still be saved. Missing requested sources remain visible as unavailable tracks with their original timing evidence, and the plan keeps their source IDs. The synchronous `record` wrapper uses this same operation and calls `finalize` when the receipt indicates pending work. A failed import leaves the captured session files available for explicit recovery.
 
 ```
-parakeet --data-root <existing-root> capture settings
-parakeet --data-root <existing-root> capture settings --transcribe-after-stop true
-parakeet --data-root <existing-root> capture record --system --seconds 30 --transcribe
-parakeet --data-root <existing-root> meetings pending-transcriptions
-parakeet --data-root <existing-root> meetings finalize <recording-id>
+jesinia --data-root <existing-root> capture settings
+jesinia --data-root <existing-root> capture settings --transcribe-after-stop true
+jesinia --data-root <existing-root> capture record --system --seconds 30 --transcribe
+jesinia --data-root <existing-root> meetings pending-transcriptions
+jesinia --data-root <existing-root> meetings finalize <recording-id>
 ```
 
 The desktop and `capture record --saved` share input selection and after-stop preferences. Explicit CLI inputs use `--transcribe` or `--analyze-speakers` to opt into processing. Ctrl-C requests a graceful stop. `meetings finalize` also prepares a plan for an existing recording, with optional `--model` on first preparation. Repeating it resumes the saved plan or returns the already completed result. For deliberate reprocessing through another model, use `transcribe-all`; it creates separate processing evidence.
@@ -24,7 +24,7 @@ After whole-process interruption, inspect `jobs pending` and use `jobs recover` 
 
 ### Microphone priority and live coverage
 
-Set a preferred input and an optional backup in **Record a meeting → Recording settings**. At the start of the meeting, Parakeet Local checks the devices macOS can see. It uses the preferred device when available, even if macOS lists a different default. If the preferred device is absent, it uses the backup you selected. The chosen device stays fixed for that recording. An interruption is shown on the affected track, and the other track can continue recording. `capture settings --backup-microphone-uid <uid>` sets the backup used by `capture record --saved`.
+Set a preferred input and an optional backup in **Record a meeting → Recording settings**. At the start of the meeting, Jesinia checks the devices macOS can see. It uses the preferred device when available, even if macOS lists a different default. If the preferred device is absent, it uses the backup you selected. The chosen device stays fixed for that recording. An interruption is shown on the affected track, and the other track can continue recording. `capture settings --backup-microphone-uid <uid>` sets the backup used by `capture record --saved`.
 
 The live panel reports microphone and system audio independently. It lists the selected mic’s name and how much audio each active source has written. Waiting means a source has yet to deliver audio. Stopped means the source is currently unavailable, and earlier captured audio may be available after saving. System audio requires the macOS capture permission for the app actually making the recording.
 

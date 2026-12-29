@@ -1,13 +1,13 @@
 ---
 name: macos-desktop-performance
-description: Benchmark and diagnose native macOS desktop memory, idle CPU, navigation latency and sustained-use regressions. Use for release checks, GPUI frame profiling, or questions about retained memory in Parakeet Local and similar apps.
+description: Benchmark and diagnose native macOS desktop memory, idle CPU, navigation latency and sustained-use regressions. Use for release checks, GPUI frame profiling, or questions about retained memory in Jesinia and similar apps.
 ---
 
 # Native macOS desktop performance
 
 Start with the user's normal workload. Identify what should remain live when it ends. Optimize avoidable work while preserving responsiveness and useful state. A low memory number alone is a poor reason to remove an index, purge a cache or add allocation machinery.
 
-- For a Parakeet release or repeatable navigation benchmark, use [the release procedure](references/parakeet-release.md). Keep profiling out of routine builds.
+- For a Jesinia release or repeatable navigation benchmark, use [the release procedure](references/jesinia-release.md). Keep profiling out of routine builds.
 - For a jump in memory, slow screen or suspected leak, use [the investigation guide](references/diagnosis.md). Pick the smallest experiment that separates the plausible causes.
 
 ## Decide what the evidence supports

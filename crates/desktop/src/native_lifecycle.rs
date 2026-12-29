@@ -6,7 +6,7 @@ use super::{
 use anyhow::{Context as _, Result, ensure};
 use gpui::Window;
 use objc2::{
-    MainThreadMarker, MainThreadOnly, define_class,
+    AnyThread, MainThreadMarker, MainThreadOnly, define_class,
     ffi::{class_addMethod, class_replaceMethod},
     msg_send,
     rc::Retained,
@@ -14,10 +14,10 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSApplicationTerminateReply, NSMenu, NSMenuItem, NSStatusBar, NSStatusBarButton,
-    NSStatusItem, NSVariableStatusItemLength, NSView, NSWindow,
+    NSApplication, NSApplicationTerminateReply, NSCellImagePosition, NSImage, NSMenu, NSMenuItem,
+    NSStatusBar, NSStatusBarButton, NSStatusItem, NSVariableStatusItemLength, NSView, NSWindow,
 };
-use objc2_foundation::{NSObject, NSString};
+use objc2_foundation::{NSData, NSObject, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::{Cell, RefCell};
 use tokio::sync::mpsc;
@@ -112,12 +112,12 @@ pub(super) fn native_window(window: &Window) -> Option<Retained<NSWindow>> {
 }
 
 const COMMANDS: [(Control, &str); 6] = [
-    (Control::Show, "Show Parakeet Local"),
+    (Control::Show, "Show Jesinia"),
     (Control::EnableDictation, "Enable dictation"),
     (Control::DisableDictation, "Disable dictation"),
     (Control::StartMeeting, "Start meeting recording"),
     (Control::StopMeeting, "Stop & save meeting"),
-    (Control::Quit, "Quit Parakeet Local"),
+    (Control::Quit, "Quit Jesinia"),
 ];
 
 define_class!(
@@ -177,13 +177,20 @@ impl StatusItem {
         let button = item
             .button(mtm)
             .expect("new status item has a status bar button");
+        let data = NSData::with_bytes(include_bytes!("../../../assets/JesiniaTemplate.svg"));
+        if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+            image.setTemplate(true);
+            image.setAccessibilityDescription(Some(&NSString::from_str("Jesinia")));
+            button.setImage(Some(&image));
+            button.setImagePosition(NSCellImagePosition::ImageLeft);
+        }
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
         let meeting = NSMenuItem::new(mtm);
         let dictation = NSMenuItem::new(mtm);
         let attention = NSMenuItem::new(mtm);
         attention.setTitle(&NSString::from_str(
-            "Needs attention · Open Parakeet Local for details",
+            "Needs attention · Open Jesinia for details",
         ));
         for row in [&meeting, &dictation, &attention] {
             row.setEnabled(false);
@@ -219,15 +226,19 @@ impl StatusItem {
         if self.previous.replace(Some(activity)) == Some(activity) {
             return;
         }
-        let title =
-            if activity.needs_attention() && activity.status_title() != "Parakeet · Attention" {
-                format!("{} · !", activity.status_title())
-            } else {
-                activity.status_title().to_owned()
-            };
-        self.button.setTitle(&NSString::from_str(&title));
+        let title = if activity.needs_attention() && activity.status_title() != "Attention" {
+            format!("{} · !", activity.status_title())
+        } else {
+            activity.status_title().to_owned()
+        };
+        let label = if title.is_empty() && self.button.image().is_none() {
+            "Jesinia"
+        } else {
+            &title
+        };
+        self.button.setTitle(&NSString::from_str(label));
         self.button.setToolTip(Some(&NSString::from_str(&format!(
-            "Parakeet Local. {}. {}.",
+            "Jesinia. {}. {}.",
             activity.meeting.label(),
             activity.dictation.label()
         ))));

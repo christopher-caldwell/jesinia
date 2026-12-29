@@ -15,8 +15,8 @@ import tempfile
 import time
 
 perf = runpy.run_path(str(Path(__file__).with_name("ui-performance.py")))
-APP = Path("target/Parakeet Local.app")
-BIN = Path("Contents/MacOS/ParakeetLocal")
+APP = Path("target/Jesinia.app")
+BIN = Path("Contents/MacOS/JesiniaDesktop")
 
 
 @contextmanager
@@ -111,7 +111,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="parakeet-benchmark-") as temp:
         root = Path(temp).resolve()
         library = root / "library"
-        cli = [args.app / BIN.parent / "parakeet", "--data-root", library]
+        cli = [args.app / BIN.parent / "jesinia", "--data-root", library]
         for action in ("create", "migrate"):
             subprocess.run([*cli, "db", action], check=True, stdout=subprocess.DEVNULL)
         result["release_idle"] = idle(args.app / BIN, library)

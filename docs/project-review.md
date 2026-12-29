@@ -28,7 +28,7 @@ The listener cleans up its active task on explicit stop and successful EOF. An e
 
 **Location:** `crates/database/src/source/mod.rs:8`, calling destination `open_read_only` in `crates/database/src/lib.rs:107`.
 
-The catalog reader uses the Parakeet Local ownership-checking opener. A valid MacParakeet database is foreign by design and lacks this application's ownership marker/migration checksum, so it is rejected before source-schema discovery. The error even recommends the same `meetings import-source-db` command that is currently failing. Artifact-folder imports remain available; this does not mean they recover all database-only media metadata.
+The catalog reader uses the Jesinia ownership-checking opener. A valid MacParakeet database is foreign by design and lacks this application's ownership marker/migration checksum, so it is rejected before source-schema discovery. The error even recommends the same `meetings import-source-db` command that is currently failing. Artifact-folder imports remain available; this does not mean they recover all database-only media metadata.
 
 **Evidence:** the actual release CLI was run with `meetings import-source-db <synthetic-source> --dry-run`. The fixture had the reader's supported identity/title/date columns and BLOB UUID. It exited 1 with `kind: source` and the ownership rejection. The source hash was unchanged.
 

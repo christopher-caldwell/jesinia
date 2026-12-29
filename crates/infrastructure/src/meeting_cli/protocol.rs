@@ -362,7 +362,7 @@ pub(super) fn answer(provider: MeetingProvider, bytes: &[u8]) -> Result<Value, R
                         Some("agent_message" | "reasoning") => {}
                         _ => {
                             return Err(reject(
-                                "Codex returned an unsupported item. Parakeet blocked the response because it could not verify text-only mode.",
+                                "Codex returned an unsupported item. Jesinia blocked the response because it could not verify text-only mode.",
                             ));
                         }
                     }

@@ -3,13 +3,13 @@
 The native **Storage** screen and JSON CLI share `application::storage::StorageService`. Inspection measures local file metadata and referenced audio without opening model weights or decoding audio. It neither initializes/migrates a database nor downloads models. Schema 4 is installed only by an explicit `db migrate` command; the new singleton policy starts at **Keep all**, revision 0.
 
 ```sh
-parakeet --data-root <existing-root> storage usage
-parakeet --data-root <existing-root> storage policy
-parakeet --data-root <existing-root> storage preview
-parakeet --data-root <existing-root> storage preview --completed-scratch-days 30
-parakeet --data-root <existing-root> storage preview --keep-all
-parakeet --data-root <existing-root> storage set-policy --completed-scratch-days 30 --expected-revision 0
-parakeet --data-root <existing-root> storage set-policy --keep-all --expected-revision 1
+jesinia --data-root <existing-root> storage usage
+jesinia --data-root <existing-root> storage policy
+jesinia --data-root <existing-root> storage preview
+jesinia --data-root <existing-root> storage preview --completed-scratch-days 30
+jesinia --data-root <existing-root> storage preview --keep-all
+jesinia --data-root <existing-root> storage set-policy --completed-scratch-days 30 --expected-revision 0
+jesinia --data-root <existing-root> storage set-policy --keep-all --expected-revision 1
 ```
 
 `usage`, `policy` and `preview` are read-only. An age/keep-all argument overrides only that preview. `set-policy` saves a preview threshold and requires the observed revision; another writer winning returns conflict/exit 5. Invalid ages return exit 2. The threshold accepts 1–3650 elapsed 24-hour days after a run's completion, independent of source recording date and file mtime. A preview-policy save grants no cleanup permission. There is no automatic removal. Preview JSON exposes `automatic_cleanup: false` and `execution_available: false`: an observational preview cannot be executed directly. The separate [reviewed staging/restore workflow](cleanup.md) now supplies a concrete reviewed operation; staging does not free disk space.
@@ -36,7 +36,7 @@ Policy preview/save, storage totals, protected reasons and expandable path warni
 
 The isolated library inventory observed approximately 1.38 GB of root file sizes and 425 MB of external referenced audio; two known missing source references kept completeness false. Five final CLI inspections took 11.6–12.5 ms each on this Mac mini. These are small, bounded metadata probes, not a large-library latency guarantee or a measurement of space reclaimable from shared APFS data. Current real jobs are recent; positive old-job candidate selection is verified with deterministic SQLite/filesystem fixtures, not fabricated ages in personal data.
 
-Explicit schema-3-to-4 migration was tested on an isolated snapshot, then on the personal Parakeet Local library after a SQLite backup. All 13 pre-existing table content hashes were unchanged. The personal library remains 18 recordings/three confirmed examples, Keep all/revision 0, with automatic transcription still off. Original MacParakeet sources remain read-only. Private receipts are under `.local/storage-pass/`; public aggregates are in `benchmarks/results/2026-10-27-storage-preview.json`.
+Explicit schema-3-to-4 migration was tested on an isolated snapshot, then on the personal Jesinia library after a SQLite backup. All 13 pre-existing table content hashes were unchanged. The personal library remains 18 recordings/three confirmed examples, Keep all/revision 0, with automatic transcription still off. Original MacParakeet sources remain read-only. Private receipts are under `.local/storage-pass/`; public aggregates are in `benchmarks/results/2026-10-27-storage-preview.json`.
 
 Next independent step: reviewed, recoverable cleanup of eligible completed scratch with fresh revalidation and restore support. That code can be developed using current fixtures; applying any policy to personal data remains an explicit action. Raw/source audio removal, model removal, abandoned-job recovery and speaker deletion remain separate operations.
 

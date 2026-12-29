@@ -2,7 +2,7 @@
 
 ## What the experiment must establish
 
-Parakeet Local should suggest a known name when the voice evidence supports it and leave an unfamiliar or ambiguous voice Unknown. Start with the most important case for this user: suggest the owner when the owner speaks, and count every nonowner clip suggested as the owner. Also test several enrolled people, recurring guests across recordings, overlap, and corrections. Compare the speech segments selected by the app with independently labeled turns so a diarization mistake can be traced separately from a voice match.
+Jesinia should suggest a known name when the voice evidence supports it and leave an unfamiliar or ambiguous voice Unknown. Start with the most important case for this user: suggest the owner when the owner speaks, and count every nonowner clip suggested as the owner. Also test several enrolled people, recurring guests across recordings, overlap, and corrections. Compare the speech segments selected by the app with independently labeled turns so a diarization mistake can be traced separately from a voice match.
 
 The October personal checkpoint is useful for diagnosis. It contains twelve Unknown results. All twelve missed the similarity floor and the minimum reference count in effect at the time, and none has a verified test identity. Seven intervals overlap later enrollment. The small previous LibriSpeech result supports a clean speech control, and the previous VoxConverse results provide diarization reference points. A synthetic probe confirmed that the current matcher calculates a margin against `−1` when it scores a single profile. With one enrolled owner, measure separation from actual other voices in the test set.
 

@@ -60,9 +60,9 @@ Conversation playback streams bounded buffers to the native output without savin
 Models show human-readable names, footprint, readiness and selected roles. Download/removal remain deliberate; model, person and verified-example removal require a visible confirmation with Cancel. Recording settings offer explicit microphone selection and refresh. Dictation and AI settings preserve their existing consent boundaries. Enrollment shows the prepared recording/source and editable track-local bounds; unavailable enrollment/playback actions are disabled.
 
 
-The **Parakeet** item in the macOS menu bar stays available after the window closes. It shows dictation and meeting status, including listening, recording, saving and failures. Use **Show Parakeet Local** to return to the same window. The menu can enable or disable dictation, start a meeting with saved recording preferences, or stop and save the current meeting while other work runs. **Stop & save** is also available in the window's activity bar outside Record.
+The quill-shaped **J** in the macOS menu bar stays available after the window closes. It shows dictation and meeting status, including listening, recording, saving and failures. Use **Show Jesinia** to return to the same window. The menu can enable or disable dictation, start a meeting with saved recording preferences, or stop and save the current meeting while other work runs. **Stop & save** is also available in the window's activity bar outside Record.
 
-Recording becomes active after the first audio buffer. Saving ends when the audio and any requested processing plan are durable. The window shows transcription progress and cancellation in Processing while the menu permits another recording. **Quit Parakeet Local** offers **Stop and Save** during a meeting. Confirming closes processing admission and waits for capture, the listener and any dispatched local finalization to settle. Saved plans that have not started are available after reopening the library.
+Recording becomes active after the first audio buffer. Saving ends when the audio and any requested processing plan are durable. The window shows transcription progress and cancellation in Processing while the menu permits another recording. **Quit Jesinia** offers **Stop and Save** during a meeting. Confirming closes processing admission and waits for capture, the listener and any dispatched local finalization to settle. Saved plans that have not started are available after reopening the library.
 
 ## Verification and remaining limits
 
@@ -98,7 +98,7 @@ Processing and the recording’s Processing tab share one meeting card. Explain 
 
 In **Settings → Dictation → Startup**, use **Use this library at login** to select the currently open library and request macOS login registration. The saved request and observed macOS registration are displayed separately. Use **Refresh status** after changing approval in System Settings. App launches without a library argument use the saved library after selection. If you move or replace it, open that library explicitly with `--data-root` and select it again.
 
-If an update is required while login launch is enabled, open Parakeet Local and choose **Review Database Update**. The next screen asks for confirmation before updating the saved library. Once login launch is off and macOS confirms deregistration, normal startup can show the database confirmation directly and can resume automatic clipboard recovery.
+If an update is required while login launch is enabled, open Jesinia and choose **Review Database Update**. The next screen asks for confirmation before updating the saved library. Once login launch is off and macOS confirms deregistration, normal startup can show the database confirmation directly and can resume automatic clipboard recovery.
 
 Use **Restore clipboard after an interrupted paste** on the **Dictation** page to recover an interrupted paste after an unattended launch.
 

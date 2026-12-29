@@ -1,6 +1,10 @@
-# Parakeet Local
+# Jesinia
 
-A personal Apple Silicon macOS transcription workbench: one Rust application core, a JSON CLI, and a native GPUI desktop. This is an initial working implementation, not a completed or human-validated MacParakeet replacement.
+<img src="assets/Jesinia.png" width="112" alt="Ivory quill shaped like a J on a plum background" align="right">
+
+Jesinia is a free Mac app for dictation and meeting transcription. Record conversations, search transcripts, and teach Jesinia to recognize speakers. Speech processing runs locally on Apple Silicon. You can choose different models for dictation and meetings.
+
+Previously called **Parakeet Local**. Releases through v0.0.2 use the old name. [Switching to Jesinia](docs/releases.md#switching-from-parakeet-local)
 
 See the [macOS release guide](docs/releases.md) for installing a packaged build, checking for updates, or publishing a release.
 
@@ -21,23 +25,23 @@ See the [desktop-to-CLI action map and repeatable speech test](docs/cli-parity.m
 All normal results are JSON envelopes (`schema_version: 1`, `ok`, `data` or `error`). Progress is stderr. Help/version are plain text. Exit codes: 0 success, 2 invalid input, 3 missing entity, 4 confirmation required, 5 conflict, 6 cancelled processing, 1 other failure. Use `--data-root` and optionally `--database` to isolate experiments. `--json` is accepted; JSON is already the default.
 
 ```sh
-target/debug/parakeet --data-root .local/app meetings discover
-target/debug/parakeet meetings import /path/to/audio-or-artifacts --dry-run
-target/debug/parakeet --data-root .local/app meetings import /path/to/artifacts
-target/debug/parakeet --data-root .local/app meetings import-source-db /path/to/macparakeet.db
-target/debug/parakeet --data-root .local/app meetings show RECORDING_ID
-target/debug/parakeet --data-root .local/app meetings tracks RECORDING_ID
-target/debug/parakeet --data-root .local/app meetings fingerprint RECORDING_ID --track TRACK_ID
-target/debug/parakeet --data-root .local/app meetings relink RECORDING_ID --track TRACK_ID /path/to/moved-audio --dry-run
-target/debug/parakeet --data-root .local/app meetings rename RECORDING_ID 'My title'
-target/debug/parakeet --data-root .local/app meetings export RECORDING_ID --format markdown
-target/debug/parakeet --data-root .local/app meetings play RECORDING_ID --track TRACK_ID --start-ms 10000 --duration-ms 5000
-target/debug/parakeet --data-root .local/app transcribe RECORDING_ID --track TRACK_ID --model selected-asr
-target/debug/parakeet --data-root .local/app transcribe-all RECORDING_ID --model selected-diarization
+target/debug/jesinia --data-root .local/app meetings discover
+target/debug/jesinia meetings import /path/to/audio-or-artifacts --dry-run
+target/debug/jesinia --data-root .local/app meetings import /path/to/artifacts
+target/debug/jesinia --data-root .local/app meetings import-source-db /path/to/macparakeet.db
+target/debug/jesinia --data-root .local/app meetings show RECORDING_ID
+target/debug/jesinia --data-root .local/app meetings tracks RECORDING_ID
+target/debug/jesinia --data-root .local/app meetings fingerprint RECORDING_ID --track TRACK_ID
+target/debug/jesinia --data-root .local/app meetings relink RECORDING_ID --track TRACK_ID /path/to/moved-audio --dry-run
+target/debug/jesinia --data-root .local/app meetings rename RECORDING_ID 'My title'
+target/debug/jesinia --data-root .local/app meetings export RECORDING_ID --format markdown
+target/debug/jesinia --data-root .local/app meetings play RECORDING_ID --track TRACK_ID --start-ms 10000 --duration-ms 5000
+target/debug/jesinia --data-root .local/app transcribe RECORDING_ID --track TRACK_ID --model selected-asr
+target/debug/jesinia --data-root .local/app transcribe-all RECORDING_ID --model selected-diarization
 # Explicit experimental model-estimated word evidence, separate from corrections:
-target/debug/parakeet --data-root .local/app transcribe RECORDING_ID --track TRACK_ID --word-timestamps
+target/debug/jesinia --data-root .local/app transcribe RECORDING_ID --track TRACK_ID --word-timestamps
 # Read-only anonymous speaker-word evaluation, without a database:
-target/debug/parakeet benchmark score-speakers reference.json prediction.json
+target/debug/jesinia benchmark score-speakers reference.json prediction.json
 ```
 
 `meetings import --dry-run` inspects candidates without opening or creating a destination database. Mutating imports are additive and idempotent. Re-import does not refresh or overwrite local overrides. Processing creates new runs and retains old output/corrections. `transcribe-all` attempts every available authoritative source, preserves partial results, and reports failure if any source fails. Relinking is explicit and requires a matching saved content hash (or a still-readable unchanged original to establish one). Dry-run leaves saved locators untouched. Fingerprint legacy references before moving them; a missing source without an identity hash is refused. Native Library controls use the same operations. Playback and exports are deliberate side effects; exports are returned in JSON rather than silently writing arbitrary files.

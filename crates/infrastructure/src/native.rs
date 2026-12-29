@@ -88,7 +88,7 @@ fn capture_failure(status: std::process::ExitStatus, microphone: bool) -> &'stat
     // An abort may come from TCC before the bridge can emit an event. The
     // signal alone cannot distinguish a privacy violation from another crash.
     if microphone && status.signal() == Some(libc::SIGABRT) {
-        "Microphone capture aborted. Check the macOS crash report. If it mentions NSMicrophoneUsageDescription, launch Parakeet Local from Finder or run the CLI in Terminal so macOS can request microphone access"
+        "Microphone capture aborted. Check the macOS crash report. If it mentions NSMicrophoneUsageDescription, launch Jesinia from Finder or run the CLI in Terminal so macOS can request microphone access"
     } else {
         "native capture failed"
     }
