@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT json_object(\n    'status', r.status,\n    'candidate_id', CASE WHEN json_type(r.data, '$.configuration.transcript_candidate.candidate_id') = 'text'\n        THEN json_extract(r.data, '$.configuration.transcript_candidate.candidate_id') END,\n    'decided', json(iif(d.candidate_id IS NOT NULL, 'true', 'false'))\n) AS \"fact!: String\"\nFROM runs r\nLEFT JOIN transcript_candidate_decisions d ON d.recording_id = r.recording_id\n    AND d.candidate_id = json_extract(r.data, '$.configuration.transcript_candidate.candidate_id')\nWHERE r.recording_id = ?1 AND r.status IN ('failed', 'interrupted')\nLIMIT ?2\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "fact!: String",
+        "ordinal": 0,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ee6a8e7a4beea83fb6bf0c86b8c75cbcc7ebc21c607373e0c377c41ef8756396"
+}

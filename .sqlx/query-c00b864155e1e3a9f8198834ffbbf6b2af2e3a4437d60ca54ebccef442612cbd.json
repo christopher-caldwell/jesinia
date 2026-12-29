@@ -1,0 +1,68 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id, source_key, source_kind, source_title, title_override, generated_title, created_at, duration_ms, metadata FROM recordings\nWHERE ?1 IS NULL OR instr(lower(coalesce(title_override, generated_title, source_title)), lower(?1)) > 0\n OR id IN (\n     SELECT recording_id FROM current_transcript_search_text\n     WHERE instr(lower(text), lower(?1)) > 0\n )\nORDER BY created_at DESC, id\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "source_key",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "source_kind",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "source_title",
+        "ordinal": 3,
+        "type_info": "Text"
+      },
+      {
+        "name": "title_override",
+        "ordinal": 4,
+        "type_info": "Text"
+      },
+      {
+        "name": "generated_title",
+        "ordinal": 5,
+        "type_info": "Text"
+      },
+      {
+        "name": "created_at",
+        "ordinal": 6,
+        "type_info": "Text"
+      },
+      {
+        "name": "duration_ms",
+        "ordinal": 7,
+        "type_info": "Integer"
+      },
+      {
+        "name": "metadata",
+        "ordinal": 8,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "c00b864155e1e3a9f8198834ffbbf6b2af2e3a4437d60ca54ebccef442612cbd"
+}

@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (\n    SELECT 1 FROM content_removal_intents WHERE review_id = ?1 AND state IN ('pending', 'prepared')\n) AS \"pending!: bool\"\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "pending!: bool",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "1e9a064fd221308754d9e0241aad452dd745de555d8da3d100cdecad8631bb4f"
+}

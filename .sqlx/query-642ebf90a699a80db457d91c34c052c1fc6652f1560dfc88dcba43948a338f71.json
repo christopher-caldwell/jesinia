@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE tracks\nSET data = json_set(data,\n    '$.path', '', '$.available', json('false'),\n    '$.size_bytes', NULL, '$.modified_unix_ms', NULL,\n    '$.provenance.intentional_removal_plan_id', ?8)\nWHERE recording_id = ?1 AND id = ?2\n    AND json_extract(data, '$.recording_id') = ?1 AND json_extract(data, '$.id') = ?2\n    AND json_extract(data, '$.path') = ?3\n    AND json_extract(data, '$.size_bytes') = ?4\n    AND json_extract(data, '$.modified_unix_ms') = ?5\n    AND lower(json_extract(data, '$.provenance.content_sha256')) = lower(?6)\n    AND json_type(data, '$.available') = 'true'\n    AND json_extract(data, '$.provenance.ownership') = ?7\nRETURNING id\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 8
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "642ebf90a699a80db457d91c34c052c1fc6652f1560dfc88dcba43948a338f71"
+}

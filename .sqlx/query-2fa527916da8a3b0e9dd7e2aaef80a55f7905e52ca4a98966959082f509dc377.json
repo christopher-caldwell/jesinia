@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT plan_id, recording_id, intended_at_ms\nFROM owned_audio_removal_intents\nWHERE restored_at_ms IS NULL AND released_at_ms IS NULL AND plan_id >= ?1 AND plan_id IS NOT ?2\nORDER BY plan_id\nLIMIT ?3\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "plan_id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "recording_id",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "intended_at_ms",
+        "ordinal": 2,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "2fa527916da8a3b0e9dd7e2aaef80a55f7905e52ca4a98966959082f509dc377"
+}

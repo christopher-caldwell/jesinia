@@ -74,6 +74,11 @@ pub struct InsertionReport {
     pub verification: String,
     pub clipboard_status: Option<String>,
 }
+impl InsertionReport {
+    pub fn confirmed(&self) -> bool {
+        self.verification == "value_readback"
+    }
+}
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct InsertionRecoveryReport {
     pub restored: usize,
@@ -160,7 +165,7 @@ impl DictationService {
                     microphone_uid: Some(microphone_uid),
                     system_audio: false,
                     title: format!("Dictation {}", now()),
-                    maximum_seconds: 120,
+                    duration: crate::capture::CaptureDuration::Dictation,
                     app_fallback_title: false,
                     final_transcription: None,
                     release: Some(control.release.clone()),
@@ -210,14 +215,15 @@ impl DictationService {
                 receipt.timings.transcription_seconds = Some(started.elapsed().as_secs_f64());
                 // AI transformation and insertion must not stall meeting work.
                 drop(reservation.take());
-                let runs = match runs {
-                    Ok(runs) => runs,
+                let transcription = match runs {
+                    Ok(transcription) => transcription,
                     Err(_) if control.cancelled.load(Ordering::SeqCst) => {
                         receipt.status = "cancelled".into();
                         return Ok(());
                     }
                     Err(error) => return Err(CapabilityError::new(error)),
                 };
+                let runs = transcription.runs;
                 receipt.raw = runs
                     .iter()
                     .flat_map(|r| r.result["raw"].as_array().into_iter().flatten())
@@ -240,6 +246,9 @@ impl DictationService {
                 }
                 if runs.iter().flat_map(|r|r.result["raw"].as_array().into_iter().flatten()).any(|segment|segment["evidence"]["uncertain_speech"]==true){
                     return Err(CapabilityError::message("Recognition includes low-energy or uncertain speech; raw text retained for review instead of automatic insertion"));
+                }
+                if !transcription.initialized {
+                    return Err(CapabilityError::message("staged transcription retained for review"));
                 }
                 let started = Instant::now();
                 let transformed = tokio::select! {biased;
@@ -271,8 +280,14 @@ impl DictationService {
                     result=self.insertion.insert(&receipt.target,text,expires_at)=>result,
                 };
                 receipt.timings.insertion_seconds = Some(started.elapsed().as_secs_f64());
-                receipt.insertion = Some(insertion?);
-                receipt.status = "inserted".into();
+                let insertion = insertion?;
+                receipt.status = if insertion.confirmed() {
+                    "inserted"
+                } else {
+                    "insertion_unverified"
+                }
+                .into();
+                receipt.insertion = Some(insertion);
                 Ok::<_, CapabilityError>(())
             }
             .await;
@@ -324,6 +339,15 @@ pub trait GlobalShortcuts: Send + Sync {
         &self,
         bindings: &[gestures::Shortcut],
     ) -> Result<Box<dyn ShortcutStream>, CapabilityError>;
+    async fn listen_without_prompt(
+        &self,
+        _bindings: &[gestures::Shortcut],
+        _microphone_uid: &str,
+    ) -> Result<Box<dyn ShortcutStream>, CapabilityError> {
+        Err(CapabilityError::message(
+            "Silent shortcut startup is unavailable",
+        ))
+    }
 }
 pub trait DictationObserver: Send + Sync {
     /// Separate from shortcut UI events so refreshes never overwrite a recording or outcome.
@@ -390,6 +414,39 @@ impl DictationListener {
         microphone_uid: String,
         stop: Arc<AtomicBool>,
     ) -> Result<(), ListenForDictationError> {
+        self.run_until_shutdown(microphone_uid, stop, &AtomicBool::new(false))
+            .await
+    }
+
+    /// On application quit, finish an accepted hold and refuse new holds.
+    /// Explicitly disabling the listener still cancels its current hold.
+    pub async fn run_until_shutdown(
+        &self,
+        microphone_uid: String,
+        stop: Arc<AtomicBool>,
+        shutdown: &AtomicBool,
+    ) -> Result<(), ListenForDictationError> {
+        self.run_listener(microphone_uid, stop, shutdown, false)
+            .await
+    }
+
+    pub async fn restore_until_shutdown(
+        &self,
+        microphone_uid: String,
+        stop: Arc<AtomicBool>,
+        shutdown: &AtomicBool,
+    ) -> Result<(), ListenForDictationError> {
+        self.run_listener(microphone_uid, stop, shutdown, true)
+            .await
+    }
+
+    async fn run_listener(
+        &self,
+        microphone_uid: String,
+        stop: Arc<AtomicBool>,
+        shutdown: &AtomicBool,
+        silent: bool,
+    ) -> Result<(), ListenForDictationError> {
         let mut bindings = self
             .settings
             .shortcuts()
@@ -402,7 +459,18 @@ impl DictationListener {
                 "configure at least one enabled shortcut before listening".into(),
             ));
         }
-        let mut events = self.shortcuts.listen(&bindings).await?;
+        if stop.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let mut events = if silent {
+            bindings.retain(|binding| binding.enabled);
+            SettingsService::validate_shortcuts(&bindings).map_err(CapabilityError::new)?;
+            self.shortcuts
+                .listen_without_prompt(&bindings, &microphone_uid)
+                .await?
+        } else {
+            self.shortcuts.listen(&bindings).await?
+        };
         let (status, preload) = tokio::sync::watch::channel(None);
         let mut previous = None;
         let report = |diagnostic: PreloadDiagnostic| {
@@ -436,10 +504,14 @@ impl DictationListener {
                 }
                 return Ok(());
             }
+            if shutdown.load(Ordering::SeqCst) && current.is_none() {
+                return Ok(());
+            }
             tokio::select! {
              _=&mut warmup=>unreachable!("dictation readiness is reported until listener shutdown"),
              event=events.next_event()=>{let event=match event {Ok(Some(event))=>event,other=>{if let Some(active)=current.take(){active.cancel_and_wait().await;}return Err(other.err().unwrap_or_else(||CapabilityError::message("native shortcut stream ended")).into());}};
               match event{
+               ShortcutEvent::Down { .. } if shutdown.load(Ordering::SeqCst) => {},
                ShortcutEvent::Down{binding,target}=>{if Self::busy(&current){self.still_working();}else if current.is_none()&& let gestures::GestureEffect::Start(target)=gesture.down(&binding,target,began.elapsed().as_millis() as u64){let control=DictationControl{preload_at_press:*preload.borrow(),..Default::default()};let job_control=control.clone();let service=self.dictation.clone();let uid=microphone_uid.clone();let task=tokio::spawn(async move{service.dictate(DictateSpeechInput{microphone_uid:uid,target},job_control).await});current=Some(ActiveDictation {control,task});self.observer.event(json!({"state":"starting","owner":binding}));}},
                ShortcutEvent::Up{binding,released_at,released_continuous}=>{if matches!(gesture.up(&binding),gestures::GestureEffect::Finish(_))&& let Some(ActiveDictation {control,..})=&current{
                let _=control.release_observed.set(Instant::now());
@@ -449,7 +521,25 @@ impl DictationListener {
                ShortcutEvent::Cancel{reason}=>{gesture.cancel();if let Some(ActiveDictation {control,..})=&current{control.cancel();}self.observer.event(json!({"state":"cancelled","reason":reason}));}
               }
              },
-             result=async{match current.as_mut(){Some(ActiveDictation {task,..})=>task.await,None=>std::future::pending().await}}=>{current=None;gesture.cancel();match result{Ok(Ok(receipt))=>self.observer.event(json!({"state":receipt.status,"receipt":receipt})),Ok(Err(error))=>self.observer.event(json!({"state":"failed","message":error.to_string()})),Err(error)=>self.observer.event(json!({"state":"failed","message":error.to_string()}))}},
+             result=async{match current.as_mut(){Some(ActiveDictation {task,..})=>task.await,None=>std::future::pending().await}}=>{
+              current=None;
+              gesture.cancel();
+              match result {
+                  Ok(Ok(receipt)) => self.observer.event(json!({"state":receipt.status,"receipt":receipt})),
+                  Ok(Err(error)) => {
+                      self.observer.event(json!({"state":"failed","message":error.to_string()}));
+                      if shutdown.load(Ordering::SeqCst) {
+                          return Err(CapabilityError::new(error).into());
+                      }
+                  }
+                  Err(error) => {
+                      self.observer.event(json!({"state":"failed","message":error.to_string()}));
+                      if shutdown.load(Ordering::SeqCst) {
+                          return Err(CapabilityError::new(error).into());
+                      }
+                  }
+              }
+             },
              _=tokio::time::sleep(std::time::Duration::from_millis(100))=>{if current.as_ref().is_some_and(|ActiveDictation {control,..}|!control.stop.load(Ordering::SeqCst)){let capture=self.dictation.capture_status();if capture["microphone"]["first_buffer_ready"]==true || (capture["event"]=="first_buffer" && capture["source"]=="microphone"){self.observer.event(json!({"state":"listening","capture":capture}));}}
               if matches!(gesture.tick(began.elapsed().as_millis() as u64),gestures::GestureEffect::Cancel){if let Some(ActiveDictation {control,..})=&current{control.cancel();}self.observer.event(json!({"state":"cancelled","reason":"lost_release_timeout"}));}}
             }

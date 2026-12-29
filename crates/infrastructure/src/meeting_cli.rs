@@ -17,6 +17,7 @@ use tokio::{
     time::timeout,
 };
 
+mod catalog;
 mod protocol;
 
 const HELP_LIMIT: u64 = 256 * 1024;
@@ -25,13 +26,14 @@ const HELP_TIMEOUT: Duration = Duration::from_secs(8);
 const GENERATION_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub struct InstalledMeetingCli {
+    library: PathBuf,
     home: Option<PathBuf>,
     search: Vec<PathBuf>,
     path: OsString,
     generation_timeout: Duration,
 }
-impl Default for InstalledMeetingCli {
-    fn default() -> Self {
+impl InstalledMeetingCli {
+    pub fn new(library: &Path) -> Self {
         let home = env::var_os("HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute());
@@ -48,15 +50,37 @@ impl Default for InstalledMeetingCli {
         // Don't forward package-manager hooks or settings from the parent app.
         let path = env::join_paths(usual).unwrap_or_else(|_| OsString::from("/usr/bin:/bin"));
         Self {
+            library: library.into(),
             home,
             search,
             path,
             generation_timeout: GENERATION_TIMEOUT,
         }
     }
-}
 
-impl InstalledMeetingCli {
+    fn failure(&self, provider: MeetingProvider, failure: Failure) -> CapabilityError {
+        let message = format!("{provider} · {failure}");
+        let receipt = serde_json::json!({
+            "time": chrono::Utc::now().to_rfc3339(),
+            "provider": provider,
+            "failure": failure,
+        });
+        // Replace one private receipt atomically. Never copy stdout, stderr,
+        // arguments, the prompt or a model-supplied string into this file.
+        let save = || -> io::Result<()> {
+            let mut file = tempfile::NamedTempFile::new_in(&self.library)?;
+            serde_json::to_writer(&mut file, &receipt)?;
+            file.persist(self.library.join("meeting-cli-last-error.json"))?;
+            Ok(())
+        };
+        if save().is_err() {
+            return CapabilityError::message(format!(
+                "{message} Could not save the diagnostic in this library."
+            ));
+        }
+        CapabilityError::message(message)
+    }
+
     fn executable(&self, provider: MeetingProvider) -> Result<PathBuf, CapabilityError> {
         let name = match provider {
             MeetingProvider::Claude => "claude",
@@ -185,10 +209,13 @@ impl InstalledMeetingCli {
 
 #[async_trait]
 impl MeetingTextGeneration for InstalledMeetingCli {
-    async fn check(&self, provider: MeetingProvider) -> Result<(), CapabilityError> {
+    async fn check(&self, provider: MeetingProvider) -> Result<Vec<String>, CapabilityError> {
         let path = self.executable(provider)?;
         let directory = self.temporary_directory()?;
-        self.verify(&path, provider, directory.path()).await
+        self.verify(&path, provider, directory.path()).await?;
+        Ok(self
+            .discover_models(provider, &path, directory.path())
+            .await)
     }
 
     async fn generate(
@@ -211,22 +238,40 @@ impl MeetingTextGeneration for InstalledMeetingCli {
         protocol::configure(&mut command, directory.path(), route, instruction, schema).await?;
         let prompt = serde_json::to_vec(data)
             .map_err(|_| CapabilityError::message("Could not encode the meeting text."))?;
-        let output = run(command, &prompt, OUTPUT_LIMIT, self.generation_timeout).await.map_err(|error| {
-            let message = match error {
-                RunError::TimedOut => "The meeting CLI timed out. Check your connection and try again.",
-                RunError::OutputLimit => "The meeting CLI returned too much data. Try another model.",
-                RunError::Process => "The meeting CLI failed. Check CLI sign-in and model access in Terminal, then try again.",
-            };
-            CapabilityError::message(message)
-        })?;
+        let output = run(command, &prompt, OUTPUT_LIMIT, self.generation_timeout)
+            .await
+            .map_err(|error| self.failure(route.provider, Failure::Process(error)))?;
         protocol::answer(route.provider, &output)
+            .map_err(|error| self.failure(route.provider, Failure::Protocol(error)))
     }
 }
 
+#[derive(Debug, thiserror::Error, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Failure {
+    #[error(transparent)]
+    Process(RunError),
+    #[error(transparent)]
+    Protocol(protocol::Rejection),
+}
+
+#[derive(Debug, thiserror::Error, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 enum RunError {
+    #[error("The meeting CLI timed out. Check your connection and try again.")]
     TimedOut,
+    #[error("The meeting CLI returned too much data. Try another model.")]
     OutputLimit,
-    Process,
+    #[error("The meeting CLI failed during {0}. Check the installation and try again.")]
+    Process(&'static str),
+    #[error(
+        "The meeting CLI exited with status {0}. Check CLI sign-in and model access in Terminal."
+    )]
+    Exit(i32),
+    #[error(
+        "Claude Code could not authenticate. Run claude auth login in Terminal, then test again."
+    )]
+    AuthenticationFailed,
 }
 
 /// Stop the owned process group on cancellation, pipe failure or timeout. The
@@ -251,7 +296,7 @@ async fn run(
     if !input.is_empty() {
         command.stdin(Stdio::piped());
     }
-    let mut child = command.spawn().map_err(|_| RunError::Process)?;
+    let mut child = command.spawn().map_err(|_| RunError::Process("startup"))?;
     let mut group = ProcessGroup(child.id());
     let stdin = child.stdin.take();
     let stdout = child.stdout.take().expect("piped stdout");
@@ -261,8 +306,11 @@ async fn run(
                 stdin
                     .write_all(input)
                     .await
-                    .map_err(|_| RunError::Process)?;
-                stdin.shutdown().await.map_err(|_| RunError::Process)?;
+                    .map_err(|_| RunError::Process("input"))?;
+                stdin
+                    .shutdown()
+                    .await
+                    .map_err(|_| RunError::Process("input shutdown"))?;
             }
             Ok(())
         };
@@ -272,19 +320,28 @@ async fn run(
                 .take(limit + 1)
                 .read_to_end(&mut output)
                 .await
-                .map_err(|_| RunError::Process)?;
+                .map_err(|_| RunError::Process("output"))?;
             if output.len() as u64 > limit {
                 return Err(RunError::OutputLimit);
             }
             Ok(output)
         };
-        let wait = async { child.wait().await.map_err(|_| RunError::Process) };
+        let wait = async {
+            child
+                .wait()
+                .await
+                .map_err(|_| RunError::Process("process wait"))
+        };
         let (_, output, status) = tokio::try_join!(write, read, wait)?;
         group.0 = None;
         if status.success() {
             Ok(output)
+        } else if protocol::authentication_failed(&output) {
+            Err(RunError::AuthenticationFailed)
         } else {
-            Err(RunError::Process)
+            Err(status
+                .code()
+                .map_or(RunError::Process("signal termination"), RunError::Exit))
         }
     };
     timeout(deadline, collect)
@@ -302,6 +359,7 @@ mod tests {
         let bin = home.path().join(".local/bin");
         std::fs::create_dir_all(&bin).unwrap();
         let cli = InstalledMeetingCli {
+            library: home.path().into(),
             home: Some(home.path().to_owned()),
             search: vec![bin],
             path: "/usr/bin:/bin".into(),
@@ -358,7 +416,7 @@ case "$*" in *fixture-untrusted-text*) exit 9;; esac
 case "$*" in *--safe-mode*--tools*--strict-mcp-config*--no-session-persistence*--settings*) ;; *) exit 11;; esac
 case "$*" in *--model*) exit 12;; esac
 [ "$CLAUDE_CODE_DISABLE_ARTIFACT" = 1 ] || exit 13
-printf '%s\n' '{{"type":"system","subtype":"init","tools":[],"mcp_servers":[]}}' '{{"type":"result","subtype":"success","is_error":false,"result":"{{\"title\":\"Fixture title\"}}"}}'
+printf '%s\n' '{{"type":"system","subtype":"ui_invalidate"}}' '{{"type":"system","subtype":"init","tools":[],"mcp_servers":[]}}' '{{"type":"result","subtype":"success","is_error":false,"result":"{{\"title\":\"Fixture title\"}}"}}'
 "#
             ),
         );
@@ -400,7 +458,7 @@ printf '%s\n' '{"type":"system","subtype":"init","tools":["Read"],"mcp_servers":
                 .await
                 .unwrap_err()
                 .to_string()
-                .contains("honor text-only isolation")
+                .contains("empty tool and MCP lists")
         );
         install(
             &cli,
@@ -425,6 +483,107 @@ printf '%s\n' '{"type":"system","subtype":"init","tools":["Read"],"mcp_servers":
             .unwrap_err()
             .to_string();
         assert!(error.contains("timed out") && !error.contains("private-diagnostic"));
+    }
+
+    #[tokio::test]
+    async fn discovers_models_without_a_generation_or_a_required_catalog() {
+        let (_home, cli) = cli();
+        install(
+            &cli,
+            MeetingProvider::Claude,
+            r#"
+case "$*" in *--safe-mode*--tools*--input-format\ stream-json*) ;; *) exit 8;; esac
+[ "$(cat)" = '{"type":"control_request","request_id":"initialize","request":{"subtype":"initialize"}}' ] || exit 9
+printf '%s\n' '{"type":"system","subtype":"ui_invalidate"}' '{"type":"control_response","response":{"request_id":"initialize","subtype":"success","response":{"models":[{"value":"default","resolvedModel":"test-model"},{"value":"alias","resolvedModel":"test-model"},{"value":"alt"},{"value":"--flag"}]}}}'
+"#,
+        );
+        assert_eq!(
+            cli.check(MeetingProvider::Claude).await.unwrap(),
+            ["test-model", "alt"]
+        );
+        install(
+            &cli,
+            MeetingProvider::Codex,
+            r#"
+[ "$*" = "debug models --bundled" ] || exit 8
+printf '%s\n' '{"models":[{"slug":"bundled","visibility":"list"},{"slug":"hidden","visibility":"hide"}]}'
+"#,
+        );
+        assert_eq!(
+            cli.check(MeetingProvider::Codex).await.unwrap(),
+            ["bundled"]
+        );
+        let cache = cli.library.join(".codex/models_cache.json");
+        std::fs::create_dir(cache.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cache,
+            r#"{"models":[{"slug":"cached","visibility":"list"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(cli.check(MeetingProvider::Codex).await.unwrap(), ["cached"]);
+        std::fs::write(cache, "malformed").unwrap();
+        install(&cli, MeetingProvider::Codex, "exit 1");
+        assert!(cli.check(MeetingProvider::Codex).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn identifies_failed_sign_in_without_copying_provider_output() {
+        let (_home, cli) = cli();
+        install(
+            &cli,
+            MeetingProvider::Claude,
+            r#"
+cat >/dev/null
+printf '%s\n' '{"type":"assistant","error":"authentication_failed","message":"private-text"}'
+exit 1
+"#,
+        );
+        let error = request(&cli, MeetingProvider::Claude, "")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("claude auth login"));
+        assert!(!error.contains("private-text"));
+    }
+
+    #[tokio::test]
+    async fn rejected_items_replace_the_private_receipt_without_echoing_cli_text() {
+        let (home, cli) = cli();
+        let path = home.path().join("meeting-cli-last-error.json");
+        for (kind, expected) in [
+            ("command_execution", "command_execution"),
+            ("private-kind", "unrecognized"),
+        ] {
+            install(
+                &cli,
+                MeetingProvider::Codex,
+                &format!(
+                    r#"
+cat >/dev/null
+echo private-stderr >&2
+printf '%s\n' '{{"type":"thread.started"}}' '{{"type":"turn.started"}}' '{{"type":"item.completed","item":{{"type":"{kind}","message":"private-content"}}}}'
+"#
+                ),
+            );
+            let error = request(&cli, MeetingProvider::Codex, "private-model")
+                .await
+                .unwrap_err()
+                .to_string();
+            let raw = std::fs::read_to_string(&path).unwrap();
+            for text in [&error, &raw] {
+                assert!(!text.contains("private-") && !text.contains("fixture-untrusted-text"));
+            }
+            assert!(error.contains(expected));
+            let receipt: Value = serde_json::from_str(&raw).unwrap();
+            let rejection = &receipt["failure"]["protocol"];
+            assert_eq!(rejection["position"], 3);
+            assert_eq!(rejection["event"], "item.completed");
+            assert_eq!(rejection["item"], expected);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
     }
 
     #[test]

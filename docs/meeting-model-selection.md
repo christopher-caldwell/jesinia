@@ -10,7 +10,7 @@ Keep short dictations responsive while giving users a choice of local models for
 
 In **Settings → Recording**, add a meeting picker. First show “Same as dictation” with the current model name, then installed, verified meeting-capable models. Link to Local models for installation. Show an unavailable saved choice with a repair action. Never silently substitute another engine.
 
-Settings → Local models also offers **Use for dictation** and **Use for meetings** on each ready transcription model and shows both effective choices.
+Settings → Local models provides **Meetings** and **Dictation** menus above the downloads. Cards show each model’s roles and tradeoffs. Expand Details for guidance, download checks and removal.
 
 In **Settings → Dictation**, replace the preload toggle with three radio choices. Explain that keeping weights loaded uses memory and does not open the microphone. Choosing a separate model can temporarily put both models in memory.
 
@@ -40,7 +40,7 @@ Keep the follow and residency decisions in Application. Both entry points compos
 
 ## Meeting resolution and pinning
 
-Resolve the follow rule once in `ModelSelection::meeting_asr_id()`. Use it in `MeetingService::plan` for the default and in both fresh recipe paths in `MeetingAnalysisService` (after-stop preparation and standalone analysis). The `selected-asr` alias keeps meaning the dictation model for dictation, files and media; on a meeting recording it resolves to the meeting choice, which covers retranscribing from either client.
+Resolve the follow rule once in `ModelSelection::meeting_asr_id()`. Use it in `MeetingService::plan` for the default and in both fresh recipe paths in `MeetingAnalysisService` (after-stop preparation and standalone analysis). The `selected-asr` alias keeps meaning the dictation model for dictation and local files. Meetings and YouTube imports use the meeting choice for initial transcription and retranscription from either client. YouTube stays in the media category and does not enable meeting assistance.
 
 For automatic processing, verify and pin the model ID and revision before capture. Use the same pin for speaker analysis. Keep the preflight conflict check. Recording alone needs no model. First-time manual finalization honors an explicit supported ID, otherwise it resolves the meeting preference then. Resume uses the saved plan, even after settings change. If the pinned revision is unavailable, retain the recording and completed work, explain the problem and allow retry. A different model requires an explicit new run. Preserve earlier results, raw output and corrections.
 

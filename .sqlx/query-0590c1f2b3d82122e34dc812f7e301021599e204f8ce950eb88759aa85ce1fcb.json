@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO content_removal_review_evidence (review_id, format_version, payload, digest)\nVALUES (?1, ?2, ?3, ?4)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "0590c1f2b3d82122e34dc812f7e301021599e204f8ce950eb88759aa85ce1fcb"
+}

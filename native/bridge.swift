@@ -71,73 +71,208 @@ func checkDelivery(expiresAt: Double?, pid: pid_t, token: String) throws {
 // What the clipboard fallback replaces, answered by the saved element in one request.
 // `focused` is nil when the element does not say.
 struct FieldState { let value: String?; let selection: CFRange?; let focused: Bool? }
+func accessibleText(_ value: AnyObject?) -> String? {
+    (value as? String) ?? (value as? NSAttributedString)?.string
+}
+func accessibleBool(_ value: AnyObject) -> Bool? {
+    CFGetTypeID(value) == CFBooleanGetTypeID() ? (value as! Bool) : nil
+}
 func fieldState(_ values: [AnyObject]) -> FieldState {
     guard values.count == 3 else { return FieldState(value: nil, selection: nil, focused: nil) }
-    let value = values[0] as? String
+    let value = accessibleText(values[0])
     var range = CFRange(); var selection: CFRange?
     if CFGetTypeID(values[1]) == AXValueGetTypeID(), AXValueGetValue(values[1] as! AXValue, .cfRange, &range) { selection = range }
     // An empty field may not report a selection.
     else if value?.isEmpty == true { selection = CFRange(location: 0, length: 0) }
-    return FieldState(value: value, selection: selection, focused: CFGetTypeID(values[2]) == CFBooleanGetTypeID() ? (values[2] as! Bool) : nil)
+    return FieldState(value: value, selection: selection, focused: accessibleBool(values[2]))
 }
-// Some custom editors expose text ranges but omit AXValue. Require an actual
-// string reply even for a zero-length range. Missing data never means empty.
+// Some custom editors expose text ranges but omit AXValue.
 func verifiedRangeText(_ result: AnyObject?, length: Int) -> String? {
-    guard let text = result as? String, text.utf16.count == length else { return nil }
+    guard let text = accessibleText(result), text.utf16.count == length else { return nil }
     return text
 }
-func fieldText(_ element: AXUIElement) -> String? {
+func parameterizedAttribute(_ element: AXUIElement, _ name: String, _ parameter: AnyObject) -> AnyObject? {
+    var result: CFTypeRef?
+    guard AXUIElementCopyParameterizedAttributeValue(element, name as CFString, parameter, &result) == .success else { return nil }
+    return result
+}
+// Chromium contenteditable fields can expose their text through a field-scoped
+// marker range even when the standard value or character count is unavailable.
+func markerFieldText(_ element: AXUIElement) -> String? {
+    guard let range = parameterizedAttribute(element, "AXTextMarkerRangeForUIElement", element) else { return nil }
+    return accessibleText(parameterizedAttribute(element, "AXStringForTextMarkerRange", range))
+}
+func rangedFieldText(_ element: AXUIElement) -> String? {
     func attribute(_ name: String) -> AnyObject? {
         var result: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, name as CFString, &result) == .success else { return nil }
         return result
     }
-    if let text = attribute(kAXValueAttribute) as? String { return text }
     guard let count = attribute(kAXNumberOfCharactersAttribute) as? NSNumber,
+          CFGetTypeID(count) != CFBooleanGetTypeID(),
           let length = Int(exactly: count), (0...1_000_000).contains(length) else { return nil }
+    if length == 0 { return "" }
     var range = CFRange(location: 0, length: length)
-    var result: CFTypeRef?
-    guard let axRange = AXValueCreate(.cfRange, &range),
-          AXUIElementCopyParameterizedAttributeValue(element, kAXStringForRangeParameterizedAttribute as CFString, axRange, &result) == .success else { return nil }
-    return verifiedRangeText(result, length: length)
+    guard let axRange = AXValueCreate(.cfRange, &range) else { return nil }
+    for name in [kAXStringForRangeParameterizedAttribute, kAXAttributedStringForRangeParameterizedAttribute] {
+        if let text = verifiedRangeText(parameterizedAttribute(element, name, axRange), length: length) { return text }
+    }
+    return nil
+}
+func readAttributes(_ element: AXUIElement, _ attributes: [String]) -> [AnyObject] {
+    var values: CFArray?
+    let status = AXUIElementCopyMultipleAttributeValues(element, attributes as CFArray, AXCopyMultipleAttributeOptions(), &values)
+    if status == .success, let reply = values as? [AnyObject], reply.count == attributes.count { return reply }
+    return attributes.map { name in
+        var result: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, name as CFString, &result) == .success, let result else { return kCFNull }
+        return result
+    }
 }
 func readFieldState(_ element: AXUIElement) -> FieldState {
-    var values: CFArray?
-    let attributes = [kAXValueAttribute, kAXSelectedTextRangeAttribute, kAXFocusedAttribute]
-    let status = AXUIElementCopyMultipleAttributeValues(element, attributes as CFArray, AXCopyMultipleAttributeOptions(), &values)
-    var reply = (values as? [AnyObject]) ?? []
-    if status != .success || reply.count != 3 {
-        reply = attributes.map { name in
-            var result: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(element, name as CFString, &result) == .success, let result else { return kCFNull }
-            return result
-        }
+    var reply = readAttributes(element, [kAXValueAttribute, kAXSelectedTextRangeAttribute, kAXFocusedAttribute, kAXRoleAttribute])
+    let role = reply.removeLast() as? String
+    if accessibleText(reply[0])?.isEmpty != false {
+        let markerText = role == kAXTextAreaRole ? markerFieldText(element) : nil
+        if let text = markerText ?? rangedFieldText(element) { reply[0] = text as NSString }
     }
-    if !(reply[0] is String), let text = fieldText(element) { reply[0] = text as NSString }
     return fieldState(reply)
 }
-// The last check before paste events. The app and the element cannot be read in one request, so
+func isPasteEditor(role: String?, subrole: String?, enabled: Bool?, focused: Bool?, selectedTextWritable: @autoclosure () -> Bool = false) -> Bool {
+    guard subrole != kAXSecureTextFieldSubrole, enabled != false, focused != false else { return false }
+    return role == kAXTextFieldRole || role == kAXTextAreaRole || selectedTextWritable()
+}
+func checkPasteEditor(_ element: AXUIElement) throws {
+    let attributes = readAttributes(element, [kAXRoleAttribute, kAXSubroleAttribute, kAXEnabledAttribute, kAXFocusedAttribute])
+    func canReplaceSelection() -> Bool {
+        var writable: DarwinBoolean = false
+        return AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &writable) == .success
+            && writable.boolValue
+    }
+    guard isPasteEditor(role: attributes[0] as? String, subrole: attributes[1] as? String,
+                        enabled: accessibleBool(attributes[2]), focused: accessibleBool(attributes[3]),
+                        selectedTextWritable: canReplaceSelection()) else {
+        throw failure("Could not confirm an editable text field for paste; text retained")
+    }
+}
+// The last check before editing. The app and the element cannot be read in one request, so
 // they are read in turn: field, app, field, app. The second field read sees a change during the
 // first app lookup. A wrong app is the worse harm, so the app and then the system answer last.
 // The last field read and both answers must return promptly, or the field is too old to use. A
 // selection change in the same app during that last lookup goes unseen.
 let maximumFinalCheck = 0.1
-func checkPaste(expiresAt: Double?, token: String, value: String, selection: CFRange, app: () throws -> TargetState, field: () -> FieldState, foreground: () -> Bool, now: () -> Double) throws {
-    func checkField() throws {
-        let current = field()
-        guard current.focused != false else { throw failure("Original focused element changed; recognized text was retained") }
-        guard current.value == value else { throw failure("Original target changed before paste; text retained") }
-        guard let found = current.selection, found.location == selection.location, found.length == selection.length else { throw failure("Original selection changed or became unreadable before paste; text retained") }
-    }
+func checkFieldDelivery(expiresAt: Double?, token: String, app: () throws -> TargetState, checkField: () throws -> Void, foreground: () -> Bool, now: () -> Double) throws {
     try checkField()
     _ = try app()
     let asked = now()
     try checkField()
     try checkDelivery(expiresAt: expiresAt, token: token, state: app, foreground: {
         let inFront = foreground()
-        guard now() - asked <= maximumFinalCheck else { throw failure("Original app was too slow to verify before paste; text retained") }
+        guard now() - asked <= maximumFinalCheck else { throw failure("Original app was too slow to verify before insertion; text retained") }
         return inFront
     }, now: now)
+}
+func comparableEditorText(_ text: String) -> String {
+    text.replacingOccurrences(of: "\r\n", with: "\n")
+        .replacingOccurrences(of: "\r", with: "\n")
+        .replacingOccurrences(of: "[‘’]", with: "'", options: .regularExpression)
+        .replacingOccurrences(of: "[“”]", with: "\"", options: .regularExpression)
+}
+// When the editor omits the caret, the whole value can still prove an addition:
+// removing one contiguous occurrence of the dictation must recover the original.
+func isContiguousAddition(original: String, updated: String, addition: String) -> Bool {
+    let before = original.utf16
+    let after = updated.utf16
+    let insertedLength = addition.utf16.count
+    guard insertedLength > 0, after.count - before.count == insertedLength else { return false }
+    let prefix = zip(before, after).prefix { $0 == $1 }.count
+    let suffix = zip(before.reversed(), after.reversed()).prefix { $0 == $1 }.count
+    let firstPossibleStart = before.count - suffix
+    guard firstPossibleStart <= prefix else { return false }
+    let search = NSRange(location: firstPossibleStart, length: prefix - firstPossibleStart + insertedLength)
+    return (updated as NSString).range(of: addition, options: .literal, range: search).location != NSNotFound
+}
+struct TextReplacement {
+    let original: String
+    let selection: CFRange?
+    private let text: String
+    private let expected: String?
+
+    init?(field: FieldState, text: String) {
+        guard let value = field.value else { return nil }
+        self.original = value
+        self.text = text
+        let length = (value as NSString).length
+        if let range = field.selection, range.location >= 0, range.length >= 0,
+           range.location <= length, range.length <= length - range.location {
+            selection = range
+            expected = (value as NSString).replacingCharacters(in: NSRange(location: range.location, length: range.length), with: text)
+        } else {
+            selection = nil
+            expected = nil
+        }
+    }
+
+    func hasOriginalSelection(_ field: FieldState) -> Bool {
+        guard let selection else { return true }
+        return field.selection?.location == selection.location && field.selection?.length == selection.length
+    }
+
+    func isUnchanged(_ field: FieldState) -> Bool {
+        field.focused != false && field.value?.utf16.elementsEqual(original.utf16) == true && hasOriginalSelection(field)
+    }
+
+    func checkOriginal(_ field: FieldState) throws {
+        guard field.focused != false else { throw failure("Original focused element changed; recognized text was retained") }
+        guard field.value?.utf16.elementsEqual(original.utf16) == true else { throw failure("Original target changed before insertion; text retained") }
+        guard hasOriginalSelection(field) else { throw failure("Original selection changed or became unreadable before insertion; text retained") }
+    }
+
+    func isInserted(_ field: FieldState) -> Bool {
+        guard let value = field.value else { return false }
+        let before = comparableEditorText(original)
+        let after = comparableEditorText(value)
+        guard let expected, let selection else {
+            return isContiguousAddition(original: before, updated: after, addition: comparableEditorText(text))
+        }
+        let wanted = comparableEditorText(expected)
+        // Some editable documents expose the final paragraph boundary as a
+        // newline in their text value. Require a change even when it is present.
+        let exactMatch = after.utf16.elementsEqual(wanted.utf16)
+        let matchesWithParagraphEnd = !wanted.hasSuffix("\n") && after.utf16.elementsEqual((wanted + "\n").utf16)
+        guard exactMatch || matchesWithParagraphEnd else { return false }
+        if !before.utf16.elementsEqual(after.utf16) && !before.utf16.elementsEqual(wanted.utf16) {
+            return true
+        }
+        // Replacing a selection with identical text is observable only when the caret moves.
+        return exactMatch && field.selection?.location == selection.location + text.utf16.count
+            && field.selection?.length == 0 && !hasOriginalSelection(field)
+    }
+}
+enum AccessibilityInsertion { case verified, useClipboard, uncertain }
+func verifyAccessibilityInsertion(_ status: AXError, replacement: TextReplacement, read: () -> FieldState?, now: () -> Double, pause: () -> Void) -> AccessibilityInsertion {
+    switch status {
+    case .attributeUnsupported, .notImplemented, .illegalArgument:
+        return .useClipboard
+    default:
+        break
+    }
+    // Some editors acknowledge AXSelectedText without applying it. Allow a short
+    // settling interval and retry only if every read still shows the original selection and text.
+    let deadline = now() + 0.25
+    var unchanged = true
+    repeat {
+        guard let field = read(), field.focused != false else { return .uncertain }
+        if replacement.isInserted(field) { return .verified }
+        if !replacement.isUnchanged(field) { unchanged = false }
+        if now() >= deadline { break }
+        pause()
+    } while true
+    return status == .success && unchanged ? .useClipboard : .uncertain
+}
+func readInsertionField(_ element: AXUIElement, pid: pid_t, token: String) -> FieldState? {
+    guard let current = try? focused(pid), String(CFHash(current)) == token else { return nil }
+    return readFieldState(element)
 }
 func stringProperty(_ device: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> String {
     var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
@@ -182,28 +317,163 @@ func insert(_ options: [String: Any]) throws -> [String:Any] {
     guard String(CFHash(element)) == token else { throw failure("Original focused element changed; recognized text was retained") }
     let expiresAt = options["expires_at"] as? Double
     try checkDelivery(expiresAt: expiresAt, pid: pid, token: token)
-    if AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFString) == .success { return ["inserted":true,"method":"accessibility","verification":"accessibility_acknowledged"] }
-    guard let directory=options["clipboard_recovery_directory"] as? String else {throw failure("Target does not support direct insertion; clipboard recovery is not configured. Text retained")}
-    return try clipboardInsert(element:element,pid:pid,token:token,expiresAt:expiresAt,text:text,directory:URL(fileURLWithPath:directory))
+    func paste(_ replacement: TextReplacement?) throws -> [String: Any] {
+        guard let directory = options["clipboard_recovery_directory"] as? String else {
+            throw failure("Clipboard recovery is not configured; text retained")
+        }
+        return try clipboardInsert(element: element, pid: pid, token: token, expiresAt: expiresAt, text: text,
+                                   replacement: replacement, directory: URL(fileURLWithPath: directory))
+    }
+    let snapshot = TextReplacement(field: readFieldState(element), text: text)
+    guard let replacement = snapshot, replacement.selection != nil else {
+        // Use standard paste when the editor does not expose enough state for a direct edit.
+        return try paste(snapshot)
+    }
+    try checkFieldDelivery(expiresAt: expiresAt, token: token, app: { try readTargetState(pid) },
+                           checkField: { try replacement.checkOriginal(readFieldState(element)) },
+                           foreground: { isFrontmost(pid) }, now: continuous)
+    let status = AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFString)
+    switch verifyAccessibilityInsertion(status, replacement: replacement,
+                                        read: { readInsertionField(element, pid: pid, token: token) },
+                                        now: continuous, pause: { usleep(20_000) }) {
+    case .verified:
+        return ["inserted": true, "method": "accessibility", "verification": "value_readback"]
+    case .uncertain:
+        throw failure("Direct insertion could not be verified; text retained. Inspect the original app before retrying")
+    case .useClipboard:
+        return try paste(replacement)
+    }
 }
 
-final class TrackWriter {
+private enum CaptureWriterError: Error {
+    case timestampJump, formatChanged, formatLimit, storageLimit
+}
+
+// CAF is the raw container. Bound its PCM payload to what also fits in classic
+// RIFF/WAV, allowing room for headers and metadata without relying on RF64.
+struct CaptureFormatLimit {
+    static let payloadBytes = Int64(UInt32.max) - 64 * 1024
+    let frames: Int64
+    let warningFrames: Int64
+
+    init(bytesPerFrame: Int64, sampleRate: Double, payloadBytes: Int64 = Self.payloadBytes) {
+        frames = payloadBytes / bytesPerFrame
+        warningFrames = max(0, frames - Int64(sampleRate * 60))
+    }
+}
+
+private func captureFrameDelta(host: Double, first: Double, rate: Double, timeline: Int64) -> Double {
+    (host - first) * rate - Double(timeline)
+}
+
+final class CaptureSpace {
+    static let warningBytes: Int64 = 512 * 1024 * 1024
+    static let reserveBytes: Int64 = 128 * 1024 * 1024
+    private let lock = NSLock()
+    private var available: Int64 = 0
+    private var stopReason: String?
+    private let readAvailable: () -> Int64?
+
+    init(readAvailable: @escaping () -> Int64?) { self.readAvailable = readAvailable }
+
+    static func available(at directory: URL) -> Int64? {
+        var stats = statfs()
+        guard statfs(directory.path, &stats) == 0 else { return nil }
+        let (bytes, overflow) = UInt64(stats.f_bavail).multipliedReportingOverflow(by: UInt64(stats.f_bsize))
+        return overflow ? Int64.max : Int64(clamping: bytes)
+    }
+
+    func sample() -> (available: Int64, stop: String?) {
+        lock.lock(); defer { lock.unlock() }
+        if stopReason == nil {
+            if let value = readAvailable() {
+                available = value
+                if available <= Self.reserveBytes { stopReason = "low_disk" }
+            } else {
+                stopReason = "disk_check_failed"
+            }
+        }
+        return (available, stopReason)
+    }
+
+    // Account for both writers between filesystem samples, including gap padding.
+    func reserve(_ bytes: Int64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard stopReason == nil else { return false }
+        guard bytes < available - Self.reserveBytes else { stopReason = "low_disk"; return false }
+        available -= bytes
+        return true
+    }
+
+    func reason() -> String? { lock.lock(); defer { lock.unlock() }; return stopReason }
+
+    func check(_ issues: CaptureHealth) -> String? {
+        let storage = sample()
+        if storage.stop == "disk_check_failed" {
+            issues.issue("disk_check_failed", message: "Could not measure free capture space")
+        } else if storage.available <= Self.warningBytes || storage.stop == "low_disk" {
+            issues.issue("low_disk", message: "Capture volume is running low on space",
+                         details: ["available_bytes": storage.available, "reserve_bytes": Self.reserveBytes])
+        }
+        return storage.stop
+    }
+}
+
+final class CaptureHealth {
+    private let lock = NSLock()
+    private var issues: [[String: Any]] = []
+    private var keys: Set<String> = []
+    private let send: ([String: Any]) -> Void
+
+    init(send: @escaping ([String: Any]) -> Void = emit) { self.send = send }
+
+    func issue(_ code: String, source: String? = nil, message: String, details: [String: Any] = [:]) {
+        lock.lock(); defer { lock.unlock() }
+        guard keys.insert((source ?? "session") + ":" + code).inserted else { return }
+        var event = details
+        event["event"] = "capture_health"; event["code"] = code; event["message"] = message
+        if let source = source { event["source"] = source }
+        issues.append(event)
+        send(event)
+    }
+
+    func report() -> [[String: Any]] { lock.lock(); defer { lock.unlock() }; return issues }
+}
+
+// Callback bookkeeping is locked; audio and report state are confined to the writer queue.
+final class TrackWriter: @unchecked Sendable {
     let source: String; let path: URL; let origin: Double
     private let queue: DispatchQueue; private let lock = NSLock(); private var pending = 0
     private var healthyFrames: Int64 = 0; private var lastCallback: Double = 0; private var latestPeak:Float = 0; private var healthRate:Double = 0
     private var file: AVAudioFile?; private var first: Double?; private var anchored = false; private var undatedAudio = false; private var rate: Double = 0
     private var written: Int64 = 0; private var timeline: Int64 = 0; private var dropped = 0; private var gaps: [[String: Any]] = []; private var errors: [String] = []; private var failed=false; private var peak: Float = 0
+    private var gapCount = 0
+    private var paddedFrames: Int64 = 0
+    private var accepting = true
+    private var terminalCode: String?
+    private let space: CaptureSpace?
+    private let issues: CaptureHealth
+    private let payloadBytes: Int64
     // Dictation only. `spans` and `cutoff` are guarded by `lock`; `placed` and `format` belong to `queue`.
     private let dictation: Bool; private var spans: [(start: Double, end: Double)] = []; private var cutoff: Double?
     private var placed: [(position: Int64, frames: Int64, start: Double?)] = []; private var format: AVAudioFormat?
-    init(source: String, directory: URL, origin: Double, dictation: Bool = false) { self.source = source; self.path = directory.appendingPathComponent(source + "-raw.caf"); self.origin = origin; self.dictation = dictation; self.queue = DispatchQueue(label: "parakeet.writer." + source) }
+    init(source: String, directory: URL, origin: Double, dictation: Bool = false,
+         space: CaptureSpace? = nil, issues: CaptureHealth = CaptureHealth(),
+         payloadBytes: Int64 = CaptureFormatLimit.payloadBytes) {
+        self.source = source; self.path = directory.appendingPathComponent(source + "-raw.caf")
+        self.origin = origin; self.dictation = dictation; self.queue = DispatchQueue(label: "parakeet.writer." + source)
+        self.space = space; self.issues = issues; self.payloadBytes = payloadBytes
+    }
     // A nil host time means the buffer carried none: it proves no coverage. A dictation appends it in order and
     // never discards it, because arrival time cannot tell whether it was captured before the release.
     func enqueue(_ buffer: AVAudioPCMBuffer, hostSeconds captured: Double?) {
         // An empty buffer holds no audio, so it must not count toward dictation coverage.
-        if dictation && buffer.frameLength == 0 { return }
-        let hostSeconds = captured ?? monotonic()
+        guard buffer.frameLength > 0 else { return }
+        let arrival = monotonic()
+        let captured = captured.flatMap { $0.isFinite ? $0 : nil }
+        let hostSeconds = captured ?? arrival
         lock.lock()
+        guard accepting else { lock.unlock(); return }
         if let cutoff = cutoff, let start = captured, start >= cutoff { spans.append((start, start)); lock.unlock(); return }
         if dictation, let start = captured { spans.append((start, start + Double(buffer.frameLength) / buffer.format.sampleRate)) }
         if pending >= 32 { dropped += 1; lock.unlock(); return }; pending += 1; lock.unlock()
@@ -211,22 +481,51 @@ final class TrackWriter {
             defer { lock.lock(); pending -= 1; lock.unlock() }
             do {
                 if failed{return}
-                if file == nil { file = try AVAudioFile(forWriting: path, settings: buffer.format.settings, commonFormat: buffer.format.commonFormat, interleaved: buffer.format.isInterleaved); rate = buffer.format.sampleRate; first = hostSeconds; emit(["event": "first_buffer", "source": source, "start_offset_ms": dictation && captured == nil ? NSNull() : max(0, Int((hostSeconds-origin)*1000)) as Any, "sample_rate": rate]) }
+                if !dictation || file == nil {
+                    guard abs(hostSeconds - arrival) <= (dictation ? 30 : 5) else { throw CaptureWriterError.timestampJump }
+                }
+                if file == nil {
+                    file = try AVAudioFile(forWriting: path, settings: buffer.format.settings, commonFormat: buffer.format.commonFormat, interleaved: buffer.format.isInterleaved)
+                    rate = buffer.format.sampleRate
+                    first = hostSeconds
+                }
                 // Untimed buffers that came first leave the timeline unanchored until a timed one arrives.
                 if dictation && !anchored && captured != nil { first = hostSeconds - Double(timeline) / rate; anchored = true }
                 guard let first = first, let file = file else { return }
-                guard buffer.format.sampleRate==rate && buffer.format.channelCount==file.processingFormat.channelCount else{throw failure("Source audio format changed during capture; retained original format audio")}
-                let expected = Int64(max(0, (hostSeconds-first)*rate))
-                let delta = dictation && captured == nil ? 0 : expected - timeline
-                if delta > Int64(rate * 0.1) {
-                    guard delta < Int64(rate*7200) else { throw failure("Implausible source timestamp jump") }
-                    gaps.append(["startFrame": timeline, "frames": delta, "reason": "capture_timestamp_gap"])
-                    var missing = delta
-                    while missing > 0 { let count = AVAudioFrameCount(min(missing, 4096)); guard let silence = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: count) else { throw failure("Cannot allocate gap buffer") }; silence.frameLength = count; for audio in UnsafeMutableAudioBufferListPointer(silence.mutableAudioBufferList) { if let data = audio.mData { memset(data, 0, Int(audio.mDataByteSize)) } }; try file.write(from: silence); missing -= Int64(count) }
-                    timeline += delta
+                let processing = file.processingFormat
+                guard buffer.format.sampleRate == rate, buffer.format.channelCount == processing.channelCount,
+                      buffer.format.commonFormat == processing.commonFormat,
+                      buffer.format.isInterleaved == processing.isInterleaved else { throw CaptureWriterError.formatChanged }
+                let asbd = file.fileFormat.streamDescription.pointee
+                let bytesPerFrame = Int64(asbd.mBytesPerFrame) * (file.fileFormat.isInterleaved ? 1 : Int64(asbd.mChannelsPerFrame))
+                guard bytesPerFrame > 0, rate.isFinite, rate > 0, rate <= 384_000 else { throw CaptureWriterError.formatChanged }
+                let deltaFrames = captured == nil ? 0 : captureFrameDelta(host: hostSeconds, first: first, rate: rate, timeline: timeline)
+                // Bound individual gaps. A discontinuity beyond this bound ends this source at its verified prefix.
+                guard abs(deltaFrames) <= rate * 2 || (dictation && undatedAudio && deltaFrames < 0) else {
+                    throw CaptureWriterError.timestampJump
                 }
-                // Undated audio takes up an unknown stretch of the timeline, so a later timestamp cannot be called out of order.
-                if delta < -Int64(rate * 0.1) && !undatedAudio { errors.append("Out-of-order native audio buffer rejected"); return }
+                let delta = Int64(max(-rate * 2, deltaFrames))
+                let padding = delta > Int64(rate * 0.1) ? delta : 0
+                let newFrames = padding + Int64(buffer.frameLength)
+                let writeBytes = newFrames * bytesPerFrame
+                guard writeBytes <= 32 * 1024 * 1024 else { throw CaptureWriterError.formatChanged }
+                if delta < -Int64(rate * 0.1) && !undatedAudio {
+                    note("out_of_order", "Out-of-order native audio buffer rejected")
+                    return
+                }
+                let limit = CaptureFormatLimit(bytesPerFrame: bytesPerFrame, sampleRate: rate, payloadBytes: payloadBytes)
+                if timeline + newFrames >= limit.warningFrames {
+                    issues.issue("format_limit_approaching", source: source, message: "Source is approaching the WAV-compatible PCM limit",
+                                 details: ["remaining_frames": max(0, limit.frames - timeline), "sample_rate": rate])
+                }
+                guard newFrames <= limit.frames - timeline else { throw CaptureWriterError.formatLimit }
+                guard space?.reserve(writeBytes) != false else { throw CaptureWriterError.storageLimit }
+                if padding > 0 {
+                    gapCount += 1
+                    if gaps.count < 256 || dictation { gaps.append(["startFrame": timeline, "frames": padding, "reason": "capture_timestamp_gap"]) }
+                    var missing = delta
+                    while missing > 0 { let count = AVAudioFrameCount(min(missing, 4096)); guard let silence = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: count) else { throw failure("Cannot allocate gap buffer") }; silence.frameLength = count; for audio in UnsafeMutableAudioBufferListPointer(silence.mutableAudioBufferList) { if let data = audio.mData { memset(data, 0, Int(audio.mDataByteSize)) } }; try file.write(from: silence); missing -= Int64(count); timeline += Int64(count); paddedFrames += Int64(count) }
+                }
                 var bufferPeak:Float=0
                 let count=Int(buffer.frameLength);let channels=Int(buffer.format.channelCount)
                 for channel in 0..<channels { for frame in 0..<count {
@@ -236,16 +535,65 @@ final class TrackWriter {
                     if sample.isFinite{bufferPeak=max(bufferPeak,abs(sample))}
                 }}
                 peak=max(peak,bufferPeak)
-                if dictation { format = buffer.format; undatedAudio = undatedAudio || captured == nil }
                 try file.write(from: buffer)
+                if captured == nil {
+                    undatedAudio = true
+                    if !dictation { note("missing_timestamp", "Source audio has no capture timestamp; alignment is unknown") }
+                }
+                if dictation { format = buffer.format }
+                if written == 0 {
+                    emit(["event": "first_buffer", "source": source, "start_offset_ms": undatedAudio ? NSNull() : max(0, Int((first-origin)*1000)) as Any, "sample_rate": rate])
+                }
                 if dictation { placed.append((timeline, Int64(buffer.frameLength), captured)) }
                 written += Int64(buffer.frameLength); timeline += Int64(buffer.frameLength); lock.lock(); healthyFrames=written; lastCallback=monotonic();latestPeak=bufferPeak;healthRate=rate; lock.unlock()
-            } catch { failed=true;errors.append(error.localizedDescription);emit(["event":"source_failed","source":source,"message":error.localizedDescription]) }
+            } catch {
+                failed = true
+                switch error {
+                case CaptureWriterError.timestampJump: terminate("timestamp_jump", "Implausible source timestamp jump; retained audio before the jump")
+                case CaptureWriterError.formatChanged: terminate("format_changed", "Source audio format changed; retained original format audio")
+                case CaptureWriterError.formatLimit: terminate("format_limit", "Source reached the WAV-compatible PCM limit")
+                case CaptureWriterError.storageLimit: terminate("storage_limit", "Source stopped writing to preserve finalization space")
+                default: terminate("write_failed", error.localizedDescription)
+                }
+            }
         }
     }
     // With `keepWriting`, audio that arrives later is still saved on the failed track.
-    func markFailure(_ reason:String,keepWriting:Bool=false){queue.async{[self] in if !keepWriting{failed=true};errors.append(reason);emit(["event":"source_failed","source":source,"message":reason])}}
-    func health() -> [String: Any] { lock.lock(); defer { lock.unlock() }; return ["peak_amplitude":latestPeak,"sample_rate":healthRate,"written_frames": healthyFrames, "seconds_since_buffer": lastCallback > 0 ? monotonic()-lastCallback : NSNull(), "first_buffer_ready": healthyFrames > 0, "is_receiving": healthyFrames > 0 && monotonic()-lastCallback < 3] }
+    func markFailure(_ reason: String, keepWriting: Bool = false, code: String = "source_failed") {
+        if !keepWriting && !seal(code) { return }
+        queue.async { [self] in
+            if !keepWriting { failed = true }
+            note(code, reason)
+        }
+    }
+    private func note(_ code: String, _ message: String) {
+        if !errors.contains(message) && errors.count < 32 { errors.append(message) }
+        issues.issue(code, source: source, message: message)
+    }
+    private func terminate(_ code: String, _ message: String) {
+        _ = seal(code)
+        note(code, message)
+    }
+    @discardableResult
+    func seal(_ code: String? = nil) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if terminalCode != nil || (code != nil && !accepting && code == "disconnected") { return false }
+        accepting = false
+        terminalCode = code
+        return true
+    }
+    func snapshot() -> (frames: Int64, lastWrite: Double, terminal: String?) {
+        lock.lock(); defer { lock.unlock() }
+        return (healthyFrames, lastCallback, terminalCode)
+    }
+    func isAccepting() -> Bool { lock.lock(); defer { lock.unlock() }; return accepting }
+    func health(at now: Double) -> [String: Any] {
+        lock.lock(); defer { lock.unlock() }
+        return ["peak_amplitude": latestPeak, "sample_rate": healthRate, "written_frames": healthyFrames,
+                "seconds_since_buffer": lastCallback > 0 ? now-lastCallback : NSNull(),
+                "first_buffer_ready": healthyFrames > 0, "is_receiving": accepting && healthyFrames > 0 && now-lastCallback < 3,
+                "terminal_code": terminalCode as Any? ?? NSNull()]
+    }
     // Whether valid capture times have reached the dictation cutoff.
     func reached(_ end: Double) -> Bool { lock.lock(); defer { lock.unlock() }; return spans.contains { $0.end >= end } }
     // Ends a dictation track at `end`. Audio from there on is neither coverage nor kept.
@@ -265,7 +613,7 @@ final class TrackWriter {
         var keep: Int64 = 0; var cuts: [(from: Int64, to: Int64)] = []
         for buffer in placed {
             let frames: Int64
-            if let start = buffer.start { frames = min(buffer.frames, Int64(max(0, (end - start) * rate))) } else { frames = buffer.frames }
+            if let start = buffer.start { frames = Int64(min(Double(buffer.frames), max(0, (end - start) * rate))) } else { frames = buffer.frames }
             if frames > 0 { keep = max(keep, buffer.position + frames) }
             if frames < buffer.frames { cuts.append((buffer.position + frames, buffer.position + buffer.frames)) }
         }
@@ -300,19 +648,34 @@ final class TrackWriter {
     }
     // Throws when audio from after the release cannot be removed: the capture then fails and is kept for recovery.
     func report() throws -> [String: Any] {
+        var readable = false
         let short = try queue.sync {
             file = nil
-            guard dictation && first != nil else { return false }
-            let savedLength = try AVAudioFile(forReading: path).length
+            guard first != nil else { return false }
+            let savedLength: Int64
+            do { savedLength = try AVAudioFile(forReading: path).length }
+            catch {
+                if dictation { throw error }
+                note("unreadable_audio", "Saved source could not be opened")
+                return true
+            }
             let short = savedLength < timeline
-            try trim(savedLength: savedLength)
-            if short { errors.append("Saved audio is shorter than captured audio") }
+            if dictation { try trim(savedLength: savedLength) }
+            if short {
+                note("short_write", "Saved audio is shorter than captured audio")
+                if !dictation {
+                    timeline = savedLength
+                    // Most of the last write may have been padding. Do not assert
+                    // coverage when the saved frame sequence could not be verified.
+                    written = max(0, savedLength - paddedFrames)
+                }
+            }
+            readable = (dictation ? timeline : savedLength) > 0 && written > 0
             return short
         }
-        lock.lock(); let stalled=healthyFrames>0 && monotonic()-lastCallback>3; lock.unlock(); if stalled{errors.append("Source stalled before finalization")}
-        lock.lock(); let drops = dropped; let lastWrite = lastCallback; let release = cutoff; lock.unlock()
+        lock.lock(); let drops = dropped; let lastWrite = lastCallback; let release = cutoff; let terminal = terminalCode; lock.unlock()
         // Undated or missing audio moves later samples by an unknown amount, so the track cannot be placed in the recording.
-        var result: [String: Any] = ["startOffsetMs": (undatedAudio || short ? nil : first).map { max(0, Int(($0-origin)*1000)) } as Any? ?? NSNull(), "sampleRate": rate, "writtenFrameCount": written, "timelineFrameCount": timeline, "droppedBuffers": drops, "gaps": gaps, "errors": errors, "peakAmplitude": peak, "firstBufferReceived": first != nil]
+        var result: [String: Any] = ["startOffsetMs": (undatedAudio || short || written == 0 ? nil : first).map { max(0, Int(($0-origin)*1000)) } as Any? ?? NSNull(), "sampleRate": rate, "writtenFrameCount": written, "timelineFrameCount": timeline, "droppedBuffers": drops, "gaps": gaps, "gapCount": gapCount, "errors": errors, "peakAmplitude": peak, "firstBufferReceived": written > 0, "readable": readable, "terminal_code": terminal as Any? ?? NSNull()]
         if let release = release {
             if lastWrite > 0 { result["lastBufferWriteRelativeToCutoffSeconds"] = lastWrite - release }
             result["reportRelativeToCutoffSeconds"] = monotonic() - release
@@ -326,22 +689,24 @@ func copyBuffer(_ original: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
     for i in 0..<min(dst.count, src.count) { if let d = dst[i].mData, let s = src[i].mData { memcpy(d,s,Int(min(dst[i].mDataByteSize,src[i].mDataByteSize))) } }; return copy
 }
 final class SystemOutput: NSObject, SCStreamOutput, SCStreamDelegate {
-    let writer: TrackWriter; var errors: [String] = []
+    let writer: TrackWriter
     init(_ writer: TrackWriter) { self.writer = writer }
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .audio, CMSampleBufferDataIsReady(sample), let description = CMSampleBufferGetFormatDescription(sample), let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description), let format = AVAudioFormat(streamDescription: asbd), let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(CMSampleBufferGetNumSamples(sample))) else { return }
+        guard type == .audio, writer.isAccepting(), CMSampleBufferDataIsReady(sample), let description = CMSampleBufferGetFormatDescription(sample), let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description), let format = AVAudioFormat(streamDescription: asbd), let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(CMSampleBufferGetNumSamples(sample))) else { return }
         pcm.frameLength = pcm.frameCapacity
         guard CMSampleBufferCopyPCMDataIntoAudioBufferList(sample, at: 0, frameCount: Int32(pcm.frameLength), into: pcm.mutableAudioBufferList) == noErr else { return }
         let timestamp = CMSampleBufferGetPresentationTimeStamp(sample).seconds
-        writer.enqueue(pcm, hostSeconds: timestamp.isFinite ? timestamp : monotonic())
+        writer.enqueue(pcm, hostSeconds: timestamp.isFinite ? timestamp : nil)
     }
-    func stream(_ stream: SCStream, didStopWithError error: Error) { errors.append(error.localizedDescription); emit(["event":"source_failed","source":"system","message":error.localizedDescription]) }
+    func stream(_ stream: SCStream, didStopWithError error: Error) { writer.markFailure(error.localizedDescription, code: "disconnected") }
 }
-final class StopFlag {
-    private let lock = NSLock(); private var time: Double?
+final class StopFlag: @unchecked Sendable {
+    private let lock = NSLock(); private var request: (time: Double, reason: String)?
     // The first stop wins. `at` is the key release time when the caller has one.
-    func stop(at: Double? = nil) { lock.lock(); if time == nil { time = at ?? monotonic() }; lock.unlock() }
-    func requested() -> Double? { lock.lock(); defer {lock.unlock()};return time }
+    func stop(at: Double? = nil, reason: String = "user_stop") {
+        lock.lock(); if request == nil { request = (at ?? monotonic(), reason) }; lock.unlock()
+    }
+    func requested() -> (time: Double, reason: String)? { lock.lock(); defer {lock.unlock()};return request }
 }
 // Keeps a dictation's tap running until its audio reaches the cutoff, for at most a second.
 // Meetings have no cutoff and finish at once.
@@ -377,7 +742,7 @@ final class CaptureSessionMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
             forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil
         ) { [weak self] notification in
             let error = notification.userInfo?[AVCaptureSessionErrorKey] as? NSError
-            self?.writer.markFailure(error?.localizedDescription ?? "Microphone capture session failed")
+            self?.writer.markFailure(error?.localizedDescription ?? "Microphone capture session failed", code: "disconnected")
         }
     }
 
@@ -402,7 +767,7 @@ final class CaptureSessionMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard CMSampleBufferDataIsReady(sample),
+        guard writer.isAccepting(), CMSampleBufferDataIsReady(sample),
               let description = CMSampleBufferGetFormatDescription(sample),
               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description),
               let format = AVAudioFormat(streamDescription: asbd),
@@ -454,7 +819,7 @@ func startMicrophone(_ uid:String?,_ mic:TrackWriter) async -> (LiveMicrophone?,
             let e=AVAudioEngine();let node=e.inputNode;guard let unit=node.audioUnit else {throw failure("Microphone AudioUnit unavailable")}
             let status=AudioUnitSetProperty(unit,kAudioOutputUnitProperty_CurrentDevice,kAudioUnitScope_Global,0,&deviceID,UInt32(MemoryLayout<AudioDeviceID>.size));guard status==noErr else{throw failure("Cannot select microphone: OSStatus \(status)")}
             var actual=AudioDeviceID(0);var size=UInt32(MemoryLayout<AudioDeviceID>.size);guard AudioUnitGetProperty(unit,kAudioOutputUnitProperty_CurrentDevice,kAudioUnitScope_Global,0,&actual,&size)==noErr, actual==deviceID else{throw failure("Effective microphone differs from selected input")};let effectiveUID=stringProperty(actual,kAudioDevicePropertyDeviceUID)
-            node.installTap(onBus:0,bufferSize:4096,format:nil){buffer,time in if let copy=copyBuffer(buffer){mic.enqueue(copy,hostSeconds:time.isHostTimeValid ? AVAudioTime.seconds(forHostTime:time.hostTime):nil)} }
+            node.installTap(onBus:0,bufferSize:4096,format:nil){buffer,time in if mic.isAccepting(), let copy=copyBuffer(buffer){mic.enqueue(copy,hostSeconds:time.isHostTimeValid ? AVAudioTime.seconds(forHostTime:time.hostTime):nil)} }
             e.prepare()
             do {
                 try e.start()
@@ -463,7 +828,7 @@ func startMicrophone(_ uid:String?,_ mic:TrackWriter) async -> (LiveMicrophone?,
                 e.stop()
                 node.removeTap(onBus: 0)
                 guard error.code == Int(kAudioUnitErr_FormatNotSupported),
-                      mic.health()["first_buffer_ready"] as? Bool != true else { throw error }
+                      mic.snapshot().frames == 0 else { throw error }
                 let retry = try CaptureSessionMicrophone(uid: uid, writer: mic)
                 try retry.start()
                 emit(["event": "microphone_format_recovered", "source": "microphone"])
@@ -473,69 +838,189 @@ func startMicrophone(_ uid:String?,_ mic:TrackWriter) async -> (LiveMicrophone?,
     }
     return (nil,nil,nil)
 }
-func startSystemAudio(_ enabled:Bool,_ system:TrackWriter) async -> (SCStream?,SystemOutput?,String?) {
+func startSystemAudio(_ enabled:Bool,_ system:TrackWriter) async -> (SCStream?,SystemOutput?,String?,String?) {
     if enabled {
         do {
             let content=try await SCShareableContent.excludingDesktopWindows(false,onScreenWindowsOnly:true);guard let display=content.displays.first else{throw failure("No display available for system audio capture")}
             let filter=SCContentFilter(display:display,excludingWindows:[]);let config=SCStreamConfiguration();config.width=2;config.height=2;config.minimumFrameInterval=CMTime(value:1,timescale:1);config.showsCursor=false;config.capturesAudio=true;config.excludesCurrentProcessAudio=true;config.sampleRate=48000;config.channelCount=2
-            let output=SystemOutput(system);let capture=SCStream(filter:filter,configuration:config,delegate:output);try capture.addStreamOutput(output,type:.audio,sampleHandlerQueue:DispatchQueue(label:"parakeet.system"));try await capture.startCapture();return (capture,output,nil)
+            let output=SystemOutput(system);let capture=SCStream(filter:filter,configuration:config,delegate:output);try capture.addStreamOutput(output,type:.audio,sampleHandlerQueue:DispatchQueue(label:"parakeet.system"));try await capture.startCapture();return (capture,output,nil,nil)
         } catch {
-            let denied = (error as NSError).code == SCStreamError.Code.userDeclined.rawValue
-            let message = denied ? "macOS declined system audio capture for this app" : error.localizedDescription
-            emit(["event":"source_failed", "source":"system", "code":denied ? "permission_denied" : "startup_failed", "message":message])
-            return (nil,nil,"system: "+message)
+            let code = (error as NSError).code == SCStreamError.Code.userDeclined.rawValue
+                ? "permission_denied" : "startup_failed"
+            emit(["event":"source_failed","source":"system","code":code,"message":error.localizedDescription])
+            return (nil,nil,"system: "+error.localizedDescription,code)
         }
     }
-    return (nil,nil,nil)
+    return (nil,nil,nil,nil)
+}
+
+struct CaptureRunPolicy {
+    let maximum: Double?
+    let origin: Double
+    let started: Double
+    private(set) var lastWake: Double?
+    private var sleepOffset: Double
+
+    init(maximum: Double?, origin: Double, started: ClockSample) {
+        self.maximum = maximum; self.origin = origin; self.started = started.awake
+        self.sleepOffset = started.sleepOffset
+    }
+
+    static func maximum(from request: [String: Any], dictation: Bool) throws -> Double? {
+        if let duration = request["duration"] as? [String: Any] {
+            switch duration["mode"] as? String {
+            case "user_stopped" where !dictation: return nil
+            case "dictation" where dictation: return 120
+            case "timed" where !dictation:
+                if let limit = duration["maximum_seconds"] as? Int, (1...7200).contains(limit) { return Double(limit) }
+            default: break
+            }
+            throw failure("Invalid capture duration")
+        }
+        // Legacy requests keep their finite limit.
+        if dictation { return min(120, max(1, (request["maximum_seconds"] as? NSNumber)?.doubleValue ?? 120)) }
+        return min(7200, max(1, (request["maximum_seconds"] as? NSNumber)?.doubleValue ?? 7200))
+    }
+
+    mutating func observe(_ clock: ClockSample) -> Bool {
+        let woke = clock.sleepOffset - sleepOffset >= 0.1
+        sleepOffset = clock.sleepOffset
+        if woke { lastWake = clock.awake }
+        return woke
+    }
+
+    func timeLimitReached(at now: Double) -> Bool { maximum.map { now >= origin + $0 } ?? false }
+
+    func sourceStalled(at now: Double, frames: Int64, lastWrite: Double) -> Bool {
+        let reference = max(lastWake ?? started, frames > 0 ? lastWrite : started)
+        return now >= reference + (frames > 0 ? 3 : 12)
+    }
+
+    func retireStalled(_ writer: TrackWriter, at now: Double) {
+        let source = writer.snapshot()
+        if source.terminal == nil && sourceStalled(at: now, frames: source.frames, lastWrite: source.lastWrite) {
+            writer.markFailure("Source stopped delivering usable buffers", code: "stalled")
+        }
+    }
+
+    func sourceStopReason(_ writers: [TrackWriter]) -> String? {
+        let terminals = writers.compactMap { $0.snapshot().terminal }
+        guard terminals.count == writers.count else { return nil }
+        return !terminals.isEmpty && terminals.allSatisfy { $0 == "format_limit" } ? "format_limit" : "sources_unavailable"
+    }
 }
 
 func record(_ o: [String: Any]) async throws -> [String: Any] {
     guard let folder = o["directory"] as? String, let sessionID = o["id"] as? String else { throw failure("Missing recording directory or ID") }
-    let directory = URL(fileURLWithPath: folder);try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    let dictation=o["dictation"] as? Bool ?? false
-    let origin=monotonic();let mic=TrackWriter(source:"microphone",directory:directory,origin:origin,dictation:dictation);let system=TrackWriter(source:"system",directory:directory,origin:origin)
-    let stop=StopFlag();DispatchQueue.global().async { while let line=readLine() { let words=line.split(separator:" "); if words.first == "stop" { stop.stop(at:words.count>1 ? Double(words[1]):nil);return } };stop.stop() }
-    var engine: LiveMicrophone?;var stream: SCStream?;var systemOutput: SystemOutput?;var startupErrors:[String]=[];var effectiveUID:String?;let requestedUID=o["microphone_uid"] as? String
-    async let microphoneStart=startMicrophone(requestedUID,mic)
-    async let systemStart=startSystemAudio(o["system_audio"] as? Bool ?? false,system)
-    let (microphoneResult,systemResult)=await (microphoneStart,systemStart)
-    engine=microphoneResult.0;effectiveUID=microphoneResult.1;stream=systemResult.0;systemOutput=systemResult.1
-    if let error=microphoneResult.2{startupErrors.append(error)};if let error=systemResult.2{startupErrors.append(error)}
-    guard engine != nil || stream != nil else{throw failure("No capture source started: "+startupErrors.joined(separator:"; "))}
-    emit(["event":"capture_started","requested_microphone_uid":requestedUID as Any? ?? NSNull(),"effective_microphone_uid":effectiveUID as Any? ?? NSNull()])
-    let maximum=(o["maximum_seconds"] as? Double) ?? 7200
-    var lastHealth=0.0
-    func checkDevice(_ elapsed: Double) {
-        guard let active = engine, let requested = requestedUID else { return }
-        let uid = active.currentUID()
-        if uid != requested {
-            active.stop()
-            engine = nil
-            effectiveUID = uid
-            mic.markFailure("Selected microphone disconnected or effective device changed; no fallback accepted")
-            startupErrors.append("Microphone device change at \(elapsed) seconds")
-            emit(["event":"source_failed","source":"microphone","message":"Requested and effective input differ"])
-            if stream == nil { stop.stop() }
+    let directory = URL(fileURLWithPath: folder)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let dictation = o["dictation"] as? Bool ?? false
+    let maximum = try CaptureRunPolicy.maximum(from: o, dictation: dictation)
+    let durationMode = maximum == nil ? "user_stopped" : (dictation ? "dictation" : "timed")
+    let origin = monotonic()
+    let space = CaptureSpace { CaptureSpace.available(at: directory) }
+    let issues = CaptureHealth()
+    let initialSpaceStop = space.check(issues)
+    let mic = TrackWriter(source: "microphone", directory: directory, origin: origin, dictation: dictation, space: space, issues: issues)
+    let system = TrackWriter(source: "system", directory: directory, origin: origin, space: space, issues: issues)
+    let stop = StopFlag()
+    DispatchQueue.global().async {
+        while let line = readLine() {
+            let words = line.split(separator: " ")
+            if words.first == "stop" { stop.stop(at: words.count > 1 ? Double(words[1]) : nil); return }
         }
+        stop.stop(reason: "controller_disconnected")
     }
-    while stop.requested() == nil && monotonic()-origin<maximum {
-        let elapsed=monotonic()-origin
-        if elapsed-lastHealth>=1 {
-            checkDevice(elapsed)
-            let mh=mic.health();let sh=system.health();emit(["event":"health","elapsed_seconds":elapsed,"microphone":mh,"system":sh]);lastHealth=elapsed
-            if elapsed>=12 && mh["first_buffer_ready"] as? Bool != true && sh["first_buffer_ready"] as? Bool != true {startupErrors.append("No source delivered usable buffers within 12 seconds");break}
+    let requestedUID = o["microphone_uid"] as? String
+    let requestedSystem = o["system_audio"] as? Bool ?? false
+    async let microphoneStart = startMicrophone(initialSpaceStop == nil ? requestedUID : nil, mic)
+    async let systemStart = startSystemAudio(initialSpaceStop == nil && requestedSystem, system)
+    let (microphoneResult, systemResult) = await (microphoneStart, systemStart)
+    let (engine, effectiveUID, microphoneError) = microphoneResult
+    let (stream, systemOutput, systemError, systemFailureCode) = systemResult
+    // SCStream's delegate must survive through stopCapture.
+    defer { withExtendedLifetime(systemOutput) {} }
+    let effectiveName = effectiveUID.flatMap { uid in
+        (try? inputDevices())?.first { $0["uid"] as? String == uid }?["name"] as? String
+    }
+    var errors = [microphoneError, systemError].compactMap { $0 }
+    if let error = microphoneError {
+        let permission = AVCaptureDevice.authorizationStatus(for: .audio)
+        mic.markFailure(error, code: permission == .denied || permission == .restricted ? "permission_denied" : "startup_failed")
+    }
+    if let error = systemError { system.markFailure(error, code: systemFailureCode ?? "startup_failed") }
+    let configurationObserver: NSObjectProtocol?
+    if case .engine(let active)? = engine {
+        configurationObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: active, queue: nil) { _ in
+            mic.markFailure("Microphone engine reconfigured; retained audio from the selected input", code: "disconnected")
         }
-        // Detect the stop command promptly. finishCapture still waits for the
-        // microphone buffers covering the actual key release.
+    } else { configurationObserver = nil }
+    defer { if let observer = configurationObserver { NotificationCenter.default.removeObserver(observer) } }
+    emit(["event": "capture_started", "requested_microphone_uid": requestedUID as Any? ?? NSNull(),
+          "effective_microphone_uid": effectiveUID as Any? ?? NSNull(),
+          "effective_microphone_name": effectiveName as Any? ?? NSNull(),
+          "duration_mode": durationMode])
+
+    let sources = [engine == nil ? nil : mic, stream == nil ? nil : system].compactMap { $0 }
+    var policy = CaptureRunPolicy(maximum: maximum, origin: origin, started: clockSample())
+    var nextHealth = policy.started
+    func checkDevice() {
+        guard let active = engine, let requested = requestedUID, mic.snapshot().terminal == nil else { return }
+        if active.currentUID() != requested { mic.markFailure("Selected microphone disconnected or effective device changed; no fallback accepted", code: "disconnected") }
+    }
+    var reason = initialSpaceStop
+    while reason == nil {
+        let clock = clockSample()
+        if policy.observe(clock) {
+            issues.issue("sleep_wake", message: "System slept during capture; sleep time is excluded from the audio clock")
+        }
+        if space.reason() != nil { reason = space.check(issues); break }
+        if let request = stop.requested() { reason = request.reason; break }
+        if policy.timeLimitReached(at: clock.awake) { reason = "time_limit"; break }
+        if clock.awake >= nextHealth {
+            reason = space.check(issues)
+            if reason != nil { break }
+            checkDevice()
+            for writer in sources { policy.retireStalled(writer, at: clock.awake) }
+            emit(["event": "health", "elapsed_seconds": clock.awake-origin, "microphone": mic.health(at: clock.awake), "system": system.health(at: clock.awake)])
+            nextHealth = clock.awake + 1
+        }
+        if let sourceStop = policy.sourceStopReason(sources) { reason = sourceStop; break }
         try await Task.sleep(nanoseconds: dictation ? 15_000_000 : 100_000_000)
     }
-    if dictation { try await finishCapture(mic,cutoff:stop.requested() ?? monotonic()); checkDevice(monotonic()-origin) }
-    engine?.stop();if let stream=stream{do{try await stream.stopCapture()}catch{startupErrors.append(error.localizedDescription)}}
-    let micReport=try mic.report();let sysReport=try system.report();let duration=Int((monotonic()-origin)*1000)
-    let report:[String:Any]=["id":sessionID,"sourceAlignment":["microphone":micReport,"system":sysReport],"elapsedDurationMs":duration,"requestedSystemAudio": o["system_audio"] as? Bool ?? false,"requestedMicrophoneUID":requestedUID as Any? ?? NSNull(),"effectiveMicrophoneUID":effectiveUID as Any? ?? NSNull(),"errors":startupErrors+(systemOutput?.errors ?? [])]
-    let data=try JSONSerialization.data(withJSONObject:report,options:[.prettyPrinted,.sortedKeys]);try data.write(to:directory.appendingPathComponent("meeting-recording-metadata.json"),options:.atomic)
-    let title=(o["title"] as? String) ?? "Meeting";let manifest:[String:Any]=["schema":"com.parakeet.local.capture","schemaVersion":1,"meeting":["id":sessionID,"title":title,"createdAt":o["created_at"] as? String ?? ISO8601DateFormatter().string(from:Date()),"durationMs":duration]]
-    try JSONSerialization.data(withJSONObject:manifest,options:[.prettyPrinted,.sortedKeys]).write(to:directory.appendingPathComponent("manifest.json"),options:.atomic)
+
+    emit(["event": "capture_finalizing", "stop_reason": reason ?? "sources_unavailable"])
+    if dictation {
+        try await finishCapture(mic, cutoff: stop.requested()?.time ?? monotonic())
+        checkDevice()
+    }
+    mic.seal(); system.seal()
+    engine?.stop()
+    if let stream = stream {
+        do { try await stream.stopCapture() }
+        catch {
+            errors.append(error.localizedDescription)
+            issues.issue("source_stop_failed", source: "system", message: error.localizedDescription)
+        }
+    }
+    let micReport = try mic.report()
+    let sysReport = try system.report()
+    if space.reason() != nil { reason = space.check(issues) }
+    let duration = Int((monotonic()-origin)*1000)
+    let report: [String: Any] = [
+        "id": sessionID, "sourceAlignment": ["microphone": micReport, "system": sysReport],
+        "elapsedDurationMs": duration, "requestedSystemAudio": requestedSystem,
+        "requestedMicrophoneUID": requestedUID as Any? ?? NSNull(),
+        "effectiveMicrophoneUID": effectiveUID as Any? ?? NSNull(),
+        "effectiveMicrophoneName": effectiveName as Any? ?? NSNull(), "errors": errors, "duration_mode": durationMode,
+        "stop_reason": reason ?? "sources_unavailable", "health_events": issues.report()
+    ]
+    let data = try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted,.sortedKeys])
+    try data.write(to: directory.appendingPathComponent("meeting-recording-metadata.json"), options: .atomic)
+    let title = o["title"] as? String ?? "Meeting"
+    let manifest: [String: Any] = ["schema": "com.parakeet.local.capture", "schemaVersion": 1,
+        "meeting": ["id": sessionID, "title": title, "createdAt": o["created_at"] as? String ?? ISO8601DateFormatter().string(from: Date()), "durationMs": duration]]
+    try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted,.sortedKeys]).write(to: directory.appendingPathComponent("manifest.json"), options: .atomic)
     return report
 }
 
@@ -606,7 +1091,16 @@ final class Hotkeys {
     private func isLetter(_ key: String) -> Bool {
         key.count == 1 && key.first?.isASCII == true && key.first?.isLetter == true
     }
-    func run(path:String) throws {
+    func run(path:String, silentMicrophone: String? = nil) throws {
+        if let uid = silentMicrophone {
+            guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+                  AXIsProcessTrusted(), CGPreflightListenEventAccess() else {
+                throw failure("Dictation permissions changed before the listener became ready")
+            }
+            guard try inputDevices().contains(where: { ($0["uid"] as? String) == uid }) else {
+                throw failure("The selected microphone is unavailable")
+            }
+        }
         bindings=try JSONDecoder().decode([Binding].self,from:Data(contentsOf:URL(fileURLWithPath:path))).filter(\.enabled)
         for b in bindings{guard keycodes[b.key.lowercased()] != nil || isLetter(b.key) else{throw failure("Unsupported native shortcut key: "+b.key)}}
         let mask=CGEventMask(1<<CGEventType.keyDown.rawValue | 1<<CGEventType.keyUp.rawValue | 1<<CGEventType.flagsChanged.rawValue)
@@ -629,6 +1123,109 @@ final class Hotkeys {
     }
 }
 // Feeds synthetic buffers to the dictation finishing code. Opens no device and asks for no permission.
+func captureHealthSelfTest(_ directory: URL) throws -> [String: Any] {
+    let rate = 16_000.0
+    let now = monotonic()
+    let started = ClockSample(awake: now, sleepOffset: 10)
+    let open = try CaptureRunPolicy.maximum(from: ["duration": ["mode": "user_stopped"]], dictation: false)
+    let timed = try CaptureRunPolicy.maximum(from: ["duration": ["mode": "timed", "maximum_seconds": 5]], dictation: false)
+    let hold = try CaptureRunPolicy.maximum(from: ["duration": ["mode": "dictation"]], dictation: true)
+    var policy = CaptureRunPolicy(maximum: open, origin: now, started: started)
+    let finite = CaptureRunPolicy(maximum: timed, origin: now, started: started)
+    let dictation = CaptureRunPolicy(maximum: hold, origin: now, started: started)
+    let legacy = try CaptureRunPolicy.maximum(from: ["maximum_seconds": 7], dictation: false)
+    guard !policy.timeLimitReached(at: now + 7201), !finite.timeLimitReached(at: now + 4),
+          finite.timeLimitReached(at: now + 5), dictation.timeLimitReached(at: now + 120),
+          !dictation.timeLimitReached(at: now + 119), legacy == 7,
+          abs(captureFrameDelta(host: 8201, first: 1000, rate: rate, timeline: 7201 * 16000)) < 1 else {
+        throw failure("unexpected duration or continuous timestamp decision")
+    }
+    let stop = StopFlag(); stop.stop(at: now + 7201); stop.stop(reason: "controller_disconnected")
+    guard stop.requested()?.reason == "user_stop", stop.requested()?.time == now + 7201 else { throw failure("Stop was not retained") }
+    guard policy.observe(ClockSample(awake: now + 10, sleepOffset: 50)),
+          !policy.sourceStalled(at: now + 11, frames: 1, lastWrite: now + 5),
+          policy.sourceStalled(at: now + 13, frames: 1, lastWrite: now + 5) else { throw failure("wake grace failed") }
+
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1)!
+    let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1600)!
+    pcm.frameLength = pcm.frameCapacity
+    memset(pcm.floatChannelData![0], 0, 6400)
+    let issues = CaptureHealth(send: { _ in })
+    func writer(_ source: String, _ name: String, origin: Double = now, space: CaptureSpace? = nil,
+                bytes: Int64 = CaptureFormatLimit.payloadBytes) throws -> TrackWriter {
+        let folder = directory.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return TrackWriter(source: source, directory: folder, origin: origin, space: space, issues: issues, payloadBytes: bytes)
+    }
+    let jump = try writer("microphone", "jump", origin: now - 7200.1)
+    let remaining = try writer("system", "remaining")
+    jump.enqueue(pcm, hostSeconds: now)
+    jump.enqueue(pcm, hostSeconds: now + 0.1)
+    jump.enqueue(pcm, hostSeconds: now + 3600)
+    let jumpReport = try jump.report()
+    guard jumpReport["timelineFrameCount"] as? Int64 == 3200,
+          jumpReport["terminal_code"] as? String == "timestamp_jump",
+          (jumpReport["startOffsetMs"] as? Int ?? 0) > 7_200_000,
+          policy.sourceStopReason([jump, remaining]) == nil else { throw failure("jump damaged the prefix or stopped the remaining source") }
+
+    let disconnected = try writer("microphone", "disconnect")
+    disconnected.enqueue(pcm, hostSeconds: now)
+    // This uses the same failure path as the ScreenCaptureKit delegate and microphone reconfiguration.
+    disconnected.markFailure("fixture disconnect", code: "disconnected")
+    disconnected.enqueue(pcm, hostSeconds: now + 0.1)
+    let disconnectedReport = try disconnected.report()
+    remaining.enqueue(pcm, hostSeconds: now)
+    remaining.enqueue(pcm, hostSeconds: now + 0.1)
+    let remainingReport = try remaining.report()
+    guard disconnectedReport["writtenFrameCount"] as? Int64 == 1600,
+          remainingReport["writtenFrameCount"] as? Int64 == 3200,
+          policy.sourceStopReason([disconnected, remaining]) == nil else {
+        throw failure("disconnect suppressed remaining audio")
+    }
+    policy.retireStalled(remaining, at: now + 15)
+    guard policy.sourceStopReason([disconnected, remaining]) == "sources_unavailable",
+          remaining.snapshot().terminal == "stalled" else { throw failure("last source stall did not stop capture") }
+    let neverStarted = try writer("system", "no-buffers")
+    policy.retireStalled(neverStarted, at: now + 22)
+    guard neverStarted.snapshot().terminal == "stalled" else { throw failure("first-buffer wait did not expire") }
+
+    let riff = CaptureFormatLimit(bytesPerFrame: 8, sampleRate: 48000)
+    guard riff.frames * 8 + 64 * 1024 <= Int64(UInt32.max),
+          riff.frames - riff.warningFrames == 2_880_000 else { throw failure("wrong RIFF payload or warning window") }
+    let limited = try writer("system", "format", bytes: 12_800)
+    for i in 0..<3 { limited.enqueue(pcm, hostSeconds: now + Double(i) / 10) }
+    let limitReport = try limited.report()
+    let formatCodes = issues.report().compactMap { $0["code"] as? String }
+    guard limitReport["timelineFrameCount"] as? Int64 == 3200,
+          policy.sourceStopReason([limited]) == "format_limit",
+          let warningIndex = formatCodes.firstIndex(of: "format_limit_approaching"),
+          let limitIndex = formatCodes.firstIndex(of: "format_limit"), warningIndex < limitIndex else {
+        throw failure("format limit failed to warn or preserve the prefix")
+    }
+
+    var available: Int64? = CaptureSpace.warningBytes - 1
+    var samples = 0
+    let space = CaptureSpace { samples += 1; return available }
+    guard space.check(issues) == nil,
+          issues.report().contains(where: { $0["code"] as? String == "low_disk" }) else { throw failure("low disk warning threshold") }
+    let disk = try writer("system", "low-disk", space: space)
+    // Leave enough budget for one frame block; the second writer or block must stay outside the reserve.
+    available = CaptureSpace.reserveBytes + 7000
+    _ = space.sample()
+    disk.enqueue(pcm, hostSeconds: now); disk.enqueue(pcm, hostSeconds: now + 0.1)
+    let diskReport = try disk.report()
+    let byteCount = try FileManager.default.attributesOfItem(atPath: disk.path.path)[.size] as? Int
+    guard space.check(issues) == "low_disk", diskReport["timelineFrameCount"] as? Int64 == 1600,
+          diskReport["readable"] as? Bool == true, (byteCount ?? 100_000) < 16 * 1024, samples == 2,
+          CaptureSpace(readAvailable: { nil }).check(issues) == "disk_check_failed" else {
+        throw failure("low disk did not retain a bounded readable prefix")
+    }
+    return ["duration_crossed_seconds": 7201, "timed_seconds": timed as Any, "dictation_seconds": hold as Any,
+            "checks": ["user_stop", "wake_grace", "timestamp_jump", "disconnect", "remaining_source",
+                       "stalled", "first_buffer_timeout", "riff_limit", "low_disk", "disk_check_failed"]]
+}
+
 func captureSelfTest(_ root: URL) async throws -> [String: Any] {
     let rate = 16000.0
     guard let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1) else { throw failure("No test format") }
@@ -687,7 +1284,7 @@ func captureSelfTest(_ root: URL) async throws -> [String: Any] {
         guard setrlimit(RLIMIT_FSIZE, &small) == 0 else { throw failure("Cannot set file size limit") }
         try body()
     }
-    let k = try await straddle("short-trim"); _ = k.health(); try await Task.sleep(nanoseconds: 200_000_000)
+    let k = try await straddle("short-trim"); _ = k.health(at: monotonic()); try await Task.sleep(nanoseconds: 200_000_000)
     let original = try Data(contentsOf: k.path).count
     published = true; try limited(69_600) { do { _ = try k.report() } catch { published = false } }
     let kept = try Data(contentsOf: k.path).count
@@ -776,11 +1373,18 @@ func deliverySelfTest() throws -> [String: Any] {
     // The last check before a paste. `before` runs inside the named lookup, so it stands for a
     // change made while that request is outstanding.
     struct Target { var field = FieldState(value: "abcd", selection: CFRange(location: 1, length: 0), focused: true); var frontmost = true; var clock = 1002.0; var fieldReads = 0; var appReads = 0; var foreground = true }
+    guard let replacement = TextReplacement(field: Target().field, text: "🎙") else {
+        throw failure("Could not construct synthetic text replacement")
+    }
     func paste(_ name: String, refused: Bool, start: Double = release + 2, duringApp: (inout Target) -> Void = { _ in }, duringField: (Int, inout Target) -> Void = { _, _ in }, duringForeground: (inout Target) -> Void = { _ in }) throws {
         var target = Target(); target.clock = start
         var allowed = true
         do {
-            try checkPaste(expiresAt: expiry, token: "field", value: "abcd", selection: CFRange(location: 1, length: 0), app: { target.appReads += 1; duringApp(&target); return TargetState(frontmost: target.frontmost, token: "field") }, field: { target.fieldReads += 1; duringField(target.fieldReads, &target); return target.field }, foreground: { duringForeground(&target); return target.foreground }, now: { target.clock })
+            try checkFieldDelivery(expiresAt: expiry, token: "field", app: { target.appReads += 1; duringApp(&target); return TargetState(frontmost: target.frontmost, token: "field") }, checkField: {
+                target.fieldReads += 1
+                duringField(target.fieldReads, &target)
+                try replacement.checkOriginal(target.field)
+            }, foreground: { duringForeground(&target); return target.foreground }, now: { target.clock })
         } catch { allowed = false }
         guard allowed != refused else { throw failure("\(name): paste \(allowed ? "allowed" : "refused")") }
     }
@@ -804,6 +1408,72 @@ func deliverySelfTest() throws -> [String: Any] {
           verifiedRangeText("" as NSString, length: 0) == "",
           verifiedRangeText("😀" as NSString, length: 2) == "😀",
           verifiedRangeText("abc" as NSString, length: 4) == nil else { throw failure("invalid accessibility range text") }
+    func directReadback(_ name: String, _ status: AXError, _ expected: AccessibilityInsertion, reads: [FieldState?]) throws {
+        var elapsed = 0.0
+        var index = 0
+        let result = verifyAccessibilityInsertion(status, replacement: replacement, read: {
+            defer { index += 1 }
+            return reads[min(index, reads.count - 1)]
+        }, now: { elapsed }, pause: { elapsed += 0.02 })
+        guard result == expected else { throw failure("\(name): wrong direct readback outcome") }
+    }
+    try directReadback("AX acknowledgement without edit", .success, .useClipboard, reads: [field()])
+    try directReadback("AX edit confirmed", .success, .verified, reads: [field("a🎙bcd", at: 3)])
+    try directReadback("delayed AX edit confirmed", .success, .verified, reads: [field(), field("a🎙bcd", at: 3)])
+    try directReadback("unsupported AX write", .attributeUnsupported, .useClipboard, reads: [nil])
+    try directReadback("AX timeout may still deliver", .cannotComplete, .uncertain, reads: [field()])
+    try directReadback("AX partial edit", .success, .uncertain, reads: [field("aXbcd", at: 2)])
+    try directReadback("AX selection moved", .success, .uncertain, reads: [field(at: 0)])
+    try directReadback("AX focus changed", .success, .uncertain, reads: [field(), nil])
+    try directReadback("AX readback briefly unavailable", .success, .uncertain,
+                       reads: [FieldState(value: nil, selection: nil, focused: true), field()])
+    let sameText = FieldState(value: "a🎙b", selection: CFRange(location: 1, length: 2), focused: true)
+    guard let sameReplacement = TextReplacement(field: sameText, text: "🎙"),
+          !sameReplacement.isInserted(sameText), sameReplacement.isInserted(field("a🎙b", at: 3)) else {
+        throw failure("Replacing identical text requires a changed selection")
+    }
+    guard isPasteEditor(role: kAXTextAreaRole, subrole: nil, enabled: nil, focused: nil),
+          !isPasteEditor(role: kAXButtonRole, subrole: nil, enabled: true, focused: true),
+          !isPasteEditor(role: kAXTextFieldRole, subrole: kAXSecureTextFieldSubrole, enabled: true, focused: true),
+          !isPasteEditor(role: kAXTextAreaRole, subrole: nil, enabled: false, focused: true),
+          !isPasteEditor(role: kAXTextAreaRole, subrole: nil, enabled: true, focused: false) else {
+        throw failure("Unverified paste editor check failed")
+    }
+    guard let quoted = TextReplacement(field: field("", at: 0), text: "\"I'm trying.\""),
+          quoted.isInserted(field("“I’m trying.”", at: 13)),
+          !quoted.isInserted(field("“I’m trying!”", at: 13)),
+          let equivalent = TextReplacement(
+              field: FieldState(value: "I’m", selection: CFRange(location: 0, length: 3), focused: true),
+              text: "I'm"),
+          !equivalent.isInserted(FieldState(value: "I’m", selection: CFRange(location: 0, length: 3), focused: true)) else {
+        throw failure("Smart-quote readback must match the rest of the text and observe an edit")
+    }
+    let noSelection = FieldState(value: "aa", selection: nil, focused: true)
+    guard let added = TextReplacement(field: noSelection, text: "ax"),
+          added.selection == nil,
+          added.isInserted(FieldState(value: "aaxa", selection: nil, focused: false)),
+          !added.isInserted(noSelection),
+          !added.isInserted(FieldState(value: "xaaa", selection: nil, focused: true)),
+          !added.isInserted(FieldState(value: "aax!", selection: nil, focused: true)),
+          !added.isInserted(FieldState(value: "axa", selection: nil, focused: true)),
+          !added.isInserted(FieldState(value: nil, selection: nil, focused: true)) else {
+        throw failure("Readback without selection must show one whole addition to the original text")
+    }
+    guard let lines = TextReplacement(field: field("", at: 0), text: "one\ntwo"),
+          lines.isInserted(field("one\r\ntwo\n", at: 9)),
+          !lines.isInserted(field("one\ntwo\n\n", at: 9)),
+          !lines.isInserted(field("one\ntwo!\n", at: 9)),
+          let unchanged = TextReplacement(
+              field: FieldState(value: "one\n", selection: CFRange(location: 0, length: 4), focused: true),
+              text: "one"),
+          !unchanged.isInserted(field("one\n", at: 3)) else {
+        throw failure("A paragraph boundary may differ only after an observable edit")
+    }
+    guard isPasteEditor(role: kAXGroupRole, subrole: nil, enabled: true, focused: true, selectedTextWritable: true),
+          !isPasteEditor(role: kAXGroupRole, subrole: nil, enabled: true, focused: true, selectedTextWritable: false),
+          !isPasteEditor(role: kAXTextFieldRole, subrole: kAXSecureTextFieldSubrole, enabled: true, focused: true, selectedTextWritable: true) else {
+        throw failure("Custom editor capability must not override the focus and secure-field checks")
+    }
     // Shortcut dispatch with events that are built but never posted.
     let hotkeys = Hotkeys()
     hotkeys.bindings = [Binding(id: "f6", key: "f6", modifiers: [], enabled: true), Binding(id: "ctrl-escape", key: "escape", modifiers: ["ctrl"], enabled: true)]
@@ -861,7 +1531,7 @@ func deliverySelfTest() throws -> [String: Any] {
     }
     let sample = clockSample()
     guard abs(continuous() - (sample.awake + sample.sleepOffset)) < 1 else { throw failure("sleep offset does not relate the two clocks") }
-    return ["passed": true, "cases": 43]
+    return ["passed": true, "cases": 58]
 }
 @MainActor
 func playSource(_ path: String, startMs: Int64) async throws {
@@ -875,17 +1545,88 @@ func playSource(_ path: String, startMs: Int64) async throws {
     }
 }
 
+// A fixed queue of decoded mono PCM buffers. Progress comes from the audio
+// device's played-back completions rather than bytes read from the producer.
+private final class PCMPlaybackProgress: @unchecked Sendable {
+    private let lock = NSLock()
+    private var played: Int64 = 0
+
+    func completed(_ frames: Int64) {
+        lock.lock()
+        defer { lock.unlock() }
+        played += frames
+        FileHandle.standardOutput.write(Data("\(played)\n".utf8))
+    }
+}
+
+func playPCM() throws {
+    let blockFrames = 2048
+    let capacity = 4
+    let slots = DispatchSemaphore(value: capacity)
+    let progress = PCMPlaybackProgress()
+    let engine = AVAudioEngine()
+    let player = AVAudioPlayerNode()
+    guard let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1) else {
+        throw failure("Could not configure playback")
+    }
+    engine.attach(player)
+    engine.connect(player, to: engine.mainMixerNode, format: format)
+    try engine.start()
+    defer { player.stop(); engine.stop() }
+
+    var queued = 0
+    let bytesPerBlock = blockFrames * MemoryLayout<Float>.size
+    while true {
+        guard slots.wait(timeout: .now() + 15) == .success, engine.isRunning else {
+            throw failure("Audio playback stalled")
+        }
+        var bytes = Data()
+        while bytes.count < bytesPerBlock {
+            guard let part = try FileHandle.standardInput.read(upToCount: bytesPerBlock - bytes.count),
+                  !part.isEmpty else { break }
+            bytes.append(part)
+        }
+        if bytes.isEmpty {
+            slots.signal()
+            break
+        }
+        guard bytes.count % MemoryLayout<Float>.size == 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(blockFrames)),
+              let samples = buffer.floatChannelData?[0] else { throw failure("Invalid playback samples") }
+        buffer.frameLength = AVAudioFrameCount(bytes.count / MemoryLayout<Float>.size)
+        _ = bytes.copyBytes(to: UnsafeMutableRawBufferPointer(start: samples, count: bytes.count))
+        let frames = Int64(buffer.frameLength)
+        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { _ in
+            progress.completed(frames)
+            slots.signal()
+        }
+        queued += 1
+        if queued == capacity { player.play() }
+    }
+    if queued > 0 && queued < capacity { player.play() }
+    for _ in 0..<capacity {
+        guard slots.wait(timeout: .now() + 15) == .success else {
+            throw failure("Audio output did not finish")
+        }
+    }
+}
+
 @main struct Bridge {
     static func main() async {
         do {
             let parent=getppid();if parent==1{exit(1)};let watchdog=DispatchSource.makeTimerSource(queue:DispatchQueue.global());watchdog.schedule(deadline:.now()+1,repeating:1);watchdog.setEventHandler{if getppid() != parent{exit(1)}};watchdog.resume();defer{watchdog.cancel()}
             let args=CommandLine.arguments;guard args.count>=2 else{throw failure("Expected devices, permissions, target, insert, record, or hotkeys")}
             switch args[1]{
+            case "play-pcm":
+                try playPCM()
             case "play-source":
                 guard args.count == 4, let startMs = Int64(args[3]) else { throw failure("Playback needs a file and a start time") }
                 try await playSource(args[2], startMs: startMs)
             case "clipboard-self-test":emit(try clipboardSelfTest())
             case "delivery-self-test":emit(try deliverySelfTest())
+            case "capture-health-self-test":
+                guard args.count == 3 else { throw failure("capture health self-test requires an empty scratch directory") }
+                emit(try captureHealthSelfTest(URL(fileURLWithPath: args[2])))
             case "capture-self-test":guard args.count==3 else{throw failure("capture self-test requires an empty scratch directory")};emit(try await captureSelfTest(URL(fileURLWithPath:args[2])))
             case "clipboard-test-child":guard args.count==4 else{throw failure("test child requires private pasteboard and directory")};try clipboardTestChild(board:args[2],directory:args[3])
             case "clipboard-recover":guard args.count==3 else{throw failure("clipboard recovery requires its own directory")};emit(try recoverClipboard(URL(fileURLWithPath:args[2])))
@@ -894,6 +1635,9 @@ func playSource(_ path: String, startMs: Int64) async throws {
             case "target":emit(try target(bundle:args.count==3 ? args[2]:nil))
             case "insert":guard args.count==3 else{throw failure("insert requires a JSON file")};let o=try JSONSerialization.jsonObject(with:Data(contentsOf:URL(fileURLWithPath:args[2]))) as! [String:Any];emit(try insert(o))
             case "record":guard args.count==3 else{throw failure("record requires a JSON file")};let o=try JSONSerialization.jsonObject(with:Data(contentsOf:URL(fileURLWithPath:args[2]))) as! [String:Any];emit(["event":"completed","report":try await record(o)])
+            case "hotkeys-silent":
+                guard args.count == 4 else { throw failure("Silent hotkeys require bindings and the selected microphone") }
+                try Hotkeys().run(path: args[2], silentMicrophone: args[3])
             case "hotkeys":guard args.count==3 else{throw failure("hotkeys requires a bindings file")};try Hotkeys().run(path:args[2])
             default:throw failure("Unknown bridge command")
             }

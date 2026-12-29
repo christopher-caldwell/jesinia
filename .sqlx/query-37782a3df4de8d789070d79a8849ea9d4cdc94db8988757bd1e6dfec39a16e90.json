@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT json_object(\n    'reference', json_object(\n        'recording_id', t.recording_id,\n        'track_id', t.id,\n        'path', CASE WHEN json_type(t.data, '$.path') = 'text'\n            AND length(CAST(json_extract(t.data, '$.path') AS BLOB)) <= ?2\n            THEN json_extract(t.data, '$.path') END\n    ),\n    'source_key', r.source_key,\n    'source_kind', r.source_kind,\n    'track_kind', CASE WHEN json_type(t.data, '$.kind') = 'text' THEN json_extract(t.data, '$.kind') END,\n    'ownership', CASE WHEN json_type(t.data, '$.provenance.ownership') = 'text'\n        THEN json_extract(t.data, '$.provenance.ownership') END,\n    'saved_size_bytes', CASE WHEN json_type(t.data, '$.size_bytes') = 'integer'\n        AND json_extract(t.data, '$.size_bytes') >= 0 THEN json_extract(t.data, '$.size_bytes') END,\n    'saved_modified_unix_ms', CASE WHEN json_type(t.data, '$.modified_unix_ms') = 'integer'\n        AND json_extract(t.data, '$.modified_unix_ms') >= 0 THEN json_extract(t.data, '$.modified_unix_ms') END,\n    'saved_sha256', CASE WHEN json_type(t.data, '$.provenance.content_sha256') = 'text'\n        AND length(CAST(json_extract(t.data, '$.provenance.content_sha256') AS BLOB)) = 64\n        THEN json_extract(t.data, '$.provenance.content_sha256') END,\n    'intentional_removal_plan_id', (\n        SELECT i.plan_id FROM owned_audio_removal_intents i\n        WHERE i.recording_id = t.recording_id AND i.restored_at_ms IS NULL AND i.settled_at_ms IS NOT NULL\n            AND json_extract(t.data, '$.provenance.intentional_removal_plan_id') = i.plan_id\n    ),\n    'available', json(iif(json_type(t.data, '$.available') = 'true', 'true', 'false'))\n) AS \"locator!: String\"\nFROM tracks t\nJOIN recordings r ON r.id = t.recording_id\nWHERE t.recording_id = ?1\nLIMIT ?3\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "locator!: String",
+        "ordinal": 0,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "37782a3df4de8d789070d79a8849ea9d4cdc94db8988757bd1e6dfec39a16e90"
+}

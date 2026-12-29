@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH recording AS NOT MATERIALIZED (\n    SELECT id, metadata FROM recordings WHERE id = ?1\n), analysis_entries AS NOT MATERIALIZED (\n    SELECT json_extract(metadata, '$.meeting_analysis') AS body\n    FROM recording WHERE json_type(metadata, '$.meeting_analysis') IS 'object'\n    UNION ALL\n    SELECT CASE WHEN h.type = 'object' THEN h.value ELSE '{}' END\n    FROM recording CROSS JOIN json_each(metadata, '$.analysis_history') h\n    WHERE json_type(metadata, '$.analysis_history') IS 'array'\n)\nSELECT json_array(r.id) AS \"header!: String\", NULL AS \"body?: String\",\n       (\n           (json_type(r.metadata, '$.meeting_finalization') IS NOT NULL\n               AND json_type(r.metadata, '$.meeting_finalization') IS NOT 'null'\n               AND (\n                   json_type(r.metadata, '$.meeting_finalization') IS NOT 'object'\n                   OR json_extract(r.metadata, '$.meeting_finalization.recording_id') IS NOT r.id\n                   OR json_type(r.metadata, '$.meeting_finalization.track_ids') IS NOT 'array'\n                   OR json_type(r.metadata, '$.meeting_finalization.completed') IS NOT 'array'\n                   OR EXISTS (\n                       SELECT 1 FROM json_each(r.metadata, '$.meeting_finalization.track_ids') p\n                       WHERE p.type <> 'text' OR NOT EXISTS (\n                           SELECT 1 FROM tracks t WHERE t.id = p.value AND t.recording_id = r.id))\n                   OR EXISTS (\n                       SELECT 1 FROM json_each(r.metadata, '$.meeting_finalization.completed') c\n                       WHERE CASE WHEN c.type = 'object' THEN\n                           NOT EXISTS (SELECT 1 FROM tracks t\n                               WHERE t.id = json_extract(c.value, '$.track_id') AND t.recording_id = r.id)\n                           OR NOT EXISTS (SELECT 1 FROM runs w\n                               WHERE w.recording_id = r.id AND w.id = json_extract(c.value, '$.run_id')\n                                 AND w.kind = 'transcription' AND w.status = 'completed')\n                           ELSE 1 END)\n               ))\n           OR (json_type(r.metadata, '$.meeting_analysis') IS NOT NULL\n               AND json_type(r.metadata, '$.meeting_analysis') NOT IN ('object', 'null'))\n           OR (json_type(r.metadata, '$.analysis_history') IS NOT NULL\n               AND json_type(r.metadata, '$.analysis_history') NOT IN ('array', 'null'))\n           OR EXISTS (\n               SELECT 1 FROM analysis_entries a\n               WHERE json_extract(a.body, '$.recording_id') IS NOT r.id\n                  OR json_type(a.body, '$.sources') IS NOT 'array'\n                  OR EXISTS (\n                      SELECT 1 FROM json_each(a.body, '$.sources') s\n                      WHERE CASE WHEN s.type = 'object' THEN\n                          json_extract(s.value, '$.track.recording_id') IS NOT r.id\n                          OR NOT EXISTS (SELECT 1 FROM tracks t\n                              WHERE t.id = json_extract(s.value, '$.track.id') AND t.recording_id = r.id)\n                          OR (json_extract(s.value, '$.transcription') IS NOT NULL AND NOT EXISTS (\n                              SELECT 1 FROM runs w WHERE w.recording_id = r.id\n                                AND w.id = json_extract(s.value, '$.transcription') AND w.kind = 'transcription'))\n                          OR (json_extract(s.value, '$.diarization') IS NOT NULL AND NOT EXISTS (\n                              SELECT 1 FROM runs w WHERE w.recording_id = r.id\n                                AND w.id = json_extract(s.value, '$.diarization') AND w.kind = 'diarization'))\n                          ELSE 1 END))\n       ) AS \"invalid!: bool\"\nFROM recording r\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "header!: String",
+        "ordinal": 0,
+        "type_info": "Null"
+      },
+      {
+        "name": "body?: String",
+        "ordinal": 1,
+        "type_info": "Null"
+      },
+      {
+        "name": "invalid!: bool",
+        "ordinal": 2,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "7658524b4d47e0da1b69136bfe1a6d1efb99d70c3e596bb9b2516b7ef8ef3ca6"
+}

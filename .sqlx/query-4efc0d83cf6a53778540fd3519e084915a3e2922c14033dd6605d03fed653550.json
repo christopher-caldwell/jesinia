@@ -1,0 +1,80 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id, status,\n       json_extract(data, '$.model') AS \"model!: String\",\n       json_extract(data, '$.model_revision') AS \"model_revision!: String\",\n       json_extract(data, '$.started_at') AS \"started_at!: String\",\n       json_extract(data, '$.completed_at') AS \"completed_at: String\",\n       json_extract(data, '$.error') AS \"error: String\",\n       json_extract(data, '$.configuration.request') AS \"request!: String\",\n       json_extract(data, '$.configuration.retry_of_run_id') AS \"retry_of_run_id: String\",\n       json_extract(data, '$.configuration.meeting_finalization_id') AS \"finalization_id: String\",\n       json_extract(data, '$.configuration.meeting_analysis_id') AS \"analysis_id: String\"\nFROM runs WHERE id = ?1 AND recording_id = ?2\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "status",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "model!: String",
+        "ordinal": 2,
+        "type_info": "Null"
+      },
+      {
+        "name": "model_revision!: String",
+        "ordinal": 3,
+        "type_info": "Null"
+      },
+      {
+        "name": "started_at!: String",
+        "ordinal": 4,
+        "type_info": "Null"
+      },
+      {
+        "name": "completed_at: String",
+        "ordinal": 5,
+        "type_info": "Null"
+      },
+      {
+        "name": "error: String",
+        "ordinal": 6,
+        "type_info": "Null"
+      },
+      {
+        "name": "request!: String",
+        "ordinal": 7,
+        "type_info": "Null"
+      },
+      {
+        "name": "retry_of_run_id: String",
+        "ordinal": 8,
+        "type_info": "Null"
+      },
+      {
+        "name": "finalization_id: String",
+        "ordinal": 9,
+        "type_info": "Null"
+      },
+      {
+        "name": "analysis_id: String",
+        "ordinal": 10,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "4efc0d83cf6a53778540fd3519e084915a3e2922c14033dd6605d03fed653550"
+}

@@ -1,0 +1,4220 @@
+{
+  "controls": {
+    "ami_app_selected": {
+      "candidate_counts": {
+        "candidate": 1,
+        "windows": 3,
+        "windows_without_candidates": 2
+      },
+      "fixture_counts": {
+        "enrollment": 8,
+        "holdout": 1
+      },
+      "independent_test_intervals": null,
+      "manifest_sha256": "3178859828495c5c9caabc42ae38ca4aefd181a64cd385e7c1e08c427ad7a7d1",
+      "models": {
+        "camplus-lm": {
+          "file": {
+            "known": 1,
+            "known_unknown": 1
+          }
+        },
+        "redimnet2-b2": {
+          "file": {
+            "correct": 1,
+            "known": 1
+          }
+        },
+        "speakrs-community-1-coreml": {
+          "file": {
+            "correct": 1,
+            "known": 1
+          }
+        }
+      }
+    },
+    "ami_es2003_independent": {
+      "candidate_counts": null,
+      "fixture_counts": {
+        "development": 42,
+        "enrollment": 8,
+        "holdout": 42
+      },
+      "independent_test_intervals": null,
+      "manifest_sha256": "11a0b56a508cd596f9cfdea52291d4a8d33948cd92656c8fad99100482cd69e2",
+      "models": {
+        "camplus-lm": {
+          "file": {
+            "correct": 8,
+            "known": 24,
+            "known_unknown": 16
+          }
+        },
+        "redimnet2-b2": {
+          "file": {
+            "correct": 23,
+            "known": 24,
+            "known_unknown": 1
+          }
+        },
+        "speakrs-community-1-coreml": {
+          "file": {
+            "correct": 12,
+            "known": 24,
+            "known_unknown": 10,
+            "wrong": 2
+          }
+        }
+      }
+    },
+    "ami_microphone_stress": {
+      "candidate_counts": null,
+      "fixture_counts": {
+        "enrollment": 8,
+        "holdout": 32
+      },
+      "independent_test_intervals": 4,
+      "manifest_sha256": "29cd04a70d247f8fe38ff19a08e1a16582e7e4fb77039867f522a914ae35d500",
+      "models": {
+        "camplus-lm": {
+          "band_limited_channel": {
+            "correct": 1,
+            "known": 4,
+            "known_unknown": 3,
+            "unfamiliar": 4,
+            "unfamiliar_rejected": 4
+          },
+          "clean": {
+            "correct": 1,
+            "known": 4,
+            "known_unknown": 3,
+            "unfamiliar": 4,
+            "unfamiliar_rejected": 4
+          },
+          "echo_120_ms": {
+            "correct": 1,
+            "known": 4,
+            "known_unknown": 3,
+            "unfamiliar": 4,
+            "unfamiliar_rejected": 4
+          },
+          "faint_minus_24_db": {
+            "correct": 1,
+            "known": 4,
+            "known_unknown": 3,
+            "unfamiliar": 4,
+            "unfamiliar_rejected": 4
+          }
+        },
+        "redimnet2-b2": {
+          "band_limited_channel": {
+            "correct": 4,
+            "known": 4,
+            "unfamiliar": 4,
+            "unfamiliar_rejected": 4
+          },
+          "clean": {
+            "correct": 4,
+            "known": 4,
+            "unfamiliar": 4,
+            "unfamiliar_rejected": 4
+          },
+          "echo_120_ms": {
+            "correct": 4,
+            "known": 4,
+            "unfamiliar": 4,
+            "unfamiliar_rejected": 4
+          },
+          "faint_minus_24_db": {
+            "correct": 4,
+            "known": 4,
+            "unfamiliar": 4,
+            "unfamiliar_rejected": 4
+          }
+        },
+        "speakrs-community-1-coreml": {
+          "band_limited_channel": {
+            "correct": 4,
+            "known": 4,
+            "unfamiliar": 4,
+            "unfamiliar_rejected": 4
+          },
+          "clean": {
+            "correct": 4,
+            "known": 4,
+            "unfamiliar": 4,
+            "unfamiliar_rejected": 4
+          },
+          "echo_120_ms": {
+            "correct": 4,
+            "known": 4,
+            "unfamiliar": 4,
+            "unfamiliar_rejected": 4
+          },
+          "faint_minus_24_db": {
+            "correct": 4,
+            "known": 4,
+            "unfamiliar": 4,
+            "unfamiliar_rejected": 4
+          }
+        }
+      }
+    },
+    "librispeech_clean": {
+      "candidate_counts": null,
+      "fixture_counts": {
+        "development": 6,
+        "enrollment": 6,
+        "holdout": 12
+      },
+      "independent_test_intervals": null,
+      "manifest_sha256": "1709fb128257914b621be8eacbd42e0c821e44a7af4eb70d4973afc3493a531f",
+      "models": {
+        "camplus-lm": {
+          "file": {
+            "correct": 4,
+            "known": 6,
+            "known_unknown": 2,
+            "unfamiliar": 6,
+            "unfamiliar_rejected": 4,
+            "wrong": 2
+          }
+        },
+        "redimnet2-b2": {
+          "file": {
+            "correct": 6,
+            "known": 6,
+            "unfamiliar": 6,
+            "unfamiliar_rejected": 6
+          }
+        },
+        "speakrs-community-1-coreml": {
+          "file": {
+            "correct": 6,
+            "known": 6,
+            "unfamiliar": 6,
+            "unfamiliar_rejected": 6
+          }
+        }
+      }
+    },
+    "recurring_podcast_guests": {
+      "candidate_counts": null,
+      "fixture_counts": {
+        "enrollment": 2,
+        "holdout": 7
+      },
+      "independent_test_intervals": null,
+      "manifest_sha256": "402752506c995386353516bf18a44d9afd4a9f344ad97f9af2a3d887a2051f3c",
+      "models": {
+        "camplus-lm": {
+          "file": {
+            "correct": 2,
+            "known": 2,
+            "unfamiliar": 5,
+            "unfamiliar_rejected": 5
+          }
+        },
+        "redimnet2-b2": {
+          "file": {
+            "correct": 2,
+            "known": 2,
+            "unfamiliar": 5,
+            "unfamiliar_rejected": 5
+          }
+        },
+        "speakrs-community-1-coreml": {
+          "file": {
+            "correct": 2,
+            "known": 2,
+            "unfamiliar": 5,
+            "unfamiliar_rejected": 5
+          }
+        }
+      }
+    }
+  },
+  "date": "2026-12-28",
+  "diarization": {
+    "ami_heldout": {
+      "clips": {
+        "ES2002d-120": {
+          "collar_ms": 0,
+          "confused_speaker_ms": 5787.0,
+          "der": 0.23276893728450063,
+          "false_speaker_ms": 2934.0,
+          "jer": 0.4208198156667309,
+          "missed_speaker_ms": 10924.0,
+          "predicted_speakers": 3,
+          "reference_speaker_ms": 84397.0,
+          "reference_speakers": 4,
+          "score_overlap": true
+        },
+        "ES2002d-300": {
+          "collar_ms": 0,
+          "confused_speaker_ms": 4786.0,
+          "der": 0.18725572787913106,
+          "false_speaker_ms": 3443.0,
+          "jer": 0.3876020610788503,
+          "missed_speaker_ms": 5330.0,
+          "predicted_speakers": 3,
+          "reference_speaker_ms": 72409.0,
+          "reference_speakers": 4,
+          "score_overlap": true
+        },
+        "ES2002d-480": {
+          "collar_ms": 0,
+          "confused_speaker_ms": 12140.0,
+          "der": 0.29720523341333127,
+          "false_speaker_ms": 4706.0,
+          "jer": 0.6368795773198783,
+          "missed_speaker_ms": 6188.0,
+          "predicted_speakers": 2,
+          "reference_speaker_ms": 77502.0,
+          "reference_speakers": 4,
+          "score_overlap": true
+        }
+      },
+      "sha256": "cf0a0bd0f937a9772462027f67edea10abb6161f6f71a1b1ae3d79cfe714be12",
+      "speaker_count_matches": 0,
+      "weighted_der": 0.24001741297778992
+    },
+    "development": {
+      "app_candidate_truth": "dominant annotated coverage >= 80%, other speaker coverage <= 10% each",
+      "collar_ms": 0,
+      "fixed_ami_windows_seconds": [
+        120,
+        300,
+        480
+      ],
+      "score_overlap": true,
+      "scores": {
+        "ami": {
+          "nemotron3-fast128": {
+            "attempted": 3,
+            "completed": 3,
+            "weighted_der": 0.2629279157858896
+          },
+          "nemotron3-offline": {
+            "attempted": 3,
+            "completed": 3,
+            "weighted_der": 0.26278604565380853
+          },
+          "speakrs-community-1-coreml": {
+            "attempted": 3,
+            "completed": 3,
+            "weighted_der": 0.1274135656220296
+          }
+        },
+        "voxconverse": {
+          "nemotron3-fast128": {
+            "attempted": 3,
+            "completed": 3,
+            "weighted_der": 0.024386406544996853
+          },
+          "nemotron3-offline": {
+            "attempted": 3,
+            "completed": 3,
+            "weighted_der": 0.02391441157960982
+          },
+          "speakrs-community-1-coreml": {
+            "attempted": 3,
+            "completed": 3,
+            "weighted_der": 0.03662680931403398
+          }
+        }
+      },
+      "selected": "speakrs-community-1-coreml",
+      "selection_rule": "lowest weighted AMI development DER among models completing both development suites, then VoxConverse",
+      "source_report_sha256": {
+        "ami": "53c1411d6f1cb0bc496aedcd67281e72bf2279f27df5b352b05207446f19d570",
+        "voxconverse": "ba1db6c00a9c16eabde6b9c628209ff1c587f33183c4bc866a34dc14fd412c77"
+      },
+      "window_duration_seconds": 75
+    },
+    "voxconverse_regression": {
+      "clips": {
+        "fuzfh": {
+          "collar_ms": 0,
+          "confused_speaker_ms": 911.0,
+          "der": 0.11592781482934485,
+          "false_speaker_ms": 1153.0,
+          "jer": 0.19862431385283255,
+          "missed_speaker_ms": 891.0,
+          "predicted_speakers": 3,
+          "reference_speaker_ms": 25490.0,
+          "reference_speakers": 3,
+          "score_overlap": true
+        },
+        "msbyq": {
+          "collar_ms": 0,
+          "confused_speaker_ms": 2516.0,
+          "der": 0.10283044058744993,
+          "false_speaker_ms": 573.0,
+          "jer": 0.3337149431661527,
+          "missed_speaker_ms": 762.0,
+          "predicted_speakers": 3,
+          "reference_speaker_ms": 37450.0,
+          "reference_speakers": 4,
+          "score_overlap": true
+        },
+        "xkmqx": {
+          "collar_ms": 0,
+          "confused_speaker_ms": 2193.0,
+          "der": 0.1150533462657614,
+          "false_speaker_ms": 1213.0,
+          "jer": 0.44955810240737754,
+          "missed_speaker_ms": 2525.0,
+          "predicted_speakers": 2,
+          "reference_speaker_ms": 51550.0,
+          "reference_speakers": 3,
+          "score_overlap": true
+        }
+      },
+      "sha256": "a24e8b0f4d7ed21ec18451ac026df7b1ba470593319b7e36e7cfdf5fda3c7d6d",
+      "speaker_count_matches": 1,
+      "weighted_der": 0.11124989082015897
+    }
+  },
+  "fixture_counts": {
+    "development/file": 42,
+    "development/microphone": 60,
+    "development/microphone_other": 108,
+    "development/system": 168,
+    "enrollment/file": 8,
+    "enrollment/microphone": 8,
+    "enrollment/system": 24,
+    "holdout/file": 41,
+    "holdout/microphone": 59,
+    "holdout/microphone_other": 105,
+    "holdout/system": 164
+  },
+  "freeze_sha256": "c8ce6541fd2b17394a91db2a8443f585cf31f95c5a8a917cee4a670ba20397ec",
+  "limitations": [
+    "Primary AMI group uses four speakers from a single scenario day.",
+    "Simulated microphone and system routes do not measure physical capture.",
+    "The additional AMI group is a mixed-headset file control.",
+    "Trial rotations and transformed copies share source intervals. Nominal intervals in model receipts assume independence.",
+    "Three VoxConverse test clips are historical regression material.",
+    "Possible speaker occurrence in model training is unknown for the podcast control.",
+    "No personal labels, library, recordings or defaults were used."
+  ],
+  "manifest_sha256": "e0c1c75c3ddc36c87d4a494dc9f6d135454e2d837b14f193cb351e162970ebdd",
+  "pinned_candidate_weights_sha256": {
+    "camplus.onnx": "1068e4ac3a76bb9c769e6816ef30bf89363f6e966f1d938210cb8ed4038f8e93",
+    "redimnet2-b2.pt": "0545a29679a87fe1c662d2bbd05e3b3fe0d1b392832729abaa135e4079a2f77a",
+    "redimnet2-v1.tar.gz": "1e7e59975ad7eef7be510641be3db3611b9b76133af37d873768d4ce40460af6"
+  },
+  "platform": "macOS 26.3.1, arm64 Apple Silicon",
+  "speaker_identity": {
+    "camplus-lm": {
+      "command_resources": {
+        "peak_reported_footprint_bytes": 242680648,
+        "peak_rss_bytes": 387923968,
+        "wall_seconds": 19.2
+      },
+      "development": {
+        "counts": {
+          "file": {
+            "excluded": {
+              "overlap": 6,
+              "underlength_or_source_excluded": 12
+            },
+            "multiple": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 40,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "known_unknown": 56,
+                "nonowner": 72,
+                "owner": 24,
+                "owner_recovered": 10,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "known_unknown": 96,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "known_unknown": 96,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96
+              }
+            },
+            "owner_only": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 10,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 24,
+                "known_unknown": 14,
+                "nonowner": 72,
+                "owner": 24,
+                "owner_recovered": 10,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 24,
+                "known_unknown": 24,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 24,
+                "known_unknown": 24,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              }
+            },
+            "unfamiliar": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 24,
+                "unfamiliar": 24,
+                "unfamiliar_unknown": 24
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 24,
+                "unfamiliar": 24,
+                "unfamiliar_unknown": 24
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 24,
+                "unfamiliar": 24,
+                "unfamiliar_unknown": 24
+              }
+            }
+          },
+          "microphone": {
+            "excluded": {
+              "overlap": 24,
+              "underlength_or_source_excluded": 48
+            },
+            "multiple": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 40,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "known_unknown": 56,
+                "nonowner": 72,
+                "owner": 24,
+                "owner_recovered": 10,
+                "preference_applied": 0,
+                "preference_eligible": 10,
+                "source_intervals": 24,
+                "trials": 96
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "known_unknown": 96,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "known_unknown": 96,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96
+              },
+              "preference": {
+                "added_false_owner": 0,
+                "correct": 40,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "known_unknown": 56,
+                "nonowner": 72,
+                "owner": 24,
+                "owner_recovered": 10,
+                "preference_applied": 10,
+                "preference_eligible": 10,
+                "source_intervals": 24,
+                "trials": 96
+              }
+            },
+            "owner_only": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 10,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 24,
+                "known_unknown": 14,
+                "nonowner": 72,
+                "owner": 24,
+                "owner_recovered": 10,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 24,
+                "known_unknown": 24,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 24,
+                "known_unknown": 24,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              }
+            },
+            "unfamiliar": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 96,
+                "unfamiliar_unknown": 96
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 96,
+                "unfamiliar_unknown": 96
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 96,
+                "unfamiliar_unknown": 96
+              }
+            }
+          },
+          "system": {
+            "excluded": {
+              "overlap": 24,
+              "underlength_or_source_excluded": 72
+            },
+            "multiple": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 33,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 72,
+                "known_unknown": 39,
+                "nonowner": 72,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 72,
+                "known_unknown": 72,
+                "nonowner": 72,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 72,
+                "known_unknown": 72,
+                "nonowner": 72,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72
+              }
+            },
+            "owner_only": {
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "nonowner": 72,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "nonowner": 72,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              }
+            },
+            "unfamiliar": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              }
+            }
+          }
+        },
+        "model": "camplus-lm",
+        "runtime": {
+          "embeddings": 160,
+          "failures": 0,
+          "first_ms": 100.72,
+          "median_following_ms": 89.68
+        },
+        "split": "development"
+      },
+      "frozen_policy": {
+        "file": {
+          "multiple": {
+            "count": 2,
+            "margin": 0.05,
+            "preference": 0.0,
+            "score": 0.45
+          },
+          "owner_only": {
+            "count": 2,
+            "margin": 0,
+            "preference": 0.0,
+            "score": 0.45
+          },
+          "unfamiliar": null
+        },
+        "microphone": {
+          "multiple": {
+            "count": 2,
+            "margin": 0.05,
+            "preference": 0.0,
+            "score": 0.45
+          },
+          "owner_only": {
+            "count": 2,
+            "margin": 0,
+            "preference": 0.0,
+            "score": 0.45
+          },
+          "unfamiliar": null
+        },
+        "system": {
+          "multiple": {
+            "count": 2,
+            "margin": 0.05,
+            "preference": 0.0,
+            "score": 0.45
+          },
+          "owner_only": null,
+          "unfamiliar": null
+        }
+      },
+      "holdout": {
+        "counts": {
+          "file": {
+            "excluded": {
+              "overlap": 6,
+              "underlength_or_source_excluded": 12
+            },
+            "multiple": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 32,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 92,
+                "known_unknown": 60,
+                "nonowner": 69,
+                "owner": 23,
+                "owner_recovered": 8,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 92,
+                "known_unknown": 92,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 92,
+                "known_unknown": 92,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92
+              }
+            },
+            "owner_only": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 8,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 23,
+                "known_unknown": 15,
+                "nonowner": 69,
+                "owner": 23,
+                "owner_recovered": 8,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 23,
+                "known_unknown": 23,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 23,
+                "known_unknown": 23,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              }
+            },
+            "unfamiliar": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 23,
+                "unfamiliar": 23,
+                "unfamiliar_unknown": 23
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 23,
+                "unfamiliar": 23,
+                "unfamiliar_unknown": 23
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 23,
+                "unfamiliar": 23,
+                "unfamiliar_unknown": 23
+              }
+            }
+          },
+          "microphone": {
+            "excluded": {
+              "overlap": 24,
+              "underlength_or_source_excluded": 48
+            },
+            "multiple": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 32,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 92,
+                "known_unknown": 60,
+                "nonowner": 69,
+                "owner": 23,
+                "owner_recovered": 8,
+                "preference_applied": 0,
+                "preference_eligible": 8,
+                "source_intervals": 23,
+                "trials": 92
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 92,
+                "known_unknown": 92,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 92,
+                "known_unknown": 92,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92
+              },
+              "preference": {
+                "added_false_owner": 0,
+                "correct": 32,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 92,
+                "known_unknown": 60,
+                "nonowner": 69,
+                "owner": 23,
+                "owner_recovered": 8,
+                "preference_applied": 8,
+                "preference_eligible": 8,
+                "source_intervals": 23,
+                "trials": 92
+              }
+            },
+            "owner_only": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 8,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 23,
+                "known_unknown": 15,
+                "nonowner": 69,
+                "owner": 23,
+                "owner_recovered": 8,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 23,
+                "known_unknown": 23,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 23,
+                "known_unknown": 23,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              }
+            },
+            "unfamiliar": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 92,
+                "unfamiliar_unknown": 92
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 92,
+                "unfamiliar_unknown": 92
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 92,
+                "unfamiliar_unknown": 92
+              }
+            }
+          },
+          "system": {
+            "excluded": {
+              "overlap": 24,
+              "underlength_or_source_excluded": 71
+            },
+            "multiple": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 24,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 69,
+                "known_unknown": 45,
+                "nonowner": 69,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 69,
+                "known_unknown": 69,
+                "nonowner": 69,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 69,
+                "known_unknown": 69,
+                "nonowner": 69,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69
+              }
+            },
+            "owner_only": {
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "nonowner": 69,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "nonowner": 69,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              }
+            },
+            "unfamiliar": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              }
+            }
+          }
+        },
+        "model": "camplus-lm",
+        "runtime": {
+          "embeddings": 155,
+          "failures": 0,
+          "first_ms": 161.86,
+          "median_following_ms": 95.41
+        },
+        "split": "holdout"
+      },
+      "unique_file_trials": {
+        "file": {
+          "correct": 8,
+          "known": 23,
+          "known_unknown": 15
+        }
+      }
+    },
+    "redimnet2-b2": {
+      "command_resources": {
+        "peak_reported_footprint_bytes": 344900448,
+        "peak_rss_bytes": 504987648,
+        "wall_seconds": 36.02
+      },
+      "development": {
+        "counts": {
+          "file": {
+            "excluded": {
+              "overlap": 6,
+              "underlength_or_source_excluded": 12
+            },
+            "multiple": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 96,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "nonowner": 72,
+                "owner": 24,
+                "owner_recovered": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "known_unknown": 96,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "known_unknown": 96,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96
+              }
+            },
+            "owner_only": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 24,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 24,
+                "nonowner": 72,
+                "owner": 24,
+                "owner_recovered": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 24,
+                "known_unknown": 24,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 24,
+                "known_unknown": 24,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              }
+            },
+            "unfamiliar": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 24,
+                "unfamiliar": 24,
+                "unfamiliar_unknown": 24
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 24,
+                "unfamiliar": 24,
+                "unfamiliar_unknown": 24
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 24,
+                "unfamiliar": 24,
+                "unfamiliar_unknown": 24
+              }
+            }
+          },
+          "microphone": {
+            "excluded": {
+              "overlap": 24,
+              "underlength_or_source_excluded": 48
+            },
+            "multiple": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 96,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "nonowner": 72,
+                "owner": 24,
+                "owner_recovered": 24,
+                "preference_applied": 0,
+                "preference_eligible": 24,
+                "source_intervals": 24,
+                "trials": 96
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "known_unknown": 96,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "known_unknown": 96,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96
+              },
+              "preference": {
+                "added_false_owner": 0,
+                "correct": 96,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "nonowner": 72,
+                "owner": 24,
+                "owner_recovered": 24,
+                "preference_applied": 24,
+                "preference_eligible": 24,
+                "source_intervals": 24,
+                "trials": 96
+              }
+            },
+            "owner_only": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 24,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 24,
+                "nonowner": 72,
+                "owner": 24,
+                "owner_recovered": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 24,
+                "known_unknown": 24,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 24,
+                "known_unknown": 24,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              }
+            },
+            "unfamiliar": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 96,
+                "unfamiliar_unknown": 96
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 96,
+                "unfamiliar_unknown": 96
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 96,
+                "unfamiliar_unknown": 96
+              }
+            }
+          },
+          "system": {
+            "excluded": {
+              "overlap": 24,
+              "underlength_or_source_excluded": 72
+            },
+            "multiple": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 72,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 72,
+                "nonowner": 72,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 72,
+                "known_unknown": 72,
+                "nonowner": 72,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 72,
+                "known_unknown": 72,
+                "nonowner": 72,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72
+              }
+            },
+            "owner_only": {
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "nonowner": 72,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "nonowner": 72,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              }
+            },
+            "unfamiliar": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              }
+            }
+          }
+        },
+        "model": "redimnet2-b2",
+        "runtime": {
+          "embeddings": 160,
+          "failures": 0,
+          "first_ms": 171.22,
+          "median_following_ms": 186.6
+        },
+        "split": "development"
+      },
+      "frozen_policy": {
+        "file": {
+          "multiple": {
+            "count": 2,
+            "margin": 0.05,
+            "preference": 0.0,
+            "score": 0.525
+          },
+          "owner_only": {
+            "count": 2,
+            "margin": 0,
+            "preference": 0.0,
+            "score": 0.525
+          },
+          "unfamiliar": null
+        },
+        "microphone": {
+          "multiple": {
+            "count": 2,
+            "margin": 0.05,
+            "preference": 0.0,
+            "score": 0.55
+          },
+          "owner_only": {
+            "count": 2,
+            "margin": 0,
+            "preference": 0.0,
+            "score": 0.55
+          },
+          "unfamiliar": null
+        },
+        "system": {
+          "multiple": {
+            "count": 2,
+            "margin": 0.05,
+            "preference": 0.0,
+            "score": 0.525
+          },
+          "owner_only": null,
+          "unfamiliar": null
+        }
+      },
+      "holdout": {
+        "counts": {
+          "file": {
+            "excluded": {
+              "overlap": 6,
+              "underlength_or_source_excluded": 12
+            },
+            "multiple": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 92,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 92,
+                "nonowner": 69,
+                "owner": 23,
+                "owner_recovered": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 92,
+                "known_unknown": 92,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 92,
+                "known_unknown": 92,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92
+              }
+            },
+            "owner_only": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 23,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 23,
+                "nonowner": 69,
+                "owner": 23,
+                "owner_recovered": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 23,
+                "known_unknown": 23,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 23,
+                "known_unknown": 23,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              }
+            },
+            "unfamiliar": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 23,
+                "unfamiliar": 23,
+                "unfamiliar_unknown": 23
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 23,
+                "unfamiliar": 23,
+                "unfamiliar_unknown": 23
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 23,
+                "unfamiliar": 23,
+                "unfamiliar_unknown": 23
+              }
+            }
+          },
+          "microphone": {
+            "excluded": {
+              "overlap": 24,
+              "underlength_or_source_excluded": 48
+            },
+            "multiple": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 88,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 92,
+                "known_unknown": 4,
+                "nonowner": 69,
+                "owner": 23,
+                "owner_recovered": 22,
+                "preference_applied": 0,
+                "preference_eligible": 22,
+                "source_intervals": 23,
+                "trials": 92
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 92,
+                "known_unknown": 92,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 92,
+                "known_unknown": 92,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92
+              },
+              "preference": {
+                "added_false_owner": 0,
+                "correct": 88,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 92,
+                "known_unknown": 4,
+                "nonowner": 69,
+                "owner": 23,
+                "owner_recovered": 22,
+                "preference_applied": 22,
+                "preference_eligible": 22,
+                "source_intervals": 23,
+                "trials": 92
+              }
+            },
+            "owner_only": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 22,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 23,
+                "known_unknown": 1,
+                "nonowner": 69,
+                "owner": 23,
+                "owner_recovered": 22,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 23,
+                "known_unknown": 23,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 23,
+                "known_unknown": 23,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              }
+            },
+            "unfamiliar": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 92,
+                "unfamiliar_unknown": 92
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 92,
+                "unfamiliar_unknown": 92
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 92,
+                "unfamiliar_unknown": 92
+              }
+            }
+          },
+          "system": {
+            "excluded": {
+              "overlap": 24,
+              "underlength_or_source_excluded": 71
+            },
+            "multiple": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 68,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 69,
+                "known_unknown": 1,
+                "nonowner": 69,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 69,
+                "known_unknown": 69,
+                "nonowner": 69,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 69,
+                "known_unknown": 69,
+                "nonowner": 69,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69
+              }
+            },
+            "owner_only": {
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "nonowner": 69,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "nonowner": 69,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              }
+            },
+            "unfamiliar": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              }
+            }
+          }
+        },
+        "model": "redimnet2-b2",
+        "runtime": {
+          "embeddings": 155,
+          "failures": 0,
+          "first_ms": 289.9,
+          "median_following_ms": 179.86
+        },
+        "split": "holdout"
+      },
+      "unique_file_trials": {
+        "file": {
+          "correct": 23,
+          "known": 23
+        }
+      }
+    },
+    "speakrs-community-1-coreml": {
+      "command_resources": {
+        "peak_reported_footprint_bytes": 15843688,
+        "peak_rss_bytes": 134332416,
+        "wall_seconds": 9.87
+      },
+      "development": {
+        "counts": {
+          "file": {
+            "excluded": {
+              "overlap": 6,
+              "underlength_or_source_excluded": 12
+            },
+            "multiple": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 80,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "known_unknown": 16,
+                "nonowner": 72,
+                "owner": 24,
+                "owner_recovered": 20,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "known_unknown": 96,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "known_unknown": 96,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96
+              }
+            },
+            "owner_only": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 16,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 24,
+                "known_unknown": 8,
+                "nonowner": 72,
+                "owner": 24,
+                "owner_recovered": 16,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 24,
+                "known_unknown": 24,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 24,
+                "known_unknown": 24,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              }
+            },
+            "unfamiliar": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 24,
+                "unfamiliar": 24,
+                "unfamiliar_unknown": 24
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 24,
+                "unfamiliar": 24,
+                "unfamiliar_unknown": 24
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 24,
+                "unfamiliar": 24,
+                "unfamiliar_unknown": 24
+              }
+            }
+          },
+          "microphone": {
+            "excluded": {
+              "overlap": 24,
+              "underlength_or_source_excluded": 48
+            },
+            "multiple": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 80,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "known_unknown": 16,
+                "nonowner": 72,
+                "owner": 24,
+                "owner_recovered": 20,
+                "preference_applied": 0,
+                "preference_eligible": 20,
+                "source_intervals": 24,
+                "trials": 96
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "known_unknown": 96,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "known_unknown": 96,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96
+              },
+              "preference": {
+                "added_false_owner": 0,
+                "correct": 80,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "known_unknown": 16,
+                "nonowner": 72,
+                "owner": 24,
+                "owner_recovered": 20,
+                "preference_applied": 20,
+                "preference_eligible": 20,
+                "source_intervals": 24,
+                "trials": 96
+              }
+            },
+            "owner_only": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 20,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 24,
+                "known_unknown": 4,
+                "nonowner": 72,
+                "owner": 24,
+                "owner_recovered": 20,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 24,
+                "known_unknown": 24,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 24,
+                "known_unknown": 24,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              }
+            },
+            "unfamiliar": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 96,
+                "unfamiliar_unknown": 96
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 96,
+                "unfamiliar_unknown": 96
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 96,
+                "unfamiliar_unknown": 96
+              }
+            }
+          },
+          "system": {
+            "excluded": {
+              "overlap": 24,
+              "underlength_or_source_excluded": 72
+            },
+            "multiple": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 63,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 72,
+                "known_unknown": 9,
+                "nonowner": 72,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 72,
+                "known_unknown": 72,
+                "nonowner": 72,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 72,
+                "known_unknown": 72,
+                "nonowner": 72,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72
+              }
+            },
+            "owner_only": {
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "nonowner": 72,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "nonowner": 72,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              }
+            },
+            "unfamiliar": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              }
+            }
+          }
+        },
+        "model": "speakrs-community-1-coreml",
+        "runtime": {
+          "embeddings": 160,
+          "failures": 0,
+          "first_ms": 620.84,
+          "median_following_ms": 62.21
+        },
+        "split": "development"
+      },
+      "frozen_policy": {
+        "file": {
+          "multiple": {
+            "count": 2,
+            "margin": 0.05,
+            "preference": 0.0,
+            "score": 0.425
+          },
+          "owner_only": {
+            "count": 2,
+            "margin": 0,
+            "preference": 0.0,
+            "score": 0.475
+          },
+          "unfamiliar": null
+        },
+        "microphone": {
+          "multiple": {
+            "count": 2,
+            "margin": 0.05,
+            "preference": 0.0,
+            "score": 0.425
+          },
+          "owner_only": {
+            "count": 2,
+            "margin": 0,
+            "preference": 0.0,
+            "score": 0.425
+          },
+          "unfamiliar": null
+        },
+        "system": {
+          "multiple": {
+            "count": 2,
+            "margin": 0.05,
+            "preference": 0.0,
+            "score": 0.4
+          },
+          "owner_only": null,
+          "unfamiliar": null
+        }
+      },
+      "holdout": {
+        "counts": {
+          "file": {
+            "excluded": {
+              "overlap": 6,
+              "underlength_or_source_excluded": 12
+            },
+            "multiple": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 80,
+                "decision_changed": 0,
+                "false_owner": 1,
+                "false_owner_interval_naive_95": [
+                  0.002562924644588472,
+                  0.07763122461144727
+                ],
+                "known": 92,
+                "known_unknown": 8,
+                "nonowner": 69,
+                "owner": 23,
+                "owner_recovered": 20,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "wrong": 4
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 92,
+                "known_unknown": 92,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 92,
+                "known_unknown": 92,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92
+              }
+            },
+            "owner_only": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 17,
+                "decision_changed": 0,
+                "false_owner": 1,
+                "false_owner_interval_naive_95": [
+                  0.002562924644588472,
+                  0.07763122461144727
+                ],
+                "known": 23,
+                "known_unknown": 6,
+                "nonowner": 69,
+                "owner": 23,
+                "owner_recovered": 17,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 68,
+                "wrong": 1
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 23,
+                "known_unknown": 23,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 23,
+                "known_unknown": 23,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              }
+            },
+            "unfamiliar": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 23,
+                "unfamiliar": 23,
+                "unfamiliar_unknown": 21,
+                "wrong": 2
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 23,
+                "unfamiliar": 23,
+                "unfamiliar_unknown": 23
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 23,
+                "unfamiliar": 23,
+                "unfamiliar_unknown": 23
+              }
+            }
+          },
+          "microphone": {
+            "excluded": {
+              "overlap": 24,
+              "underlength_or_source_excluded": 48
+            },
+            "multiple": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 76,
+                "decision_changed": 0,
+                "false_owner": 1,
+                "false_owner_interval_naive_95": [
+                  0.002562924644588472,
+                  0.07763122461144727
+                ],
+                "known": 92,
+                "known_unknown": 12,
+                "nonowner": 69,
+                "owner": 23,
+                "owner_recovered": 19,
+                "preference_applied": 0,
+                "preference_eligible": 21,
+                "source_intervals": 23,
+                "trials": 92,
+                "wrong": 4
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 92,
+                "known_unknown": 92,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 92,
+                "known_unknown": 92,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92
+              },
+              "preference": {
+                "added_false_owner": 0,
+                "correct": 77,
+                "decision_changed": 1,
+                "false_owner": 1,
+                "false_owner_interval_naive_95": [
+                  0.002562924644588472,
+                  0.07763122461144727
+                ],
+                "known": 92,
+                "known_unknown": 11,
+                "nonowner": 69,
+                "owner": 23,
+                "owner_recovered": 20,
+                "preference_applied": 21,
+                "preference_eligible": 21,
+                "source_intervals": 23,
+                "trials": 92,
+                "wrong": 4
+              }
+            },
+            "owner_only": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 20,
+                "decision_changed": 0,
+                "false_owner": 1,
+                "false_owner_interval_naive_95": [
+                  0.002562924644588472,
+                  0.07763122461144727
+                ],
+                "known": 23,
+                "known_unknown": 3,
+                "nonowner": 69,
+                "owner": 23,
+                "owner_recovered": 20,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 68,
+                "wrong": 1
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 23,
+                "known_unknown": 23,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 23,
+                "known_unknown": 23,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              }
+            },
+            "unfamiliar": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 92,
+                "unfamiliar_unknown": 88,
+                "wrong": 4
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 92,
+                "unfamiliar_unknown": 92
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 92,
+                "unfamiliar_unknown": 92
+              }
+            }
+          },
+          "system": {
+            "excluded": {
+              "overlap": 24,
+              "underlength_or_source_excluded": 71
+            },
+            "multiple": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 60,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 69,
+                "known_unknown": 9,
+                "nonowner": 69,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 69,
+                "known_unknown": 69,
+                "nonowner": 69,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 69,
+                "known_unknown": 69,
+                "nonowner": 69,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69
+              }
+            },
+            "owner_only": {
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "nonowner": 69,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "nonowner": 69,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              }
+            },
+            "unfamiliar": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              }
+            }
+          }
+        },
+        "model": "speakrs-community-1-coreml",
+        "runtime": {
+          "embeddings": 155,
+          "failures": 0,
+          "first_ms": 346.82,
+          "median_following_ms": 58.51
+        },
+        "split": "holdout"
+      },
+      "unique_file_trials": {
+        "file": {
+          "correct": 20,
+          "known": 23,
+          "known_unknown": 2,
+          "wrong": 1
+        }
+      }
+    },
+    "speakrs-community-1-cpu": {
+      "command_resources": {
+        "peak_reported_footprint_bytes": 17056104,
+        "peak_rss_bytes": 90947584,
+        "wall_seconds": 271.86
+      },
+      "development": {
+        "counts": {
+          "file": {
+            "excluded": {
+              "overlap": 6,
+              "underlength_or_source_excluded": 12
+            },
+            "multiple": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 80,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "known_unknown": 16,
+                "nonowner": 72,
+                "owner": 24,
+                "owner_recovered": 20,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "known_unknown": 96,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "known_unknown": 96,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96
+              }
+            },
+            "owner_only": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 16,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 24,
+                "known_unknown": 8,
+                "nonowner": 72,
+                "owner": 24,
+                "owner_recovered": 16,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 24,
+                "known_unknown": 24,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 24,
+                "known_unknown": 24,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              }
+            },
+            "unfamiliar": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 24,
+                "unfamiliar": 24,
+                "unfamiliar_unknown": 24
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 24,
+                "unfamiliar": 24,
+                "unfamiliar_unknown": 24
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 24,
+                "unfamiliar": 24,
+                "unfamiliar_unknown": 24
+              }
+            }
+          },
+          "microphone": {
+            "excluded": {
+              "overlap": 24,
+              "underlength_or_source_excluded": 48
+            },
+            "multiple": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 80,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "known_unknown": 16,
+                "nonowner": 72,
+                "owner": 24,
+                "owner_recovered": 20,
+                "preference_applied": 0,
+                "preference_eligible": 20,
+                "source_intervals": 24,
+                "trials": 96
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "known_unknown": 96,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "known_unknown": 96,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96
+              },
+              "preference": {
+                "added_false_owner": 0,
+                "correct": 80,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 96,
+                "known_unknown": 16,
+                "nonowner": 72,
+                "owner": 24,
+                "owner_recovered": 20,
+                "preference_applied": 20,
+                "preference_eligible": 20,
+                "source_intervals": 24,
+                "trials": 96
+              }
+            },
+            "owner_only": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 20,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 24,
+                "known_unknown": 4,
+                "nonowner": 72,
+                "owner": 24,
+                "owner_recovered": 20,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 24,
+                "known_unknown": 24,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 24,
+                "known_unknown": 24,
+                "nonowner": 72,
+                "owner": 24,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              }
+            },
+            "unfamiliar": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 96,
+                "unfamiliar_unknown": 96
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 96,
+                "unfamiliar_unknown": 96
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 96,
+                "unfamiliar": 96,
+                "unfamiliar_unknown": 96
+              }
+            }
+          },
+          "system": {
+            "excluded": {
+              "overlap": 24,
+              "underlength_or_source_excluded": 72
+            },
+            "multiple": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 63,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 72,
+                "known_unknown": 9,
+                "nonowner": 72,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 72,
+                "known_unknown": 72,
+                "nonowner": 72,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "known": 72,
+                "known_unknown": 72,
+                "nonowner": 72,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72
+              }
+            },
+            "owner_only": {
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "nonowner": 72,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  0,
+                  0.05065117259645781
+                ],
+                "nonowner": 72,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              }
+            },
+            "unfamiliar": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 24,
+                "trials": 72,
+                "unfamiliar": 72,
+                "unfamiliar_unknown": 72
+              }
+            }
+          }
+        },
+        "model": "speakrs-community-1-cpu",
+        "runtime": {
+          "embeddings": 160,
+          "failures": 0,
+          "first_ms": 2056.8,
+          "median_following_ms": 1744.08
+        },
+        "split": "development"
+      },
+      "frozen_policy": {
+        "file": {
+          "multiple": {
+            "count": 2,
+            "margin": 0.05,
+            "preference": 0.0,
+            "score": 0.425
+          },
+          "owner_only": {
+            "count": 2,
+            "margin": 0,
+            "preference": 0.0,
+            "score": 0.475
+          },
+          "unfamiliar": null
+        },
+        "microphone": {
+          "multiple": {
+            "count": 2,
+            "margin": 0.05,
+            "preference": 0.0,
+            "score": 0.425
+          },
+          "owner_only": {
+            "count": 2,
+            "margin": 0,
+            "preference": 0.0,
+            "score": 0.425
+          },
+          "unfamiliar": null
+        },
+        "system": {
+          "multiple": {
+            "count": 2,
+            "margin": 0.05,
+            "preference": 0.0,
+            "score": 0.4
+          },
+          "owner_only": null,
+          "unfamiliar": null
+        }
+      },
+      "holdout": {
+        "counts": {
+          "file": {
+            "excluded": {
+              "overlap": 6,
+              "underlength_or_source_excluded": 12
+            },
+            "multiple": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 80,
+                "decision_changed": 0,
+                "false_owner": 1,
+                "false_owner_interval_naive_95": [
+                  0.002562924644588472,
+                  0.07763122461144727
+                ],
+                "known": 92,
+                "known_unknown": 8,
+                "nonowner": 69,
+                "owner": 23,
+                "owner_recovered": 20,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "wrong": 4
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 92,
+                "known_unknown": 92,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 92,
+                "known_unknown": 92,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92
+              }
+            },
+            "owner_only": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 17,
+                "decision_changed": 0,
+                "false_owner": 1,
+                "false_owner_interval_naive_95": [
+                  0.002562924644588472,
+                  0.07763122461144727
+                ],
+                "known": 23,
+                "known_unknown": 6,
+                "nonowner": 69,
+                "owner": 23,
+                "owner_recovered": 17,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 68,
+                "wrong": 1
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 23,
+                "known_unknown": 23,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 23,
+                "known_unknown": 23,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              }
+            },
+            "unfamiliar": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 23,
+                "unfamiliar": 23,
+                "unfamiliar_unknown": 21,
+                "wrong": 2
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 23,
+                "unfamiliar": 23,
+                "unfamiliar_unknown": 23
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 23,
+                "unfamiliar": 23,
+                "unfamiliar_unknown": 23
+              }
+            }
+          },
+          "microphone": {
+            "excluded": {
+              "overlap": 24,
+              "underlength_or_source_excluded": 48
+            },
+            "multiple": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 76,
+                "decision_changed": 0,
+                "false_owner": 1,
+                "false_owner_interval_naive_95": [
+                  0.002562924644588472,
+                  0.07763122461144727
+                ],
+                "known": 92,
+                "known_unknown": 12,
+                "nonowner": 69,
+                "owner": 23,
+                "owner_recovered": 19,
+                "preference_applied": 0,
+                "preference_eligible": 21,
+                "source_intervals": 23,
+                "trials": 92,
+                "wrong": 4
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 92,
+                "known_unknown": 92,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 92,
+                "known_unknown": 92,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92
+              },
+              "preference": {
+                "added_false_owner": 0,
+                "correct": 77,
+                "decision_changed": 1,
+                "false_owner": 1,
+                "false_owner_interval_naive_95": [
+                  0.002562924644588472,
+                  0.07763122461144727
+                ],
+                "known": 92,
+                "known_unknown": 11,
+                "nonowner": 69,
+                "owner": 23,
+                "owner_recovered": 20,
+                "preference_applied": 21,
+                "preference_eligible": 21,
+                "source_intervals": 23,
+                "trials": 92,
+                "wrong": 4
+              }
+            },
+            "owner_only": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 20,
+                "decision_changed": 0,
+                "false_owner": 1,
+                "false_owner_interval_naive_95": [
+                  0.002562924644588472,
+                  0.07763122461144727
+                ],
+                "known": 23,
+                "known_unknown": 3,
+                "nonowner": 69,
+                "owner": 23,
+                "owner_recovered": 20,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 68,
+                "wrong": 1
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 23,
+                "known_unknown": 23,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 23,
+                "known_unknown": 23,
+                "nonowner": 69,
+                "owner": 23,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              }
+            },
+            "unfamiliar": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 92,
+                "unfamiliar_unknown": 88,
+                "wrong": 4
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 92,
+                "unfamiliar_unknown": 92
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 92,
+                "unfamiliar": 92,
+                "unfamiliar_unknown": 92
+              }
+            }
+          },
+          "system": {
+            "excluded": {
+              "overlap": 24,
+              "underlength_or_source_excluded": 71
+            },
+            "multiple": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "correct": 60,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 69,
+                "known_unknown": 9,
+                "nonowner": 69,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 69,
+                "known_unknown": 69,
+                "nonowner": 69,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "known": 69,
+                "known_unknown": 69,
+                "nonowner": 69,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69
+              }
+            },
+            "owner_only": {
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "nonowner": 69,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "false_owner_interval_naive_95": [
+                  3.286477832275218e-18,
+                  0.05273725818905172
+                ],
+                "nonowner": 69,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              }
+            },
+            "unfamiliar": {
+              "calibrated": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              },
+              "historical": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              },
+              "one_reference_diagnostic": {
+                "added_false_owner": 0,
+                "decision_changed": 0,
+                "preference_applied": 0,
+                "preference_eligible": 0,
+                "source_intervals": 23,
+                "trials": 69,
+                "unfamiliar": 69,
+                "unfamiliar_unknown": 69
+              }
+            }
+          }
+        },
+        "model": "speakrs-community-1-cpu",
+        "runtime": {
+          "embeddings": 155,
+          "failures": 0,
+          "first_ms": 1865.88,
+          "median_following_ms": 1742.95
+        },
+        "split": "holdout"
+      },
+      "unique_file_trials": {
+        "file": {
+          "correct": 20,
+          "known": 23,
+          "known_unknown": 2,
+          "wrong": 1
+        }
+      }
+    }
+  },
+  "storage": {
+    "free_bytes_after_cleanup": 169973370880,
+    "free_bytes_before_cleanup": 169588068352,
+    "observed_change_bytes": 385302528,
+    "retained": "Verified public AMI WAVs and clips, public manifests and results, local model weights, execution environment, application test library and receipts"
+  },
+  "walkthrough_audio_seconds": 9.779,
+  "workflow_readback": {
+    "comparison_reloaded": true,
+    "fixture": "ES2002c-15369568-15458400-file-none",
+    "references_after": 2,
+    "references_before": 2,
+    "score": 0.6489077955108656,
+    "split": "development",
+    "suggested": false
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT count(*) AS \"references!: i64\"\nFROM json_each(?2) AS reference\nCROSS JOIN runs r ON r.id = reference.value\nWHERE r.recording_id = ?1\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "references!: i64",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5e6208b8f97e1405a4c628985a2dfc03b8d90f3926cd4c30897e1b7b4ba287b1"
+}

@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "-- Stream matching rows in one legacy traversal per bounded run page.\n-- The reader caps distinct names independently for each run.\nSELECT CASE WHEN f.type IS 'object'\n            THEN json_extract(f.value, '$.run_id') END AS \"run_id!: String\",\n       CASE WHEN f.type IS 'object'\n       AND length(CAST(json_extract(f.value, '$.relative_path') AS BLOB)) <= 256\n       THEN json_extract(f.value, '$.relative_path') END AS \"path?: String\"\nFROM cleanup_reviews c\nCROSS JOIN json_each(\n    CASE WHEN length(CAST(c.data AS BLOB)) <= 524288\n          AND json_type(c.data, '$.files') = 'array'\n          AND json_array_length(c.data, '$.files') BETWEEN 1 AND 128\n         THEN c.data END,\n    '$.files'\n) f\nWHERE (CASE WHEN f.type IS 'object' THEN json_extract(f.value, '$.run_id') END)\n      IN (SELECT value FROM json_each(?1))\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "run_id!: String",
+        "ordinal": 0,
+        "type_info": "Null"
+      },
+      {
+        "name": "path?: String",
+        "ordinal": 1,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "f2cd6f92b8741157faedfbc616db6337523cf15f1916287c1bc34d3f63e1a33b"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE content_retention_policy SET enabled_token = ?1\nWHERE id = 1 AND (?1 IS NULL OR (revision = ?2 AND evidence_revision = ?3))\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "488ca5d80044037c1aefd040120d4a29859bd9e671021275584fe37455aa2dd2"
+}

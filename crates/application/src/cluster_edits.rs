@@ -217,7 +217,7 @@ impl ClusterEditingService {
             status: "running".into(),
             started_at: now(),
             completed_at: None,
-            configuration: json!({"track":parent.configuration["track"],"human_edit_parent_run":previous_state,"human_edit_source_run":parent.id,"human_edit":input.edit,"receipt":receipt()}),
+            configuration: json!({"track":parent.configuration["track"],"human_edit_parent_run":previous_state,"human_edit_source_run":parent.id,"attribution_transcription_run_id":parent.configuration["attribution_transcription_run_id"],"human_edit":input.edit,"receipt":receipt()}),
             result: serde_json::Value::Null,
             error: None,
         };

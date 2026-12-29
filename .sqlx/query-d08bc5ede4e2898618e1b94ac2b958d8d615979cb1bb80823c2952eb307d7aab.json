@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT CASE\n    WHEN instr(lower(coalesce(title_override, generated_title, source_title)), lower(?2)) > 0 THEN 1\n    ELSE EXISTS (\n        SELECT 1 FROM current_transcript_search_text\n        WHERE recording_id = ?1 AND instr(lower(text), lower(?2)) > 0\n    )\nEND AS \"matches!: bool\"\nFROM recordings WHERE id = ?1\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "matches!: bool",
+        "ordinal": 0,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d08bc5ede4e2898618e1b94ac2b958d8d615979cb1bb80823c2952eb307d7aab"
+}

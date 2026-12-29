@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO owned_audio_payload_releases (plan_id, ordinal, original_parent, staging_parent, intended_at_ms)\nSELECT i.plan_id, e.ordinal, ?4, ?5, max(?6, i.settled_at_ms)\nFROM owned_audio_removal_intents i\nJOIN owned_audio_recovery_entries e ON e.plan_id = i.plan_id AND e.ordinal = ?3\nWHERE i.plan_id = ?1 AND i.reviewed_digest = ?2 AND i.settled_at_ms IS NOT NULL\n    AND i.released_at_ms IS NULL AND e.state = 'staged'\n    AND NOT EXISTS (\n        SELECT 1 FROM owned_audio_recovery_entries p\n        LEFT JOIN owned_audio_payload_releases r ON r.plan_id = p.plan_id AND r.ordinal = p.ordinal\n        WHERE p.plan_id = i.plan_id AND p.ordinal < e.ordinal AND r.outcome IS NULL\n    )\nON CONFLICT (plan_id, ordinal) DO NOTHING\nRETURNING intended_at_ms\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "intended_at_ms",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0f334921ce3b3cc8a313b7452b540922699cbe3c04b48b37b4d0eaa465b6132f"
+}

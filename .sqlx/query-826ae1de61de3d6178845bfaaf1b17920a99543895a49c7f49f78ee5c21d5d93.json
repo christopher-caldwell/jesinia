@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT json_object(\n    'source', CASE\n        WHEN json_extract(r.metadata, '$.origin') = 'macparakeet_database_read_only' THEN 'legacy_catalog'\n        WHEN json_type(r.metadata, '$.source_folder') = 'text' THEN 'artifact_folder'\n        WHEN r.source_kind = 'dictation' OR json_extract(r.metadata, '$.capture_mode') = 'dictation' THEN 'dictation'\n        WHEN r.source_key GLOB 'parakeet:capture:*' THEN 'native_capture'\n        WHEN r.source_key GLOB 'youtube:*' THEN 'downloaded_media'\n        WHEN r.source_kind = 'file' THEN 'external_file'\n        ELSE 'other' END,\n    'original_snapshot', json(iif(\n        CASE json_type(r.original)\n            WHEN 'object' THEN EXISTS (SELECT 1 FROM json_each(r.original) LIMIT 1)\n            WHEN 'array' THEN json_array_length(r.original) > 0\n            WHEN 'null' THEN 0 ELSE 1 END, 'true', 'false')),\n    'recognized_transcript_envelope', json(iif(\n        coalesce(json_type(r.original, '$.transcript') <> 'null', 0)\n        OR coalesce(json_type(r.original, '$.cleanTranscript') <> 'null', 0)\n        OR coalesce(json_type(r.original, '$.rawTranscript') <> 'null', 0)\n        OR coalesce(json_type(r.original, '$.transcriptSegments') <> 'null', 0)\n        OR coalesce(json_type(r.original, '$.diarizationSegments') <> 'null', 0),\n        'true', 'false')),\n    'recording_metadata', json(iif(\n        json_type(r.metadata) NOT IN ('object', 'array', 'null')\n        OR EXISTS (SELECT 1 FROM json_each(r.metadata) WHERE json_type(r.metadata) IN ('object', 'array') LIMIT 1),\n        'true', 'false')),\n    'source_title', json(iif(r.source_title <> '', 'true', 'false')),\n    'user_title', json(iif(r.title_override IS NOT NULL, 'true', 'false')),\n    'generated_title', json(iif(r.generated_title IS NOT NULL, 'true', 'false')),\n    'finalization_checkpoint', json(iif(coalesce(json_type(r.metadata, '$.meeting_finalization') <> 'null', 0), 'true', 'false')),\n    'analysis_checkpoint', json(iif(coalesce(json_type(r.metadata, '$.meeting_analysis') <> 'null', 0), 'true', 'false')),\n    'analysis_history', json(iif(coalesce(json_type(r.metadata, '$.analysis_history') <> 'null', 0), 'true', 'false')),\n    'unfinished_workflow', json(iif(\n        (coalesce(json_type(r.metadata, '$.meeting_finalization') <> 'null', 0)\n            AND json_extract(r.metadata, '$.meeting_finalization.status') IS NOT 'completed')\n        OR (coalesce(json_type(r.metadata, '$.meeting_analysis') <> 'null', 0)\n            AND json_extract(r.metadata, '$.meeting_analysis.status') IS NOT 'completed'),\n        'true', 'false')),\n    'partial_capture_recorded', json(iif(\n        json_extract(r.metadata, '$.state') IN ('recovered_partial', 'partial_needs_inspection')\n        OR json_array_length(r.metadata, '$.capture.errors') > 0\n        OR json_array_length(r.metadata, '$.capture.captureReport.interruptedSources') > 0,\n        'true', 'false')),\n    'capture_exclusion', (SELECT state FROM capture_recovery_exclusions WHERE recording_id = r.id)\n) AS \"inventory!: String\"\nFROM recordings r\nWHERE r.id = ?1\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "inventory!: String",
+        "ordinal": 0,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "826ae1de61de3d6178845bfaaf1b17920a99543895a49c7f49f78ee5c21d5d93"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM transcript_candidates WHERE recording_id = ?1 AND id = ?2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "69d0230b00892e53a62090529166d44d59aef3b227f5228efa878d7f0f48d483"
+}

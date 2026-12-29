@@ -1,0 +1,68 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT p.id, p.recording_id, p.evidence, p.digest, p.cancelled_at_ms,\n       i.plan_id IS NOT NULL AS \"has_intent!: bool\",\n       (SELECT count(*) FROM owned_audio_recovery_entries e WHERE e.plan_id = p.id) AS \"entries!: i64\",\n       (SELECT count(*) FROM owned_audio_payload_releases r WHERE r.plan_id = p.id AND r.outcome IS NOT NULL) AS \"complete_releases!: i64\",\n       i.released_at_ms AS \"released_at_ms?: i64\"\nFROM owned_audio_removal_plans p INDEXED BY owned_audio_removal_plans_recording\nLEFT JOIN owned_audio_removal_intents i ON i.plan_id = p.id\nWHERE p.recording_id = ?1 ORDER BY p.rowid\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "recording_id",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "evidence",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "digest",
+        "ordinal": 3,
+        "type_info": "Text"
+      },
+      {
+        "name": "cancelled_at_ms",
+        "ordinal": 4,
+        "type_info": "Integer"
+      },
+      {
+        "name": "has_intent!: bool",
+        "ordinal": 5,
+        "type_info": "Null"
+      },
+      {
+        "name": "entries!: i64",
+        "ordinal": 6,
+        "type_info": "Null"
+      },
+      {
+        "name": "complete_releases!: i64",
+        "ordinal": 7,
+        "type_info": "Null"
+      },
+      {
+        "name": "released_at_ms?: i64",
+        "ordinal": 8,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      null,
+      null,
+      null,
+      true
+    ]
+  },
+  "hash": "e5c3f9add6157f10aa1dc5670ac3cc4ca5f875b24a04912661174c8c65e28c4a"
+}

@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "-- Historical source snapshots can outlive their original track locators.\n-- Scoped runs are already covered by the exact recording stamp.\nSELECT id,\n       CASE WHEN json_type(data, '$.configuration.track.path') = 'text'\n                 AND length(CAST(json_extract(data, '$.configuration.track.path') AS BLOB)) <= 4096\n                 AND json_extract(data, '$.configuration.track.recording_id') IS recording_id\n                 AND (SELECT count(*) FROM json_each(data) WHERE key = 'configuration') = 1\n                 AND (SELECT count(*) FROM json_each(data, '$.configuration') WHERE key = 'track') = 1\n                 AND (SELECT count(*) FROM json_each(data, '$.configuration.track') WHERE key = 'path') = 1\n            THEN json_extract(data, '$.configuration.track.path') END AS \"path?: String\",\n       (recording_id = ?2 OR (\n            coalesce(json_type(data, '$.configuration'), 'null') IN ('object', 'null')\n            AND coalesce(json_type(data, '$.configuration.track'), 'null') IN ('object', 'null')\n            AND json_type(data, '$.configuration.track.path') IS NULL\n            AND (SELECT count(*) FROM json_each(data) WHERE key = 'configuration') <= 1\n            AND (SELECT count(*) FROM json_each(data, '$.configuration') WHERE key = 'track') <= 1\n       ))\n            AS \"unclaimed!: bool\"\nFROM runs\nWHERE id >= coalesce(?1, '') AND id IS NOT ?1\nORDER BY id LIMIT 256\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "path?: String",
+        "ordinal": 1,
+        "type_info": "Null"
+      },
+      {
+        "name": "unclaimed!: bool",
+        "ordinal": 2,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "376f8f778ec04fd8a3842d87c90d7ad99e15b10b794f3104902b27bb8a188500"
+}

@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT json_extract(s.data, '$.text') AS \"original_text!: String\",\n       json_extract(s.data, '$.speaker_claim') AS \"original_speaker_claim: String\",\n       s.start_ms,\n       (SELECT count(*) FROM corrections c WHERE c.segment_id = s.id) AS \"total_events!: i64\"\nFROM segments s\nWHERE s.recording_id = ?1 AND s.id = ?2\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "original_text!: String",
+        "ordinal": 0,
+        "type_info": "Null"
+      },
+      {
+        "name": "original_speaker_claim: String",
+        "ordinal": 1,
+        "type_info": "Null"
+      },
+      {
+        "name": "start_ms",
+        "ordinal": 2,
+        "type_info": "Integer"
+      },
+      {
+        "name": "total_events!: i64",
+        "ordinal": 3,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      null,
+      null,
+      true,
+      null
+    ]
+  },
+  "hash": "98b6f1f60262ba7405098988966059dd57fc60a8ecf4588807af41212d275d25"
+}

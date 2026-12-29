@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT operation_id, review_id\nFROM automatic_retention_jobs\nWHERE recording_id = ?1 AND kind = ?2\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "operation_id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "review_id",
+        "ordinal": 1,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "2f73ac6d7e965866e494f0f34945106aec9b2f259d92b346bcf9cc35a3fe1e71"
+}

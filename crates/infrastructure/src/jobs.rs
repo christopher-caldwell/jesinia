@@ -23,6 +23,10 @@ impl FileProcessingOwnership {
             directory: database.with_file_name(name),
         })
     }
+
+    pub(crate) fn lease_directory(&self) -> &Path {
+        &self.directory
+    }
 }
 struct FileLease(File);
 impl ProcessingLease for FileLease {}

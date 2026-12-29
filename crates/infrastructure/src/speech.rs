@@ -145,6 +145,18 @@ impl SpeechProcessing for LocalSpeech {
         let engine = self.clone();
         let model = model.to_owned();
         tokio::task::spawn_blocking(move || {
+            // An empty library needs no model storage just to report readiness.
+            if !engine
+                .models
+                .root
+                .try_exists()
+                .map_err(CapabilityError::new)?
+            {
+                if let Ok(mut slot) = engine.cache.asr.lock() {
+                    slot.take_if(|cached| holds_model(&cached.key, &model));
+                }
+                return Ok(PreloadState::Unverified);
+            }
             let Some(_lease) = engine.models.try_acquire()? else {
                 return Ok(PreloadState::Busy);
             };
@@ -232,8 +244,8 @@ impl SpeechProcessing for LocalSpeech {
    if parakeet || req.model.starts_with("whisper-"){
     let chunk_ms=crate::whisper_resume::chunk_ms(&req.model);
     whisper_rs::install_logging_hooks();
-    let key=models.cache_identity(&req.model)?;
-    let identity=||models.cache_identity(&req.model);
+    let identity=||models.cache_identity_for_revision(&req.model,Some(&run.model_revision));
+    let key=identity()?;
     control.publish(ProcessingStage::VerifyingSource,0,Some(duration),0,None);
     turn.yield_to_dictation(identity)?;
     let source=crate::whisper_resume::identify_source(&track,&control)?;
@@ -439,29 +451,39 @@ impl VoiceEmbeddings for LocalSpeech {
                     false,
                 )
             } else {
-                let vectors = embed_windows(&mut turn, &samples, identity, &mut context, |cached, chunk, mask| {
-                    let Some(Cached {
-                        model: EmbeddingContext::Wespeaker(model),
-                        last_used,
-                        ..
-                    }) = cached.as_mut()
-                    else {
-                        return Err(CapabilityError::message("WeSpeaker context unavailable"));
-                    };
-                    let vector = model
-                        .embed_masked(chunk, mask, None)
-                        .map_err(CapabilityError::new)?
-                        .to_vec();
-                    *last_used = Instant::now();
-                    Ok(vector)
-                })?;
+                let vectors = embed_windows(
+                    &mut turn,
+                    &samples,
+                    identity,
+                    &mut context,
+                    |cached, chunk, mask| {
+                        let Some(Cached {
+                            model: EmbeddingContext::Wespeaker(model),
+                            last_used,
+                            ..
+                        }) = cached.as_mut()
+                        else {
+                            return Err(CapabilityError::message("WeSpeaker context unavailable"));
+                        };
+                        let vector = model
+                            .embed_masked(chunk, mask, None)
+                            .map_err(CapabilityError::new)?
+                            .to_vec();
+                        *last_used = Instant::now();
+                        Ok(vector)
+                    },
+                )?;
                 let mut vector = vec![0f32; 256];
                 for window in &vectors {
                     for (sum, value) in vector.iter_mut().zip(window) {
                         *sum += value;
                     }
                 }
-                let backend = if model_id == SPEAKRS_ID { "coreml" } else { "cpu" };
+                let backend = if model_id == SPEAKRS_ID {
+                    "coreml"
+                } else {
+                    "cpu"
+                };
                 (
                     "wespeaker-voxceleb-resnet34",
                     format!("{SPEAKRS_REV}:speakrs-0.7.0:masked-window-v1:{backend}"),

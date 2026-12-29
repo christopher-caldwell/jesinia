@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT s.id, s.run_id, c.data, c.profile_id,\n    (EXISTS (SELECT 1 FROM transcript_members m\n             WHERE m.recording_id = s.recording_id AND m.slot = 'current'\n               AND m.kind = 'import' AND m.source_id = s.id)\n     OR EXISTS (SELECT 1 FROM transcript_members m\n                WHERE m.recording_id = s.recording_id AND m.slot = 'current'\n                  AND m.kind = 'run' AND m.source_id = s.run_id)) AS \"in_current!: bool\",\n    (EXISTS (SELECT 1 FROM transcript_members m\n             WHERE m.recording_id = s.recording_id AND m.slot = 'original'\n               AND m.kind = 'import' AND m.source_id = s.id)\n     OR EXISTS (SELECT 1 FROM transcript_members m\n                WHERE m.recording_id = s.recording_id AND m.slot = 'original'\n                  AND m.kind = 'run' AND m.source_id = s.run_id)) AS \"in_original!: bool\"\nFROM segments s\nJOIN corrections c ON c.segment_id = s.id\nWHERE s.recording_id = ?1\nORDER BY s.id, c.sequence\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "run_id",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "data",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "profile_id",
+        "ordinal": 3,
+        "type_info": "Text"
+      },
+      {
+        "name": "in_current!: bool",
+        "ordinal": 4,
+        "type_info": "Null"
+      },
+      {
+        "name": "in_original!: bool",
+        "ordinal": 5,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "c0dacf23d6be9c43c01b190b3913d2559d4b786b4df948005c35fb15380a79b5"
+}

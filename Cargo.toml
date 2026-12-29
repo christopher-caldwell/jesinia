@@ -4,7 +4,7 @@ members = ["crates/domain", "crates/application", "crates/database", "crates/inf
 exclude = ["vendor/gpui", "vendor/gpui-apple", "vendor/gpui-base", "vendor/taffy"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 rust-version = "1.99"
 license = "GPL-3.0-or-later"

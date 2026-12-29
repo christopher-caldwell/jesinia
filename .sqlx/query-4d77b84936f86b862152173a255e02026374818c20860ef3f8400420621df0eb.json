@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH plans AS NOT MATERIALIZED (\n    SELECT id FROM owned_audio_removal_plans WHERE recording_id = ?1 LIMIT ?2\n), intents AS NOT MATERIALIZED (\n    SELECT i.plan_id, i.restored_at_ms, i.released_at_ms\n    FROM plans p CROSS JOIN owned_audio_removal_intents i\n    WHERE i.plan_id = p.id AND i.recording_id = ?1\n), intent_totals AS (\n    SELECT count(*) AS total, count(restored_at_ms) AS restored, count(released_at_ms) AS released\n    FROM intents\n), release_totals AS (\n    SELECT count(*) AS total,\n        count(*) FILTER (WHERE outcome IS NULL) AS pending,\n        count(*) FILTER (WHERE outcome = 'verified_unlink') AS verified,\n        count(*) FILTER (WHERE outcome = 'absence_after_intent') AS absent\n    FROM (\n        SELECT r.outcome FROM intents i\n        CROSS JOIN owned_audio_payload_releases r WHERE r.plan_id = i.plan_id LIMIT ?2\n    )\n)\nSELECT json_object(\n    'reviewed_plans', (SELECT count(*) FROM plans),\n    'intents', i.total,\n    'live_intent', json(iif(EXISTS (\n        SELECT 1 FROM owned_audio_removal_intents\n        WHERE recording_id = ?1 AND restored_at_ms IS NULL AND released_at_ms IS NULL\n    ), 'true', 'false')),\n    'live_settled_intent', json(iif(EXISTS (\n        SELECT 1 FROM owned_audio_removal_intents\n        WHERE recording_id = ?1 AND restored_at_ms IS NULL AND released_at_ms IS NULL\n            AND settled_at_ms IS NOT NULL\n    ), 'true', 'false')),\n    'restored_intents', i.restored,\n    'released_intents', i.released,\n    'recovery_entries', (SELECT count(*) FROM (\n        SELECT 1 FROM intents h CROSS JOIN owned_audio_recovery_entries e\n        WHERE e.plan_id = h.plan_id LIMIT ?2\n    )),\n    'release_rows', r.total,\n    'pending_release_rows', r.pending,\n    'verified_unlinks', r.verified,\n    'observed_absences', r.absent\n) AS \"inventory!: String\"\nFROM intent_totals i CROSS JOIN release_totals r\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "inventory!: String",
+        "ordinal": 0,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "4d77b84936f86b862152173a255e02026374818c20860ef3f8400420621df0eb"
+}

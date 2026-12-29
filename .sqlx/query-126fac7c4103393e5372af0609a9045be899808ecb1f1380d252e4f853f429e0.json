@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE content_removal_intents SET state = 'prepared', prepared_at_ms = ?2\nWHERE operation_id = ?1 AND state = 'pending' AND authorized_at_ms <= ?2\n    AND NOT EXISTS (SELECT 1 FROM runs r\n                    WHERE r.recording_id = content_removal_intents.recording_id AND r.status = 'running')\n    AND NOT EXISTS (SELECT 1 FROM meeting_assistance_automatic a\n                    WHERE a.recording_id = content_removal_intents.recording_id AND a.outcome IS NULL)\nRETURNING operation_id\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "operation_id",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "126fac7c4103393e5372af0609a9045be899808ecb1f1380d252e4f853f429e0"
+}

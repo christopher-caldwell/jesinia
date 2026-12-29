@@ -1,5 +1,11 @@
 use super::*;
 use async_trait::async_trait;
+use futures_util::TryStreamExt;
+use parakeet_application::transcripts::{
+    RecordingOriginal, TranscriptAvailability, TranscriptSelection, TranscriptSelectionQueries,
+};
+use sqlx::SqliteConnection;
+
 #[async_trait]
 impl parakeet_application::audio_locations::AudioLocationWrites for SqliteStore {
     async fn replace_locator(
@@ -51,6 +57,36 @@ impl RecordingRow {
     }
 }
 #[async_trait]
+impl RecordingListEntryQueries for SqliteStore {
+    async fn recording_list_entry(
+        &self,
+        id: &str,
+        search: Option<&str>,
+    ) -> Result<Option<RecordingListEntry>, PersistenceError> {
+        let mut tx = self.pool.begin().await.map_err(PersistenceError::new)?;
+        let Some(row) = sqlx::query_file_as!(RecordingRow, "src/library/get.sql", id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(PersistenceError::new)?
+        else {
+            return Ok(None);
+        };
+        let matches_search = match search {
+            Some(search) => sqlx::query_file_scalar!("src/library/matches_search.sql", id, search)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(PersistenceError::new)?,
+            None => true,
+        };
+        let recording = row.domain()?;
+        tx.commit().await.map_err(PersistenceError::new)?;
+        Ok(Some(RecordingListEntry {
+            recording,
+            matches_search,
+        }))
+    }
+}
+#[async_trait]
 impl LibraryQueries for SqliteStore {
     async fn list(&self, search: Option<&str>) -> Result<Vec<Recording>, PersistenceError> {
         sqlx::query_file_as!(RecordingRow, "src/library/list.sql", search)
@@ -77,13 +113,16 @@ impl LibraryQueries for SqliteStore {
             .iter()
             .map(|r| decode(&r.data))
             .collect::<Result<_, _>>()?;
-        let segments = sqlx::query_file!("src/library/segments.sql", id)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(PersistenceError::new)?
-            .iter()
-            .map(|r| decode(&r.data))
-            .collect::<Result<_, _>>()?;
+        let mut segments = selected_segments(&mut tx, id, "current").await?;
+        // Keep untimed rows last without making SQLite sort full JSON payloads.
+        segments.sort_unstable_by(|a, b| {
+            (a.start_ms.is_none(), a.start_ms, a.ordinal, &a.id).cmp(&(
+                b.start_ms.is_none(),
+                b.start_ms,
+                b.ordinal,
+                &b.id,
+            ))
+        });
         let runs = sqlx::query_file!("src/runs/list.sql", id)
             .fetch_all(&mut *tx)
             .await
@@ -116,6 +155,85 @@ impl LibraryQueries for SqliteStore {
         Ok(Some(detail))
     }
 }
+
+async fn selected_segments(
+    connection: &mut SqliteConnection,
+    id: &str,
+    slot: &str,
+) -> Result<Vec<TranscriptSegment>, PersistenceError> {
+    // Decode as rows arrive so a long meeting never needs a second full
+    // transcript of serialized segments alongside the reader's data.
+    let mut rows = sqlx::query_file_scalar!("src/library/segments.sql", id, slot).fetch(connection);
+    let mut segments = Vec::new();
+    while let Some(data) = rows.try_next().await.map_err(PersistenceError::new)? {
+        segments.push(decode(&data)?);
+    }
+    Ok(segments)
+}
+
+fn availability(selected: bool, has_segments: bool) -> TranscriptAvailability {
+    match (selected, has_segments) {
+        (_, true) => TranscriptAvailability::HasSegments,
+        (true, false) => TranscriptAvailability::Empty,
+        (false, false) => TranscriptAvailability::Absent,
+    }
+}
+
+pub(crate) async fn selection(
+    connection: &mut SqliteConnection,
+    id: &str,
+) -> Result<Option<TranscriptSelection>, PersistenceError> {
+    Ok(
+        sqlx::query_file!("src/library/transcript_selection.sql", id)
+            .fetch_optional(connection)
+            .await
+            .map_err(PersistenceError::new)?
+            .map(|row| TranscriptSelection {
+                revision: row.revision,
+                correction_sequence: row.correction_sequence,
+                current_ambiguous: row.current_ambiguous,
+                history_ambiguous: row.history_ambiguous,
+                current: availability(row.current_selected, row.current_has_segments),
+                original: availability(row.original_selected, row.original_has_segments),
+            }),
+    )
+}
+
+#[async_trait]
+impl TranscriptSelectionQueries for SqliteStore {
+    async fn transcript_selection(
+        &self,
+        id: &str,
+    ) -> Result<Option<TranscriptSelection>, PersistenceError> {
+        let mut connection = self.pool.acquire().await.map_err(PersistenceError::new)?;
+        selection(&mut connection, id).await
+    }
+
+    async fn original_transcript(
+        &self,
+        id: &str,
+    ) -> Result<Option<RecordingOriginal>, PersistenceError> {
+        let mut tx = self.pool.begin().await.map_err(PersistenceError::new)?;
+        let Some(selection) = selection(&mut tx, id).await? else {
+            return Ok(None);
+        };
+        let segments = match selection.original {
+            TranscriptAvailability::Absent => None,
+            TranscriptAvailability::Empty => Some(Vec::new()),
+            TranscriptAvailability::HasSegments => {
+                let mut segments = selected_segments(&mut tx, id, "original").await?;
+                order_segments(&mut segments);
+                Some(segments)
+            }
+        };
+        tx.commit().await.map_err(PersistenceError::new)?;
+        Ok(Some(RecordingOriginal {
+            selection,
+            segments,
+        }))
+    }
+}
+
 #[async_trait]
 impl LibraryWrites for SqliteStore {
     async fn import(&self, b: &ImportBundle) -> Result<bool, PersistenceError> {
@@ -144,6 +262,11 @@ impl LibraryWrites for SqliteStore {
             return Ok(false);
         }
         for t in &b.tracks {
+            if t.recording_id != r.id {
+                return Err(PersistenceError::new(std::io::Error::other(
+                    "import track belongs to another recording",
+                )));
+            }
             let data = encode(t)?;
             sqlx::query_file!("src/library/track.sql", t.id, t.recording_id, data)
                 .execute(&mut *tx)
@@ -151,6 +274,11 @@ impl LibraryWrites for SqliteStore {
                 .map_err(PersistenceError::new)?;
         }
         for s in &b.segments {
+            if s.recording_id != r.id {
+                return Err(PersistenceError::new(std::io::Error::other(
+                    "import segment belongs to another recording",
+                )));
+            }
             let data = encode(s)?;
             let ordinal = s.ordinal as i64;
             sqlx::query_file!(
@@ -166,6 +294,14 @@ impl LibraryWrites for SqliteStore {
             .await
             .map_err(PersistenceError::new)?;
         }
+        sqlx::query_file!("src/library/initialize_transcript.sql", r.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(PersistenceError::new)?;
+        sqlx::query_file!("src/library/select_imported_transcript.sql", r.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(PersistenceError::new)?;
         tx.commit().await.map_err(PersistenceError::new)?;
         Ok(true)
     }

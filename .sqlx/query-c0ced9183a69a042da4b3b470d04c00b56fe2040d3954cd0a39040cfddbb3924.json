@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT count(*) AS \"total!: i64\"\nFROM transcript_candidate_sources p\nJOIN segments s ON s.recording_id = p.recording_id AND s.run_id = p.run_id\nWHERE p.candidate_id = ?1\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "total!: i64",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c0ced9183a69a042da4b3b470d04c00b56fe2040d3954cd0a39040cfddbb3924"
+}

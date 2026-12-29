@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE owned_audio_removal_plans\nSET cancelled_at_ms = ?2\nWHERE id = ?1 AND cancelled_at_ms IS NULL\n    AND NOT EXISTS (\n        SELECT 1 FROM owned_audio_removal_intents i\n        WHERE (i.recording_id = owned_audio_removal_plans.recording_id AND i.restored_at_ms IS NULL AND i.released_at_ms IS NULL)\n            OR i.plan_id = owned_audio_removal_plans.id\n    )\nRETURNING id\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7ffac1fbe9673cc0fab952092d042cb7639927c583ed05363a00b12a107e9ac3"
+}

@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT s.track_id, s.run_id, r.status AS \"status?\",\n       s.usable_full_source AS \"usable_full_source!: bool\"\nFROM transcript_candidate_sources s\nLEFT JOIN runs r ON r.recording_id = s.recording_id AND r.id = s.run_id\nWHERE s.candidate_id = ?1\nORDER BY s.track_id\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "track_id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "run_id",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "status?",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "usable_full_source!: bool",
+        "ordinal": 3,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "e208142ae3a47c78afccaa6adfdcff4048bf3a3c33b3d332bd66e88018e9a299"
+}

@@ -18,8 +18,8 @@ struct Generator {
 }
 #[async_trait]
 impl MeetingTextGeneration for Generator {
-    async fn check(&self, _: MeetingProvider) -> Result<(), CapabilityError> {
-        Ok(())
+    async fn check(&self, _: MeetingProvider) -> Result<Vec<String>, CapabilityError> {
+        Ok(vec![])
     }
     async fn generate(
         &self,
@@ -76,6 +76,9 @@ impl Fixture {
             store.clone(),
             store.clone(),
             provider.clone(),
+            Arc::new(
+                parakeet_infrastructure::recording_work::LocalRecordingWorkOwnership::new(&path),
+            ),
         ));
         store.import(&ImportBundle {
             recording: Recording {

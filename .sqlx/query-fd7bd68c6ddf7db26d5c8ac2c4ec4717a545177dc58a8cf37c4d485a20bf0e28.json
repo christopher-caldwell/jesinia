@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO automatic_retention_jobs(\n    operation_id, review_id, recording_id, kind, enabled_token, evidence_revision, due_at_ms\n)\nSELECT ?1, ?2, ?3, ?4, p.enabled_token, p.evidence_revision, ?8\nFROM content_retention_policy p\nWHERE p.id = 1 AND p.enabled_token = ?5 AND p.revision = ?6 AND p.evidence_revision = ?7\nON CONFLICT DO NOTHING\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 8
+    },
+    "nullable": []
+  },
+  "hash": "fd7bd68c6ddf7db26d5c8ac2c4ec4717a545177dc58a8cf37c4d485a20bf0e28"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO transcript_deletions(operation_id, review_id, recording_id, scope, review_revision, started_at_ms, library_identity)\nSELECT i.operation_id, i.review_id, i.recording_id, r.scope, i.review_revision, ?2, ?3\nFROM content_removal_intents i JOIN content_removal_reviews r ON r.id = i.review_id\nJOIN recordings source ON source.id = i.recording_id\nWHERE i.operation_id = ?1 AND i.state = 'prepared'\n    AND source.source_key GLOB 'parakeet:capture:*' AND i.prepared_at_ms <= ?2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "d9960ad29aa868cc77fb9163db2545e6f9dc1a4375740ebde96a87b1a30179a7"
+}

@@ -43,3 +43,30 @@ fn refused_settings_leave_no_performance_evidence_file() {
     assert!(!error.contains("PARAKEET_PERFORMANCE_DIR"), "{error}");
     assert!(!tmp.path().join("app-events.jsonl").exists());
 }
+
+#[test]
+fn duplicate_process_exits_before_opening_the_selected_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let owner = parakeet_infrastructure::native::claim_desktop(tmp.path())
+        .unwrap()
+        .unwrap();
+    let launch = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_parakeet-desktop"))
+            .arg("--data-root")
+            .arg(tmp.path())
+            .env_remove("PARAKEET_RESERVATION")
+            .env_remove("PARAKEET_RESERVATION_FAULTS")
+            .env_remove("PARAKEET_PERFORMANCE_DIR")
+            .output()
+            .unwrap()
+    };
+    let duplicate = launch();
+    assert!(duplicate.status.success(), "{:?}", duplicate);
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    drop(owner);
+    assert!(
+        !launch().status.success(),
+        "the first process would have opened the database"
+    );
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+}

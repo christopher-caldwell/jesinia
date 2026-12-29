@@ -363,3 +363,16 @@ mod tests {
         assert!(root.join("loop").is_symlink());
     }
 }
+
+mod artifact_inventory;
+pub use artifact_inventory::LocalRecoveryArtifactInspection;
+mod content_activity;
+pub(crate) mod content_audio;
+mod exact_files;
+pub use exact_files::LocalExactOwnedFileInspection;
+mod processing_inventory;
+pub use content_activity::LocalContentActivity;
+pub(crate) use content_activity::playback_access;
+pub use content_audio::{LocalAudioPayloadRelease, LocalAudioRemovalLocking};
+
+pub use processing_inventory::LocalProcessingArtifactInspection;

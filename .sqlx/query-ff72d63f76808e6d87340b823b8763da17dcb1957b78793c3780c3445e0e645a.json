@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT recording_id,\n       json_extract(data, '$.configuration.transcript_candidate.candidate_id') AS \"candidate_id!: String\",\n       json_extract(data, '$.configuration.transcript_initialization') AS \"initialization: String\"\nFROM runs\nWHERE id = ?1\n  AND json_type(data, '$.configuration.transcript_candidate.candidate_id') = 'text'\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "recording_id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "candidate_id!: String",
+        "ordinal": 1,
+        "type_info": "Null"
+      },
+      {
+        "name": "initialization: String",
+        "ordinal": 2,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "ff72d63f76808e6d87340b823b8763da17dcb1957b78793c3780c3445e0e645a"
+}

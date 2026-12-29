@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT s.data AS \"data!: String\"\nFROM transcript_candidate_sources p\nJOIN segments s ON s.recording_id = p.recording_id AND s.run_id = p.run_id\nWHERE p.candidate_id = ?1\nORDER BY p.track_id, coalesce(s.start_ms, 9223372036854775807),\n         json_extract(s.data, '$.track_id'), s.ordinal, s.id\nLIMIT ?2 OFFSET ?3\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "data!: String",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "34adfa93889b4f6705804a32c24929f3d6bcf6abd510a41d278dc119723229a2"
+}

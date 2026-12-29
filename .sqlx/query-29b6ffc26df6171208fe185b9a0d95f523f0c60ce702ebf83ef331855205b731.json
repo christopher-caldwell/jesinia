@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (\n    SELECT 1 FROM owned_audio_removal_intents WHERE recording_id = ?1 AND restored_at_ms IS NULL AND released_at_ms IS NULL\n) AS \"reserved!: bool\"\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "reserved!: bool",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "29b6ffc26df6171208fe185b9a0d95f523f0c60ce702ebf83ef331855205b731"
+}

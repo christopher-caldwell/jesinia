@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE owned_audio_removal_intents SET restoring_at_ms = ?3\nWHERE plan_id = ?1 AND reviewed_digest = ?2 AND restoring_at_ms IS NULL\n    AND settled_at_ms IS NULL\nRETURNING plan_id\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "plan_id",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7ad9fafb8d1059ff2449cdd1b7f9d80cbff8a5a579d8a979a954efe8ff9b6c48"
+}

@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT json_array(d.recording_id, d.candidate_id, d.decision, d.expected_revision, d.resulting_revision, d.finalization_id, d.analysis_id) AS \"header!: String\",\n       d.run_ids AS \"body?: String\",\n       coalesce((NOT EXISTS (SELECT 1 FROM transcript_state t WHERE t.recording_id = d.recording_id AND t.revision >= d.resulting_revision)\n        OR (d.decision = 'accept' AND json_array_length(d.run_ids) = 0)\n        OR json_array_length(d.run_ids) > 128\n        OR (CASE WHEN json_array_length(d.run_ids) <= 128 THEN\n          (SELECT count(DISTINCT value) <> count(*) FROM json_each(d.run_ids))\n          OR EXISTS (\n            SELECT 1 FROM json_each(d.run_ids) j\n            WHERE j.type IS NOT 'text' OR NOT EXISTS (\n                SELECT 1 FROM runs r WHERE r.recording_id = d.recording_id AND r.id = j.value\n                    AND r.kind = 'transcription' AND (d.decision = 'discard' OR r.status = 'completed')\n                    AND json_extract(r.data, '$.configuration.transcript_candidate.candidate_id') = d.candidate_id\n                    AND (d.finalization_id IS NULL OR json_extract(r.data, '$.configuration.meeting_finalization_id') = d.finalization_id)\n                    AND (d.analysis_id IS NULL OR json_extract(r.data, '$.configuration.meeting_analysis_id') = d.analysis_id)\n            )\n          ) ELSE 0 END)), 0) AS \"invalid!: bool\"\nFROM transcript_candidate_decisions d WHERE d.recording_id = ?1 ORDER BY d.candidate_id\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "header!: String",
+        "ordinal": 0,
+        "type_info": "Null"
+      },
+      {
+        "name": "body?: String",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "invalid!: bool",
+        "ordinal": 2,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      null,
+      false,
+      null
+    ]
+  },
+  "hash": "ebfa237a51c1be88fa3d308cb3ed48a94a01824deb17a854b382846b2ba6bd59"
+}

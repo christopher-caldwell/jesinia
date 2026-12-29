@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (\n    SELECT 1 FROM runs WHERE recording_id = ?1 AND status = 'running'\n) AS \"active!: bool\"\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "active!: bool",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7929b7bb8b65a5df4e0a2560a7bc1d3bb50b34cb41ccac7afaa00087f54446b5"
+}

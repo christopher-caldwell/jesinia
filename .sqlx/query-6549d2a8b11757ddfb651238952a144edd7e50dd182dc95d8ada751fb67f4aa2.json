@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE transcript_candidate_sources SET usable_full_source = 1\nWHERE candidate_id = ?1 AND track_id = ?2 AND run_id = ?3\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "6549d2a8b11757ddfb651238952a144edd7e50dd182dc95d8ada751fb67f4aa2"
+}

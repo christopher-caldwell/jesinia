@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH page AS MATERIALIZED (\n    SELECT id\n    FROM recordings\n    -- Text IDs sort before the BLOB bound when no exact ID is requested.\n    WHERE id >= ?1 AND id IS NOT ?2 AND id <= coalesce(?4, X'FF')\n    ORDER BY id\n    LIMIT ?3\n)\nSELECT page.id AS \"recording_id!: String\",\n    json_object(\n        'recording_id', page.id,\n        'source_key', record.source_key,\n        'source_kind', record.source_kind,\n        'capture_mode', json_extract(record.metadata, '$.capture_mode'),\n        'recorded_at', record.created_at,\n        'protected', json(iif(coalesce(p.keep_indefinitely, 0) = 1, 'true', 'false')),\n        'transcript_deleted', json(iif(EXISTS (\n            SELECT 1 FROM transcript_deletions d WHERE d.recording_id = page.id\n              AND d.scope = 'transcript_only' AND d.completed_at_ms IS NOT NULL\n        ), 'true', 'false')),\n        'current_revision', s.revision,\n        'current_ambiguous', json(iif(s.current_ambiguous = 1, 'true', 'false')),\n        'imported_current', json(iif(EXISTS (\n            SELECT 1 FROM transcript_members m\n            WHERE m.recording_id = page.id AND m.slot = 'current' AND m.kind = 'import'\n        ), 'true', 'false')),\n        'pending_preview_id', c.id,\n        'active_run', json(iif(EXISTS (\n            SELECT 1 FROM runs r WHERE r.recording_id = page.id AND r.status = 'running'\n        ), 'true', 'false')),\n        'partial_capture', json(iif(\n            json_extract(record.metadata, '$.state') IN ('recovered_partial', 'partial_needs_inspection')\n            OR json_array_length(record.metadata, '$.capture.errors') > 0\n            OR json_array_length(record.metadata, '$.capture.captureReport.interruptedSources') > 0,\n            'true', 'false')),\n        'capture_stop', json_extract(record.metadata, '$.capture.stop_reason'),\n        'microphone_requested', json(iif(json_extract(record.metadata, '$.capture.requestedMicrophoneUID') IS NOT NULL, 'true', 'false')),\n        'system_requested', json(iif(json_extract(record.metadata, '$.capture.requestedSystemAudio') = 1, 'true', 'false')),\n        'finalization_status', CASE WHEN json_extract(record.metadata, '$.meeting_finalization') IS NOT NULL\n            THEN CASE WHEN json_type(record.metadata, '$.meeting_finalization.status') = 'text'\n                THEN json_extract(record.metadata, '$.meeting_finalization.status') ELSE '?' END END,\n        'finalization_failures', json(iif(json_array_length(record.metadata, '$.meeting_finalization.failures') > 0, 'true', 'false')),\n        'finalization_track_ids', CASE WHEN json_array_length(record.metadata, '$.meeting_finalization.track_ids') <= 16\n            THEN json_extract(record.metadata, '$.meeting_finalization.track_ids') END,\n        'needs_analysis', json(iif(json_extract(record.metadata, '$.meeting_finalization.speaker_analysis') IS NOT NULL, 'true', 'false')),\n        'analysis_status', CASE WHEN json_extract(record.metadata, '$.meeting_analysis') IS NOT NULL\n            THEN CASE WHEN json_type(record.metadata, '$.meeting_analysis.status') = 'text'\n                THEN json_extract(record.metadata, '$.meeting_analysis.status') ELSE '?' END END\n    ) AS \"facts!: String\"\nFROM page\nCROSS JOIN recordings record ON record.id = page.id\nLEFT JOIN content_protection p ON p.recording_id = page.id\nLEFT JOIN transcript_state s ON s.recording_id = page.id\nLEFT JOIN transcript_candidates c ON c.recording_id = page.id\nORDER BY page.id\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "recording_id!: String",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "facts!: String",
+        "ordinal": 1,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "9cf733767f8845004936bcf94a1b0d08aba3e8c0de905bc7b3b1c9a23934f106"
+}

@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT enabled_token FROM content_retention_policy WHERE id = 1\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "enabled_token",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "ea9024ab880a77aeb87c122e3905e9ca94cc4671f6d7b1639f07c3d9eea399a4"
+}

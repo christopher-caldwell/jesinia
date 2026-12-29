@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT json_object(\n    'id', id,\n    'receipt_id', CASE WHEN json_type(data, '$.id') = 'text' THEN json_extract(data, '$.id') END,\n    'receipt_recording_id', CASE WHEN json_type(data, '$.recording_id') = 'text' THEN json_extract(data, '$.recording_id') END,\n    'status', CASE WHEN json_type(data, '$.status') = 'text' THEN json_extract(data, '$.status') END,\n    'failed', json(iif(json_extract(data, '$.failure') IS NOT NULL, 'true', 'false')),\n    'insertion', CASE WHEN json_type(data, '$.insertion') = 'object' THEN json_object(\n        'method', json_extract(data, '$.insertion.method'),\n        'verification', json_extract(data, '$.insertion.verification'),\n        'clipboard_status', json_extract(data, '$.insertion.clipboard_status')\n    ) END\n) AS \"fact!: String\"\nFROM dictations\nWHERE recording_id = ?1\nLIMIT 2\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "fact!: String",
+        "ordinal": 0,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "337e52a96bc7d4264ce5a48663f243c6138f5a844b471f12929400e129b4b10d"
+}

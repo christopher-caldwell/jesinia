@@ -12,32 +12,70 @@ pub struct CorrectionState {
     pub speaker: Option<SpeakerOverride>,
     pub can_undo: bool,
 }
-/// Corrections are immutable revisions. Text changes inherit speaker state;
-/// explicit Unknown survives them, while undo restores the previous revision.
-pub fn resolve(segment_id: &str, history: &[Correction]) -> CorrectionState {
-    let mut active: Vec<&Correction> = vec![];
-    for revision in history.iter().filter(|r| r.segment_id == segment_id) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CorrectionEventState {
+    Kept,
+    Undone,
+    Undo,
+}
+
+/// Visit one segment's revisions newest first. Undo events cancel preceding
+/// edits in LIFO order. Text comes from the newest surviving edit, and
+/// speaker state can come from an older surviving edit.
+#[derive(Default)]
+pub struct CorrectionHistory {
+    pending_undos: usize,
+    state: CorrectionState,
+}
+
+impl CorrectionHistory {
+    pub fn visit(&mut self, revision: &Correction) -> CorrectionEventState {
         if revision.action == "undo" {
-            active.pop();
-        } else {
-            active.push(revision);
+            self.pending_undos += 1;
+            return CorrectionEventState::Undo;
         }
+        if self.pending_undos > 0 {
+            self.pending_undos -= 1;
+            return CorrectionEventState::Undone;
+        }
+        if !self.state.can_undo {
+            self.state.text.clone_from(&revision.replacement_text);
+            self.state.can_undo = true;
+        }
+        if self.state.speaker.is_none() {
+            self.state.speaker = match revision.action.as_str() {
+                "unknown" | "reject" => Some(SpeakerOverride::Unknown),
+                "assign" => Some(
+                    revision
+                        .profile_id
+                        .clone()
+                        .map_or(SpeakerOverride::Unknown, SpeakerOverride::Profile),
+                ),
+                _ => None,
+            };
+        }
+        CorrectionEventState::Kept
     }
-    let speaker = active.iter().rev().find_map(|r| match r.action.as_str() {
-        "unknown" | "reject" => Some(SpeakerOverride::Unknown),
-        "assign" => Some(
-            r.profile_id
-                .clone()
-                .map(SpeakerOverride::Profile)
-                .unwrap_or(SpeakerOverride::Unknown),
-        ),
-        _ => None,
-    });
-    CorrectionState {
-        text: active.last().and_then(|r| r.replacement_text.clone()),
-        speaker,
-        can_undo: !active.is_empty(),
+
+    pub fn state(&self) -> &CorrectionState {
+        &self.state
     }
+
+    pub fn finish(self) -> CorrectionState {
+        self.state
+    }
+}
+
+pub fn resolve(segment_id: &str, history: &[Correction]) -> CorrectionState {
+    let mut resolved = CorrectionHistory::default();
+    for revision in history
+        .iter()
+        .rev()
+        .filter(|revision| revision.segment_id == segment_id)
+    {
+        resolved.visit(revision);
+    }
+    resolved.finish()
 }
 #[cfg(test)]
 mod tests {
@@ -85,5 +123,32 @@ mod tests {
         assert!(state.speaker.is_none());
         assert!(state.can_undo);
         assert_eq!(state.text.as_deref(), Some("words"));
+    }
+    #[test]
+    fn reverse_history_marks_undone_rows_without_dropping_older_speaker_state() {
+        let history = [
+            r("undo", None, None), // There was no edit to undo yet.
+            r("assign", Some("person"), None),
+            r("unknown", None, None),
+            r("text", None, Some("undone text")),
+            r("undo", None, None),
+            r("undo", None, None),
+            r("text", None, Some("current text")),
+        ];
+        let mut scan = CorrectionHistory::default();
+        let effects = history
+            .iter()
+            .rev()
+            .map(|event| scan.visit(event))
+            .collect::<Vec<_>>();
+        use CorrectionEventState::*;
+        assert_eq!(effects, [Kept, Undo, Undo, Undone, Undone, Kept, Undo]);
+        let state = scan.finish();
+        assert_eq!(state.text.as_deref(), Some("current text"));
+        assert_eq!(
+            state.speaker,
+            Some(SpeakerOverride::Profile("person".into()))
+        );
+        assert!(state.can_undo);
     }
 }

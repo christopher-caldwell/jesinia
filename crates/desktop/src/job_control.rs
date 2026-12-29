@@ -7,64 +7,143 @@ impl Workbench {
         }
         self.job_monitor_running = true;
         let service = self.recovery.clone();
-        let library = self.library.clone();
         let runtime = self.runtime.clone();
         cx.spawn(async move |this, cx| {
             let mut first = true;
             loop {
-                cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
                 let keep = this.update(cx, |this, _| {
                     if first {
                         first = false;
                         return true;
                     }
-                    if this.pending == 0 && this.area != Area::Jobs && this.pending_jobs.is_empty() {
+                    if !this.busy()
+                        && this.meeting_work.active.is_none()
+                        && this.pending_jobs.is_empty()
+                    {
                         this.job_monitor_running = false;
                         false
                     } else {
                         true
                     }
                 });
-                if !matches!(keep, Ok(true)) { break; }
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
                 let service = service.clone();
                 let result = runtime.spawn(async move { service.pending().await }).await;
                 let Ok(Ok(jobs)) = result else {
                     let _ = this.update(cx, |this, cx| {
                         this.job_monitor_running = false;
-                        this.last_error = Some("Unable to refresh processing progress; choose Refresh to try again".into());
+                        this.last_error = Some(
+                            "Unable to refresh processing progress; choose Refresh to try again"
+                                .into(),
+                        );
                         cx.notify();
                     });
                     break;
                 };
-                let ended = this.update(cx, |this, cx| {
-                    if serde_json::to_value(&jobs).ok() == serde_json::to_value(&this.pending_jobs).ok() {
-                        return None;
-                    }
-                    let ended = this.detail.as_ref().filter(|detail| {
-                        this.pending_jobs.iter().any(|run| run.recording_id == detail.recording.id && !jobs.iter().any(|job| job.id == run.id))
-                    }).map(|detail| detail.recording.id.clone());
-                    this.pending_jobs = jobs;
-                    cx.notify();
-                    ended
-                });
-                match ended {
-                    Ok(Some(id)) => {
-                        let library = library.clone();
-                        let result = runtime.spawn(async move { library.show(&id).await.map(reader::Document::new) }).await;
-                        let _ = this.update(cx, |this, cx| {
-                            match result {
-                                Ok(Ok(detail)) => this.receive_detail(detail),
-                                _ => this.last_error = Some("Processing stopped, but its recording could not be refreshed. Reopen the recording to retry.".into()),
-                            }
-                            // A background refresh must preserve cancellation/failure feedback.
-                            cx.notify();
+                if this
+                    .update(cx, |this, cx| {
+                        if serde_json::to_value(&jobs).ok()
+                            == serde_json::to_value(&this.pending_jobs).ok()
+                        {
+                            return;
+                        }
+                        let ended = this.requested_recording.clone().filter(|id| {
+                            this.pending_jobs.iter().any(|run| {
+                                &run.recording_id == id && !jobs.iter().any(|job| job.id == run.id)
+                            })
                         });
-                    },
-                    Ok(None) => {},
-                    Err(_) => break,
+                        let meetings: std::collections::BTreeSet<_> = this
+                            .pending_jobs
+                            .iter()
+                            .filter(|run| {
+                                run.configuration["meeting_finalization_id"].is_string()
+                                    && !jobs.iter().any(|job| job.id == run.id)
+                            })
+                            .map(|run| run.recording_id.clone())
+                            .collect();
+                        this.pending_jobs = jobs;
+                        if let Some(id) = ended
+                            && !meetings.contains(&id)
+                        {
+                            this.refresh_meeting_reader(&id, cx);
+                        }
+                        for id in meetings {
+                            this.meeting_recording_changed(id, cx);
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
                 }
             }
-        }).detach();
+        })
+        .detach();
+    }
+    pub(super) fn processing_page(&self, cx: &mut Context<Self>) -> Div {
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                button("refresh-jobs", "Refresh").on_click(cx.listener(|this, _, _, cx| {
+                    this.refresh_capture_recovery(cx);
+                    let service = this.recovery.clone();
+                    this.task(
+                        "Reading pending jobs",
+                        async move { Ok(Update::Jobs(service.pending().await?)) },
+                        cx,
+                    );
+                })),
+            )
+            .child(
+                button("recover-jobs", "Check for interrupted work").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        let service = this.recovery.clone();
+                        this.task(
+                            "Checking for interrupted work",
+                            async move {
+                                let report = service.recover().await?;
+                                Ok(Update::Recovered(report, service.pending().await?))
+                            },
+                            cx,
+                        );
+                    },
+                )),
+            );
+        let mut view = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(page_header("Processing", actions))
+            .child(self.interrupted_captures(cx));
+        if !self.pending_jobs.is_empty() {
+            view = view.child(status_tag(
+                format!("{} in progress", self.pending_jobs.len()),
+                ACCENT,
+            ));
+            for run in &self.pending_jobs {
+                view = view.child(self.processing_job(run, cx));
+            }
+        } else if self.meeting_work.active.is_some() {
+            view = view.child(supporting("Preparing meeting transcription…"));
+        } else if self.meeting_plans.is_empty() {
+            view = view.child(supporting(
+                "No work in progress. You can retry a transcript from its recording.",
+            ));
+        }
+        if !self.meeting_plans.is_empty() {
+            view = view.child(section_heading("Unfinished meeting transcripts").pt_3());
+        }
+        for (recording, plan) in &self.meeting_plans {
+            view = view.child(self.meeting_card(recording, plan, true, cx));
+        }
+        view
     }
     pub(super) fn processing_job(&self, run: &ProcessingRun, cx: &mut Context<Self>) -> Div {
         let p = &run.result["progress"];
@@ -75,32 +154,43 @@ impl Workbench {
             p["stage"].as_str().unwrap_or("preparing")
         };
         let id = run.id.clone();
-        content_surface()
-            .p_3()
-            .flex()
-            .flex_col()
+        let recording_id = run.recording_id.clone();
+        let plan = run.configuration["meeting_finalization_id"].clone();
+        let title = self
+            .records
+            .iter()
+            .find(|r| r.id == run.recording_id)
+            .map(display::title)
+            .unwrap_or_else(|| "Recording".into());
+        let cancel = button(
+            format!("cancel-job-{}", run.id),
+            if requested {
+                "Cancellation requested"
+            } else {
+                "Cancel processing"
+            },
+        )
+        .disabled(requested)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.cancel_processing_run(id.clone(), recording_id.clone(), plan.clone(), cx);
+        }));
+        settings_panel()
             .gap_2()
-            .child(section_heading(
-                self.records
-                    .iter()
-                    .find(|r| r.id == run.recording_id)
-                    .map(display::title)
-                    .unwrap_or_else(|| "Recording".into()),
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(label(title).min_w_0())
+                    .child(cancel),
+            )
+            .child(status_tag(
+                format!("{} · {}", display::label(stage), model_name(&run.model)),
+                if requested { WARNING } else { ACCENT },
             ))
-            .child(format!(
-                "{} · {}",
-                model_name(&run.model),
-                display::label(stage)
-            ))
-            .child(caption(format!(
-                "{} · Started {}",
-                display::label(&run.kind),
-                display::when(&run.started_at)
-            )))
-            .when(self.show_status_details, |row| {
-                row.child(caption(format!("Run {}", run.id)))
-            })
-            .child(caption(format!(
+            .child(supporting(format!(
                 "{} of {} processed · {} sections saved{}",
                 time_label(p["audio_completed_ms"].as_i64()),
                 time_label(p["audio_total_ms"].as_i64()),
@@ -110,47 +200,54 @@ impl Workbench {
                     .map(|n| format!(" · current section {n}%"))
                     .unwrap_or_default()
             )))
+            .child(caption(format!(
+                "{} · Started {}",
+                display::label(&run.kind),
+                display::when(&run.started_at)
+            )))
+            .when(self.show_status_details, |row| {
+                row.child(caption(format!("Run {}", run.id)))
+            })
             .when(
                 run.configuration["cancellation_mode"] == "at_engine_boundary",
-                |row| row.child(caption("Processing will stop after the current step.")),
+                |row| row.child(supporting("Processing will stop after the current step.")),
             )
-            .child(
-                button(
-                    format!("cancel-job-{}", run.id),
-                    if requested {
-                        "Cancellation requested"
-                    } else {
-                        "Cancel processing"
-                    },
-                )
-                .self_start()
-                .disabled(requested)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let service = this.job_control.clone();
-                    let id = id.clone();
-                    this.task(
-                        "Requesting cancellation",
-                        async move {
-                            let r = service.cancel(&id).await?;
-                            Ok(Update::Message(if r.requested {
-                                "Cancellation requested. Source audio and saved work are retained."
-                                    .into()
-                            } else {
-                                format!("Processing · {}", display::label(&r.status))
-                            }))
-                        },
-                        cx,
-                    );
-                })),
-            )
+    }
+    pub(super) fn cancel_processing_run(
+        &mut self,
+        id: String,
+        recording_id: String,
+        plan: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        let service = self.job_control.clone();
+        self.task(
+            "Requesting cancellation",
+            async move {
+                let run = service.show(&id).await?;
+                if run.recording_id != recording_id
+                    || run.configuration["meeting_finalization_id"] != plan
+                {
+                    return Ok(Update::Message(
+                        "This processing run has changed. Refresh before retrying.".into(),
+                    ));
+                }
+                let r = service.cancel(&id).await?;
+                Ok(Update::Message(if r.requested {
+                    "Cancellation requested. Source audio and saved work are retained.".into()
+                } else {
+                    format!("Processing · {}", display::label(&r.status))
+                }))
+            },
+            cx,
+        );
     }
 }
 
-use parakeet_application::meeting::{FinalizeMeetingInput, MeetingFinalization};
+use parakeet_application::meeting::MeetingFinalization;
 
 #[derive(Clone, Copy)]
 enum MeetingAction {
-    Resume,
     Dismiss,
     Restore,
 }
@@ -192,42 +289,30 @@ fn missing_capture(recording: &Recording, plan: &MeetingFinalization) -> Option<
 impl Workbench {
     fn meeting_action(&mut self, id: String, action: MeetingAction, cx: &mut Context<Self>) {
         let service = self.meeting.clone();
-        let library = self.library.clone();
         let label = match action {
-            MeetingAction::Resume => "Continuing the meeting transcript",
             MeetingAction::Dismiss => "Removing the reminder from Processing",
             MeetingAction::Restore => "Returning the meeting to Processing",
         };
         self.task(
             label,
             async move {
-                let result = match action {
-                    MeetingAction::Resume => {
-                        service
-                            .finalize(FinalizeMeetingInput {
-                                id: id.clone(),
-                                model: None,
-                            })
-                            .await
-                    }
-                    MeetingAction::Dismiss | MeetingAction::Restore => {
-                        service
-                            .set_dismissed(&id, matches!(action, MeetingAction::Dismiss))
-                            .await
-                    }
-                };
-                let detail = library
-                    .show(&id)
-                    .await
-                    .map(reader::Document::new)
-                    .map_err(|e| e.to_string());
-                Ok(Update::MeetingFinalized(
-                    detail,
-                    result.err().map(|e| e.to_string()),
-                ))
+                service
+                    .set_dismissed(&id, matches!(action, MeetingAction::Dismiss))
+                    .await?;
+                Ok(Update::MeetingReminderChanged(id))
             },
             cx,
         );
+    }
+
+    pub(super) fn meeting_running(&self, recording_id: &str, plan_id: Option<&str>) -> bool {
+        self.meeting_work.active.as_deref() == Some(recording_id)
+            || self.pending_jobs.iter().any(|run| {
+                run.recording_id == recording_id
+                    && run.status == "running"
+                    && plan_id.is_some()
+                    && run.configuration["meeting_finalization_id"].as_str() == plan_id
+            })
     }
 
     pub(super) fn meeting_card(
@@ -240,22 +325,16 @@ impl Workbench {
         let id = &recording.id;
         let dismissed = plan.dismissed_at.is_some();
         let unfinished = plan.needs_attention(recording);
-        let running = self
-            .pending_jobs
-            .iter()
-            .any(|r| r.recording_id == *id && r.status == "running");
+        let running = self.meeting_running(id, Some(&plan.id));
         let missing = missing_capture(recording, plan);
-        let mut card = content_surface()
-            .p_3()
-            .flex()
-            .flex_col()
+        let mut card = settings_panel()
             .gap_2()
-            .child(section_heading(if in_queue {
+            .child(label(if in_queue {
                 display::title(recording)
             } else {
                 "Meeting transcript".into()
             }))
-            .child(caption(format!(
+            .child(supporting(format!(
                 "{} · {} of {} sources processed · {}",
                 if in_queue
                     && recording.title_override.is_none()
@@ -282,11 +361,16 @@ impl Workbench {
         } else {
             "Continue from the last saved step."
         };
-        card = card.child(caption(note).text_color(rgb(if unfinished && !running {
-            WARNING
-        } else {
-            MUTED
-        })));
+        card = card.child(status_tag(
+            note,
+            if !unfinished {
+                SUCCESS
+            } else if running {
+                ACCENT
+            } else {
+                WARNING
+            },
+        ));
         for failure in &plan.failures {
             if self.show_status_details {
                 card = card.child(caption(failure.message.clone()));
@@ -299,7 +383,7 @@ impl Workbench {
                 } else {
                     display::problem(&failure.message)
                 };
-                card = card.child(caption(message));
+                card = card.child(supporting(message));
             }
         }
         let mut actions = div().flex().flex_wrap().items_center().gap_2();
@@ -330,9 +414,9 @@ impl Workbench {
                 };
                 actions = actions.child(
                     primary(format!("resume-{}", plan.id), label)
-                        .disabled(self.busy())
+                        .disabled(self.quit.in_progress())
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.meeting_action(target.clone(), MeetingAction::Resume, cx)
+                            this.resume_meeting(target.clone(), cx)
                         })),
                 );
             }
