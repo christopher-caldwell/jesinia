@@ -252,6 +252,14 @@ Minisign verified the local DMG and its `version:0.1.0` comment using a disposab
 
 The first rehearsal used a disposable key. Verification logs are in `.local/release-verification/`.
 
+## Published v0.0.2
+
+[Release v0.0.2](https://github.com/christopher-caldwell/parakeet_local/releases/tag/v0.0.2) points to `1cdb173bb28127346de8bb755041a375246b58c1`. Both public files matched the local pair byte for byte. Minisign verified the trusted comment `version:0.0.2` against the existing public key. The Apple Silicon app passed strict ad-hoc signature checks and remains unnotarized.
+
+A disposable v0.0.1 installation downloaded the update through **Install and Restart** and reopened its selected library. After migration to schema 28, the reader showed the synthetic transcript and title override. Recording identity, SQLite integrity and foreign keys checked out. A second check reported v0.0.2 was current.
+
+The clean release benchmark measured 73.1 MB median idle footprint and 1.03% of one core. Instrumented navigation had 3 late frames out of 240. A separate 41-sample idle check of the updated executable measured 69.4 MB and 2.35% of one core. The executable copies matched byte for byte after stripping their signatures on disposable copies. These short model-free samples do not measure sustained recording or hardware reliability. Private receipts remain in `.local/alpha-release-checks/`.
+
 ## Published v0.0.1
 
 The [first public release](https://github.com/christopher-caldwell/parakeet_local/releases/tag/v0.0.1) was built from the merged release PR at `c3153ed75f8cb80207c2427ad4a8affa633df411`. The local draft-first publish flow promoted it to latest. Both public downloads matched the local artifacts byte for byte. Minisign verified the DMG and the `version:0.0.1` trusted comment with the tracked public key. The mounted app passed strict ad-hoc signature verification.
