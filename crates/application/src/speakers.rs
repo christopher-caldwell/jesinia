@@ -1,6 +1,7 @@
 use super::*;
 use crate::processing::{EmbeddingRequest, VoiceEmbeddings};
-use parakeet_domain::recognition::{IdentityDecision, MatchPolicy, suggest};
+use parakeet_domain::recognition::{IdentityDecision, MatchPolicy, ReferenceScoring, suggest_with_scoring};
+pub const REDIMNET2_B2: &str = "redimnet2-b2";
 operation_error!(ListSpeakersError,sources{Persistence:PersistenceError=>"persistence"},values{});
 operation_error!(ListVoiceExamplesError,sources{Persistence:PersistenceError=>"persistence"},values{});
 operation_error!(CreateSpeakerError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence"},values{});
@@ -8,6 +9,8 @@ operation_error!(RenameSpeakerError,sources{Invalid:ValidationError=>"invalid_in
 operation_error!(DeleteSpeakerError,sources{Persistence:PersistenceError=>"persistence"},values{NotFound=>"not_found"});
 operation_error!(RemoveVoiceExampleError,sources{Persistence:PersistenceError=>"persistence"},values{NotFound=>"not_found"});
 operation_error!(EnrollSpeakerError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence",Embedding:CapabilityError=>"model"},values{NotFound=>"not_found",ConfirmationRequired=>"confirmation_required"});
+operation_error!(RebuildVoiceExampleError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence",Enrollment:EnrollSpeakerError=>"nested"},values{NotFound=>"not_found"});
+operation_error!(TeachSpeakerTurnError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence",Enrollment:EnrollSpeakerError=>"nested"},values{Conflict=>"conflict",ConfirmationRequired=>"confirmation_required"});
 operation_error!(SuggestSpeakerError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence",Embedding:CapabilityError=>"model"},values{NotFound=>"not_found"});
 operation_error!(CorrectSegmentError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence"},values{NotFound=>"not_found",Conflict=>"conflict"});
 operation_error!(UndoCorrectionError,sources{Persistence:PersistenceError=>"persistence"},values{NotFound=>"not_found",Conflict=>"conflict"});
@@ -75,6 +78,58 @@ pub struct EnrollSpeakerInput {
     pub end_ms: i64,
     pub confirmed: bool,
 }
+#[derive(Debug, Clone)]
+pub struct TeachSpeakerTurnInput {
+    pub segment_id: String,
+    pub profile_id: String,
+    pub clip: PlayAudioInput,
+    pub confirmed: bool,
+}
+
+impl RecordingDetail {
+    /// The exact source interval the user can audition before teaching a voice.
+    pub fn reviewed_voice_clip(
+        &self,
+        segment: &TranscriptSegment,
+    ) -> Result<PlayAudioInput, ValidationError> {
+        let track = self
+            .tracks
+            .iter()
+            .find(|track| {
+                Some(&track.id) == segment.track_id.as_ref()
+                    && track.recording_id == segment.recording_id
+                    && track.available
+                    && track.kind != TrackKind::Playback
+            })
+            .ok_or_else(|| {
+                ValidationError("This turn has no available original audio source".into())
+            })?;
+        if self.attributions.iter().any(|evidence| {
+            evidence.segment_id == segment.id
+                && (evidence.overlapping_speech || evidence.anonymous_speakers.len() > 1)
+        }) {
+            return Err(ValidationError(
+                "Choose a clip with one voice speaking alone".into(),
+            ));
+        }
+        let (start_ms, end_ms) = segment_local_bounds(segment, track)
+            .ok_or_else(|| ValidationError("This turn has no reliable source timing".into()))?;
+        let duration_ms = end_ms
+            .checked_sub(start_ms)
+            .filter(|length| {
+                (3000..=30_000).contains(length)
+                    && start_ms >= 0
+                    && track.duration_ms.is_none_or(|duration| end_ms <= duration)
+            })
+            .ok_or_else(|| ValidationError("Choose a source clip lasting 3–30 seconds".into()))?;
+        Ok(PlayAudioInput {
+            recording_id: segment.recording_id.clone(),
+            track_id: track.id.clone(),
+            start_ms,
+            duration_ms,
+        })
+    }
+}
 /// Presentation/CLI projection deliberately excludes biometric vector contents.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceExampleSummary {
@@ -115,6 +170,65 @@ pub struct SpeakerService {
     models: Arc<dyn LocalModels>,
 }
 impl SpeakerService {
+    pub async fn teach_turn(
+        &self,
+        input: TeachSpeakerTurnInput,
+    ) -> Result<VoiceExampleSummary, TeachSpeakerTurnError> {
+        use parakeet_domain::corrections::{SpeakerOverride, resolve};
+
+        if !input.confirmed {
+            return Err(TeachSpeakerTurnError::ConfirmationRequired(
+                "Confirm that this person is speaking alone before teaching the clip".into(),
+            ));
+        }
+        let detail = self
+            .library
+            .detail(&input.clip.recording_id)
+            .await?
+            .ok_or_else(|| {
+                TeachSpeakerTurnError::Conflict("Reopen the recording and review the turn".into())
+            })?;
+        let segment = detail
+            .segments
+            .iter()
+            .find(|segment| segment.id == input.segment_id)
+            .ok_or_else(|| {
+                TeachSpeakerTurnError::Conflict(
+                    "This turn is no longer in the current transcript".into(),
+                )
+            })?;
+        if resolve(&segment.id, &detail.corrections).speaker
+            != Some(SpeakerOverride::Profile(input.profile_id.clone()))
+        {
+            return Err(TeachSpeakerTurnError::Conflict(
+                "The speaker assignment changed. Review the turn and confirm the voice again"
+                    .into(),
+            ));
+        }
+        let clip = detail.reviewed_voice_clip(segment)?;
+        if clip.track_id != input.clip.track_id
+            || clip.start_ms != input.clip.start_ms
+            || clip.duration_ms != input.clip.duration_ms
+            || clip.recording_id != input.clip.recording_id
+        {
+            return Err(TeachSpeakerTurnError::Conflict(
+                "The source interval changed. Listen again before teaching the voice".into(),
+            ));
+        }
+        // The explicit confirmation is about this exact person and clip. Keep
+        // the saved reference independent of subsequent transcript corrections.
+        Ok(self
+            .enroll(EnrollSpeakerInput {
+                profile_id: input.profile_id,
+                recording_id: clip.recording_id,
+                track_id: clip.track_id,
+                start_ms: clip.start_ms,
+                end_ms: clip.start_ms + clip.duration_ms,
+                confirmed: true,
+            })
+            .await?)
+    }
+
     pub fn new(
         queries: Arc<dyn SpeakerQueries>,
         writes: Arc<dyn SpeakerWrites>,
@@ -175,6 +289,46 @@ impl SpeakerService {
             return Err(RemoveVoiceExampleError::NotFound(id.into()));
         }
         Ok(())
+    }
+    /// Reuse the user's existing verification for the exact same source interval.
+    /// Each model owns a separate vector. Rebuilding preserves the original example.
+    pub async fn rebuild_example(
+        &self,
+        id: &str,
+    ) -> Result<VoiceExampleSummary, RebuildVoiceExampleError> {
+        let example = self
+            .queries
+            .examples(None)
+            .await?
+            .into_iter()
+            .find(|example| example.id == id && !example.verified_at.is_empty())
+            .ok_or_else(|| RebuildVoiceExampleError::NotFound(id.into()))?;
+        let detail = self
+            .library
+            .detail(&example.recording_id)
+            .await?
+            .ok_or_else(|| RebuildVoiceExampleError::NotFound(example.recording_id.clone()))?;
+        if !detail.tracks.iter().any(|track| {
+            track.id == example.track_id
+                && track.available
+                && track.kind != TrackKind::Playback
+                && format!("{:?}", track.kind).to_lowercase() == example.capture_domain
+        }) {
+            return Err(ValidationError(
+                "The original source for this verified clip is unavailable or has changed".into(),
+            )
+            .into());
+        }
+        Ok(self
+            .enroll(EnrollSpeakerInput {
+                profile_id: example.profile_id,
+                recording_id: example.recording_id,
+                track_id: example.track_id,
+                start_ms: example.start_ms,
+                end_ms: example.end_ms,
+                confirmed: true,
+            })
+            .await?)
     }
     pub async fn enroll(
         &self,
@@ -343,13 +497,21 @@ impl SpeakerService {
                 yields_to_dictation: model.is_some(),
             })
             .await?;
-        let decision = suggest(
+        let mut examples = self.queries.examples(None).await?;
+        let scoring = if e.model == REDIMNET2_B2 {
+            examples.retain(|reference| reference.recording_id != recording_id);
+            ReferenceScoring::StrongestIndependent
+        } else {
+            ReferenceScoring::Mean
+        };
+        let decision = suggest_with_scoring(
             &e.vector,
             &e.model,
             &e.revision,
             &format!("{:?}", t.kind).to_lowercase(),
-            &self.queries.examples(None).await?,
+            &examples,
             &policy,
+            scoring,
         )?;
         let receipt = SpeakerSuggestion {
             id: id.map(str::to_owned).unwrap_or_else(new_id),

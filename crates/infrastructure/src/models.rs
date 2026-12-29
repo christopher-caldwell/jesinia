@@ -3,6 +3,7 @@ use parakeet_application::{
     CapabilityError, DictationResidency, LocalModels, ModelDownloadProgress, ModelInfo,
     ModelSelection,
 };
+use parakeet_application::speakers::REDIMNET2_B2;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -22,6 +23,8 @@ pub const WHISPER_REV: &str = "5359861c739e955e79d9a303bcbc70fb988958b1";
 pub const SPEAKRS_REV: &str = "67f963b6a1d94fcd4678948237b3cc8bd69bf1d8";
 pub const NEMOTRON_REV: &str = "1b0b133f6f8820292010afd776d8f9fbc9fca17e";
 pub const SPEAKRS_ID: &str = "speakrs-community-1-coreml";
+pub const REDIMNET2_REV: &str = "c8a3e3ac8e363aaf5e398fbb0fabe0b4973c6509";
+pub const REDIMNET2_GRAPH: &str = "redimnet2_b2_vox2_lm_e2e.onnx";
 #[derive(Clone)]
 pub struct ModelFiles {
     pub root: PathBuf,
@@ -156,7 +159,22 @@ impl ModelFiles {
             && cache
                 .as_ref()
                 .is_some_and(|c| c["revision"] == revision && c["files"] == fingerprints);
-        let mut detail = json!({"runtime":if id==PARAKEET_ID{"parakeet-rs 0.5.0 / ONNX Runtime CPU INT8"}else if category=="asr"{"whisper-rs 0.16.0 / whisper.cpp"}else if id.starts_with("nemotron3-"){"FluidAudio Nemotron subset 1b0ed50d / CoreML CPU+GPU"}else if id.ends_with("-cpu"){"speakrs 0.7.0 / native CPU"}else{"speakrs 0.7.0 / CoreML"},"offline_processing":true,"required_files":files.len(),"verification_basis":if full{"sha256_against_pinned_catalog"}else{"cached_sha256_plus_file_size_and_mtime"},"provides_voice_embeddings":id==SPEAKRS_ID||id=="speakrs-community-1-cpu","speaker_capacity":if id.starts_with("nemotron3-"){Some(8)}else{None}});
+        let runtime = match id {
+            REDIMNET2_B2 => "ReDimNet2 B2 / ONNX Runtime CPU",
+            PARAKEET_ID => "parakeet-rs 0.5.0 / ONNX Runtime CPU INT8",
+            "whisper-base.en" | "whisper-small.en" => "whisper-rs 0.16.0 / whisper.cpp",
+            "nemotron3-fast128" | "nemotron3-offline" => "FluidAudio Nemotron subset 1b0ed50d / CoreML CPU+GPU",
+            "speakrs-community-1-cpu" => "speakrs 0.7.0 / native CPU",
+            _ => "speakrs 0.7.0 / CoreML",
+        };
+        let mut detail = json!({
+            "runtime":runtime,
+            "offline_processing":true,
+            "required_files":files.len(),
+            "verification_basis":if full{"sha256_against_pinned_catalog"}else{"cached_sha256_plus_file_size_and_mtime"},
+            "provides_voice_embeddings":matches!(id, REDIMNET2_B2 | SPEAKRS_ID | "speakrs-community-1-cpu"),
+            "speaker_capacity":if id.starts_with("nemotron3-"){Some(8)}else{None}
+        });
         if full {
             // A failed explicit check must invalidate an older verification receipt.
             match std::fs::remove_file(directory.join("verified.json")) {
@@ -220,6 +238,13 @@ fn catalog(
     CapabilityError,
 > {
     match id {
+        REDIMNET2_B2 => Ok((
+            "embedding",
+            REDIMNET2_REV,
+            "MIT · PalabraAI ReDimNet2 B2 VoxCeleb2-LM, ONNX conversion by ne0xlabs",
+            "ne0xlabs/redimnet2-onnx",
+            vec![REDIMNET2_GRAPH.into()],
+        )),
         PARAKEET_ID => Ok((
             "asr",
             PARAKEET_REV,
@@ -338,10 +363,10 @@ impl LocalModels for ModelFiles {
         let _lease = self.acquire()?;
         let (category, _, _, _, _) = catalog(id)?;
         let mut selected = self.selection().await?;
-        if category == "asr" {
-            selected.asr = id.into();
-        } else {
-            selected.diarization = id.into();
+        match category {
+            "asr" => selected.asr = id.into(),
+            "diarization" => selected.diarization = id.into(),
+            _ => return Err(CapabilityError::message("Use the voice matching model selector")),
         }
         self.save_selection(&selected).await
     }
@@ -368,8 +393,13 @@ impl LocalModels for ModelFiles {
     }
 
     async fn select_embedding(&self, id: &str) -> Result<(), CapabilityError> {
-        catalog(id)?;
         let _lease = self.acquire()?;
+        if !self.inspect(id, false)?.detail["provides_voice_embeddings"]
+            .as_bool().unwrap_or(false)
+        {
+            return Err(CapabilityError::message("This model does not supply voice embeddings"));
+        }
+        self.cache_identity(id)?;
         let mut selection = self.selection().await?;
         selection.embedding = id.into();
         self.save_selection(&selection).await
@@ -385,6 +415,7 @@ impl LocalModels for ModelFiles {
                 "speakrs-community-1-cpu",
                 "nemotron3-fast128",
                 "nemotron3-offline",
+                REDIMNET2_B2,
             ]
             .iter()
             .map(|id| own.inspect(id, false))

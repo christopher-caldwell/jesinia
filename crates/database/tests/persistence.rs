@@ -272,6 +272,88 @@ impl parakeet_application::processing::VoiceEmbeddings for FixtureEngine {
         })
     }
 }
+#[tokio::test]
+async fn teaching_from_a_current_assigned_turn_requires_exact_reviewed_audio() {
+    use parakeet_application::speakers::*;
+    use std::sync::Arc;
+
+    let (_tmp, store) = database().await;
+    let mut fixture = bundle();
+    fixture.tracks[0].available = true;
+    fixture.segments[0].track_id = Some("track".into());
+    fixture.segments[0].start_ms = Some(4000);
+    fixture.segments[0].end_ms = Some(8400);
+    store.import(&fixture).await.unwrap();
+    let store = Arc::new(store);
+    let service = SpeakerService::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        Arc::new(FixtureEngine),
+        Arc::new(FixtureModels),
+    );
+    let person = service.create("Public fixture").await.unwrap();
+    let mut detail = store.detail("r").await.unwrap().unwrap();
+    let segment = &detail.segments[0];
+    let clip = detail.reviewed_voice_clip(segment).unwrap();
+    assert_eq!((clip.start_ms, clip.duration_ms), (1200, 4400));
+    detail.attributions = reconciliation::reconcile(&detail.segments, &[]);
+    detail.attributions[0].overlapping_speech = true;
+    assert!(detail.reviewed_voice_clip(segment).is_err());
+    detail.attributions[0].overlapping_speech = false;
+    detail.tracks[0].duration_ms = Some(5500);
+    assert!(detail.reviewed_voice_clip(segment).is_err());
+    let mut input = TeachSpeakerTurnInput {
+        segment_id: "segment".into(),
+        profile_id: person.id.clone(),
+        clip,
+        confirmed: true,
+    };
+    assert!(matches!(
+        service.teach_turn(input.clone()).await,
+        Err(TeachSpeakerTurnError::Conflict(_))
+    ));
+    assert!(service.examples(Some(&person.id)).await.unwrap().is_empty());
+
+    let assign = |profile_id| CorrectSegmentInput {
+        segment_id: "segment".into(),
+        profile_id,
+        text: None,
+        action: "assign".into(),
+    };
+    service
+        .correct(assign(Some(person.id.clone())))
+        .await
+        .unwrap();
+    assert!(service.examples(Some(&person.id)).await.unwrap().is_empty());
+    input.confirmed = false;
+    assert!(matches!(
+        service.teach_turn(input.clone()).await,
+        Err(TeachSpeakerTurnError::ConfirmationRequired(_))
+    ));
+    input.confirmed = true;
+    let mut changed = input.clone();
+    changed.clip.start_ms += 1;
+    assert!(matches!(
+        service.teach_turn(changed).await,
+        Err(TeachSpeakerTurnError::Conflict(_))
+    ));
+    let example = service.teach_turn(input.clone()).await.unwrap();
+    assert_eq!((example.start_ms, example.end_ms), (1200, 5600));
+    assert_eq!(example.capture_domain, "system");
+    assert_eq!(
+        service.teach_turn(input.clone()).await.unwrap().id,
+        example.id
+    );
+    assert_eq!(service.examples(Some(&person.id)).await.unwrap().len(), 1);
+    service.undo("segment").await.unwrap();
+    assert!(matches!(
+        service.teach_turn(input).await,
+        Err(TeachSpeakerTurnError::Conflict(_))
+    ));
+    assert_eq!(service.examples(Some(&person.id)).await.unwrap().len(), 1);
+}
+
 #[async_trait::async_trait]
 impl parakeet_application::processing::SpeechProcessing for FixtureEngine {
     async fn process(

@@ -949,6 +949,18 @@ pub struct PlayedSegment {
     pub played_duration_ms: i64,
     pub truncated_to_30_seconds: bool,
 }
+fn segment_local_bounds(segment: &TranscriptSegment, track: &AudioTrack) -> Option<(i64, i64)> {
+    let bound = |key: &str, meeting_time: Option<i64>| {
+        segment.evidence[key]
+            .as_i64()
+            .or_else(|| meeting_time?.checked_sub(track.meeting_offset_ms()?))
+    };
+    Some((
+        bound("local_start_ms", segment.start_ms)?,
+        bound("local_end_ms", segment.end_ms)?,
+    ))
+}
+
 impl PlaybackService {
     pub async fn play_segment(
         &self,
@@ -971,19 +983,7 @@ impl PlaybackService {
             .ok_or_else(|| {
                 PlaySegmentError::Unlinked("segment has no authoritative audio-source link".into())
             })?;
-        let start = segment.evidence["local_start_ms"].as_i64().or_else(|| {
-            segment
-                .start_ms
-                .zip(track.meeting_offset_ms())
-                .and_then(|(time, offset)| time.checked_sub(offset))
-        });
-        let end = segment.evidence["local_end_ms"].as_i64().or_else(|| {
-            segment
-                .end_ms
-                .zip(track.meeting_offset_ms())
-                .and_then(|(time, offset)| time.checked_sub(offset))
-        });
-        let (Some(start), Some(end)) = (start, end) else {
+        let Some((start, end)) = segment_local_bounds(segment, track) else {
             return Err(PlaySegmentError::Unlinked(
                 "segment has no reliable source-local timing".into(),
             ));

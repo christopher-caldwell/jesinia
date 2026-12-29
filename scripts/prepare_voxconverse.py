@@ -4,7 +4,9 @@ No private data is read or transmitted. Requires curl, official annotations clon
 """
 import argparse,io,json,pathlib,re,subprocess,zipfile,hashlib
 URL='https://www.robots.ox.ac.uk/~vgg/data/voxconverse/data/voxconverse_dev_wav.zip'
-def curl(*args):return subprocess.check_output(['curl','--fail','--silent','--show-error','--location','--proto','=https','--max-time','180',*args,URL])
+def curl(*args):
+ bounds=['--max-filesize','134217728'] if '--range' in args else []
+ return subprocess.check_output(['curl','--fail','--silent','--show-error','--location','--proto','=https','--max-time','180',*bounds,*args,URL])
 class RemoteZip(io.RawIOBase):
  def __init__(self):
   headers=curl('--head').decode(); self.length=int(re.findall(r'(?im)^content-length:\s*(\d+)',headers)[-1]);self.pos=0
@@ -21,9 +23,22 @@ class RemoteZip(io.RawIOBase):
   if status!=b'206':raise RuntimeError('server did not honor range request')
   if len(body)!=size:raise RuntimeError('truncated range')
   self.pos+=size;return body
-parser=argparse.ArgumentParser();parser.add_argument('--annotations',type=pathlib.Path,default=pathlib.Path('.references/voxconverse'));parser.add_argument('--output',type=pathlib.Path,default=pathlib.Path('.local/public/voxconverse'));parser.add_argument('--split',choices=['dev','test'],default='dev');parser.add_argument('--count',type=int,default=3);args=parser.parse_args();URL=f'https://www.robots.ox.ac.uk/~vgg/data/voxconverse/data/voxconverse_{args.split}_wav.zip';args.output.mkdir(parents=True,exist_ok=True)
+parser = argparse.ArgumentParser()
+parser.add_argument('--annotations', type=pathlib.Path, default=pathlib.Path('.references/voxconverse'))
+parser.add_argument('--output', type=pathlib.Path, default=pathlib.Path('.local/public/voxconverse'))
+parser.add_argument('--split', choices=['dev', 'test'], default='dev')
+parser.add_argument('--count', type=int, default=3)
+parser.add_argument('--exclude', action='append', default=[], metavar='CLIP_ID')
+parser.add_argument('--source', choices=['oxford', 'kaist'], default='oxford')
+args = parser.parse_args()
+base_url = {
+    'oxford': 'https://www.robots.ox.ac.uk/~vgg/data/voxconverse/data',
+    'kaist': 'https://mm.kaist.ac.kr/datasets/voxconverse/data',
+}[args.source]
+URL=f'{base_url}/voxconverse_{args.split}_wav.zip';args.output.mkdir(parents=True,exist_ok=True)
 candidates=[]
 for p in sorted((args.annotations/args.split).glob('*.rttm')):
+ if p.stem in args.exclude:continue
  turns=[]
  for line in p.read_text().splitlines():
   t=line.split();start=round(float(t[3])*1000);end=start+round(float(t[4])*1000);turns.append({'start_ms':start,'end_ms':end,'speaker':t[7],'track_id':None})

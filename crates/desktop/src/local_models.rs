@@ -79,6 +79,7 @@ fn tradeoff(id: &str) -> &'static str {
         "speakrs-community-1-cpu" => {
             "The smallest download for speaker detection and voice matching. It takes longer than Core ML."
         }
+        "redimnet2-b2" => "Matches familiar voices using verified clips from separate recordings.",
         "nemotron3-fast128" => {
             "Handles overlapping voices and reports progress in shorter sections. Limited to eight speakers. Voice matching requires Community-1."
         }
@@ -134,6 +135,7 @@ impl Workbench {
                 "Meeting speakers",
                 "Speaker detection marks when each person speaks. Voice matching uses clips you’ve confirmed in Speakers to suggest names for you to review.",
             ),
+            ("embedding", "Voice matching", ""),
         ] {
             let mut cards = div().flex().flex_col().gap_3();
             if category == "asr" {
@@ -349,7 +351,7 @@ impl Workbench {
                     })),
             );
         } else {
-            if m.verified && m.detail["selected"] != true {
+            if m.verified && m.category != "embedding" && m.detail["selected"] != true {
                 let action = if m.category == "asr" {
                     "Use for dictation"
                 } else {

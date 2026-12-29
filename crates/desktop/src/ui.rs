@@ -213,6 +213,7 @@ pub fn model_name(id: &str) -> &str {
         "whisper-small.en" => "Whisper Small · English",
         "speakrs-community-1-coreml" => "Community-1 · Core ML",
         "speakrs-community-1-cpu" => "Community-1 · CPU",
+        "redimnet2-b2" => "ReDimNet2 B2",
         "nemotron3-fast128" => "Nemotron · Fast",
         "nemotron3-offline" => "Nemotron · Offline",
         "wespeaker-voxceleb-resnet34" => "WeSpeaker · Voice matching",

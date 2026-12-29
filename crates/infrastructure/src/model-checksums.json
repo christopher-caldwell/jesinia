@@ -1,4 +1,11 @@
 {
+  "redimnet2-b2": {
+    "bytes": 16020915,
+    "revision": "c8a3e3ac8e363aaf5e398fbb0fabe0b4973c6509",
+    "sha256": {
+      "redimnet2_b2_vox2_lm_e2e.onnx": "a499fc718847e33ac03fba276110362695fbdb2d98b9caf4d555e7da05fb75d0"
+    }
+  },
   "nemotron3-fast128": {
     "bytes": 199096435,
     "revision": "1b0b133f6f8820292010afd776d8f9fbc9fca17e",

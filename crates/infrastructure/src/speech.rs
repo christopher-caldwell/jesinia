@@ -1,12 +1,13 @@
 use crate::models::PARAKEET_ID;
-use crate::speech_cache::{AsrContext, Cached, SpeechCache, holds_model};
+use crate::speech_cache::{AsrContext, Cached, EmbeddingContext, SpeechCache, holds_model};
 use crate::{
     audio,
-    models::{ModelFiles, SPEAKRS_ID, SPEAKRS_REV},
+    models::{ModelFiles, REDIMNET2_GRAPH, REDIMNET2_REV, SPEAKRS_ID, SPEAKRS_REV},
     priority::{ModelTurn, PriorityReservation},
 };
 use async_trait::async_trait;
 use parakeet_application::processing_control::*;
+use parakeet_application::speakers::REDIMNET2_B2;
 use parakeet_application::{processing::*, *};
 use parakeet_domain::*;
 use parakeet_rs::{TimestampMode, Transcriber};
@@ -325,19 +326,23 @@ impl SpeechProcessing for LocalSpeech {
 #[async_trait]
 impl VoiceEmbeddings for LocalSpeech {
     async fn embed(&self, request: &EmbeddingRequest) -> Result<EmbeddingOutput, CapabilityError> {
-        let track = &request.track;
-        let start_ms = request.start_ms;
-        let end_ms = request.end_ms;
         let model_id = request.model.clone();
-        if model_id != SPEAKRS_ID && model_id != "speakrs-community-1-cpu" {
+        if !matches!(
+            model_id.as_str(),
+            SPEAKRS_ID | "speakrs-community-1-cpu" | REDIMNET2_B2
+        ) {
             return Err(CapabilityError::message(
-                "selected bundle does not provide WeSpeaker embeddings",
+                "selected bundle does not provide voice embeddings",
             ));
         }
-        let verified = self.models.readiness(&model_id).await?;
-        if !verified.verified {
+        let duration_ms = request
+            .end_ms
+            .checked_sub(request.start_ms)
+            .filter(|length| request.start_ms >= 0 && (3000..=30_000).contains(length))
+            .ok_or_else(|| CapabilityError::message("use a source clip lasting 3–30 seconds"))?;
+        if !self.models.readiness(&model_id).await?.verified {
             return Err(CapabilityError::message(
-                "install and verify the speakrs model before extracting embeddings",
+                "install and verify the selected model before extracting voice embeddings",
             ));
         }
         SpeechCache::start_cleanup(&self.cache);
@@ -349,30 +354,139 @@ impl VoiceEmbeddings for LocalSpeech {
         } else {
             ModelPriority::Standalone
         });
-        let track = track.clone();
+        let track = request.track.clone();
+        let start_ms = request.start_ms;
         let runtime = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move ||{let mut turn=ModelTurn::take(models.clone(),reservation,turn_control)?;let started=Instant::now();turn.yield_to_dictation(||models.cache_identity(&model_id))?;let samples=runtime.block_on(audio::decode(&track,start_ms,end_ms-start_ms))?;
-   if samples.len()<48000{return Err(CapabilityError::message("decoded enrollment sample contains less than three seconds"));}
-   let rms=(samples.iter().map(|s|(*s as f64).powi(2)).sum::<f64>()/samples.len() as f64).sqrt();if rms<0.0003{return Err(CapabilityError::message("sample has insufficient acoustic energy for enrollment"));}
-   let key=models.cache_identity(&model_id)?;let mut reused=None;
-   let vectors=embed_windows(&mut turn,&samples,||models.cache_identity(&model_id),||{
-       if models.cache_identity(&model_id)?!=key{return Err(CapabilityError::message("model changed during speaker embedding; refusing to mix results"));}
-       let mut cached=cache.embedding.lock().map_err(|_|CapabilityError::message("embedding cache lock failed"))?;
-       let hit=cached.as_ref().is_some_and(|c|c.key==key);
-       if !hit { *cached=None;let model=speakrs::inference::EmbeddingModel::with_mode(models.directory(&model_id)?.join("wespeaker-voxceleb-resnet34.onnx"),if model_id.ends_with("-cpu"){speakrs::ExecutionMode::Cpu}else{speakrs::ExecutionMode::CoreMl}).map_err(CapabilityError::new)?;*cached=Some(Cached{key:key.clone(),model,last_used:Instant::now()}); }
-       reused.get_or_insert(hit);
-       Ok(cached)
-   },|cached,chunk,mask|{
-       let cached=cached.as_mut().ok_or_else(||CapabilityError::message("embedding cache missing after initialization"))?;
-       let vector=cached.model.embed_masked(chunk,mask,None).map_err(CapabilityError::new)?.to_vec();
-       cached.last_used=Instant::now();
-       Ok(vector)
-   })?;
-   let mut vector=vec![0f32;256];
-   for window in &vectors { for (sum,value) in vector.iter_mut().zip(window) { *sum+=value; } }
-   let vector=normalize_vector(vector)?;
-   Ok(EmbeddingOutput{model:"wespeaker-voxceleb-resnet34".into(),revision:format!("{SPEAKRS_REV}:speakrs-0.7.0:masked-window-v1:{}",if model_id.ends_with("-cpu"){"cpu"}else{"coreml"}),vector,metrics:json!({"wall_seconds":started.elapsed().as_secs_f64(),"rms":rms,"requires_clean_nonoverlapping_sample":true,"embedding_windows":vectors.len(),"model_context_reused":reused.unwrap_or(false),"cache_idle_seconds":60,"padding_masked":true})})
-  }).await.map_err(CapabilityError::new)?
+        tokio::task::spawn_blocking(move || {
+            let mut turn = ModelTurn::take(models.clone(), reservation, turn_control)?;
+            let started = Instant::now();
+            let identity = || models.cache_identity(&model_id);
+            turn.yield_to_dictation(identity)?;
+            let key = identity()?;
+            let samples = runtime.block_on(audio::decode(&track, start_ms, duration_ms))?;
+            if samples.len() < 48_000 {
+                return Err(CapabilityError::message(
+                    "decoded voice sample contains less than three seconds",
+                ));
+            }
+            let rms = (samples.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>()
+                / samples.len() as f64)
+                .sqrt();
+            if !rms.is_finite() || rms < 0.0003 {
+                return Err(CapabilityError::message(
+                    "sample has insufficient acoustic energy for voice embedding",
+                ));
+            }
+            let mut reused = None;
+            let mut context = || {
+                if identity()? != key {
+                    return Err(CapabilityError::message(
+                        "model changed during speaker embedding; refusing to mix results",
+                    ));
+                }
+                let mut cached = cache
+                    .embedding
+                    .lock()
+                    .map_err(|_| CapabilityError::message("embedding cache lock failed"))?;
+                let hit = cached.as_ref().is_some_and(|c| c.key == key);
+                if !hit {
+                    *cached = None;
+                    let directory = models.directory(&model_id)?;
+                    let model = if model_id == REDIMNET2_B2 {
+                        EmbeddingContext::RedimNet(crate::redimnet::RedimNet::load(
+                            &directory.join(REDIMNET2_GRAPH),
+                        )?)
+                    } else {
+                        EmbeddingContext::Wespeaker(
+                            speakrs::inference::EmbeddingModel::with_mode(
+                                directory.join("wespeaker-voxceleb-resnet34.onnx"),
+                                if model_id == SPEAKRS_ID {
+                                    speakrs::ExecutionMode::CoreMl
+                                } else {
+                                    speakrs::ExecutionMode::Cpu
+                                },
+                            )
+                            .map_err(CapabilityError::new)?,
+                        )
+                    };
+                    *cached = Some(Cached {
+                        key: key.clone(),
+                        model,
+                        last_used: Instant::now(),
+                    });
+                }
+                reused.get_or_insert(hit);
+                Ok(cached)
+            };
+
+            let (name, revision, vector, windows, padding_masked) = if model_id == REDIMNET2_B2 {
+                let mut slot = turn.prepare(identity, &mut context)?;
+                let Some(Cached {
+                    model: EmbeddingContext::RedimNet(model),
+                    last_used,
+                    ..
+                }) = slot.as_mut()
+                else {
+                    return Err(CapabilityError::message("ReDimNet2 context unavailable"));
+                };
+                let vector = normalize_vector(model.embed(&samples)?, crate::redimnet::DIMENSIONS)?;
+                *last_used = Instant::now();
+                (
+                    REDIMNET2_B2,
+                    format!("{REDIMNET2_REV}:{}", crate::redimnet::RUNTIME),
+                    vector,
+                    1,
+                    false,
+                )
+            } else {
+                let vectors = embed_windows(&mut turn, &samples, identity, &mut context, |cached, chunk, mask| {
+                    let Some(Cached {
+                        model: EmbeddingContext::Wespeaker(model),
+                        last_used,
+                        ..
+                    }) = cached.as_mut()
+                    else {
+                        return Err(CapabilityError::message("WeSpeaker context unavailable"));
+                    };
+                    let vector = model
+                        .embed_masked(chunk, mask, None)
+                        .map_err(CapabilityError::new)?
+                        .to_vec();
+                    *last_used = Instant::now();
+                    Ok(vector)
+                })?;
+                let mut vector = vec![0f32; 256];
+                for window in &vectors {
+                    for (sum, value) in vector.iter_mut().zip(window) {
+                        *sum += value;
+                    }
+                }
+                let backend = if model_id == SPEAKRS_ID { "coreml" } else { "cpu" };
+                (
+                    "wespeaker-voxceleb-resnet34",
+                    format!("{SPEAKRS_REV}:speakrs-0.7.0:masked-window-v1:{backend}"),
+                    normalize_vector(vector, 256)?,
+                    vectors.len(),
+                    true,
+                )
+            };
+            Ok(EmbeddingOutput {
+                model: name.into(),
+                revision,
+                vector,
+                metrics: json!({
+                    "wall_seconds":started.elapsed().as_secs_f64(),
+                    "rms":rms,
+                    "requires_clean_nonoverlapping_sample":true,
+                    "embedding_windows":windows,
+                    "model_context_reused":reused.unwrap_or(false),
+                    "cache_idle_seconds":60,
+                    "padding_masked":padding_masked
+                }),
+            })
+        })
+        .await
+        .map_err(CapabilityError::new)?
     }
 }
 
@@ -394,7 +508,7 @@ fn embed_windows<R>(
         }
         let mask = valid_embedding_mask(chunk.len());
         let mut model = turn.prepare(&identity, &mut ready)?;
-        vectors.push(normalize_vector(embed(&mut model, chunk, &mask)?)?);
+        vectors.push(normalize_vector(embed(&mut model, chunk, &mask)?, 256)?);
     }
     Ok(vectors)
 }
@@ -409,13 +523,13 @@ fn valid_embedding_mask(samples: usize) -> Vec<f32> {
         })
         .collect()
 }
-fn normalize_vector(mut vector: Vec<f32>) -> Result<Vec<f32>, CapabilityError> {
+fn normalize_vector(mut vector: Vec<f32>, dimensions: usize) -> Result<Vec<f32>, CapabilityError> {
     let norm = vector
         .iter()
         .map(|v| (*v as f64).powi(2))
         .sum::<f64>()
         .sqrt();
-    if vector.len() != 256 || !norm.is_finite() || norm <= 0.0 {
+    if vector.len() != dimensions || !norm.is_finite() || norm <= 0.0 {
         return Err(CapabilityError::message("invalid speaker embedding"));
     }
     for v in &mut vector {

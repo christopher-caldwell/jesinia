@@ -15,10 +15,14 @@ pub enum AsrContext {
     Whisper(whisper_rs::WhisperContext),
     Parakeet(Box<parakeet_rs::ParakeetTDT>),
 }
+pub enum EmbeddingContext {
+    Wespeaker(speakrs::inference::EmbeddingModel),
+    RedimNet(crate::redimnet::RedimNet),
+}
 #[derive(Default)]
 pub struct SpeechCache {
     pub asr: Mutex<Option<Cached<AsrContext>>>,
-    pub embedding: Mutex<Option<Cached<speakrs::inference::EmbeddingModel>>>,
+    pub embedding: Mutex<Option<Cached<EmbeddingContext>>>,
     cleanup_started: AtomicBool,
     /// The dictation model and how long to keep it, once something has said.
     residency: Mutex<Option<(String, DictationResidency)>>,

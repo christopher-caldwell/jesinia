@@ -569,6 +569,10 @@ enum Speakers {
     RemoveExample {
         id: String,
     },
+    /// Extract a new embedding for the exact audio of an already verified example.
+    RebuildExample {
+        id: String,
+    },
     Diarize {
         meeting_id: String,
         #[arg(long)]
@@ -774,6 +778,7 @@ fn writes(command: &Command) -> bool {
                     | Speakers::Rename { .. }
                     | Speakers::Delete { .. }
                     | Speakers::RemoveExample { .. }
+                    | Speakers::RebuildExample { .. }
                     | Speakers::Diarize { .. }
                     | Speakers::Enroll { .. }
                     | Speakers::Assign { .. }
@@ -1658,6 +1663,7 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
                 speakers.remove_example(&id).await?;
                 Ok(json!({"removed":id}))
             }
+            Speakers::RebuildExample { id } => value(speakers.rebuild_example(&id).await?),
             Speakers::Diarize {
                 meeting_id,
                 track,
@@ -1988,6 +1994,7 @@ fn kind(error: &anyhow::Error) -> &'static str {
             CreateSpeakerError,
             RenameSpeakerError,
             DeleteSpeakerError,
+            RebuildVoiceExampleError,
             RemoveVoiceExampleError,
             EnrollSpeakerError,
             SuggestSpeakerError,
