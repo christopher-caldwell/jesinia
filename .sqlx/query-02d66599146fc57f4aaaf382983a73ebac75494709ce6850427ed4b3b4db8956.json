@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT NOT EXISTS (\n    SELECT 1 FROM automatic_retention_grants WHERE operation_id = ?1\n        AND NOT (allowed AND (NOT ?2 OR current_evidence))\n) AS \"allowed!: bool\"\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "allowed!: bool",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "02d66599146fc57f4aaaf382983a73ebac75494709ce6850427ed4b3b4db8956"
+}

@@ -16,6 +16,15 @@ use parakeet_infrastructure::{
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
 
+mod audio_commands;
+mod automatic_retention;
+mod content_commands;
+mod transcript_commands;
+mod transcript_deletion;
+use content_commands::ContentCommand;
+use parakeet_application::transcripts::TranscriptDecisionService;
+use transcript_commands::{TranscriptCommand, add_publication};
+
 #[derive(Parser)]
 #[command(
     name = "parakeet",
@@ -100,6 +109,26 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum Storage {
+    /// Review, remove, restore, or protect one recording’s audio.
+    Audio {
+        #[command(subcommand)]
+        command: audio_commands::AudioCommand,
+    },
+    /// Review and explicitly delete a recording’s transcript while keeping its audio.
+    DeleteTranscript {
+        #[command(subcommand)]
+        command: transcript_deletion::Command,
+    },
+    /// Review or permanently delete a native recording and its owned local content.
+    DeleteRecording {
+        #[command(subcommand)]
+        command: transcript_deletion::Command,
+    },
+    /// Inspect saved audio and transcript retention policy or preview candidate content.
+    Content {
+        #[command(subcommand)]
+        command: ContentCommand,
+    },
     /// Review, reversibly stage, or restore completed processing scratch.
     Cleanup {
         #[command(subcommand)]
@@ -195,7 +224,7 @@ enum Capture {
         sources: Option<String>,
         #[arg(long)]
         analyze_after_stop: Option<bool>,
-        /// Meeting-only input used if the preferred microphone is unavailable.
+        /// Optional meeting microphone used when the preferred input is unavailable.
         #[arg(long, conflicts_with = "clear_backup_microphone")]
         backup_microphone_uid: Option<String>,
         #[arg(long)]
@@ -203,9 +232,29 @@ enum Capture {
     },
     Devices,
     Permissions,
-    Recoverable,
+    /// List interrupted captures, or list only reversible dismissals.
+    Recoverable {
+        #[arg(long)]
+        dismissed: bool,
+    },
+    /// Read trusted source facts for a native session ID.
+    Inspect {
+        session_id: String,
+    },
+    /// Hide an interrupted capture from the default list.
+    Dismiss {
+        session_id: String,
+    },
+    /// Return a dismissed capture to the default list.
+    Restore {
+        session_id: String,
+    },
+    /// Import retained audio explicitly. Use --session-id for stable JSON.
     Recover {
-        directory: PathBuf,
+        #[arg(required_unless_present = "session_id", conflicts_with = "session_id")]
+        directory: Option<PathBuf>,
+        #[arg(long)]
+        session_id: Option<String>,
     },
     /// Stop early with Ctrl-C to retain audio and run any requested follow-up.
     Record {
@@ -365,6 +414,11 @@ enum MeetingNotesCommand {
 
 #[derive(Subcommand)]
 enum Meetings {
+    /// Inspect or decide which transcript the library uses.
+    Transcript {
+        #[command(subcommand)]
+        command: TranscriptCommand,
+    },
     /// Configure opt-in transcript sharing, inspect installed CLIs, or test with synthetic text.
     Assistance {
         #[command(subcommand)]
@@ -439,17 +493,23 @@ enum Meetings {
         id: String,
         segment: String,
     },
+    /// Play the complete conversation unless an individual track is selected.
     Play {
         id: String,
         #[arg(long)]
-        track: String,
+        track: Option<String>,
         #[arg(long, default_value_t = 0)]
         start_ms: i64,
-        /// Play through the end of the track.
+        /// Start at the recording-clock time of this Current segment.
+        #[arg(long, conflicts_with_all = ["track", "start_ms", "plan"])]
+        segment: Option<String>,
+        /// Print verified source selection without starting audio output.
+        #[arg(long, conflicts_with_all = ["track", "start_ms", "duration_ms", "to_end"])]
+        plan: bool,
         #[arg(long, conflicts_with = "duration_ms")]
         to_end: bool,
-        #[arg(long, default_value_t = 10000)]
-        duration_ms: i64,
+        #[arg(long)]
+        duration_ms: Option<i64>,
     },
     Discover {
         path: Option<PathBuf>,
@@ -761,6 +821,11 @@ fn writes(command: &Command) -> bool {
                 | Meetings::ImportSourceDb { dry_run: false, .. }
                 | Meetings::DismissTranscription { .. }
                 | Meetings::RestoreTranscription { .. }
+                | Meetings::Transcript {
+                    command: TranscriptCommand::Accept(_)
+                        | TranscriptCommand::Discard(_)
+                        | TranscriptCommand::RestoreOriginal { .. }
+                }
                 | Meetings::Finalize { .. }
                 | Meetings::Analyze { .. }
                 | Meetings::Rename { .. }
@@ -777,7 +842,10 @@ fn writes(command: &Command) -> bool {
         } | Command::Transcribe(_)
             | Command::TranscribeAll { .. }
             | Command::Capture {
-                command: Capture::Record { .. } | Capture::Recover { .. }
+                command: Capture::Record { .. }
+                    | Capture::Recover { .. }
+                    | Capture::Dismiss { .. }
+                    | Capture::Restore { .. }
             }
             | Command::Dictation {
                 command: Dictation::Listen { .. } | Dictation::RecoverClipboard
@@ -835,9 +903,67 @@ fn engine_reservation(
         root,
     )
 }
-async fn execute(cli: Cli) -> anyhow::Result<Value> {
+async fn execute(
+    cli: Cli,
+    #[cfg(test)] speech: Option<Arc<dyn SpeechProcessing>>,
+) -> anyhow::Result<Value> {
     let root = cli.data_root.unwrap_or_else(data_root);
     let database = cli.database.unwrap_or_else(|| root.join("parakeet.db"));
+    if let Command::Storage {
+        command: Storage::Content { command },
+    } = cli.command
+    {
+        return command.execute(&root, &database).await;
+    }
+    if let Command::Storage {
+        command: Storage::Audio { command },
+    } = cli.command
+    {
+        return command.execute(&root, &database).await;
+    }
+    use parakeet_application::storage::content::inventory::ContentInventoryScope;
+    match cli.command {
+        Command::Storage {
+            command: Storage::DeleteTranscript { command },
+        } => {
+            return command
+                .execute(&root, &database, ContentInventoryScope::TranscriptOnly)
+                .await;
+        }
+        Command::Storage {
+            command: Storage::DeleteRecording { command },
+        } => {
+            return command
+                .execute(&root, &database, ContentInventoryScope::WholeRecording)
+                .await;
+        }
+        _ => {}
+    }
+    let writable = writes(&cli.command);
+    let open_library = || async {
+        let pool = if writable {
+            parakeet_database::open_existing(&database).await
+        } else {
+            parakeet_database::open_read_only(&database).await
+        };
+        pool.with_context(|| {
+            format!(
+                "open {}; run db create and db migrate explicitly",
+                database.display()
+            )
+        })
+    };
+    if let Command::Meetings {
+        command: Meetings::Transcript { command },
+    } = cli.command
+    {
+        let pool = open_library().await?;
+        let store = Arc::new(SqliteStore::new(pool.clone()));
+        let service = TranscriptDecisionService::new(store.clone(), store);
+        let result = command.execute(&service).await;
+        pool.close().await;
+        return result;
+    }
     let models = Arc::new(ModelFiles::new(root.join("models")));
     let reservation = engine_reservation(&root)?;
     let source = Arc::new(MacParakeetArtifacts);
@@ -871,13 +997,6 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
         } => {
             return Ok(AudioInspectionService::new(native.clone())
                 .permissions()
-                .await?);
-        }
-        Command::Capture {
-            command: Capture::Recoverable,
-        } => {
-            return Ok(AudioInspectionService::new(native.clone())
-                .recoverable()
                 .await?);
         }
         Command::Doctor => {
@@ -1050,23 +1169,60 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
         _ => {}
     }
     // Connections are opened only for actual database consumers. Read commands use mode=ro.
-    let pool = if writes(&cli.command) {
-        parakeet_database::open_existing(&database).await
-    } else {
-        parakeet_database::open_read_only(&database).await
-    }
-    .with_context(|| {
-        format!(
-            "open {}; run db create and db migrate explicitly",
-            database.display()
-        )
-    })?;
+    let pool = open_library().await?;
     let store = Arc::new(SqliteStore::new(pool.clone()));
     let guarded_audio = Arc::new(parakeet_infrastructure::cleanup::GuardedAudioWrites {
         gate: parakeet_infrastructure::cleanup::StorageGate::for_database(&database)?,
         library: store.clone(),
         locations: store.clone(),
     });
+    if let Command::Capture {
+        command:
+            command @ (Capture::Recoverable { .. }
+            | Capture::Inspect { .. }
+            | Capture::Dismiss { .. }
+            | Capture::Restore { .. }
+            | Capture::Recover { .. }),
+    } = &cli.command
+    {
+        let recovery = CaptureRecoveryService::new(native, store.clone(), store, guarded_audio);
+        return match command {
+            Capture::Recoverable { dismissed: true } => value(recovery.discover_dismissed().await?),
+            Capture::Recoverable { dismissed: false } => value(recovery.discover().await?),
+            Capture::Inspect { session_id } => value(
+                recovery
+                    .inspect(&CaptureSessionId::parse(session_id)?)
+                    .await?,
+            ),
+            Capture::Dismiss { session_id } | Capture::Restore { session_id } => {
+                let id = CaptureSessionId::parse(session_id)?;
+                let dismissed = matches!(command, Capture::Dismiss { .. });
+                let changed = recovery.set_dismissed(&id, dismissed).await?;
+                Ok(json!({"session_id": id, "dismissed": dismissed, "changed": changed}))
+            }
+            Capture::Recover {
+                session_id: Some(session_id),
+                ..
+            } => {
+                let id = CaptureSessionId::parse(session_id)?;
+                let (outcome, recording_id) = match recovery.recover(&id).await? {
+                    RecoveredCapture::Imported { bundle } => ("imported", bundle.recording.id),
+                    RecoveredCapture::AlreadyImported { recording_id } => {
+                        ("already_imported", recording_id)
+                    }
+                };
+                Ok(json!({"session_id": id, "outcome": outcome, "recording_id": recording_id}))
+            }
+            Capture::Recover {
+                directory: Some(directory),
+                ..
+            } => match recovery.recover_directory(directory).await? {
+                RecoveredCapture::Imported { bundle } => value(bundle),
+                existing => value(existing),
+            },
+            _ => unreachable!("Clap requires a recovery target"),
+        };
+    }
     let cleanup = parakeet_application::cleanup::CleanupService::new(
         store.clone(),
         store.clone(),
@@ -1078,10 +1234,10 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
     );
     let playback = PlaybackService::new(
         store.clone(),
-        Arc::new(parakeet_infrastructure::audio::LocalPlayback {
-            root: root.join("playback"),
-            native_player: native_helper("parakeet-bridge", "PARAKEET_NATIVE_BRIDGE"),
-        }),
+        Arc::new(parakeet_infrastructure::audio::LocalPlayback::new(
+            root.join("playback"),
+            native_helper("parakeet-bridge", "PARAKEET_NATIVE_BRIDGE"),
+        )),
     );
     let library = Arc::new(LibraryService::new(
         store.clone(),
@@ -1104,17 +1260,26 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
         store.clone(),
         store.clone(),
         models.clone(),
-        engine.clone(),
+        {
+            #[cfg(test)]
+            let engine = speech.unwrap_or_else(|| engine.clone());
+            engine.clone()
+        },
         store.clone(),
         ownership.clone(),
         store.clone(),
     ));
+    let recording_work = Arc::new(
+        parakeet_infrastructure::recording_work::LocalRecordingWorkOwnership::new(&database),
+    );
     let speakers = Arc::new(SpeakerService::new(
         store.clone(),
         store.clone(),
         store.clone(),
         engine.clone(),
         models.clone(),
+        store.clone(),
+        recording_work.clone(),
     ));
     let settings = Arc::new(SettingsService::new(
         store.clone(),
@@ -1141,7 +1306,8 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
         store.clone(),
         store.clone(),
         store.clone(),
-        Arc::new(parakeet_infrastructure::meeting_cli::InstalledMeetingCli::default()),
+        Arc::new(parakeet_infrastructure::meeting_cli::InstalledMeetingCli::new(&root)),
+        recording_work.clone(),
     ));
     let meeting = parakeet_application::meeting::MeetingService::new(
         capture.clone(),
@@ -1161,8 +1327,15 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
             database: database.clone(),
         }),
     );
+    let transcript_decisions = TranscriptDecisionService::new(store.clone(), store.clone());
     let result = match cli.command {
         Command::Storage { command } => match command {
+            Storage::Content { .. }
+            | Storage::Audio { .. }
+            | Storage::DeleteTranscript { .. }
+            | Storage::DeleteRecording { .. } => {
+                unreachable!("content storage uses its own composition")
+            }
             Storage::Cleanup { command } => match command {
                 Cleanup::Review {
                     completed_scratch_days,
@@ -1237,9 +1410,18 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
             ),
             Jobs::Pending => value(recovery.pending().await?),
             Jobs::Recover => value(recovery.recover().await?),
-            Jobs::Retry { id } => value(processing.retry(&id).await?),
+            Jobs::Retry { id } => {
+                let run = processing.retry(&id).await?;
+                let disposition = transcript_decisions
+                    .generated_disposition([&*run.id])
+                    .await?;
+                let mut result = value(run)?;
+                add_publication(&mut result, &disposition);
+                Ok(result)
+            }
         },
         Command::Meetings { command } => match command {
+            Meetings::Transcript { .. } => unreachable!(),
             Meetings::Assistance { command } => match command {
                 Assistance::Show => value(assistance.preferences().await?),
                 Assistance::Providers => value(assistance.provider_status().await),
@@ -1309,8 +1491,8 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
                 minimum_margin,
                 minimum_examples,
                 new_run,
-            } => value(
-                analysis
+            } => {
+                let plan = analysis
                     .analyze(parakeet_application::analysis::AnalyzeMeetingInput {
                         recording_id: id,
                         matching_policy: minimum_score.map(|minimum_score| {
@@ -1322,16 +1504,33 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
                         }),
                         new_run,
                     })
-                    .await?,
-            ),
-            Meetings::Finalize { id, model } => value(
-                meeting
+                    .await?;
+                let run_ids = plan
+                    .sources
+                    .iter()
+                    .filter(|source| plan.publication_group.track_ids.contains(&source.track.id))
+                    .filter_map(|source| source.transcription.as_deref());
+                let disposition = transcript_decisions.generated_disposition(run_ids).await?;
+                let mut result = value(plan)?;
+                add_publication(&mut result, &disposition);
+                Ok(result)
+            }
+            Meetings::Finalize { id, model } => {
+                let plan = meeting
                     .finalize(parakeet_application::meeting::FinalizeMeetingInput {
                         id: id.to_string(),
                         model: model.as_deref().map(str::to_owned),
                     })
-                    .await?,
-            ),
+                    .await?;
+                let disposition = transcript_decisions
+                    .generated_disposition(
+                        plan.completed.iter().map(|source| source.run_id.as_str()),
+                    )
+                    .await?;
+                let mut result = value(plan)?;
+                add_publication(&mut result, &disposition);
+                Ok(result)
+            }
             Meetings::DismissTranscription { id } => value(meeting.set_dismissed(&id, true).await?),
             Meetings::RestoreTranscription { id } => {
                 value(meeting.set_dismissed(&id, false).await?)
@@ -1398,9 +1597,14 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
                     let segment = &document.segments[i];
                     let correction = &document.row_corrections[i];
                     let words: Vec<_> = document.row_word_indices[i].iter().map(|&index| &document.word_attributions[index]).collect();
+                    let source = segment.track_id.as_ref().and_then(|id| document.tracks.iter().find(|track| &track.id == id));
                     json!({"segment":segment, "text":document.text(i), "correction":correction,
                         "attribution":document.row_attributions[i].map(|index| &document.attributions[index]),
-                        "words":words})
+                        "words":words, "speaker_provenance":document.speaker_provenance(i),
+                        "timing_confidence":document.timing_confidence(i),
+                        "source":source.map(|track| json!({"track_id":track.id,"kind":track.kind,
+                            "recording_offset_ms":track.meeting_offset_ms(),"timeline_integrity":track.timeline_integrity(),
+                            "audio_removed":track.intentional_removal_plan_id().is_some(),"saved_available":track.available}))})
                 }).collect();
                 Ok(json!({"recording_id":id, "offset":offset, "total":matches.len(), "rows":rows}))
             }
@@ -1416,23 +1620,47 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
                 id,
                 track,
                 start_ms,
-                duration_ms,
+                segment,
+                plan,
                 to_end,
+                duration_ms,
             } => {
-                if to_end {
-                    playback.play_from(&id, &track, start_ms).await?;
-                    Ok(json!({"played_track":track,"start_ms":start_ms,"to_end":true}))
+                use parakeet_application::playback::{ConversationStart, PlayConversationInput};
+                if plan {
+                    value(playback.conversation_plan(&id).await?)
+                } else if let Some(track) = track {
+                    if to_end {
+                        playback.play_from(&id, &track, start_ms).await?;
+                        Ok(json!({"played_track":track,"start_ms":start_ms,"to_end":true}))
+                    } else {
+                        let duration_ms = duration_ms.unwrap_or(10_000);
+                        playback
+                            .play(PlayAudioInput {
+                                recording_id: id,
+                                track_id: track.clone(),
+                                start_ms,
+                                duration_ms,
+                            })
+                            .await?;
+                        Ok(
+                            json!({"played_track":track,"start_ms":start_ms,"requested_duration_ms":duration_ms}),
+                        )
+                    }
                 } else {
-                    playback
-                        .play(PlayAudioInput {
-                            recording_id: id,
-                            track_id: track.clone(),
-                            start_ms,
-                            duration_ms,
-                        })
-                        .await?;
-                    Ok(
-                        json!({"played_track":track,"start_ms":start_ms,"requested_duration_ms":duration_ms}),
+                    value(
+                        playback
+                            .play_conversation(
+                                PlayConversationInput {
+                                    recording_id: id,
+                                    position: segment.map_or(
+                                        ConversationStart::Time(start_ms),
+                                        ConversationStart::Segment,
+                                    ),
+                                    duration_ms,
+                                },
+                                None,
+                            )
+                            .await?,
                     )
                 }
             }
@@ -1535,14 +1763,22 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
             task.abort();
             Ok(json!({"stopped":true}))
         }
-        Command::TranscribeAll { meeting_id, model } => value(
-            processing
+        Command::TranscribeAll { meeting_id, model } => {
+            let runs = processing
                 .recording(TranscribeRecordingInput {
-                    id: meeting_id.to_string(),
-                    model: model.to_string(),
+                    id: meeting_id,
+                    model,
                 })
-                .await?,
-        ),
+                .await?;
+            let disposition = transcript_decisions
+                .generated_disposition(runs.iter().map(|run| run.id.as_str()))
+                .await?;
+            let mut results: Vec<Value> = runs.into_iter().map(value).collect::<Result<_, _>>()?;
+            for result in &mut results {
+                add_publication(result, &disposition);
+            }
+            value(results)
+        }
         Command::Capture {
             command:
                 Capture::Settings {
@@ -1573,20 +1809,16 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
             if clear_backup_microphone || backup_microphone_uid.is_some() {
                 preferences.meeting_backup_microphone_uid = backup_microphone_uid.clone();
             }
-            if sources.is_some() || transcribe_after_stop.is_some() || analyze_after_stop.is_some()
-                || clear_backup_microphone || backup_microphone_uid.is_some()
+            if sources.is_some()
+                || transcribe_after_stop.is_some()
+                || analyze_after_stop.is_some()
+                || clear_backup_microphone
+                || backup_microphone_uid.is_some()
             {
                 service.save(&preferences).await?;
             }
             value(preferences)
         }
-        Command::Capture {
-            command: Capture::Recover { directory },
-        } => value(
-            parakeet_application::capture::CaptureService::new(native, guarded_audio.clone())
-                .recover(&directory)
-                .await?,
-        ),
         Command::Capture {
             command:
                 Capture::Record {
@@ -1607,23 +1839,29 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
                     .get()
                     .await?;
                 let devices = if preferences.meeting_audio_sources.includes_microphone() {
-                    if preferences.meeting_microphone(|_| true).is_none() {
-                        return Err(ValidationError(
-                            "Choose a preferred or backup microphone before recording".into(),
-                        ).into());
-                    }
-                    AudioInspectionService::new(native.clone()).devices().await?
+                    AudioInspectionService::new(native.clone())
+                        .devices()
+                        .await?
                 } else {
                     Value::Null
                 };
-                parakeet_presentation::saved_meeting(&preferences, &devices, title, seconds)?
+                parakeet_presentation::saved_meeting(
+                    &preferences,
+                    &devices,
+                    title,
+                    CaptureDuration::Timed {
+                        maximum_seconds: seconds,
+                    },
+                )?
             } else {
                 meeting::RecordMeetingInput {
                     capture: CaptureRecordingInput {
                         microphone_uid,
                         system_audio: system,
                         title,
-                        maximum_seconds: seconds,
+                        duration: parakeet_application::capture::CaptureDuration::Timed {
+                            maximum_seconds: seconds,
+                        },
                         app_fallback_title: false,
                         final_transcription: None,
                         release: None,
@@ -1639,15 +1877,32 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
             let recording = meeting.record(input, stop.clone());
             tokio::pin!(recording);
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
-            loop {
+            let recorded = loop {
                 tokio::select! {
-                    result = &mut recording => break value(result?),
+                    result = &mut recording => break result?,
                     Some(()) = interrupt.recv() => stop.store(true, std::sync::atomic::Ordering::SeqCst),
                     _ = tick.tick(), if health => eprintln!("{}",json!({"capture":capture.status()})),
                 }
-            }
+            };
+            let disposition =
+                transcript_decisions
+                    .generated_disposition(recorded.finalization.iter().flat_map(|plan| {
+                        plan.completed.iter().map(|source| source.run_id.as_str())
+                    }))
+                    .await?;
+            let mut result = value(recorded)?;
+            add_publication(&mut result, &disposition);
+            Ok(result)
         }
-        Command::Transcribe(args) => value(processing.run(args.request()).await?),
+        Command::Transcribe(args) => {
+            let run = processing.run(args.request()).await?;
+            let disposition = transcript_decisions
+                .generated_disposition([&*run.id])
+                .await?;
+            let mut result = value(run)?;
+            add_publication(&mut result, &disposition);
+            Ok(result)
+        }
         Command::Speakers { command } => match command {
             Speakers::Clusters {
                 recording,
@@ -1894,7 +2149,7 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
         Command::Media {
             command: Media::Import { url },
         } => value(
-            MediaService::new(media, guarded_audio.clone(), store)
+            MediaService::new(media, guarded_audio.clone(), store, recording_work)
                 .import(&url)
                 .await?,
         ),
@@ -1906,6 +2161,7 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
                     media,
                     guarded_audio.clone(),
                     store.clone(),
+                    recording_work,
                 )),
                 processing.clone(),
             )
@@ -1914,7 +2170,12 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
             if receipt.transcription_failure.is_some() {
                 return Err(IncompleteMedia(receipt).into());
             }
-            value(receipt)
+            let disposition = transcript_decisions
+                .generated_disposition(receipt.runs.iter().map(|run| run.id.as_str()))
+                .await?;
+            let mut result = value(receipt)?;
+            add_publication(&mut result, &disposition);
+            Ok(result)
         }
         Command::Benchmark {
             command: Benchmark::Run { suite },
@@ -1957,6 +2218,12 @@ fn kind(error: &anyhow::Error) -> &'static str {
         return "processing";
     }
     for cause in error.chain() {
+        if let Some(failure) = cause.downcast_ref::<content_commands::ContentFailure>() {
+            return failure.kind();
+        }
+        if let Some(kind) = transcript_commands::error_kind(cause) {
+            return kind;
+        }
         macro_rules! classify {($($type:ty),*)=>{$(if let Some(error)=cause.downcast_ref::<$type>(){let kind=error.kind();if kind!="nested"{return kind;}})*};}
         classify!(
             parakeet_application::cleanup::ListCleanupReviewsError,
@@ -2019,9 +2286,9 @@ fn kind(error: &anyhow::Error) -> &'static str {
             CreateSpeakerError,
             RenameSpeakerError,
             DeleteSpeakerError,
-            RebuildVoiceExampleError,
             RemoveVoiceExampleError,
             EnrollSpeakerError,
+            RebuildVoiceExampleError,
             SuggestSpeakerError,
             CorrectSegmentError,
             UndoCorrectionError,
@@ -2039,6 +2306,8 @@ fn kind(error: &anyhow::Error) -> &'static str {
             ListAudioDevicesError,
             InspectPermissionsError,
             ListRecoverableCapturesError,
+            InspectInterruptedCaptureError,
+            SetCaptureDismissalError,
             parakeet_application::dictation::DictateSpeechError,
             parakeet_application::dictation::RecoverInsertionError,
             parakeet_application::dictation::ListDictationsError,
@@ -2103,7 +2372,13 @@ async fn main() {
             std::process::exit(2)
         }
     };
-    match execute(cli).await {
+    match execute(
+        cli,
+        #[cfg(test)]
+        None,
+    )
+    .await
+    {
         Ok(data) => println!("{}", json!({"schema_version":1,"ok":true,"data":data})),
         Err(error) => {
             let kind = kind(&error);
@@ -2130,15 +2405,26 @@ async fn main() {
                             .map(|id| json!({"recording_id":id}))
                     })
                 });
+            let mut details = json!({"kind":kind,"message":error.to_string(),
+                "causes":error.chain().map(ToString::to_string).collect::<std::collections::BTreeSet<_>>()});
+            if let Some(context) = error.chain().find_map(|cause| {
+                cause
+                    .downcast_ref::<content_commands::ContentFailure>()
+                    .and_then(content_commands::ContentFailure::details)
+                    .or_else(|| transcript_commands::error_details(cause))
+            }) {
+                details["details"] = context;
+            }
             println!(
                 "{}",
-                json!({"schema_version":1,"ok":false,"retained_result":retained,"error":{"kind":kind,"message":error.to_string(),"causes":error.chain().map(ToString::to_string).collect::<std::collections::BTreeSet<_>>()}})
+                json!({"schema_version":1,"ok":false,"retained_result":retained,"error":details})
             );
             std::process::exit(match kind {
                 "invalid_input" | "invalid_arguments" => 2,
                 "not_found" => 3,
                 "confirmation_required" => 4,
-                "conflict" => 5,
+                "conflict" | "revision_conflict" | "candidate_changed" | "already_decided"
+                | "ineligible_preview" | "preview_pending" | "original_absent" => 5,
                 "cancelled" => 6,
                 _ => 1,
             });
@@ -2166,3 +2452,6 @@ fn cleanup_value(
     }
     value(review)
 }
+
+#[cfg(test)]
+mod candidate_tests;

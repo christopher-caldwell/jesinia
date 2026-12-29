@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT CASE WHEN length(CAST(original AS BLOB)) <= 65536\n                 AND json_type(original) = 'object' THEN original END AS \"metadata?: String\"\nFROM recordings WHERE id = ?1 AND source_kind = 'youtube'\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "metadata?: String",
+        "ordinal": 0,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "744c3c0032e3508499526ee4fc321d4cc437b5b683e14d327bcafc40ed6af5d6"
+}

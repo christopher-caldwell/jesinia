@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE content_removal_intents SET state = 'aborted', aborted_at_ms = ?2\nWHERE operation_id = ?1 AND state = 'prepared' AND prepared_at_ms <= ?2\nAND NOT EXISTS (SELECT 1 FROM transcript_deletions WHERE operation_id = ?1)\nRETURNING operation_id\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "operation_id",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "1a0cf575ae74f31c4f6ffaaba36bb9c4ab38af4ebaafd3ce449097191f2efa46"
+}

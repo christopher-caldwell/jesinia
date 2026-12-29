@@ -1,0 +1,74 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT i.operation_id, i.review_id, i.recording_id, i.review_revision, i.authorized_at_ms, i.withdrawn_at_ms,\n       i.prepared_at_ms, i.aborted_at_ms,\n       r.scope, r.library\nFROM content_removal_intents i JOIN content_removal_reviews r ON r.id = i.review_id\nWHERE i.state = 'prepared' AND i.operation_id > ?1 AND r.library = ?2\nORDER BY i.operation_id LIMIT ?3\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "operation_id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "review_id",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "recording_id",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "review_revision",
+        "ordinal": 3,
+        "type_info": "Integer"
+      },
+      {
+        "name": "authorized_at_ms",
+        "ordinal": 4,
+        "type_info": "Integer"
+      },
+      {
+        "name": "withdrawn_at_ms",
+        "ordinal": 5,
+        "type_info": "Integer"
+      },
+      {
+        "name": "prepared_at_ms",
+        "ordinal": 6,
+        "type_info": "Integer"
+      },
+      {
+        "name": "aborted_at_ms",
+        "ordinal": 7,
+        "type_info": "Integer"
+      },
+      {
+        "name": "scope",
+        "ordinal": 8,
+        "type_info": "Text"
+      },
+      {
+        "name": "library",
+        "ordinal": 9,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "4aceccf01ae2ba28c2e5b98573be1206b51436317f92e73d20a965ec800f3c13"
+}

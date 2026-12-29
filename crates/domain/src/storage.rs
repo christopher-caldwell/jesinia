@@ -153,3 +153,5 @@ mod tests {
         assert_eq!(r.protection(&p, 1_000_000_000), ManualCorrection);
     }
 }
+
+pub mod content;

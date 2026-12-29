@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (\n    SELECT 1 FROM voice_examples INDEXED BY voice_examples_uncertain_ref\n    WHERE json_type(data, '$.recording_id') IS NOT 'text'\n       OR length(trim(json_extract(data, '$.recording_id'))) = 0\n       OR json_type(data, '$.track_id') IS NOT 'text'\n       OR length(trim(json_extract(data, '$.track_id'))) = 0\n) AS \"uncertain!: bool\"\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "uncertain!: bool",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "417ca97d35dd2df3314b29350e6f2505344aac0b9205d9b6c419a4c0efd36682"
+}

@@ -1,5 +1,5 @@
 use crate::executables::{media_tool, media_tool_error};
-use parakeet_application::{CapabilityError, RecordingSource};
+use parakeet_application::{CapabilityError, MediaImport, RecordingSource};
 use parakeet_domain::ImportBundle;
 use serde_json::{Value, json};
 use std::{
@@ -14,38 +14,49 @@ pub struct YouTubeMedia {
     pub executable: PathBuf,
     pub root: PathBuf,
 }
-pub fn validate_youtube_url(value: &str) -> Result<(), CapabilityError> {
+
+fn youtube_id(value: &str) -> Result<String, CapabilityError> {
     let url = url::Url::parse(value).map_err(CapabilityError::new)?;
     if url.scheme() != "https"
         || url.username() != ""
         || url.password().is_some()
         || url.port().is_some()
-        || !matches!(
-            url.host_str(),
-            Some("www.youtube.com" | "youtube.com" | "m.youtube.com" | "youtu.be")
-        )
     {
         return Err(CapabilityError::message(
             "expected an HTTPS YouTube video URL",
         ));
     }
-    if url.host_str() == Some("youtu.be") && url.path().trim_matches('/').is_empty() {
-        return Err(CapabilityError::message("YouTube video ID missing"));
-    }
-    if url.host_str() != Some("youtu.be")
-        && !(url.path() == "/watch" && url.query_pairs().any(|(k, v)| k == "v" && !v.is_empty())
-            || url.path().starts_with("/shorts/")
-            || url.path().starts_with("/live/"))
-    {
-        return Err(CapabilityError::message(
-            "expected one video, not a playlist/channel URL",
-        ));
-    }
-    Ok(())
+    let id = match (url.host_str(), url.path()) {
+        (Some("youtu.be"), path) => Some(path.trim_matches('/').to_owned()),
+        (Some("youtube.com" | "www.youtube.com" | "m.youtube.com"), "/watch") => {
+            let mut ids = url.query_pairs().filter(|(key, _)| key == "v");
+            let first = ids.next().map(|(_, value)| value.into_owned());
+            if ids.next().is_some() {
+                return Err(CapabilityError::message("expected one YouTube video ID"));
+            }
+            first
+        }
+        (Some("youtube.com" | "www.youtube.com" | "m.youtube.com"), path) => path
+            .strip_prefix("/shorts/")
+            .or_else(|| path.strip_prefix("/live/"))
+            .map(|id| id.trim_end_matches('/').to_owned()),
+        _ => None,
+    };
+    id.filter(|id| {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    })
+    .ok_or_else(|| CapabilityError::message("expected one HTTPS YouTube video URL"))
 }
+
+fn youtube_recording_id(id: &str) -> String {
+    parakeet_domain::stable_id("recording", &format!("youtube:{id}"))
+}
+
 impl YouTubeMedia {
-    pub async fn inspect(&self, url: &str) -> Result<Value, CapabilityError> {
-        validate_youtube_url(url)?;
+    async fn fetch_metadata(&self, url: &str) -> Result<Value, CapabilityError> {
         let out = tokio::time::timeout(
             Duration::from_secs(120),
             Command::new(&self.executable)
@@ -75,19 +86,40 @@ impl YouTubeMedia {
             json!({"id":v["id"],"title":v["title"],"channel":v["channel"],"duration":v["duration"],"upload_date":v["upload_date"],"original_url":url,"webpage_url":v["webpage_url"]}),
         )
     }
-    pub async fn download(&self, url: &str) -> Result<ImportBundle, CapabilityError> {
-        let metadata = self.inspect(url).await?;
-        let id = metadata["id"]
-            .as_str()
-            .ok_or_else(|| CapabilityError::message("video has no stable ID"))?;
-        if id.is_empty()
-            || !id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            return Err(CapabilityError::message("invalid video ID in metadata"));
+}
+
+#[async_trait::async_trait]
+impl MediaImport for YouTubeMedia {
+    async fn inspect(&self, url: &str) -> Result<Value, CapabilityError> {
+        youtube_id(url)?;
+        self.fetch_metadata(url).await
+    }
+
+    fn recording_id(&self, url: &str) -> Result<String, CapabilityError> {
+        Ok(youtube_recording_id(&youtube_id(url)?))
+    }
+
+    async fn download(
+        &self,
+        url: &str,
+        expected_recording: &str,
+    ) -> Result<ImportBundle, CapabilityError> {
+        let id = youtube_id(url)?;
+        let recording_id = youtube_recording_id(&id);
+        if recording_id != expected_recording {
+            return Err(CapabilityError::message(
+                "media recording admission does not match the URL",
+            ));
         }
-        let dir = self.root.join(id);
+        let metadata = self.fetch_metadata(url).await?;
+        if metadata["id"].as_str() != Some(id.as_str()) {
+            return Err(CapabilityError::message(
+                "the metadata resolved to a different video",
+            ));
+        }
+        // Feed the bound single-video identity to the file-producing command.
+        let download_url = format!("https://www.youtube.com/watch?v={id}");
+        let dir = self.root.join(&id);
         tokio::fs::create_dir_all(&dir)
             .await
             .map_err(CapabilityError::new)?;
@@ -125,7 +157,7 @@ impl YouTubeMedia {
                 ])
                 .arg("-o")
                 .arg(output)
-                .args(["--", url])
+                .args(["--", &download_url])
                 .stdout(Stdio::null())
                 .stderr(Stdio::inherit())
                 .kill_on_drop(true)
@@ -144,11 +176,10 @@ impl YouTubeMedia {
             .import_file(Path::new(&path))
             .await?;
         let source_key = format!("youtube:{id}");
-        let recording_id = parakeet_domain::stable_id("recording", &source_key);
         bundle.recording.id = recording_id.clone();
         bundle.recording.source_key = source_key;
         bundle.recording.source_kind = "youtube".into();
-        bundle.recording.source_title = metadata["title"].as_str().unwrap_or(id).into();
+        bundle.recording.source_title = metadata["title"].as_str().unwrap_or(&id).into();
         bundle.recording.metadata = metadata.clone();
         bundle.original = metadata.clone();
         for t in &mut bundle.tracks {
@@ -166,30 +197,54 @@ impl YouTubeMedia {
     }
 }
 
-#[async_trait::async_trait]
-impl parakeet_application::MediaImport for YouTubeMedia {
-    async fn inspect(&self, url: &str) -> Result<Value, CapabilityError> {
-        YouTubeMedia::inspect(self, url).await
-    }
-    async fn download(&self, url: &str) -> Result<ImportBundle, CapabilityError> {
-        YouTubeMedia::download(self, url).await
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn restricts_video_urls() {
-        assert!(validate_youtube_url("https://youtu.be/abc").is_ok());
-        assert!(validate_youtube_url("https://www.youtube.com/watch?v=abc").is_ok());
+        assert!(youtube_id("https://youtu.be/abc").is_ok());
+        assert!(youtube_id("https://www.youtube.com/watch?v=abc").is_ok());
         for s in [
             "file:///etc/passwd",
             "https://youtube.com.evil.test/watch?v=x",
             "https://youtube.com/playlist?list=x",
             "https://user:pass@youtube.com/watch?v=x",
         ] {
-            assert!(validate_youtube_url(s).is_err());
+            assert!(youtube_id(s).is_err());
         }
+    }
+    #[test]
+    fn supported_video_spellings_bind_the_same_admission() {
+        for url in [
+            "https://youtu.be/fixture-abc?si=other",
+            "https://www.youtube.com/watch?v=fixture-abc&list=ignored",
+            "https://m.youtube.com/shorts/fixture-abc/",
+            "https://youtube.com/live/fixture-abc",
+        ] {
+            assert_eq!(youtube_id(url).unwrap(), "fixture-abc");
+        }
+        for url in [
+            "https://www.youtube.com/watch?v=fixture-abc&v=other",
+            "https://www.youtube.com/shorts/fixture-abc/other",
+            "https://youtu.be/fixture-abc/other",
+            "https://youtu.be/../fixture-abc%2fother",
+        ] {
+            assert!(youtube_id(url).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn mismatched_admission_stops_before_command_or_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let adapter = YouTubeMedia {
+            executable: directory.path().join("nonexistent-downloader"),
+            root: directory.path().join("media"),
+        };
+        let error = adapter
+            .download("https://youtu.be/fixture-abc", "other")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("admission does not match"));
+        assert!(!adapter.root.exists());
     }
 }

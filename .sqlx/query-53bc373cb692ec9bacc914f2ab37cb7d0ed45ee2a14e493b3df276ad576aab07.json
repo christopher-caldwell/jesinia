@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "-- Stream claim owners for the exact names in one bounded ledger page.\nSELECT c.id AS \"review_id!: String\",\n       CASE WHEN f.type IS 'object'\n            THEN json_extract(f.value, '$.relative_path') END AS \"path!: String\"\nFROM cleanup_reviews c\nCROSS JOIN json_each(\n    CASE WHEN length(CAST(c.data AS BLOB)) <= 524288\n          AND json_type(c.data, '$.files') = 'array'\n          AND json_array_length(c.data, '$.files') BETWEEN 1 AND 128\n         THEN c.data END,\n    '$.files'\n) f\nWHERE (CASE WHEN f.type IS 'object' THEN json_extract(f.value, '$.relative_path') END)\n      IN (SELECT value FROM json_each(?1))\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "review_id!: String",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "path!: String",
+        "ordinal": 1,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "53bc373cb692ec9bacc914f2ab37cb7d0ed45ee2a14e493b3df276ad576aab07"
+}

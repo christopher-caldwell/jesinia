@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT ordinal, original_parent, staging_parent, intended_at_ms, outcome, completed_at_ms\nFROM owned_audio_payload_releases\nWHERE plan_id = ?1\nORDER BY ordinal\nLIMIT 17\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "ordinal",
+        "ordinal": 0,
+        "type_info": "Integer"
+      },
+      {
+        "name": "original_parent",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "staging_parent",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "intended_at_ms",
+        "ordinal": 3,
+        "type_info": "Integer"
+      },
+      {
+        "name": "outcome",
+        "ordinal": 4,
+        "type_info": "Text"
+      },
+      {
+        "name": "completed_at_ms",
+        "ordinal": 5,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "bb24fe1663ec462a49acbd3f82dfb1ed9d06beced4c40e0279585044cc58e74c"
+}

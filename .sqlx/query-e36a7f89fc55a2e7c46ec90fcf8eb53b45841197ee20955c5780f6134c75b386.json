@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE content_retention_policy\nSET data = ?1, policy_updated_at = ?2, revision = revision + 1\nWHERE id = 1 AND revision = ?3\nRETURNING revision, data, policy_updated_at\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "revision",
+        "ordinal": 0,
+        "type_info": "Integer"
+      },
+      {
+        "name": "data",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "policy_updated_at",
+        "ordinal": 2,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "e36a7f89fc55a2e7c46ec90fcf8eb53b45841197ee20955c5780f6134c75b386"
+}

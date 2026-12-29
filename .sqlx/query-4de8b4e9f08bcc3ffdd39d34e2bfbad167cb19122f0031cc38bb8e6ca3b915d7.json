@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT r.id, r.recording_id, r.scope, r.library, r.summary,\n       r.created_at_ms, r.revision, r.cancelled_at_ms\nFROM content_removal_reviews r\nWHERE r.id = ?1\n  AND EXISTS (SELECT 1 FROM content_removal_review_evidence e WHERE e.review_id = r.id)\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "recording_id",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "scope",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "library",
+        "ordinal": 3,
+        "type_info": "Text"
+      },
+      {
+        "name": "summary",
+        "ordinal": 4,
+        "type_info": "Text"
+      },
+      {
+        "name": "created_at_ms",
+        "ordinal": 5,
+        "type_info": "Integer"
+      },
+      {
+        "name": "revision",
+        "ordinal": 6,
+        "type_info": "Integer"
+      },
+      {
+        "name": "cancelled_at_ms",
+        "ordinal": 7,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "4de8b4e9f08bcc3ffdd39d34e2bfbad167cb19122f0031cc38bb8e6ca3b915d7"
+}

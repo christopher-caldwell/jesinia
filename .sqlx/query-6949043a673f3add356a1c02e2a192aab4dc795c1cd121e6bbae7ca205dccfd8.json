@@ -1,0 +1,56 @@
+{
+  "db_name": "SQLite",
+  "query": "-- No recording column exists here. Use indexed review order and resolve each\n-- bounded legacy file list against run primary keys, then emit one row at a time.\nSELECT c.id, c.data, c.updated_at,\n       coalesce(json_extract(stat.value, '$.bound_count'), 0) AS \"bound_count!: i64\",\n       coalesce(json_extract(stat.value, '$.foreign_count'), 0) AS \"foreign_count!: i64\",\n       coalesce(json_extract(stat.value, '$.unknown_count'), 0) AS \"unknown_count!: i64\",\n       json_extract(stat.value, '$.bound_count') IS NULL AS \"opaque!: bool\"\nFROM cleanup_reviews c\nLEFT JOIN json_each(\n    CASE\n        WHEN length(CAST(c.data AS BLOB)) <= 524288\n             AND (SELECT count(*) FROM json_each(c.data) a WHERE a.key = 'files') = 1\n             AND json_type(c.data, '$.files') = 'array'\n             AND json_array_length(c.data, '$.files') BETWEEN 1 AND 128\n        THEN json_array((\n            SELECT json_object(\n                'bound_count', count(*) FILTER (WHERE r.recording_id = ?1),\n                'foreign_count', count(*) FILTER (WHERE r.recording_id <> ?1),\n                'unknown_count', count(*) FILTER (WHERE r.id IS NULL))\n            FROM json_each(c.data, '$.files') f\n            LEFT JOIN runs r ON r.id = CASE WHEN f.type = 'object' THEN json_extract(f.value, '$.run_id') END\n        ))\n    END\n) stat ON true\n-- The JSON aggregate above returns one small header; its body stays untouched\n-- until matching or ambiguous evidence actually enters the stamped scope.\nWHERE coalesce(json_extract(stat.value,'$.bound_count') > 0 OR json_extract(stat.value,'$.unknown_count') > 0, 1)\nORDER BY c.id\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "data",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "updated_at",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "bound_count!: i64",
+        "ordinal": 3,
+        "type_info": "Null"
+      },
+      {
+        "name": "foreign_count!: i64",
+        "ordinal": 4,
+        "type_info": "Null"
+      },
+      {
+        "name": "unknown_count!: i64",
+        "ordinal": 5,
+        "type_info": "Null"
+      },
+      {
+        "name": "opaque!: bool",
+        "ordinal": 6,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "6949043a673f3add356a1c02e2a192aab4dc795c1cd121e6bbae7ca205dccfd8"
+}

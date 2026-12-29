@@ -27,10 +27,14 @@ impl Workbench {
                     if this.dictation_stop.is_some() || this.dictation_overlay.is_some() {
                         this.refresh_dictation_overlay(cx);
                     }
-                    if this.capture_stop.is_some()
-                        || this.dictation_stop.is_some()
-                        || (this.area == Area::Settings(SettingsTab::Models) && this.pending > 0)
-                    {
+                    // Idle dictation updates its overlay independently. The catalog
+                    // only needs periodic repaints while a download is progressing.
+                    let refresh = if this.area == Area::Settings(SettingsTab::Models) {
+                        this.models.download_progress().is_some()
+                    } else {
+                        this.dictation_stop.is_some()
+                    };
+                    if this.capture_stop.is_some() || refresh {
                         cx.notify();
                     }
                     let metrics = this.metrics_path.as_ref().map(|path| {
@@ -61,5 +65,148 @@ impl Workbench {
             }
         })
         .detach();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MeetingStatus {
+    Idle,
+    Starting,
+    Recording,
+    Saving,
+    Failed,
+}
+
+impl MeetingStatus {
+    pub(super) fn active(self) -> bool {
+        matches!(self, Self::Starting | Self::Recording | Self::Saving)
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "Meeting: Idle",
+            Self::Starting => "Meeting: Starting…",
+            Self::Recording => "Meeting: Recording",
+            Self::Saving => "Meeting: Saving…",
+            Self::Failed => "Meeting: Needs attention",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DictationStatus {
+    Off,
+    Starting,
+    Listening,
+    Recording,
+    Saving,
+    Stopping,
+    Failed,
+}
+
+impl DictationStatus {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Dictation: Off",
+            Self::Starting => "Dictation: Starting…",
+            Self::Listening => "Dictation: Listening",
+            Self::Recording => "Dictation: Recording",
+            Self::Saving => "Dictation: Transcribing and saving…",
+            Self::Stopping => "Dictation: Stopping listener…",
+            Self::Failed => "Dictation: Needs attention",
+        }
+    }
+}
+
+/// Menu-safe state. Recording titles, text, paths and error details stay in the workbench.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Activity {
+    pub(super) meeting: MeetingStatus,
+    pub(super) dictation: DictationStatus,
+    pub(super) has_listener: bool,
+    pub(super) failed: bool,
+    pub(super) capture_attention: bool,
+    pub(super) recovery_attention: bool,
+    pub(super) enable_dictation: bool,
+    pub(super) disable_dictation: bool,
+    pub(super) start_meeting: bool,
+    pub(super) stop_meeting: bool,
+    pub(super) quit: bool,
+}
+
+impl Activity {
+    pub(super) fn needs_attention(self) -> bool {
+        self.capture_attention
+            || self.recovery_attention
+            || self.failed
+            || self.meeting == MeetingStatus::Failed
+            || self.dictation == DictationStatus::Failed
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn status_title(self) -> &'static str {
+        match (self.meeting, self.dictation) {
+            (MeetingStatus::Recording, _) | (_, DictationStatus::Recording) => {
+                "Parakeet · Recording"
+            }
+            (MeetingStatus::Saving, _) | (_, DictationStatus::Saving) => "Parakeet · Saving",
+            (MeetingStatus::Starting, _) | (_, DictationStatus::Starting) => "Parakeet · Starting",
+            _ if self.needs_attention() => "Parakeet · Attention",
+            (_, DictationStatus::Listening) => "Parakeet · Listening",
+            (_, DictationStatus::Stopping) => "Parakeet · Stopping",
+            _ => "Parakeet",
+        }
+    }
+}
+
+impl Workbench {
+    pub(super) fn meeting_status(&self) -> MeetingStatus {
+        match (self.capture_stop.as_deref(), self.meeting_progress) {
+            (Some(stop), progress)
+                if stop.load(Ordering::SeqCst)
+                    || progress == Some(MeetingCaptureProgress::Saving)
+                    || parakeet_presentation::capture_health::native_finishing(
+                        &self.meeting_health(),
+                    ) =>
+            {
+                MeetingStatus::Saving
+            }
+            (Some(_), Some(MeetingCaptureProgress::Recording)) => MeetingStatus::Recording,
+            (Some(_), _) => MeetingStatus::Starting,
+            (None, _) if self.capture_setup.recording_error.is_some() => MeetingStatus::Failed,
+            (None, _) => MeetingStatus::Idle,
+        }
+    }
+
+    pub(super) fn activity(&self) -> Activity {
+        let has_listener = self.dictation_stop.is_some();
+        let state = self.dictation_state.lock().ok();
+        let name = state.as_ref().and_then(|state| state["state"].as_str());
+        let dictation = match name {
+            Some(
+                "failed" | "listener_failed" | "retained_after_failure" | "insertion_unverified",
+            ) => DictationStatus::Failed,
+            _ if !has_listener => DictationStatus::Off,
+            _ if !self.can_disable_dictation() => DictationStatus::Stopping,
+            Some("listener_starting" | "starting") => DictationStatus::Starting,
+            Some("listening") => DictationStatus::Recording,
+            Some("transcribing") => DictationStatus::Saving,
+            _ => DictationStatus::Listening,
+        };
+        Activity {
+            meeting: self.meeting_status(),
+            dictation,
+            has_listener,
+            failed: self.last_error.is_some(),
+            recovery_attention: self.capture_recovery.needs_attention(),
+            capture_attention: self.capture_setup.saved_warning.is_some()
+                || !parakeet_presentation::capture_health::live_warnings(&self.meeting_health())
+                    .is_empty(),
+            enable_dictation: self.can_enable_dictation(),
+            disable_dictation: self.can_disable_dictation(),
+            start_meeting: self.can_start_meeting(),
+            stop_meeting: self.can_stop_meeting(),
+            quit: !self.quit.in_progress() && !self.update_installing,
+        }
     }
 }

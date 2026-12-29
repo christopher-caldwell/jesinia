@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT plan_id, length(CAST(evidence AS BLOB)) <= 524288 AS \"bounded!: bool\"\nFROM owned_audio_removal_intents\nWHERE plan_id >= coalesce(?1, '') AND plan_id IS NOT ?1\nORDER BY plan_id LIMIT 8\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "plan_id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "bounded!: bool",
+        "ordinal": 1,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "9f314b87e773ffc8933d1d51e4c5e7b0f3a498d32abc2a8c35649ef06d3dc1d7"
+}

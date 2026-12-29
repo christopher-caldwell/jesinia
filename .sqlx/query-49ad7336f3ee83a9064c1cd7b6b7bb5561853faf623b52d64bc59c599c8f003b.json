@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT recording_id, reviewed_digest, evidence, intended_at_ms, restoring_at_ms, restored_at_ms, settled_at_ms, released_at_ms\nFROM owned_audio_removal_intents\nWHERE plan_id = ?1\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "recording_id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "reviewed_digest",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "evidence",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "intended_at_ms",
+        "ordinal": 3,
+        "type_info": "Integer"
+      },
+      {
+        "name": "restoring_at_ms",
+        "ordinal": 4,
+        "type_info": "Integer"
+      },
+      {
+        "name": "restored_at_ms",
+        "ordinal": 5,
+        "type_info": "Integer"
+      },
+      {
+        "name": "settled_at_ms",
+        "ordinal": 6,
+        "type_info": "Integer"
+      },
+      {
+        "name": "released_at_ms",
+        "ordinal": 7,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "49ad7336f3ee83a9064c1cd7b6b7bb5561853faf623b52d64bc59c599c8f003b"
+}

@@ -6,6 +6,7 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
 use std::{path::Path, time::Duration};
+mod capture_recovery;
 mod library;
 mod meeting_assistance;
 mod meetings;

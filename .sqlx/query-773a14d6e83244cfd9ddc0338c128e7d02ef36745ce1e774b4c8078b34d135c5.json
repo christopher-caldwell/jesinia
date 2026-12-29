@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT json_array(id, source_key, source_kind, source_title, title_override, generated_title, created_at, duration_ms, metadata) AS \"header!: String\",\n       original AS \"body?: String\",\n       coalesce((0), 0) AS \"invalid!: bool\"\nFROM recordings WHERE id = ?1\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "header!: String",
+        "ordinal": 0,
+        "type_info": "Null"
+      },
+      {
+        "name": "body?: String",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "invalid!: bool",
+        "ordinal": 2,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      null,
+      false,
+      null
+    ]
+  },
+  "hash": "773a14d6e83244cfd9ddc0338c128e7d02ef36745ce1e774b4c8078b34d135c5"
+}

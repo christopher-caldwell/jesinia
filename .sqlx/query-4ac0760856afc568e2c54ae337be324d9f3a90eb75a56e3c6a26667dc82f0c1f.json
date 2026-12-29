@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id,\n       CASE WHEN json_type(data, '$.configuration.ownership_protocol') = 'text'\n            THEN json_extract(data, '$.configuration.ownership_protocol')\n       END AS \"protocol?: String\",\n       json_extract(data, '$.configuration.ownership_protocol') IS NOT NULL AS \"marked!: bool\"\nFROM runs\nWHERE recording_id = ?1\nORDER BY id\nLIMIT ?2\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "protocol?: String",
+        "ordinal": 1,
+        "type_info": "Null"
+      },
+      {
+        "name": "marked!: bool",
+        "ordinal": 2,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "4ac0760856afc568e2c54ae337be324d9f3a90eb75a56e3c6a26667dc82f0c1f"
+}

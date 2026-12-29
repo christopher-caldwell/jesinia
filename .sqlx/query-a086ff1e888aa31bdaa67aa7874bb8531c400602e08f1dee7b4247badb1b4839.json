@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT s.revision, r.metadata,\n       (s.current_ambiguous = 0 AND s.history_ambiguous = 0\n        AND s.correction_sequence = 0\n        AND NOT EXISTS (SELECT 1 FROM transcript_members m WHERE m.recording_id = s.recording_id)\n        AND NOT EXISTS (\n            SELECT 1 FROM segments i\n            WHERE i.recording_id = s.recording_id AND i.run_id = 'import:' || s.recording_id\n        )\n        AND coalesce(json_type(r.original, '$.transcript'), 'null') = 'null'\n        AND (r.source_key NOT LIKE 'macparakeet:%'\n             OR (r.source_key LIKE 'macparakeet:meeting:%'\n                 AND json_type(r.original, '$.transcript') IS 'null'\n                 AND json_extract(r.metadata, '$.origin') IS NOT 'macparakeet_database_read_only'))\n       ) AS \"can_initialize!: bool\"\nFROM transcript_state s JOIN recordings r ON r.id = s.recording_id\nWHERE s.recording_id = ?1\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "revision",
+        "ordinal": 0,
+        "type_info": "Integer"
+      },
+      {
+        "name": "metadata",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "can_initialize!: bool",
+        "ordinal": 2,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "a086ff1e888aa31bdaa67aa7874bb8531c400602e08f1dee7b4247badb1b4839"
+}

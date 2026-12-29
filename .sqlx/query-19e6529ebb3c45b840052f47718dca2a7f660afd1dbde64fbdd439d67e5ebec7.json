@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "-- Reuse the same streaming aggregates for bounded sampling and exact reads.\n-- Each aggregate yields one row; limited parent subqueries are consumed once.\nWITH segment_totals AS (\n    SELECT count(*) AS total,\n        count(*) FILTER (WHERE s.speaker_claim) AS speaker_claims,\n        count(*) FILTER (WHERE s.run_id = 'import:' || ?1) AS imported,\n        count(*) FILTER (WHERE NOT EXISTS (\n            SELECT 1 FROM transcript_members m\n            WHERE m.recording_id = ?1 AND m.slot = 'current' AND m.kind = 'import' AND m.source_id = s.id\n        ) AND NOT EXISTS (\n            SELECT 1 FROM transcript_members m\n            WHERE m.recording_id = ?1 AND m.slot = 'current' AND m.kind = 'run' AND m.source_id = s.run_id\n        )) AS outside_current\n    FROM (\n        SELECT id, run_id, json_type(data, '$.speaker_claim') = 'text' AS speaker_claim\n        FROM segments WHERE recording_id = ?1 ORDER BY id LIMIT ?2\n    ) s\n), correction_totals AS (\n    SELECT count(*) AS total,\n        count(*) FILTER (WHERE action = 'undo') AS undo_rows,\n        count(*) FILTER (WHERE action = 'unknown') AS manual_unknown_rows,\n        count(*) FILTER (WHERE profile_id IS NOT NULL) AS profile_linked\n    FROM (\n        SELECT c.profile_id, json_extract(c.data, '$.action') AS action\n        FROM (SELECT id FROM segments WHERE recording_id = ?1 ORDER BY id LIMIT ?2) s\n        CROSS JOIN corrections c WHERE c.segment_id = s.id LIMIT ?2\n    )\n), candidate_totals AS (\n    SELECT count(*) AS total, count(run_id) AS attempts FROM (\n        SELECT s.run_id FROM transcript_candidates c\n        CROSS JOIN transcript_candidate_sources s\n        WHERE c.recording_id = ?1 AND s.candidate_id = c.id AND s.recording_id = ?1 LIMIT ?2\n    )\n), decision_totals AS (\n    SELECT count(*) AS total, count(*) FILTER (WHERE decision = 'accept') AS accepted\n    FROM (SELECT decision FROM transcript_candidate_decisions WHERE recording_id = ?1 LIMIT ?2)\n)\nSELECT json_object(\n    'segments', s.total,\n    'speaker_claim_segments', s.speaker_claims,\n    'imported_segments', s.imported,\n    'segments_outside_current', s.outside_current,\n    'original_members', (SELECT count(*) FROM (\n        SELECT 1 FROM transcript_members WHERE recording_id = ?1 AND slot = 'original' LIMIT ?2\n    )),\n    'current_members', (SELECT count(*) FROM (\n        SELECT 1 FROM transcript_members WHERE recording_id = ?1 AND slot = 'current' LIMIT ?2\n    )),\n    'original_projected_segments', (SELECT count(*) FROM (\n        SELECT 1 FROM transcript_member_segments WHERE recording_id = ?1 AND slot = 'original' LIMIT ?2\n    )),\n    'current_projected_segments', (SELECT count(*) FROM (\n        SELECT 1 FROM transcript_member_segments WHERE recording_id = ?1 AND slot = 'current' LIMIT ?2\n    )),\n    'corrections', c.total,\n    'undo_rows', c.undo_rows,\n    'manual_unknown_rows', c.manual_unknown_rows,\n    'profile_linked_corrections', c.profile_linked,\n    'candidate_reserved', json(iif(EXISTS (SELECT 1 FROM transcript_candidates WHERE recording_id = ?1), 'true', 'false')),\n    'candidate_sources', p.total,\n    'candidate_attempt_slots', p.attempts,\n    'candidate_decisions', d.total,\n    'accepted_decisions', d.accepted,\n    'ambiguous_membership', json(iif(\n        EXISTS (SELECT 1 FROM transcript_state WHERE recording_id = ?1 AND (current_ambiguous OR history_ambiguous)),\n        'true', 'false'))\n) AS \"inventory!: String\"\nFROM segment_totals s CROSS JOIN correction_totals c\nCROSS JOIN candidate_totals p CROSS JOIN decision_totals d\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "inventory!: String",
+        "ordinal": 0,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "19e6529ebb3c45b840052f47718dca2a7f660afd1dbde64fbdd439d67e5ebec7"
+}

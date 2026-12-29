@@ -1,4 +1,27 @@
 use super::*;
+
+mod content;
+pub(super) use content::Services as ContentServices;
+
+pub(super) struct ContentStorage {
+    scratch: bool,
+    view: content::ContentView,
+    pub(super) scroll: ScrollHandle,
+}
+
+impl ContentStorage {
+    pub(super) fn new(services: ContentServices, window: &mut Window, cx: &mut App) -> Self {
+        Self {
+            scratch: false,
+            view: content::ContentView::new(services, window, cx),
+            scroll: ScrollHandle::new(),
+        }
+    }
+
+    pub(super) fn sync_fields(&mut self, window: &mut Window, cx: &mut App) {
+        self.view.sync_fields(window, cx);
+    }
+}
 use parakeet_application::storage::StorageArea;
 use parakeet_domain::storage::{RetentionPolicy, StorageProtection};
 fn size_label(bytes: u64) -> String {
@@ -93,65 +116,125 @@ impl Workbench {
             cx,
         );
     }
-    pub(super) fn storage_view(&self, cx: &mut Context<Self>) -> Div {
-        let mut view = settings_panel();
-        view = view.child(
-            button("refresh-storage", "Refresh storage usage")
-                .self_start()
-                .disabled(self.storage_busy)
-                .on_click(cx.listener(|this, _, _, cx| this.preview_storage(None, cx))),
-        );
-        if let Some(policy) = &self.storage_policy {
-            view = view.child(caption(policy_label(&policy.policy)));
+    pub(super) fn enter_storage(&mut self, cx: &mut Context<Self>) {
+        self.content_storage.view.close_preview();
+        self.content_storage
+            .scroll
+            .set_offset(point(px(0.), px(0.)));
+        if self.content_storage.scratch {
+            self.preview_storage(None, cx);
+        } else {
+            self.load_content_policy(cx);
         }
-        view = view.child(
-            div()
-                .flex()
-                .gap_2()
-                .items_center()
-                .flex_wrap()
-                .child(
-                    button("preview-keep-all", "Preview keep all")
-                        .disabled(self.storage_busy)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.preview_storage(Some(RetentionPolicy::default()), cx)
-                        })),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(caption("Age in days"))
-                        .child(field(&self.storage_days))
-                        .child(
-                            button("preview-storage-age", "Preview by age")
-                                .disabled(self.storage_busy)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    match this.storage_days.read(cx).value().parse::<u16>() {
-                                        Ok(days) => this.preview_storage(
-                                            Some(RetentionPolicy {
-                                                completed_scratch_after_days: Some(days),
-                                            }),
-                                            cx,
-                                        ),
-                                        Err(_) => {
-                                            this.last_error = Some(
-                                                "Enter a whole number of days from 1 to 3650"
-                                                    .into(),
-                                            );
+    }
+
+    pub(super) fn storage_view(&self, cx: &mut Context<Self>) -> Div {
+        let scratch = self.content_storage.scratch;
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().flex().flex_wrap().gap_2().children(
+                [(false, "Audio & transcripts"), (true, "Processing scratch")].map(
+                    |(target, label)| {
+                        div()
+                            .debug_selector(move || {
+                                if target {
+                                    "storage-scratch"
+                                } else {
+                                    "storage-content"
+                                }
+                                .into()
+                            })
+                            .child(
+                                choice(
+                                    ("storage-scope", usize::from(target)),
+                                    label,
+                                    target == scratch,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        if this.content_storage.scratch != target {
+                                            this.content_storage.scratch = target;
+                                            this.navigation_generation += 1;
+                                            this.enter_storage(cx);
                                             cx.notify();
                                         }
-                                    }
-                                })),
-                        ),
+                                    },
+                                )),
+                            )
+                    },
                 ),
-        );
-        let groups = div().flex().flex_col().gap_5().child(settings_group(
-            "Storage",
-            "Preview cleanup options without removing any files.",
-            view,
+            ))
+            .child(if scratch {
+                self.scratch_storage_view(cx)
+            } else {
+                self.content_view(cx)
+            })
+    }
+
+    fn scratch_storage_view(&self, cx: &mut Context<Self>) -> Div {
+        let stack = stacked(self.group_width);
+        let mut controls = vec![setting_row(
+            "Usage",
+            Some(if self.storage_busy {
+                "Working…".into()
+            } else {
+                "Measuring does not change any files.".into()
+            }),
+            button("refresh-storage", "Refresh storage usage")
+                .disabled(self.storage_busy)
+                .on_click(cx.listener(|this, _, _, cx| this.preview_storage(None, cx))),
+            stack,
+        )];
+        if let Some(policy) = &self.storage_policy {
+            controls.push(setting_row(
+                "Saved policy",
+                None,
+                supporting(policy_label(&policy.policy)),
+                stack,
+            ));
+        }
+        controls.push(setting_row(
+            "Keep everything",
+            None,
+            button("preview-keep-all", "Preview keep all")
+                .disabled(self.storage_busy)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.preview_storage(Some(RetentionPolicy::default()), cx)
+                })),
+            stack,
+        ));
+        let age = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(field(&self.storage_days).w(px(100.)))
+            .child(
+                button("preview-storage-age", "Preview by age")
+                    .disabled(self.storage_busy)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        match this.storage_days.read(cx).value().parse::<u16>() {
+                            Ok(days) => this.preview_storage(
+                                Some(RetentionPolicy {
+                                    completed_scratch_after_days: Some(days),
+                                }),
+                                cx,
+                            ),
+                            Err(_) => {
+                                this.last_error =
+                                    Some("Enter a whole number of days from 1 to 3650".into());
+                                cx.notify();
+                            }
+                        }
+                    })),
+            );
+        controls.push(setting_row("Age in days", None, age, stack));
+        let groups = div().flex().flex_col().gap_6().child(settings_group(
+            "Processing scratch",
+            "Preview cleanup of completed processing files.",
+            group(controls),
         ));
         let cleanup = settings_group(
             "Review and recovery",
@@ -160,17 +243,22 @@ impl Workbench {
         );
         let Some(preview) = &self.storage_preview else {
             return groups
-                .child(caption("Refresh to measure storage."))
+                .child(supporting("Refresh to measure storage."))
                 .child(cleanup);
         };
-        let mut view = settings_panel()
-            .child(format!("{} files · {} total · {} on disk",preview.candidate_totals.files,size_label(preview.candidate_totals.logical_bytes),size_label(preview.candidate_totals.allocated_bytes)))
-            .child(caption("Original audio, models, speaker references, corrections, and active or recoverable work stay protected. This preview does not authorize deletion."));
+        let mut summary = settings_panel()
+            .child(label(format!(
+                "{} files · {} total · {} on disk",
+                preview.candidate_totals.files,
+                size_label(preview.candidate_totals.logical_bytes),
+                size_label(preview.candidate_totals.allocated_bytes)
+            )))
+            .child(supporting("Original audio, models, speaker references, corrections, and active or recoverable work stay protected. This preview does not authorize deletion."));
         if preview.effective_policy != preview.saved_policy.policy {
             let service = self.storage.clone();
             let policy = preview.effective_policy.clone();
             let revision = preview.saved_policy.revision;
-            view = view.child(
+            summary = summary.child(
                 button("save-retention-policy", "Save this preview policy")
                     .self_start()
                     .disabled(self.storage_busy)
@@ -201,52 +289,68 @@ impl Workbench {
                     "Files eligible for cleanup"
                 },
                 policy_label(&preview.effective_policy),
-                view,
+                summary,
             ))
             .child(cleanup);
         let usage = &preview.usage;
-        let mut view = settings_panel()
-            .child(format!(
+        let line = |title: String, value: String| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_x_3()
+                .py_2()
+                .child(label(title))
+                .child(supporting(value))
+        };
+        let mut sizes = vec![line(
+            "Total".into(),
+            format!(
                 "{} in {} files · {} on disk",
                 size_label(usage.owned_totals.logical_bytes),
                 usage.owned_totals.files,
                 size_label(usage.owned_totals.allocated_bytes)
-            ))
-            .when_some(usage.volume_available_bytes, |row, n| {
-                row.child(caption(format!(
-                    "{} available on this volume",
-                    size_label(n)
-                )))
-            })
-            .when(self.show_status_details, |row| {
-                row.child(caption(usage.root.clone()))
-            })
-            .child(caption(
-                "Some files share space on disk. Removing them may free less than the total shown.",
-            ));
+            ),
+        )];
         for (area, size) in &usage.areas {
-            view = view.child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .justify_between()
-                    .child(area_label(*area))
-                    .child(caption(format!(
-                        "{} · {} unique files",
-                        size_label(size.logical_bytes),
-                        size.files
-                    ))),
-            );
+            sizes.push(line(
+                area_label(*area).into(),
+                format!(
+                    "{} · {} unique files",
+                    size_label(size.logical_bytes),
+                    size.files
+                ),
+            ));
         }
-        view=view.child(caption(format!("Audio stored elsewhere · {} · {} unavailable. This audio is excluded from the library size.",size_label(usage.referenced_external_file_bytes),usage.unresolved_audio_references)));
+        sizes.push(line(
+            "Audio stored elsewhere".into(),
+            format!(
+                "{} · {} unavailable · excluded from the library size",
+                size_label(usage.referenced_external_file_bytes),
+                usage.unresolved_audio_references
+            ),
+        ));
         if usage.database_outside_root_bytes > 0 {
-            view = view.child(caption(format!(
-                "Library data stored elsewhere · {}",
-                size_label(usage.database_outside_root_bytes)
-            )));
+            sizes.push(line(
+                "Library data stored elsewhere".into(),
+                size_label(usage.database_outside_root_bytes),
+            ));
+        }
+        if let Some(available) = usage.volume_available_bytes {
+            sizes.push(line(
+                "Available on this volume".into(),
+                size_label(available),
+            ));
+        }
+        let mut view = settings_panel().child(supporting(
+            "Some files share space on disk. Removing them may free less than the total shown.",
+        ));
+        if self.show_status_details {
+            view = view.child(caption(usage.root.clone()));
         }
         if !usage.complete {
-            view = view.child(pill(
+            view = view.child(status_tag(
                 "Some paths could not be measured; totals are incomplete",
                 WARNING,
             ));
@@ -311,11 +415,14 @@ impl Workbench {
                     );
                 })),
         );
-        groups.child(settings_group(
-            "Library size",
-            "Storage used by recordings, models and processing files.",
-            report,
-        ))
+        groups.child(
+            settings_group(
+                "Library size",
+                "Storage used by recordings, models and processing files.",
+                group(sizes),
+            )
+            .child(report),
+        )
     }
 }
 
@@ -397,7 +504,7 @@ impl Workbench {
                 })),
         );
         if !self.cleanup_reviews.is_empty() {
-            view = view.child(caption(
+            view = view.child(supporting(
                 "Recent reviews · choose one to inspect its exact file list",
             ));
         }

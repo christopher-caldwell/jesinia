@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT p.rowid AS \"position!: i64\", p.id,\n       (i.recording_id = ?1 AND length(CAST(i.evidence AS BLOB)) <= 524288) AS \"bounded!: bool\"\nFROM owned_audio_removal_plans p INDEXED BY owned_audio_removal_plans_recording\nCROSS JOIN owned_audio_removal_intents i ON i.plan_id = p.id\nWHERE p.recording_id = ?1 AND p.rowid > ?2\nORDER BY p.rowid LIMIT ?3\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "position!: i64",
+        "ordinal": 0,
+        "type_info": "Integer"
+      },
+      {
+        "name": "id",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "bounded!: bool",
+        "ordinal": 2,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      true,
+      false,
+      null
+    ]
+  },
+  "hash": "d3488b8284e365167afae4fdfb36953f09bcf8a6b6d853973a69b85873c061f7"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO recordings(id,source_key,source_kind,source_title,title_override,created_at,duration_ms,metadata,original)\nSELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9\nWHERE NOT EXISTS (\n    SELECT 1 FROM capture_recovery_exclusions WHERE recording_id = ?1\n)\nON CONFLICT(source_key) DO NOTHING\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 9
+    },
+    "nullable": []
+  },
+  "hash": "61b6b8ccd4a9f32322eb57eb3ddda40a9bf9e09fc0ffb29713e33bf829b9453f"
+}

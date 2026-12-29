@@ -1,12 +1,13 @@
 use super::*;
 
 #[derive(Clone)]
-pub enum ConfirmAction {
+pub(super) enum ConfirmAction {
+    Transcript(transcript_review::RequestedDecision),
     StageCleanup { id: String, digest: String },
     DeleteProfile(String),
     RemoveModel(String),
     RemoveExample { id: String, profile: String },
-    TeachVoice(TeachSpeakerTurnInput),
+    TeachVoice(Box<TeachSpeakerTurnInput>),
 }
 
 #[cfg(target_os = "macos")]
@@ -33,20 +34,18 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(super) fn load_meeting_plans(&mut self, cx: &mut Context<Self>) {
-        let service = self.meeting.clone();
-        self.task(
-            "Checking unfinished meeting transcripts",
-            async move { Ok(Update::MeetingPlans(service.pending_recordings().await?)) },
-            cx,
-        );
-    }
     pub(super) fn busy(&self) -> bool {
         self.pending > usize::from(self.dictation_stop.is_some())
     }
     pub(super) fn navigate(&mut self, area: Area, cx: &mut Context<Self>) {
+        self.recording_audio.close();
+        self.navigation_generation += 1;
+        self.dismiss_transcript_overlay();
         if matches!(self.confirm_action, Some(ConfirmAction::TeachVoice(_))) {
             self.confirm_action = None;
+        }
+        if self.area == Area::Jobs && area != Area::Jobs {
+            self.leave_capture_recovery();
         }
         self.area = area;
         if area == Area::Library {
@@ -57,8 +56,9 @@ impl Workbench {
             self.held_modifier = None;
         }
         match area {
-            Area::Settings(SettingsTab::Storage) => self.preview_storage(None, cx),
+            Area::Settings(SettingsTab::Storage) => self.enter_storage(cx),
             Area::Jobs => {
+                self.refresh_capture_recovery(cx);
                 let service = self.recovery.clone();
                 self.task(
                     "Inspecting pending jobs",
@@ -82,6 +82,7 @@ impl Workbench {
             }
             Area::Speakers => {
                 self.refresh_profiles(cx);
+                self.refresh_models(cx);
                 if let Some(d) = &self.detail {
                     let id = d.recording.id.clone();
                     let service = self.speakers.clone();
@@ -139,12 +140,13 @@ impl Workbench {
         };
         let toggle = div()
             .id("sidebar-hint")
-            .tooltip(sidebar_hint(format!("{label} (⌘B)")))
+            .tooltip(text_tooltip(format!("{label} (⌘B)")))
             .child(
                 sidebar_icon_button("toggle-sidebar", label, "sidebar")
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
             );
         let mut nav = div()
+            .debug_selector(|| "desktop-navigation".into())
             .w(sidebar_width(width, collapsed))
             .flex_shrink_0()
             .h_full()
@@ -231,7 +233,7 @@ impl Workbench {
                 nav.child(
                     div()
                         .id(("nav-tooltip", i))
-                        .tooltip(sidebar_hint(hint))
+                        .tooltip(text_tooltip(hint))
                         .child(item),
                 )
             } else {
@@ -254,35 +256,57 @@ impl Workbench {
         )
     }
     pub(super) fn status_bar(&self, cx: &mut Context<Self>) -> Div {
+        let activity = self.activity();
+        let processing_meeting = self.meeting_work.active.is_some();
         let jobs = self
             .pending
-            .saturating_sub(usize::from(self.dictation_stop.is_some()));
+            .saturating_sub(usize::from(self.dictation_stop.is_some()))
+            + usize::from(processing_meeting);
         let working = jobs > 0;
-        let color = if self.last_error.is_some() {
-            DANGER
-        } else if working {
-            ACCENT
-        } else {
-            SUCCESS
-        };
-        let message = if self.last_error.is_some() {
+        let color =
+            if (activity.capture_attention || activity.recovery_attention) && !activity.failed {
+                WARNING
+            } else if activity.needs_attention() {
+                DANGER
+            } else if working {
+                ACCENT
+            } else {
+                SUCCESS
+            };
+        let message = if activity.meeting.active() && activity.capture_attention {
+            "Recording needs attention".to_owned()
+        } else if activity.meeting.active() {
+            activity.meeting.label().to_owned()
+        } else if activity.meeting == crate::activity::MeetingStatus::Failed {
+            "No recording saved".to_owned()
+        } else if activity.capture_attention {
+            "Recording saved with warnings".to_owned()
+        } else if activity.recovery_attention && !activity.failed {
+            "Review interrupted captures".to_owned()
+        } else if activity.needs_attention() {
             "Needs attention".to_owned()
-        } else if !working
-            && self.dictation_stop.is_some()
-            && matches!(
-                self.status.as_str(),
-                "Ready" | "Listening for configured hold shortcuts"
-            )
-        {
-            "Dictation is on".to_owned()
-        } else if self.status.starts_with("Failed:")
-            || self.status.starts_with("Background task failed:")
-        {
-            "Ready".to_owned()
+        } else if processing_meeting {
+            "Processing meeting transcript".to_owned()
+        } else if !working && activity.has_listener {
+            activity.dictation.label().to_owned()
         } else if working && self.status == "Ready" {
-            "Working in the background".to_string()
+            "Working in the background".to_owned()
         } else {
             self.status.clone()
+        };
+        // A short window has one status row, so playback's stop action joins it.
+        let short = self.short_window;
+        let playing = self.playback_abort.is_some();
+        let message = if short && playing {
+            format!("{message} · {}", self.playback_label)
+        } else {
+            message
+        };
+        let stop = || {
+            div().debug_selector(|| "stop-playback".into()).child(
+                button("stop-playback", "Stop playback")
+                    .on_click(cx.listener(|this, _, _, cx| this.stop_playback(cx))),
+            )
         };
         let mut status = div()
             .flex_shrink_0()
@@ -290,11 +314,16 @@ impl Workbench {
             .border_color(rgb(BORDER))
             .bg(rgb(SIDEBAR))
             .px_4()
-            .py_1()
+            .map(|status| {
+                if short {
+                    status.py_0()
+                } else {
+                    status.py_1().gap_1()
+                }
+            })
             .flex()
             .flex_col()
-            .gap_1()
-            .when(self.playback_abort.is_some(), |status| {
+            .when(playing && !short, |status| {
                 status.child(
                     div()
                         .flex()
@@ -303,10 +332,7 @@ impl Workbench {
                         .py_1()
                         .child(icon("wave").text_color(rgb(ACCENT)))
                         .child(caption(self.playback_label.clone()).flex_1())
-                        .child(
-                            button("stop-playback", "Stop playback")
-                                .on_click(cx.listener(|this, _, _, cx| this.stop_playback(cx))),
-                        ),
+                        .child(stop()),
                 )
             })
             .child(
@@ -324,6 +350,38 @@ impl Workbench {
                             .truncate()
                             .child(message),
                     )
+                    .when(playing && short, |row| row.child(stop()))
+                    .when(
+                        activity.stop_meeting && (short || self.area != Area::Capture),
+                        |row| {
+                            row.child(
+                                div()
+                                    .debug_selector(|| "activity-stop-meeting".into())
+                                    .child(
+                                        button("activity-stop-meeting", "Stop & save").on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                Control::StopMeeting.dispatch(this, cx)
+                                            }),
+                                        ),
+                                    ),
+                            )
+                        },
+                    )
+                    .when(self.capture_recovery.needs_attention(), |row| {
+                        let count = self.capture_recovery.count();
+                        let label = if count == 0 {
+                            "Capture recovery".into()
+                        } else {
+                            format!("{count} interrupted")
+                        };
+                        row.child(
+                            quiet("interrupted-capture-attention", label)
+                                .accessibility_label("Review interrupted captures")
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.navigate(Area::Jobs, cx)),
+                                ),
+                        )
+                    })
                     .when(working, |row| {
                         row.child(pill(format!("{} active", jobs), ACCENT))
                     })
@@ -332,6 +390,8 @@ impl Workbench {
                             "activity-details",
                             if self.show_status_details {
                                 "Hide details"
+                            } else if activity.capture_attention {
+                                "Recording details"
                             } else {
                                 "Details"
                             },
@@ -346,16 +406,37 @@ impl Workbench {
             status = status.child(
                 div()
                     .id("activity-detail-body")
-                    .max_h(px(140.))
+                    .max_h(px(if short { 44. } else { 140. }))
                     .overflow_y_scroll()
-                    .py_2()
+                    .map(|body| {
+                        if short {
+                            body.py_1()
+                        } else {
+                            body.py_2().gap_2()
+                        }
+                    })
                     .flex()
                     .flex_col()
-                    .gap_2()
                     .child(caption(format!(
                         "{} background tasks · render peak {:.2} ms · heartbeat max {:.0} ms",
                         self.pending, self.render_peak_ms, self.heartbeat_max_ms
                     )))
+                    .children(
+                        parakeet_presentation::capture_health::live_warnings(
+                            &self.meeting_health(),
+                        )
+                        .into_iter()
+                        .map(supporting),
+                    )
+                    .when_some(
+                        self.capture_setup.saved_warning.as_ref(),
+                        |body, (id, warning)| {
+                            body.child(supporting(warning.clone()))
+                                .when(self.area != Area::Capture, |body| {
+                                    body.child(self.saved_capture_action(id.clone(), cx))
+                                })
+                        },
+                    )
                     .child(
                         self.last_error
                             .clone()
@@ -368,30 +449,41 @@ impl Workbench {
     pub(super) fn error_banner(&self, cx: &mut Context<Self>) -> Div {
         let error = self.last_error.as_deref().unwrap_or_default();
         let summary = display::problem(error);
+        let short = self.short_window;
         div()
             .flex_shrink_0()
             .bg(rgb(0x34262c))
             .border_b_1()
             .border_color(rgb(0x67434a))
-            .px_5()
-            .py_3()
+            .map(|banner| {
+                if short {
+                    banner.px_3().py_1().gap_1()
+                } else {
+                    banner.px_5().py_3().flex_wrap().gap_3()
+                }
+            })
             .flex()
             .items_center()
-            .gap_3()
             .child(
                 div()
+                    .id("error-text")
                     .flex_1()
-                    .min_w_0()
+                    .map(|text| {
+                        if short {
+                            text.min_w_0().max_h(px(56.)).overflow_y_scroll()
+                        } else {
+                            text.min_w(px(220.)).gap_1()
+                        }
+                    })
                     .flex()
                     .flex_col()
-                    .gap_1()
                     .child(
                         div()
                             .text_color(rgb(DANGER))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("The action couldn’t be completed"),
+                            .child("✕ The action couldn’t be completed"),
                     )
-                    .child(caption(summary)),
+                    .child(supporting(summary).text_color(rgb(TEXT))),
             )
             .child(
                 quiet("error-details", "Details").on_click(cx.listener(|this, _, _, cx| {
@@ -409,6 +501,7 @@ impl Workbench {
     }
     pub(super) fn confirmation(&self, cx: &mut Context<Self>) -> Div {
         let label = match &self.confirm_action {
+            Some(ConfirmAction::Transcript(request)) => request.confirmation(),
             Some(ConfirmAction::StageCleanup {..}) => "Move the reviewed files to recovery? You can restore them here. This doesn’t free disk space yet.".into(),
             Some(ConfirmAction::DeleteProfile(id)) => format!(
                 "Delete {} and their verified voice examples? This cannot be undone.",
@@ -429,11 +522,18 @@ impl Workbench {
                     .unwrap_or("the assigned speaker");
                 format!(
                     "Listen to this {:.1}-second clip. Save it only if you hear {name} speaking alone.",
-                    input.clip.duration_ms as f64 / 1000.
+                    input.clip.interval.duration_ms as f64 / 1000.
                 )
             }
             None => String::new(),
         };
+        let confirm_label = match &self.confirm_action {
+            Some(ConfirmAction::Transcript(request)) => request.action.label(),
+            Some(ConfirmAction::StageCleanup { .. }) => "Move reviewed files",
+            Some(ConfirmAction::TeachVoice(_)) => "Save verified voice example",
+            _ => "Confirm removal",
+        };
+        let short = self.short_window;
         div()
             .w_full()
             .min_w_0()
@@ -441,129 +541,171 @@ impl Workbench {
             .bg(rgb(PANEL))
             .border_b_1()
             .border_color(rgb(BORDER))
-            .px_5()
-            .py_3()
+            .map(|banner| {
+                if short {
+                    banner.px_3().py_1().gap_1()
+                } else {
+                    banner.px_5().py_3().flex_wrap().gap_3()
+                }
+            })
             .flex()
             .items_center()
-            .gap_3()
-            .child(div().flex_1().min_w_0().whitespace_normal().child(label))
+            .child(
+                div()
+                    .id("confirmation-text")
+                    .flex_1()
+                    .map(|text| {
+                        if short {
+                            text.min_w_0().max_h(px(56.)).overflow_y_scroll()
+                        } else {
+                            text.min_w(px(220.))
+                        }
+                    })
+                    .whitespace_normal()
+                    .child(label),
+            )
+            .children(match &self.confirm_action {
+                Some(ConfirmAction::Transcript(request)) => {
+                    request.review_scope().and_then(|scope| {
+                        self.retained_review_button(scope, "review-confirmation-edits", cx)
+                    })
+                }
+                _ => None,
+            })
             .children(match &self.confirm_action {
                 Some(ConfirmAction::TeachVoice(input)) => {
-                    let clip = input.clip.clone();
-                    Some(button("play-teaching-clip", "Play clip")
-                        .flex_shrink_0()
-                        .disabled(self.busy())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let playback = this.playback.clone();
-                            let clip = clip.clone();
-                            this.playback_task(
-                                "Playing the voice example",
-                                async move {
-                                    playback.play(clip).await?;
-                                    Ok(Update::Message("Playback finished".into()))
-                                },
-                                cx,
-                            );
-                        })))
+                    let input = input.clone();
+                    Some(
+                        button("play-teaching-clip", "Play clip")
+                            .flex_shrink_0()
+                            .disabled(self.busy())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let playback = this.playback.clone();
+                                let speakers = this.speakers.clone();
+                                let input = input.clone();
+                                this.playback_task(
+                                    "Playing the voice example",
+                                    async move {
+                                        speakers.audition_teach_turn(*input, &playback).await?;
+                                        Ok(Update::Message("Playback finished".into()))
+                                    },
+                                    cx,
+                                );
+                            })),
+                    )
                 }
                 _ => None,
             })
             .child(
-                quiet("cancel-delete", "Cancel")
-                    .flex_shrink_0()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.confirm_action = None;
-                        cx.notify();
-                    })),
+                transcript_review::transcript_control(
+                    "cancel-delete",
+                    quiet("cancel-delete", "Cancel")
+                        .flex_shrink_0()
+                        .when(
+                            matches!(self.confirm_action, Some(ConfirmAction::Transcript(_))),
+                            |button| button.track_focus(&self.transcript_review.confirmation_focus),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if !this.cancel_transcript_confirmation(window, cx) {
+                                this.confirm_action = None;
+                                cx.notify();
+                            }
+                        })),
+                )
+                .flex_shrink_0(),
             )
             .child(
-                match self.confirm_action {
-                    Some(ConfirmAction::TeachVoice(_)) => {
-                        primary("confirm-delete", "Save verified voice example")
-                    }
-                    Some(ConfirmAction::StageCleanup { .. }) => {
-                        danger("confirm-delete", "Move reviewed files")
-                    }
-                    _ => danger("confirm-delete", "Confirm removal"),
-                }
-                .flex_shrink_0()
-                .disabled(
-                    if matches!(
-                        self.confirm_action,
-                        Some(ConfirmAction::StageCleanup { .. })
-                    ) {
-                        self.storage_busy
+                transcript_review::transcript_control(
+                    "confirm-delete",
+                    if matches!(self.confirm_action, Some(ConfirmAction::TeachVoice(_))) {
+                        primary("confirm-delete", confirm_label)
                     } else {
-                        self.busy()
-                    },
+                        danger("confirm-delete", confirm_label)
+                    }
+                    .flex_shrink_0()
+                    .disabled(
+                        if matches!(
+                            self.confirm_action,
+                            Some(ConfirmAction::StageCleanup { .. })
+                        ) {
+                            self.storage_busy
+                        } else {
+                            self.busy()
+                        },
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        match this.confirm_action.take() {
+                            Some(ConfirmAction::Transcript(request)) => {
+                                this.transcript_review.confirmation_origin = None;
+                                this.confirm_transcript_decision(request, cx)
+                            }
+                            Some(ConfirmAction::StageCleanup { id, digest }) => {
+                                this.run_cleanup(id, Some(digest), cx)
+                            }
+                            Some(ConfirmAction::DeleteProfile(id)) => {
+                                let service = this.speakers.clone();
+                                this.task(
+                                    "Deleting local voice profile",
+                                    async move {
+                                        service.delete(&id).await?;
+                                        Ok(Update::Profiles(service.profiles().await?))
+                                    },
+                                    cx,
+                                );
+                            }
+                            Some(ConfirmAction::RemoveExample { id, profile }) => {
+                                let service = this.speakers.clone();
+                                this.task(
+                                    "Removing voice example",
+                                    async move {
+                                        service.remove_example(&id).await?;
+                                        Ok(Update::Examples(
+                                            profile.clone(),
+                                            service.examples(Some(&profile)).await?,
+                                        ))
+                                    },
+                                    cx,
+                                );
+                            }
+                            Some(ConfirmAction::RemoveModel(id)) => {
+                                let service = this.models.clone();
+                                this.task(
+                                    "Removing downloaded model files",
+                                    async move {
+                                        service.remove(&id).await?;
+                                        Ok(Update::Models(service.list().await?))
+                                    },
+                                    cx,
+                                );
+                            }
+                            Some(ConfirmAction::TeachVoice(mut input))
+                                if this.requested_recording.as_deref()
+                                    == Some(input.clip.interval.recording_id.as_str()) =>
+                            {
+                                input.confirmed = true;
+                                let service = this.speakers.clone();
+                                this.task(
+                                    "Saving the verified voice example",
+                                    async move {
+                                        service.teach_turn(*input).await?;
+                                        Ok(Update::Message("Verified voice example saved".into()))
+                                    },
+                                    cx,
+                                );
+                            }
+                            Some(ConfirmAction::TeachVoice(_)) | None => {}
+                        }
+                        cx.notify();
+                    })),
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    match this.confirm_action.take() {
-                        Some(ConfirmAction::StageCleanup { id, digest }) => {
-                            this.run_cleanup(id, Some(digest), cx)
-                        }
-                        Some(ConfirmAction::DeleteProfile(id)) => {
-                            let service = this.speakers.clone();
-                            this.task(
-                                "Deleting local voice profile",
-                                async move {
-                                    service.delete(&id).await?;
-                                    Ok(Update::Profiles(service.profiles().await?))
-                                },
-                                cx,
-                            );
-                        }
-                        Some(ConfirmAction::RemoveExample { id, profile }) => {
-                            let service = this.speakers.clone();
-                            this.task(
-                                "Removing voice example",
-                                async move {
-                                    service.remove_example(&id).await?;
-                                    Ok(Update::Examples(
-                                        profile.clone(),
-                                        service.examples(Some(&profile)).await?,
-                                    ))
-                                },
-                                cx,
-                            );
-                        }
-                        Some(ConfirmAction::RemoveModel(id)) => {
-                            let service = this.models.clone();
-                            this.task(
-                                "Removing downloaded model files",
-                                async move {
-                                    service.remove(&id).await?;
-                                    Ok(Update::Models(service.list().await?))
-                                },
-                                cx,
-                            );
-                        }
-                    Some(ConfirmAction::TeachVoice(mut input))
-                        if this.area == Area::Library
-                            && this.requested_recording.as_deref()
-                            == Some(input.clip.recording_id.as_str())
-                    => {
-                        input.confirmed = true;
-                        let service = this.speakers.clone();
-                        this.task(
-                            "Saving the verified voice example",
-                            async move {
-                                service.teach_turn(input).await?;
-                                Ok(Update::Message("Verified voice example saved".into()))
-                            },
-                            cx,
-                        );
-                    }
-                    Some(ConfirmAction::TeachVoice(_)) | None => {}
-                    }
-                    cx.notify();
-                })),
+                .flex_shrink_0(),
             )
     }
     pub(super) fn receive_detail(&mut self, d: reader::Document) {
         if self.requested_recording.as_deref() != Some(d.recording.id.as_str()) {
             return;
         }
+        self.meeting_work.reader_revision += 1;
         self.selected_track = self
             .selected_track
             .clone()

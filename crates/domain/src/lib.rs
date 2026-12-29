@@ -78,16 +78,24 @@ pub struct AudioTrack {
 }
 
 impl AudioTrack {
+    pub fn intentional_removal_plan_id(&self) -> Option<&str> {
+        if self.available || !self.path.is_empty() {
+            return None;
+        }
+        self.provenance["intentional_removal_plan_id"].as_str()
+    }
+
     pub fn timeline_integrity(&self) -> &'static str {
         if self.start_offset_ms.is_none() {
             return "unknown_origin";
         }
-        if self
-            .start_offset_ms
-            .and_then(|offset| {
-                offset.checked_add(self.duration_ms.unwrap_or(7_200_000).max(7_200_000))
-            })
-            .is_none()
+        if self.start_offset_ms.is_some_and(|offset| offset < 0)
+            || self
+                .start_offset_ms
+                .and_then(|offset| {
+                    offset.checked_add(self.duration_ms.unwrap_or(7_200_000).max(7_200_000))
+                })
+                .is_none()
         {
             return "invalid_origin";
         }
@@ -358,10 +366,13 @@ impl AudioPreferences {
     }
 
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if [self.microphone_uid.as_ref(), self.meeting_backup_microphone_uid.as_ref()]
-            .into_iter()
-            .flatten()
-            .any(|uid| uid.trim().is_empty())
+        if [
+            self.microphone_uid.as_ref(),
+            self.meeting_backup_microphone_uid.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|uid| uid.trim().is_empty())
         {
             return Err(ValidationError("microphone UID cannot be blank".into()));
         }

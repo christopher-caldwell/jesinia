@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT json_object(\n    'run_id', m.source_id,\n    'source_track_id', CASE WHEN json_type(r.data, '$.configuration.transcript_candidate.track_id') = 'text'\n        THEN json_extract(r.data, '$.configuration.transcript_candidate.track_id') END,\n    'request_track_id', CASE WHEN json_type(r.data, '$.configuration.request.track_id') = 'text'\n        THEN json_extract(r.data, '$.configuration.request.track_id') END,\n    'candidate_id', CASE WHEN json_type(r.data, '$.configuration.transcript_candidate.candidate_id') = 'text'\n        THEN json_extract(r.data, '$.configuration.transcript_candidate.candidate_id') END,\n    'completed_at', CASE WHEN json_type(r.data, '$.completed_at') = 'text' THEN json_extract(r.data, '$.completed_at') END,\n    'full_completion', json(iif(\n        r.kind = 'transcription' AND r.status = 'completed'\n        AND json_extract(r.data, '$.status') = 'completed'\n        AND json_extract(r.data, '$.id') = m.source_id\n        AND json_extract(r.data, '$.recording_id') = m.recording_id\n        AND json_extract(r.data, '$.configuration.ownership_protocol') = 'file-lock-v1'\n        AND json_extract(r.data, '$.configuration.control_protocol') = 'processing-control-v1'\n        AND json_extract(r.data, '$.configuration.request.recording_id') = m.recording_id\n        AND json_extract(r.data, '$.configuration.track.id')\n            IS json_extract(r.data, '$.configuration.transcript_candidate.track_id')\n        AND json_type(r.data, '$.configuration.request.start_ms') IS 'integer'\n        AND json_extract(r.data, '$.configuration.request.start_ms') IS 0\n        AND json_type(r.data, '$.configuration.request.duration_ms') IS 'null'\n        AND json_type(r.data, '$.configuration.request.word_timestamps') IS 'false'\n        AND json_extract(r.data, '$.error') IS NULL\n        AND json_extract(r.data, '$.configuration.cancellation_requested_at') IS NULL,\n        'true', 'false')),\n    'has_segments', json(iif(EXISTS (\n        SELECT 1 FROM segments s WHERE s.recording_id = m.recording_id AND s.run_id = m.source_id\n    ), 'true', 'false')),\n    'decision', d.decision,\n    'decision_revision', d.resulting_revision,\n    'decision_runs', json(CASE WHEN json_array_length(d.run_ids) <= 16 THEN d.run_ids END),\n    'initialization', CASE\n        WHEN json_extract(r.data, '$.configuration.transcript_initialization') IS NULL THEN NULL\n        WHEN json_array_length(r.data, '$.configuration.transcript_initialization.run_ids') <= 16\n            THEN json_object(\n                'revision', json_extract(r.data, '$.configuration.transcript_initialization.revision'),\n                'run_ids', json_extract(r.data, '$.configuration.transcript_initialization.run_ids')\n            )\n        ELSE '?' END\n) AS \"fact!: String\"\nFROM transcript_members m\nLEFT JOIN runs r ON r.recording_id = m.recording_id AND r.id = m.source_id\nLEFT JOIN transcript_candidate_decisions d ON d.recording_id = m.recording_id\n    AND d.candidate_id = json_extract(r.data, '$.configuration.transcript_candidate.candidate_id')\nWHERE m.recording_id = ?1 AND m.slot = 'current' AND m.kind = 'run'\nLIMIT ?2\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "fact!: String",
+        "ordinal": 0,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "90be39d96d3940baa30987d1b234842a98f4f90f6766690d4451b6f5a0b77a75"
+}

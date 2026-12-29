@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT decision, expected_revision, resulting_revision, finalization_id, analysis_id, run_ids\nFROM transcript_candidate_decisions\nWHERE recording_id = ?1 AND candidate_id = ?2\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "decision",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "expected_revision",
+        "ordinal": 1,
+        "type_info": "Integer"
+      },
+      {
+        "name": "resulting_revision",
+        "ordinal": 2,
+        "type_info": "Integer"
+      },
+      {
+        "name": "finalization_id",
+        "ordinal": 3,
+        "type_info": "Text"
+      },
+      {
+        "name": "analysis_id",
+        "ordinal": 4,
+        "type_info": "Text"
+      },
+      {
+        "name": "run_ids",
+        "ordinal": 5,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "dd2668be70548db1038937604f2cd20ec0b0be2319b9a5eb2936104478520ed8"
+}

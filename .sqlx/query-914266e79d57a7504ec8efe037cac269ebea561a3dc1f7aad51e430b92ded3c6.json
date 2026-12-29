@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT json_extract(r.data, '$.configuration.transcript_initialization.revision') AS \"revision!: i64\",\n       s.revision AS \"current_revision!: i64\",\n       json_extract(r.data, '$.configuration.meeting_finalization_id') AS \"finalization_id: String\"\nFROM transcript_state s\nJOIN transcript_members current ON current.recording_id = s.recording_id\n    AND current.slot = 'current' AND current.kind = 'run'\nJOIN runs r ON r.recording_id = s.recording_id AND r.id = current.source_id\nWHERE s.recording_id = ?1\n  AND json_extract(r.data, '$.configuration.transcript_candidate.candidate_id') = ?2\n  AND json_type(r.data, '$.configuration.transcript_initialization.revision') = 'integer'\n  AND s.current_ambiguous = 0\n  AND NOT EXISTS (\n      SELECT 1 FROM json_each(r.data, '$.configuration.transcript_initialization.run_ids') expected\n      CROSS JOIN (SELECT 'original' AS slot UNION ALL SELECT 'current') slots\n      WHERE NOT EXISTS (\n          SELECT 1 FROM transcript_members m\n          JOIN runs peer ON peer.recording_id = m.recording_id AND peer.id = m.source_id\n          WHERE m.recording_id = s.recording_id AND m.slot = slots.slot AND m.kind = 'run'\n            AND m.source_id = expected.value\n            AND peer.status = 'completed' AND peer.kind = 'transcription'\n            AND json_extract(peer.data, '$.configuration.transcript_candidate.candidate_id') = ?2\n            AND json_extract(peer.data, '$.configuration.meeting_finalization_id')\n                IS json_extract(r.data, '$.configuration.meeting_finalization_id')\n            AND json_extract(peer.data, '$.configuration.meeting_analysis_id')\n                IS json_extract(r.data, '$.configuration.meeting_analysis_id')\n      )\n  )\n  AND (SELECT count(*) FROM transcript_members m WHERE m.recording_id = s.recording_id) =\n      2 * json_array_length(r.data, '$.configuration.transcript_initialization.run_ids')\nLIMIT 1\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "revision!: i64",
+        "ordinal": 0,
+        "type_info": "Null"
+      },
+      {
+        "name": "current_revision!: i64",
+        "ordinal": 1,
+        "type_info": "Integer"
+      },
+      {
+        "name": "finalization_id: String",
+        "ordinal": 2,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      null,
+      false,
+      null
+    ]
+  },
+  "hash": "914266e79d57a7504ec8efe037cac269ebea561a3dc1f7aad51e430b92ded3c6"
+}

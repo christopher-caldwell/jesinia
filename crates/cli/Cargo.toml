@@ -13,14 +13,19 @@ parakeet-database.workspace = true
 parakeet-infrastructure.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+uuid.workspace = true
 tokio.workspace = true
 chrono.workspace = true
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
+base64 = "0.22"
+hmac = "0.12"
+sha2 = "0.10"
 
 [[bin]]
 name = "parakeet"
 path = "src/main.rs"
 
 [dev-dependencies]
+async-trait.workspace = true
 tempfile = "3"

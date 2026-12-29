@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO meeting_assistance_automatic(recording_id,finalization_id,kind,started_at)\nSELECT ?1, ?2, ?3, ?4\nWHERE NOT EXISTS (\n    SELECT 1 FROM content_removal_intents WHERE recording_id = ?1 AND state = 'prepared'\n)\nON CONFLICT(recording_id,finalization_id,kind) DO NOTHING\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "cd9c85c9f57bbe8f2fe3d75f60e1cdd59be59a6177e28420fb1a4024186cb22f"
+}

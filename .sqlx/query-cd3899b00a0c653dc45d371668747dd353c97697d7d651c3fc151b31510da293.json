@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH scoped AS NOT MATERIALIZED (\n    SELECT kind, status,\n        coalesce(json_type(data, '$.configuration') <> 'null', 0) AS configuration_present,\n        coalesce(json_type(data, '$.result') <> 'null', 0) AS result_present,\n        coalesce(json_type(data, '$.result.raw') <> 'null', 0) AS raw_present\n    FROM runs WHERE recording_id = ?1 ORDER BY id LIMIT ?2\n)\nSELECT json_object(\n    'runs', count(*),\n    'configuration_envelopes', count(*) FILTER (WHERE configuration_present),\n    'result_envelopes', count(*) FILTER (WHERE result_present),\n    'raw_result_envelopes', count(*) FILTER (WHERE raw_present),\n    'transcript_attempts', count(*) FILTER (WHERE kind = 'transcription'),\n    'diarization_attempts', count(*) FILTER (WHERE kind = 'diarization'),\n    'failed_or_interrupted', count(*) FILTER (WHERE status IN ('failed', 'interrupted')),\n    'activity_recorded', json(iif(\n        EXISTS (SELECT 1 FROM runs WHERE recording_id = ?1 AND status = 'running'), 'true', 'false'))\n) AS \"inventory!: String\"\nFROM scoped\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "inventory!: String",
+        "ordinal": 0,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "cd3899b00a0c653dc45d371668747dd353c97697d7d651c3fc151b31510da293"
+}

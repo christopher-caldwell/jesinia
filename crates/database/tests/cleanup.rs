@@ -327,6 +327,7 @@ async fn fresh_policy_references_and_missing_sources_block_stale_reviews() {
                 use parakeet_application::meeting::MeetingFinalizationWrites;
                 let plan = parakeet_application::meeting::MeetingFinalization {
                     dismissed_at: None,
+                    background_dispatch: false,
                     speaker_analysis: None,
                     version: 1,
                     id: uuid::Uuid::new_v4().to_string(),

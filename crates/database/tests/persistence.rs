@@ -1,11 +1,24 @@
 use parakeet_application::{
-    LibraryQueries, LibraryWrites,
+    LibraryQueries, LibraryWrites, RecordingListEntryQueries,
     processing::RunWrites,
     speakers::{SpeakerQueries, SpeakerWrites},
+    transcripts::*,
 };
+#[path = "fixtures/discard_preview.rs"]
+mod discard_preview;
+use discard_preview::discard_preview;
+
 use parakeet_database::*;
 use parakeet_domain::*;
 use serde_json::json;
+#[path = "fixtures/candidate_processing.rs"]
+mod candidate_processing;
+#[path = "fixtures/meeting_worker.rs"]
+mod meeting_worker;
+
+struct FixtureCaptureLease;
+impl parakeet_application::capture::CaptureLease for FixtureCaptureLease {}
+
 async fn database() -> (tempfile::TempDir, SqliteStore) {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().join("test.db");
@@ -85,7 +98,7 @@ async fn bad_import_rolls_back_and_concurrent_import_is_atomic() {
     assert_ne!(a.unwrap(), c.unwrap());
 }
 #[tokio::test]
-async fn completed_run_replaces_view_without_destroying_imported_evidence_or_corrections() {
+async fn unmarked_completion_retains_evidence_without_replacing_import_or_corrections() {
     let (_tmp, s) = database().await;
     s.import(&bundle()).await.unwrap();
     s.create_profile(&SpeakerProfile {
@@ -133,7 +146,8 @@ async fn completed_run_replaces_view_without_destroying_imported_evidence_or_cor
     s.finish(&run, &[segment]).await.unwrap();
     let d = s.detail("r").await.unwrap().unwrap();
     assert_eq!(d.segments.len(), 1);
-    assert_eq!(d.segments[0].id, "new");
+    assert_eq!(d.segments[0].id, "segment");
+    assert_eq!(s.segment("new").await.unwrap().unwrap().run_id, "run");
     assert_eq!(d.corrections.len(), 1);
     assert_eq!(
         s.segment("segment").await.unwrap().unwrap().text,
@@ -272,12 +286,13 @@ impl parakeet_application::processing::VoiceEmbeddings for FixtureEngine {
         })
     }
 }
+
 #[tokio::test]
 async fn teaching_from_a_current_assigned_turn_requires_exact_reviewed_audio() {
     use parakeet_application::speakers::*;
     use std::sync::Arc;
 
-    let (_tmp, store) = database().await;
+    let (tmp, store) = database().await;
     let mut fixture = bundle();
     fixture.tracks[0].available = true;
     fixture.segments[0].track_id = Some("track".into());
@@ -291,12 +306,21 @@ async fn teaching_from_a_current_assigned_turn_requires_exact_reviewed_audio() {
         store.clone(),
         Arc::new(FixtureEngine),
         Arc::new(FixtureModels),
+        store.clone(),
+        Arc::new(
+            parakeet_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
+                &tmp.path().join("test.db"),
+            ),
+        ),
     );
     let person = service.create("Public fixture").await.unwrap();
     let mut detail = store.detail("r").await.unwrap().unwrap();
     let segment = &detail.segments[0];
     let clip = detail.reviewed_voice_clip(segment).unwrap();
-    assert_eq!((clip.start_ms, clip.duration_ms), (1200, 4400));
+    assert_eq!(
+        (clip.interval.start_ms, clip.interval.duration_ms),
+        (1200, 4400)
+    );
     detail.attributions = reconciliation::reconcile(&detail.segments, &[]);
     detail.attributions[0].overlapping_speech = true;
     assert!(detail.reviewed_voice_clip(segment).is_err());
@@ -333,7 +357,7 @@ async fn teaching_from_a_current_assigned_turn_requires_exact_reviewed_audio() {
     ));
     input.confirmed = true;
     let mut changed = input.clone();
-    changed.clip.start_ms += 1;
+    changed.clip.interval.start_ms += 1;
     assert!(matches!(
         service.teach_turn(changed).await,
         Err(TeachSpeakerTurnError::Conflict(_))
@@ -433,7 +457,7 @@ async fn suggestion_resolution_is_durable_atomic_and_never_enrolls_predictions()
     use parakeet_application::speakers::*;
     use parakeet_domain::recognition::MatchPolicy;
     use std::sync::Arc;
-    let (_tmp, store) = database().await;
+    let (tmp, store) = database().await;
     let mut b = bundle();
     b.segments[0].track_id = Some("track".into());
     b.segments[0].start_ms = Some(3000);
@@ -472,6 +496,12 @@ async fn suggestion_resolution_is_durable_atomic_and_never_enrolls_predictions()
         store.clone(),
         Arc::new(FixtureEngine),
         Arc::new(FixtureModels),
+        store.clone(),
+        Arc::new(
+            parakeet_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
+                &tmp.path().join("test.db"),
+            ),
+        ),
     );
     let s = service
         .suggest(SuggestSpeakerInput {
@@ -731,7 +761,7 @@ async fn cluster_edits_and_repeated_undo_preserve_original_runs() {
 }
 
 #[derive(Default)]
-struct FixtureCapture(Vec<String>);
+struct FixtureCapture(Vec<String>, bool);
 #[async_trait::async_trait]
 impl parakeet_application::capture::AudioCapture for FixtureCapture {
     fn current_status(&self) -> serde_json::Value {
@@ -749,24 +779,18 @@ impl parakeet_application::capture::AudioCapture for FixtureCapture {
         &self,
         _: &parakeet_application::capture::CaptureRecordingInput,
         _: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<ImportBundle, parakeet_application::CapabilityError> {
+    ) -> Result<parakeet_application::capture::CapturedAudio, parakeet_application::CapabilityError>
+    {
         let mut b = bundle();
         b.tracks[0].available = true;
+        if self.1 {
+            b.segments.clear();
+        }
         b.warnings = self.0.clone();
-        Ok(b)
-    }
-    async fn recoverable(
-        &self,
-    ) -> Result<serde_json::Value, parakeet_application::CapabilityError> {
-        Ok(json!([]))
-    }
-    async fn recover(
-        &self,
-        _: &std::path::Path,
-    ) -> Result<ImportBundle, parakeet_application::CapabilityError> {
-        Err(parakeet_application::CapabilityError::message(
-            "no test recovery",
-        ))
+        Ok(parakeet_application::capture::CapturedAudio {
+            bundle: b,
+            lease: Box::new(FixtureCaptureLease),
+        })
     }
 }
 #[derive(Default)]
@@ -785,7 +809,7 @@ impl parakeet_application::dictation::TextInsertion for InsertionSpy {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(parakeet_application::dictation::InsertionReport {
             method: "fixture".into(),
-            verification: "fixture".into(),
+            verification: "value_readback".into(),
             clipboard_status: None,
         })
     }
@@ -822,6 +846,7 @@ impl parakeet_application::processing::SpeechProcessing for UncertainEngine {
 async fn dictate_fixture(
     cancel: bool,
     warnings: Vec<String>,
+    fresh: bool,
     engine: std::sync::Arc<dyn parakeet_application::processing::SpeechProcessing>,
 ) -> (
     tempfile::TempDir,
@@ -855,7 +880,7 @@ async fn dictate_fixture(
         .await
         .unwrap();
     let capture = Arc::new(CaptureService::new(
-        Arc::new(FixtureCapture(warnings)),
+        Arc::new(FixtureCapture(warnings, fresh)),
         store.clone(),
     ));
     let processing = controlled_service(&tmp, store.clone(), engine, store.clone(), store.clone());
@@ -893,7 +918,7 @@ async fn dictate_fixture(
 async fn cancelled_dictation_never_runs_models_ai_or_insertion() {
     use parakeet_application::dictation::DictationQueries;
     let (_tmp, store, receipt, calls) =
-        dictate_fixture(true, vec![], std::sync::Arc::new(UncertainEngine)).await;
+        dictate_fixture(true, vec![], true, std::sync::Arc::new(UncertainEngine)).await;
     assert_eq!(calls, 0);
     assert_eq!(receipt.status, "cancelled");
     assert!(store.detail("r").await.unwrap().unwrap().runs.is_empty());
@@ -906,7 +931,7 @@ async fn cancelled_dictation_never_runs_models_ai_or_insertion() {
 async fn uncertain_dictation_retains_text_without_ai_or_automatic_insertion() {
     use parakeet_application::dictation::DictationQueries;
     let (_tmp, store, receipt, calls) =
-        dictate_fixture(false, vec![], std::sync::Arc::new(UncertainEngine)).await;
+        dictate_fixture(false, vec![], true, std::sync::Arc::new(UncertainEngine)).await;
     assert_eq!(calls, 0);
     assert_eq!(receipt.status, "retained_after_failure");
     assert_eq!(receipt.raw, "Potentially fabricated speech");
@@ -950,7 +975,7 @@ async fn refused_or_unreleased_delivery_retains_text() {
         let helper = Arc::new(Refusing::default());
         let service = DictationService::new(
             Arc::new(CaptureService::new(
-                Arc::new(FixtureCapture(vec![])),
+                Arc::new(FixtureCapture(vec![], true)),
                 s.clone(),
             )),
             controlled_service(
@@ -1026,7 +1051,7 @@ async fn incomplete_capture_keeps_text_without_ai_or_insertion() {
     use std::sync::Arc;
     // The same text reaches AI and insertion when the capture is clean.
     let (_tmp, _, receipt, calls) =
-        dictate_fixture(false, vec![], Arc::new(ReviewGoodEngine)).await;
+        dictate_fixture(false, vec![], true, Arc::new(ReviewGoodEngine)).await;
     assert_eq!((receipt.status.as_str(), calls), ("inserted", 2));
     let cases: [(Arc<dyn SpeechProcessing>, &str, &str); 3] = [
         (
@@ -1039,7 +1064,7 @@ async fn incomplete_capture_keeps_text_without_ai_or_insertion() {
     ];
     for (engine, raw, detail) in cases {
         let (_tmp, store, receipt, calls) =
-            dictate_fixture(false, vec!["synthetic gap".into()], engine).await;
+            dictate_fixture(false, vec!["synthetic gap".into()], true, engine).await;
         assert_eq!(calls, 0, "automatic delivery with outcome {detail}");
         let saved = store.dictation(&receipt.id).await.unwrap().unwrap();
         assert_eq!(saved.status, "retained_after_failure");
@@ -1077,21 +1102,21 @@ async fn cut_capture_settles_and_the_next_hold_inserts_once() {
         async fn permissions(&self) -> Result<serde_json::Value, CapabilityError> {
             Ok(json!({}))
         }
-        async fn recoverable(&self) -> Result<serde_json::Value, CapabilityError> {
-            Ok(json!([]))
-        }
-        async fn recover(&self, _: &std::path::Path) -> Result<ImportBundle, CapabilityError> {
-            Err(CapabilityError::message("unused"))
-        }
         async fn record(
             &self,
             request: &CaptureRecordingInput,
             stop: Arc<AtomicBool>,
-        ) -> Result<ImportBundle, CapabilityError> {
+        ) -> Result<parakeet_application::capture::CapturedAudio, CapabilityError> {
             let mut b = bundle();
             b.tracks[0].available = true;
+            let capture = self.calls.fetch_add(1, Ordering::SeqCst);
+            b.recording.id = format!("dictation-{capture}");
+            b.recording.source_key = format!("fixture:dictation-{capture}");
+            b.tracks[0].id = format!("mic-{capture}");
+            b.tracks[0].recording_id.clone_from(&b.recording.id);
+            b.segments.clear();
             // The first capture ends on its own while the key is held.
-            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            if capture == 0 {
                 b.warnings.push("synthetic cut".into());
             } else {
                 while !stop.load(Ordering::SeqCst) {
@@ -1100,7 +1125,10 @@ async fn cut_capture_settles_and_the_next_hold_inserts_once() {
                 *self.released_at.lock().unwrap() =
                     request.release.as_ref().and_then(|at| at.get().copied());
             }
-            Ok(b)
+            Ok(parakeet_application::capture::CapturedAudio {
+                bundle: b,
+                lease: Box::new(FixtureCaptureLease),
+            })
         }
     }
     struct Gated {
@@ -1168,7 +1196,7 @@ async fn cut_capture_settles_and_the_next_hold_inserts_once() {
             self.0.lock().unwrap().push(expires_at);
             Ok(InsertionReport {
                 method: "fixture".into(),
-                verification: "fixture".into(),
+                verification: "value_readback".into(),
                 clipboard_status: None,
             })
         }
@@ -1362,7 +1390,10 @@ async fn retry_links_new_run_and_refuses_live_completed_or_changed_model() {
         status: "running".into(),
         started_at: "now".into(),
         completed_at: None,
-        configuration: json!({"request":{"recording_id":"r","track_id":"track","model":"selected-asr","start_ms":0,"duration_ms":5000}}),
+        configuration: json!({
+            "request":{"recording_id":"r","track_id":"track","model":"selected-asr","start_ms":0,"duration_ms":5000},
+            "publication_group": "opaque legacy metadata",
+        }),
         result: json!({}),
         error: None,
     };
@@ -1380,6 +1411,15 @@ async fn retry_links_new_run_and_refuses_live_completed_or_changed_model() {
     assert_eq!(retried.status, "completed");
     assert_eq!(retried.configuration["retry_of_run_id"], prior.id);
     assert_eq!(retried.model, "fixture");
+    assert!(retried.configuration["publication_group"].is_null());
+    assert_eq!(
+        ProcessingQueries::run(&*store, &prior.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .configuration["publication_group"],
+        prior.configuration["publication_group"]
+    );
     assert_eq!(
         ProcessingQueries::run(&*store, &prior.id)
             .await
@@ -1624,7 +1664,9 @@ async fn meeting_capture_saves_a_durable_plan_and_finalization_is_idempotent() {
                     microphone_uid: None,
                     system_audio: true,
                     title: "Fixture capture".into(),
-                    maximum_seconds: 1,
+                    duration: parakeet_application::capture::CaptureDuration::Timed {
+                        maximum_seconds: 1,
+                    },
                     app_fallback_title: false,
                     final_transcription: None,
                     release: None,
@@ -2055,15 +2097,15 @@ fn controlled_service(
     tmp: &tempfile::TempDir,
     store: std::sync::Arc<SqliteStore>,
     engine: std::sync::Arc<dyn parakeet_application::processing::SpeechProcessing>,
-    writes: std::sync::Arc<dyn parakeet_application::processing::RunWrites>,
+    candidates: std::sync::Arc<dyn TranscriptCandidateWrites>,
     control: std::sync::Arc<dyn parakeet_application::processing_control::RunControlWrites>,
 ) -> std::sync::Arc<parakeet_application::processing::ProcessingService> {
     std::sync::Arc::new(parakeet_application::processing::ProcessingService::new(
         store.clone(),
-        writes,
+        store.clone(),
         std::sync::Arc::new(FixtureModels),
         engine,
-        store,
+        candidates,
         std::sync::Arc::new(
             parakeet_infrastructure::jobs::FileProcessingOwnership::for_database(
                 &tmp.path().join("test.db"),
@@ -2154,20 +2196,46 @@ async fn cancelling_and_dropping_waiter_keeps_worker_owned_until_exit() {
 }
 struct TerminalCancellationRace(std::sync::Arc<SqliteStore>);
 #[async_trait::async_trait]
-impl parakeet_application::processing::RunWrites for TerminalCancellationRace {
-    async fn start(&self, r: &ProcessingRun) -> Result<(), parakeet_application::PersistenceError> {
-        self.0.start(r).await
-    }
-    async fn finish(
+impl TranscriptCandidateWrites for TerminalCancellationRace {
+    async fn create_transcript_candidate(
         &self,
-        r: &ProcessingRun,
-        s: &[TranscriptSegment],
-    ) -> Result<(), parakeet_application::PersistenceError> {
+        input: &CreateTranscriptCandidate,
+    ) -> Result<TranscriptCandidate, TranscriptCandidateError> {
+        self.0.create_transcript_candidate(input).await
+    }
+
+    async fn create_and_start_candidate_run(
+        &self,
+        input: &CreateTranscriptCandidate,
+        run: &ProcessingRun,
+    ) -> Result<(CandidateRunOwner, ProcessingRun), TranscriptCandidateError> {
+        self.0.create_and_start_candidate_run(input, run).await
+    }
+
+    async fn start_candidate_run(
+        &self,
+        owner: &CandidateRunOwner,
+        run: &ProcessingRun,
+        retry: Option<&str>,
+    ) -> Result<ProcessingRun, TranscriptCandidateError> {
+        self.0.start_candidate_run(owner, run, retry).await
+    }
+
+    async fn finish_candidate_run(
+        &self,
+        owner: &CandidateRunOwner,
+        run: &ProcessingRun,
+        segments: &[TranscriptSegment],
+    ) -> Result<CandidateSettlement, TranscriptCandidateError> {
         use parakeet_application::processing_control::RunControlWrites;
-        if r.status == "completed" {
-            assert!(self.0.request_cancellation(&r.id, "terminal-race").await?);
+        if run.status == "completed" {
+            assert!(
+                self.0
+                    .request_cancellation(&run.id, "terminal-race")
+                    .await?
+            );
         }
-        self.0.finish(r, s).await
+        self.0.finish_candidate_run(owner, run, segments).await
     }
 }
 #[tokio::test]
@@ -2748,12 +2816,35 @@ async fn storage_accounting_separates_database_override_and_referenced_external_
     assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
 }
 
-#[tokio::test]
-async fn regression_excerpt_must_not_hide_existing_complete_transcript() {
-    let (_tmp, s) = database().await;
-    s.import(&bundle()).await.unwrap();
-    let mut run = ProcessingRun {
-        id: "full".into(),
+async fn start_fixture_asr(
+    store: &SqliteStore,
+    run: &ProcessingRun,
+    tracks: &[&str],
+    revision: i64,
+) -> (CandidateRunOwner, ProcessingRun) {
+    store
+        .create_and_start_candidate_run(
+            &CreateTranscriptCandidate {
+                recording_id: run.recording_id.clone(),
+                expected_revision: revision,
+                track_ids: tracks.iter().map(|track| (*track).into()).collect(),
+                model: run.model.clone(),
+                model_revision: run.model_revision.clone(),
+            },
+            run,
+        )
+        .await
+        .unwrap()
+}
+
+fn fixture_asr_run(
+    id: &str,
+    track: &str,
+    start_ms: i64,
+    duration_ms: Option<i64>,
+) -> ProcessingRun {
+    ProcessingRun {
+        id: id.into(),
         recording_id: "r".into(),
         kind: "transcription".into(),
         model: "fixture".into(),
@@ -2761,13 +2852,45 @@ async fn regression_excerpt_must_not_hide_existing_complete_transcript() {
         status: "running".into(),
         started_at: "2020-01-01T00:00:00Z".into(),
         completed_at: None,
-        configuration: json!({"track":{"id":"track"},"request":{"start_ms":0,"duration_ms":null}}),
+        configuration: json!({
+            "track": {"id":track},
+            "request": {"recording_id":"r","track_id":track,"model":"fixture","start_ms":start_ms,"duration_ms":duration_ms},
+            "ownership_protocol": parakeet_application::jobs::OWNERSHIP_PROTOCOL,
+            "control_protocol": parakeet_application::processing_control::CONTROL_PROTOCOL,
+        }),
         result: json!({}),
         error: None,
-    };
-    s.start(&run).await.unwrap();
+    }
+}
+
+async fn finish_fixture_asr(
+    store: &SqliteStore,
+    owner: &CandidateRunOwner,
+    mut run: ProcessingRun,
+    segments: &[TranscriptSegment],
+) -> CandidateSettlement {
     run.status = "completed".into();
     run.completed_at = Some("2020-01-01T00:00:01Z".into());
+    store
+        .finish_candidate_run(owner, &run, segments)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn regression_excerpt_must_not_hide_existing_complete_transcript() {
+    let (_tmp, s) = database().await;
+    let mut b = bundle();
+    b.segments.clear();
+    b.tracks[0].available = true;
+    s.import(&b).await.unwrap();
+    let (owner, run) = start_fixture_asr(
+        &s,
+        &fixture_asr_run("full", "track", 0, None),
+        &["track"],
+        0,
+    )
+    .await;
     let mut first = bundle().segments.remove(0);
     first.id = "full-first".into();
     first.run_id = "full".into();
@@ -2779,23 +2902,27 @@ async fn regression_excerpt_must_not_hide_existing_complete_transcript() {
     last.start_ms = Some(9000);
     last.end_ms = Some(10000);
     last.ordinal = 1;
-    s.finish(&run, &[first.clone(), last.clone()])
-        .await
-        .unwrap();
+    assert_eq!(
+        finish_fixture_asr(&s, &owner, run, &[first.clone(), last]).await,
+        CandidateSettlement::Initialized { revision: 1 }
+    );
     assert_eq!(s.detail("r").await.unwrap().unwrap().segments.len(), 2);
-    run.id = "excerpt".into();
-    run.status = "running".into();
-    run.completed_at = None;
-    run.configuration["request"] = json!({"start_ms":5000,"duration_ms":1000});
-    s.start(&run).await.unwrap();
-    run.status = "completed".into();
-    run.completed_at = Some("2020-01-01T00:00:02Z".into());
+    let (owner, run) = start_fixture_asr(
+        &s,
+        &fixture_asr_run("excerpt", "track", 5000, Some(1000)),
+        &["track"],
+        1,
+    )
+    .await;
     let mut excerpt = first;
     excerpt.id = "excerpt-only".into();
     excerpt.run_id = "excerpt".into();
     excerpt.start_ms = Some(5000);
     excerpt.end_ms = Some(6000);
-    s.finish(&run, &[excerpt]).await.unwrap();
+    assert_eq!(
+        finish_fixture_asr(&s, &owner, run, &[excerpt]).await,
+        CandidateSettlement::Staged(CandidateState::Ineligible)
+    );
     let visible = s.detail("r").await.unwrap().unwrap().segments;
     assert!(
         s.segment("full-last").await.unwrap().is_some(),
@@ -2838,6 +2965,7 @@ async fn regression_bounded_diarization_must_not_replace_full_attribution() {
     let (tmp, store) = database().await;
     let mut b = bundle();
     b.tracks[0].available = true;
+    b.segments.clear();
     store.import(&b).await.unwrap();
     let run = |id: &str, kind: &str, request: serde_json::Value| ProcessingRun {
         id: id.into(),
@@ -2853,9 +2981,13 @@ async fn regression_bounded_diarization_must_not_replace_full_attribution() {
         error: None,
     };
     let full_request = json!({"start_ms":0,"duration_ms":null});
-    let mut transcript = run("transcript", "transcription", full_request.clone());
-    store.start(&transcript).await.unwrap();
-    transcript.status = "completed".into();
+    let (owner, transcript) = start_fixture_asr(
+        &store,
+        &fixture_asr_run("transcript", "track", 0, None),
+        &["track"],
+        0,
+    )
+    .await;
     let mut early = bundle().segments.remove(0);
     early.id = "early".into();
     early.run_id = "transcript".into();
@@ -2867,7 +2999,10 @@ async fn regression_bounded_diarization_must_not_replace_full_attribution() {
     late.ordinal = 1;
     late.start_ms = Some(11000);
     late.end_ms = Some(12000);
-    store.finish(&transcript, &[early, late]).await.unwrap();
+    assert_eq!(
+        finish_fixture_asr(&store, &owner, transcript, &[early, late]).await,
+        CandidateSettlement::Initialized { revision: 1 }
+    );
     let interval = |start_ms, end_ms, speaker: &str| SpeakerInterval {
         start_ms,
         end_ms,
@@ -2910,6 +3045,12 @@ async fn regression_bounded_diarization_must_not_replace_full_attribution() {
         store.clone(),
         Arc::new(FixtureEngine),
         Arc::new(FixtureModels),
+        store.clone(),
+        Arc::new(
+            parakeet_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
+                &tmp.path().join("test.db"),
+            ),
+        ),
     );
     let candidates = speakers.candidates("r").await.unwrap();
     assert!(!candidates.is_empty());
@@ -2989,11 +3130,14 @@ async fn regression_bounded_diarization_must_not_replace_full_attribution() {
 
 #[tokio::test]
 async fn regression_scoped_transcript_read_matches_view_across_recordings() {
-    // library/segments.sql repeats the current_transcript_segments selection with
-    // the recording predicate moved inside it. Other recordings' runs must not leak
-    // into the per-track latest-run choice, the import fallback or the
-    // publication-group peer check.
-    async fn complete(s: &SqliteStore, recording: &str, configuration: serde_json::Value) {
+    // Both the scoped reader and the compatibility view must respect the
+    // recording boundary used by the legacy publication bridge.
+    async fn complete(
+        s: &SqliteStore,
+        pool: &sqlx::SqlitePool,
+        recording: &str,
+        configuration: serde_json::Value,
+    ) {
         let mut run = ProcessingRun {
             id: format!("{recording}-run"),
             recording_id: recording.into(),
@@ -3015,8 +3159,30 @@ async fn regression_scoped_transcript_read_matches_view_across_recordings() {
         segment.recording_id = recording.into();
         segment.run_id = run.id.clone();
         s.finish(&run, &[segment]).await.unwrap();
+        sqlx::query("INSERT INTO sync_legacy_transcript VALUES (?1, 0)")
+            .bind(recording)
+            .execute(pool)
+            .await
+            .unwrap();
     }
-    let (tmp, s) = database().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("test.db");
+    create_empty(&path).await.unwrap();
+    let pool = open_existing(&path).await.unwrap();
+    sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            sqlx::migrate!("./migrations")
+                .iter()
+                .filter(|migration| migration.version <= 11)
+                .cloned()
+                .collect(),
+        ),
+        ..sqlx::migrate::Migrator::DEFAULT
+    }
+    .run(&pool)
+    .await
+    .unwrap();
+    let s = SqliteStore::new(pool.clone());
     for id in ["a", "b", "c", "d", "e"] {
         let mut b = bundle();
         b.recording.id = id.into();
@@ -3032,23 +3198,25 @@ async fn regression_scoped_transcript_read_matches_view_across_recordings() {
         s.import(&b).await.unwrap();
     }
     // a and b: full-source runs with no track id; b's run is newer than a's.
-    complete(&s, "a", json!({})).await;
-    complete(&s, "b", json!({})).await;
+    complete(&s, &pool, "a", json!({})).await;
+    complete(&s, &pool, "b", json!({})).await;
     // c: imported evidence only.
     // d: a coordinated batch whose second source completed only under recording e.
     complete(
         &s,
+        &pool,
         "d",
         json!({"track":{"id":"d-1"},"publication_group":{"id":"g","track_ids":["d-1","d-2"]}}),
     )
     .await;
     complete(
         &s,
+        &pool,
         "e",
         json!({"track":{"id":"d-2"},"publication_group":{"id":"g","track_ids":["d-2"]}}),
     )
     .await;
-    let pool = open_existing(&tmp.path().join("test.db")).await.unwrap();
+    migrate(&path).await.unwrap();
     for (id, expected) in [
         ("a", "a-new"),
         ("b", "b-new"),
@@ -3100,6 +3268,29 @@ async fn regression_library_search_must_find_corrected_current_text() {
         s.list(Some("zebra-corrected-token")).await.unwrap().len(),
         1,
         "current corrected transcript is invisible to library search"
+    );
+    for term in [
+        "ZEBRA-CORRECTED-TOKEN",
+        "ORIGINAL TITLE",
+        "Original evidence",
+        "absent",
+    ] {
+        let scoped = s
+            .recording_list_entry("r", Some(term))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            scoped.matches_search,
+            !s.list(Some(term)).await.unwrap().is_empty(),
+            "{term}"
+        );
+    }
+    assert!(
+        s.recording_list_entry("missing", None)
+            .await
+            .unwrap()
+            .is_none()
     );
 }
 
@@ -3181,17 +3372,11 @@ async fn regression_shortcut_stream_failure_must_cancel_active_capture() {
         async fn permissions(&self) -> Result<serde_json::Value, CapabilityError> {
             Ok(json!({}))
         }
-        async fn recoverable(&self) -> Result<serde_json::Value, CapabilityError> {
-            Ok(json!([]))
-        }
-        async fn recover(&self, _: &std::path::Path) -> Result<ImportBundle, CapabilityError> {
-            Err(CapabilityError::message("unused review capability"))
-        }
         async fn record(
             &self,
             _: &CaptureRecordingInput,
             stop: Arc<AtomicBool>,
-        ) -> Result<ImportBundle, CapabilityError> {
+        ) -> Result<parakeet_application::capture::CapturedAudio, CapabilityError> {
             *self.stop.lock().unwrap() = Some(stop.clone());
             self.started.notify_one();
             while !stop.load(Ordering::SeqCst) {
@@ -3433,44 +3618,56 @@ async fn coordinated_transcription_publishes_all_sources_together_and_search_ign
     let (_tmp, s) = database().await;
     let mut b = bundle();
     b.tracks[0].available = true;
+    let mut second = b.tracks[0].clone();
+    second.id = "second".into();
+    second.kind = TrackKind::Microphone;
+    b.tracks.push(second);
+    let mut segment = b.segments.remove(0);
     s.import(&b).await.unwrap();
-    let mut run = ProcessingRun {
-        id: "batch-a".into(),
-        recording_id: "r".into(),
-        kind: "transcription".into(),
-        model: "fixture".into(),
-        model_revision: "v1".into(),
-        status: "running".into(),
-        started_at: "now".into(),
-        completed_at: None,
-        configuration: json!({"track":{"id":"track"},"request":{"start_ms":0},"publication_group":{"id":"batch","track_ids":["track","second"]}}),
-        result: json!({}),
-        error: None,
-    };
-    let mut segment = b.segments[0].clone();
+    let (owner, first) = start_fixture_asr(
+        &s,
+        &fixture_asr_run("batch-a", "track", 0, None),
+        &["track", "second"],
+        0,
+    )
+    .await;
     segment.id = "new-a".into();
-    segment.run_id = run.id.clone();
+    segment.run_id = first.id.clone();
+    segment.track_id = Some("track".into());
     segment.text = "new batch token".into();
-    s.start(&run).await.unwrap();
-    run.status = "completed".into();
-    run.completed_at = Some("now".into());
-    s.finish(&run, &[segment.clone()]).await.unwrap();
     assert_eq!(
-        s.detail("r").await.unwrap().unwrap().segments[0].id,
-        "segment",
-        "unfinished group must keep baseline"
+        finish_fixture_asr(&s, &owner, first, &[segment.clone()]).await,
+        CandidateSettlement::Staged(CandidateState::Staging)
     );
+    assert!(s.detail("r").await.unwrap().unwrap().segments.is_empty());
     assert!(s.list(Some("new batch token")).await.unwrap().is_empty());
-    run.id = "batch-b".into();
-    run.status = "running".into();
-    run.configuration["track"]["id"] = json!("second");
-    s.start(&run).await.unwrap();
+    assert!(
+        !s.recording_list_entry("r", Some("new batch token"))
+            .await
+            .unwrap()
+            .unwrap()
+            .matches_search
+    );
+    let second_owner = CandidateRunOwner {
+        candidate_id: owner.candidate_id,
+        track_id: "second".into(),
+    };
+    let second = s
+        .start_candidate_run(
+            &second_owner,
+            &fixture_asr_run("batch-b", "second", 0, None),
+            None,
+        )
+        .await
+        .unwrap();
     segment.id = "new-b".into();
-    segment.run_id = run.id.clone();
-    run.status = "completed".into();
-    s.finish(&run, &[segment]).await.unwrap();
+    segment.run_id = second.id.clone();
+    segment.track_id = Some("second".into());
+    assert_eq!(
+        finish_fixture_asr(&s, &second_owner, second, &[segment]).await,
+        CandidateSettlement::Initialized { revision: 1 }
+    );
     assert_eq!(s.detail("r").await.unwrap().unwrap().segments.len(), 2);
-    assert!(s.list(Some("Original evidence")).await.unwrap().is_empty());
     // Correction snapshots and Undo agree with the Domain resolver's current text.
     s.correct(
         &Correction {
@@ -3506,6 +3703,22 @@ async fn coordinated_transcription_publishes_all_sources_together_and_search_ign
             .is_empty()
     );
     assert_eq!(s.list(Some("new batch token")).await.unwrap().len(), 1);
+    for term in [
+        "Original evidence",
+        "changed unique text",
+        "new batch token",
+    ] {
+        let scoped = s
+            .recording_list_entry("r", Some(term))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            scoped.matches_search,
+            !s.list(Some(term)).await.unwrap().is_empty(),
+            "{term}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -3530,8 +3743,8 @@ async fn meeting_assistance_waits_for_local_success_and_does_not_hold_finalize()
     }
     #[async_trait::async_trait]
     impl MeetingTextGeneration for Remote {
-        async fn check(&self, _: MeetingProvider) -> Result<(), CapabilityError> {
-            Ok(())
+        async fn check(&self, _: MeetingProvider) -> Result<Vec<String>, CapabilityError> {
+            Ok(vec![])
         }
         async fn generate(
             &self,
@@ -3569,6 +3782,7 @@ async fn meeting_assistance_waits_for_local_success_and_does_not_hold_finalize()
     });
     let mut source = bundle();
     source.tracks[0].available = true;
+    source.segments.clear();
     store.import(&source).await.unwrap();
     let provider = Arc::new(Remote::default());
     let library = Arc::new(LibraryService::new(
@@ -3582,6 +3796,11 @@ async fn meeting_assistance_waits_for_local_success_and_does_not_hold_finalize()
         store.clone(),
         store.clone(),
         provider.clone(),
+        Arc::new(
+            parakeet_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
+                &tmp.path().join("test.db"),
+            ),
+        ),
     ));
     service
         .save_preferences(MeetingAssistancePreferences {
@@ -3652,4 +3871,36 @@ async fn meeting_assistance_waits_for_local_success_and_does_not_hold_finalize()
     assert_eq!(generated.saved.notes.summary, "Prepared the release.");
     assert_eq!(meeting.finalize(request).await.unwrap(), report);
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn detail_orders_tied_and_untimed_segments_after_streaming() {
+    let (_tmp, store) = database().await;
+    let mut fixture = bundle();
+    let template = fixture.segments.pop().unwrap();
+    for (id, start_ms, ordinal) in [
+        ("untimed", None, 0),
+        ("later", Some(200), 0),
+        ("b", Some(100), 2),
+        ("a", Some(100), 2),
+        ("first", Some(100), 1),
+    ] {
+        fixture.segments.push(TranscriptSegment {
+            id: id.into(),
+            start_ms,
+            end_ms: start_ms.map(|ms| ms + 10),
+            ordinal,
+            ..template.clone()
+        });
+    }
+    store.import(&fixture).await.unwrap();
+    let detail = store.detail("r").await.unwrap().unwrap();
+    assert_eq!(
+        detail
+            .segments
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "a", "b", "later", "untimed"]
+    );
 }

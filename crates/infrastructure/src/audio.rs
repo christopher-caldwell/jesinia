@@ -9,10 +9,37 @@ use std::{
 };
 use tokio::process::Command;
 
+mod conversation;
+
 pub async fn probe(path: &Path) -> Result<Value, CapabilityError> {
+    probe_input(path, None).await
+}
+
+// Recovery hands the subprocess an already checked, seekable file descriptor.
+pub(crate) async fn probe_retained(file: std::fs::File) -> Result<Value, CapabilityError> {
+    probe_input(Path::new("/dev/fd/0"), Some(file)).await
+}
+
+async fn probe_input(
+    path: &Path,
+    retained: Option<std::fs::File>,
+) -> Result<Value, CapabilityError> {
+    let mut command = Command::new(media_tool("ffprobe", "PARAKEET_FFPROBE"));
+    let require_packet = retained.is_some();
+    let mut entries = "stream=codec_name,sample_rate,channels,duration:format=duration";
+    if let Some(file) = retained {
+        command.stdin(Stdio::from(file)).args([
+            "-format_whitelist",
+            "caf,mov,wav",
+            "-read_intervals",
+            "%+#1",
+            "-show_packets",
+        ]);
+        entries = "stream=codec_name,sample_rate,channels,duration:format=duration:packet=size";
+    }
     let output = tokio::time::timeout(
         Duration::from_secs(30),
-        Command::new(media_tool("ffprobe", "PARAKEET_FFPROBE"))
+        command
             .args([
                 "-v",
                 "error",
@@ -21,7 +48,7 @@ pub async fn probe(path: &Path) -> Result<Value, CapabilityError> {
                 "-select_streams",
                 "a:0",
                 "-show_entries",
-                "stream=codec_name,sample_rate,channels,duration:format=duration",
+                entries,
                 "-of",
                 "json",
             ])
@@ -39,6 +66,14 @@ pub async fn probe(path: &Path) -> Result<Value, CapabilityError> {
         )));
     }
     let v: Value = serde_json::from_slice(&output.stdout).map_err(CapabilityError::new)?;
+    if require_packet
+        && v["packets"][0]["size"]
+            .as_str()
+            .and_then(|size| size.parse::<u64>().ok())
+            .is_none_or(|size| size == 0)
+    {
+        return Err(CapabilityError::message("no retained audio packet found"));
+    }
     let stream = &v["streams"][0];
     if stream.is_null() {
         return Err(CapabilityError::message("no audio stream found"));
@@ -190,10 +225,19 @@ impl Drop for PlaybackScratch {
 }
 #[derive(Clone)]
 pub struct LocalPlayback {
-    pub root: std::path::PathBuf,
-    pub native_player: std::path::PathBuf,
+    root: std::path::PathBuf,
+    native_player: std::path::PathBuf,
+    output: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 impl LocalPlayback {
+    pub fn new(root: std::path::PathBuf, native_player: std::path::PathBuf) -> Self {
+        Self {
+            root,
+            native_player,
+            output: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
     async fn play_file(&self, path: &Path, start_ms: i64) -> Result<bool, CapabilityError> {
         let status = Command::new(&self.native_player)
             .arg("play-source")
@@ -207,22 +251,25 @@ impl LocalPlayback {
         Ok(status.success())
     }
 }
-#[async_trait::async_trait]
-impl parakeet_application::AudioPlayback for LocalPlayback {
-    async fn play(
+impl LocalPlayback {
+    async fn play_interval(
         &self,
         track: &AudioTrack,
         start_ms: i64,
         duration_ms: i64,
+        recording_lease: Option<
+            std::sync::Arc<dyn parakeet_application::recording_work::RecordingWorkLease>,
+        >,
     ) -> Result<(), CapabilityError> {
+        let _output = self.output.lock().await;
+        let playback_lease = crate::storage::playback_access(self.root.clone()).await?;
         let samples = decode(track, start_ms, duration_ms).await?;
-        tokio::fs::create_dir_all(&self.root)
-            .await
-            .map_err(CapabilityError::new)?;
         let path = self
             .root
             .join(format!("{}.wav", parakeet_application::new_id()));
-        let scratch = tokio::task::spawn_blocking(move || {
+        let (scratch, _playback_lease, _recording_lease) = tokio::task::spawn_blocking(move || {
+            // Return the scratch owner before the lease so abandoned results
+            // remove the scratch before releasing recording ownership.
             let scratch = PlaybackScratch(path);
             let mut w = hound::WavWriter::create(
                 &scratch.0,
@@ -238,7 +285,7 @@ impl parakeet_application::AudioPlayback for LocalPlayback {
                 w.write_sample(s).map_err(CapabilityError::new)?;
             }
             w.finalize().map_err(CapabilityError::new)?;
-            Ok::<_, CapabilityError>(scratch)
+            Ok::<_, CapabilityError>((scratch, playback_lease, recording_lease))
         })
         .await
         .map_err(CapabilityError::new)??;
@@ -259,17 +306,59 @@ impl parakeet_application::AudioPlayback for LocalPlayback {
         }
         Ok(())
     }
+}
+
+#[async_trait::async_trait]
+impl parakeet_application::AudioPlayback for LocalPlayback {
+    async fn playback_file(
+        &self,
+        track: &AudioTrack,
+    ) -> Option<parakeet_application::playback::PlaybackFile> {
+        self.inspect_file(track).await
+    }
+
+    async fn play_conversation(
+        &self,
+        plan: &parakeet_application::playback::ConversationPlan,
+        start_ms: i64,
+        duration_ms: i64,
+        progress: Option<
+            tokio::sync::watch::Sender<parakeet_application::playback::PlaybackProgress>,
+        >,
+    ) -> Result<(), CapabilityError> {
+        self.stream_conversation(plan, start_ms, duration_ms, progress)
+            .await
+    }
+
+    async fn play(
+        &self,
+        track: &AudioTrack,
+        start_ms: i64,
+        duration_ms: i64,
+    ) -> Result<(), CapabilityError> {
+        self.play_interval(track, start_ms, duration_ms, None).await
+    }
+
+    async fn play_voice_clip(
+        &self,
+        track: &AudioTrack,
+        start_ms: i64,
+        duration_ms: i64,
+        lease: std::sync::Arc<dyn parakeet_application::recording_work::RecordingWorkLease>,
+    ) -> Result<(), CapabilityError> {
+        self.play_interval(track, start_ms, duration_ms, Some(lease))
+            .await
+    }
 
     async fn play_from(&self, track: &AudioTrack, start_ms: i64) -> Result<(), CapabilityError> {
+        let _output = self.output.lock().await;
+        let _lease = crate::storage::playback_access(self.root.clone()).await?;
         validate_source(track)?;
         if self.play_file(Path::new(&track.path), start_ms).await? {
             return Ok(());
         }
 
-        // Fall back to a small local audio file for formats AVAudioPlayer cannot open.
-        tokio::fs::create_dir_all(&self.root)
-            .await
-            .map_err(CapabilityError::new)?;
+        // Fall back to a local audio file for formats AVAudioPlayer cannot open.
         let scratch = PlaybackScratch(
             self.root
                 .join(format!("{}.m4a", parakeet_application::new_id())),
@@ -302,6 +391,24 @@ impl parakeet_application::AudioPlayback for LocalPlayback {
     }
 }
 
+pub(crate) fn stream_audio_sha256(
+    mut reader: impl std::io::Read,
+) -> std::io::Result<(String, u64)> {
+    use sha2::{Digest, Sha256};
+
+    let mut hash = Sha256::new();
+    let mut total = 0;
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            return Ok((format!("{:x}", hash.finalize()), total));
+        }
+        total += count as u64;
+        hash.update(&buffer[..count]);
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct LocalAudioIdentity;
 #[async_trait::async_trait]
@@ -312,8 +419,6 @@ impl parakeet_application::audio_locations::AudioFileIdentityReader for LocalAud
     ) -> Result<parakeet_application::audio_locations::AudioFileIdentity, CapabilityError> {
         let path = path.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            use sha2::{Digest, Sha256};
-            use std::io::Read;
             let path = path.canonicalize().map_err(CapabilityError::new)?;
             let mut file = std::fs::File::open(&path).map_err(CapabilityError::new)?;
             let before = file.metadata().map_err(CapabilityError::new)?;
@@ -322,15 +427,7 @@ impl parakeet_application::audio_locations::AudioFileIdentityReader for LocalAud
                     "source must be a nonempty regular file",
                 ));
             }
-            let mut hash = Sha256::new();
-            let mut bytes = [0u8; 1024 * 64];
-            loop {
-                let n = file.read(&mut bytes).map_err(CapabilityError::new)?;
-                if n == 0 {
-                    break;
-                }
-                hash.update(&bytes[..n]);
-            }
+            let (sha256, _) = stream_audio_sha256(&mut file).map_err(CapabilityError::new)?;
             let after = file.metadata().map_err(CapabilityError::new)?;
             let current = std::fs::metadata(&path).map_err(CapabilityError::new)?;
             use std::os::unix::fs::MetadataExt;
@@ -355,7 +452,7 @@ impl parakeet_application::audio_locations::AudioFileIdentityReader for LocalAud
                 path: path.to_string_lossy().into(),
                 size_bytes: after.len(),
                 modified_unix_ms,
-                sha256: format!("{:x}", hash.finalize()),
+                sha256,
             })
         })
         .await

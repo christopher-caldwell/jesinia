@@ -82,6 +82,11 @@ impl SettingsService {
         Ok(self.queries.shortcuts().await?)
     }
     pub async fn save_shortcuts(&self, bindings: &[Shortcut]) -> Result<(), SaveShortcutsError> {
+        Self::validate_shortcuts(bindings)?;
+        self.writes.replace_shortcuts(bindings).await?;
+        Ok(())
+    }
+    pub(crate) fn validate_shortcuts(bindings: &[Shortcut]) -> Result<(), SaveShortcutsError> {
         let mut ids = std::collections::BTreeSet::new();
         for (i, a) in bindings.iter().enumerate() {
             a.validate()?;
@@ -96,9 +101,9 @@ impl SettingsService {
                 }
             }
         }
-        self.writes.replace_shortcuts(bindings).await?;
         Ok(())
     }
+
     pub async fn transform(
         &self,
         input: TransformTextInput,
@@ -166,4 +171,32 @@ impl AudioSettingsService {
         self.writes.save_audio_preferences(p).await?;
         Ok(())
     }
+}
+
+/// Saved intent for this library. Live listener state comes from the shortcut owner.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListenerStartupPreferences {
+    pub restore_listener: bool,
+    pub listener_requested: bool,
+}
+
+impl ListenerStartupPreferences {
+    pub fn should_restore(self) -> bool {
+        self.restore_listener && self.listener_requested
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginRegistration {
+    Unavailable,
+    NotRegistered,
+    Enabled,
+    RequiresApproval,
+    Unknown,
+}
+
+pub trait LoginItem: Send + Sync {
+    fn status(&self) -> LoginRegistration;
+    fn set_registered(&self, enabled: bool) -> Result<(), CapabilityError>;
 }

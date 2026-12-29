@@ -77,6 +77,11 @@ impl AudioLocationService {
             .track(&input.recording_id, &input.track_id)
             .await?
             .ok_or_else(|| FingerprintAudioError::NotFound(input.track_id))?;
+        if old.intentional_removal_plan_id().is_some() {
+            return Err(FingerprintAudioError::Conflict(
+                "audio was intentionally removed".into(),
+            ));
+        }
         let identity = self.reader.identify(Path::new(&old.path)).await?;
         validate_legacy_fingerprint(&old, &identity).map_err(FingerprintAudioError::Conflict)?;
         if let Some(hash) = old.provenance["content_sha256"].as_str() {
@@ -105,6 +110,11 @@ impl AudioLocationService {
             .track(&input.recording_id, &input.track_id)
             .await?
             .ok_or_else(|| RelinkAudioError::NotFound(input.track_id))?;
+        if old.intentional_removal_plan_id().is_some() {
+            return Err(RelinkAudioError::Conflict(
+                "audio was intentionally removed".into(),
+            ));
+        }
         let expected = if let Some(hash) = old.provenance["content_sha256"].as_str() {
             hash.to_owned()
         } else {

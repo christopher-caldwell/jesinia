@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT revision, evidence_revision, data\nFROM content_retention_policy\nWHERE id = 1\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "revision",
+        "ordinal": 0,
+        "type_info": "Integer"
+      },
+      {
+        "name": "evidence_revision",
+        "ordinal": 1,
+        "type_info": "Integer"
+      },
+      {
+        "name": "data",
+        "ordinal": 2,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "51a1f19370351c551c2e7723205c5c7492f533510e1ef617777832f080aef358"
+}

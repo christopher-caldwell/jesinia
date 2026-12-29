@@ -4,7 +4,7 @@ use parakeet_application::analysis::AnalyzeMeetingInput;
 impl Workbench {
     pub(super) fn analysis_panel(&self, detail: &reader::Document, cx: &mut Context<Self>) -> Div {
         let mut panel=settings_panel()
-            .child(settings_intro("Speaker analysis", "Transcribe the audio and separate voices. You can listen to clips before naming each speaker."));
+            .child(settings_group("Speaker analysis", "Transcribe the audio and separate voices. You can listen to clips before naming each speaker.", div()));
         match &detail.analysis {
             Ok(Some(plan)) => {
                 panel = panel

@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE transcript_state SET revision = revision + 1, current_ambiguous = 0\nWHERE recording_id = ?1 AND revision = ?2\nRETURNING revision\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "revision",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a369a28bf90825929c68da0ddbe69ed0dee79e34bee582d17e913f2b7b46c415"
+}

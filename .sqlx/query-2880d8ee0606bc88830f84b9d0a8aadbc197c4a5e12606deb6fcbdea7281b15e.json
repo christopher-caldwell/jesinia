@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT c.sequence AS \"sequence!\", c.data, c.profile_id, p.name AS \"speaker_name?: String\"\nFROM corrections c\nLEFT JOIN speaker_profiles p ON p.id = c.profile_id\nWHERE c.segment_id = ?1 AND c.sequence <= ?2\nORDER BY c.sequence DESC\nLIMIT ?3\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "sequence!",
+        "ordinal": 0,
+        "type_info": "Integer"
+      },
+      {
+        "name": "data",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "profile_id",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "speaker_name?: String",
+        "ordinal": 3,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      true,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "2880d8ee0606bc88830f84b9d0a8aadbc197c4a5e12606deb6fcbdea7281b15e"
+}

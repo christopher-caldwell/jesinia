@@ -431,6 +431,51 @@ fn read_compatible(input: &ResumeInput<'_>, prior: &str) -> Result<Vec<Chunk>, C
     Ok(chunks)
 }
 
+/// Inspect the durable wrapper and attribution without materializing model
+/// output or asserting source/model compatibility for a future retry.
+pub(crate) fn inventory_checkpoint(
+    bytes: &[u8],
+    run: &parakeet_application::storage::content::processing_inventory::ProcessingArtifactRun,
+    folder: &str,
+    name: &str,
+) -> Result<bool, serde_json::Error> {
+    #[derive(Deserialize)]
+    struct Attribution<'a> {
+        run_id: &'a str,
+        runtime: &'a str,
+        chunk_index: usize,
+        #[serde(borrow)]
+        request: Request<'a>,
+        segments: &'a serde_json::value::RawValue,
+        raw: &'a serde_json::value::RawValue,
+    }
+    #[derive(Deserialize)]
+    struct Request<'a> {
+        model: &'a str,
+        recording_id: &'a str,
+        track_id: &'a str,
+    }
+    let envelope: Envelope = serde_json::from_slice(bytes)?;
+    let attribution: Attribution<'_> = serde_json::from_str(envelope.payload.get())?;
+    let expected_name = format!("chunk-{:04}.json", attribution.chunk_index);
+    let expected_folder = match run.model.as_deref() {
+        Some(crate::models::PARAKEET_ID) => "parakeet-chunks",
+        Some(id) if id.starts_with("whisper-") => "whisper-chunks",
+        _ => return Ok(false),
+    };
+    Ok(envelope.version == 2
+        && envelope.sha256 == hex::encode(Sha256::digest(envelope.payload.get().as_bytes()))
+        && run.id == attribution.run_id
+        && run.recording_id == attribution.request.recording_id
+        && run.track_id.as_deref() == Some(attribution.request.track_id)
+        && run.model.as_deref() == Some(attribution.request.model)
+        && attribution.runtime == runtime(attribution.request.model)
+        && expected_folder == folder
+        && expected_name == name
+        && attribution.segments.get().starts_with('[')
+        && attribution.raw.get().starts_with('['))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

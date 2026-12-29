@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id, CASE WHEN json_type(metadata, '$.source_folder') = 'text'\n                 AND length(CAST(json_extract(metadata, '$.source_folder') AS BLOB)) <= 4096\n                 AND (SELECT count(*) FROM json_each(metadata) WHERE key = 'source_folder') = 1\n                THEN json_extract(metadata, '$.source_folder') END AS \"path?: String\",\n       (json_type(metadata, '$.source_folder') IS NULL OR json_type(metadata, '$.source_folder') IS 'null')\n           AND NOT EXISTS (SELECT 1 FROM json_each(metadata)\n                          WHERE key = 'source_folder' AND type IS NOT 'null') AS \"unclaimed!: bool\"\nFROM recordings WHERE id >= coalesce(?1, '') AND id IS NOT ?1\nORDER BY id LIMIT 256\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "path?: String",
+        "ordinal": 1,
+        "type_info": "Null"
+      },
+      {
+        "name": "unclaimed!: bool",
+        "ordinal": 2,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "0ef79566a8114dd5502563b254ffda210b94eb5bb73cc87d2d8113aaaa82b4c2"
+}

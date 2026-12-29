@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO transcript_candidate_sources(recording_id, candidate_id, track_id)\nVALUES (?1, ?2, ?3)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "8ae93b25f1a65ee4d3e469760ae0026ff070f3142e60430cd60740632a5d115c"
+}

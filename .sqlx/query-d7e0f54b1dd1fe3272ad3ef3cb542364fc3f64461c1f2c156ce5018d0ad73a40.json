@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE runs SET data = json_set(data, '$.configuration.transcript_initialization', json(?2))\nWHERE id = ?1 AND status = 'completed'\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "d7e0f54b1dd1fe3272ad3ef3cb542364fc3f64461c1f2c156ce5018d0ad73a40"
+}

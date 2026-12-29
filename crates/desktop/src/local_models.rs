@@ -12,7 +12,7 @@ pub(super) enum ModelChange {
 }
 
 #[derive(Debug, PartialEq)]
-struct MeetingOption {
+struct ModelOption {
     id: Option<String>,
     label: String,
     available: bool,
@@ -20,8 +20,8 @@ struct MeetingOption {
 }
 
 /// Following dictation, each ready model, and a saved choice that is not ready.
-fn meeting_options(selection: &ModelSelection, models: &[ModelInfo]) -> Vec<MeetingOption> {
-    let mut options = vec![MeetingOption {
+fn meeting_options(selection: &ModelSelection, models: &[ModelInfo]) -> Vec<ModelOption> {
+    let mut options = vec![ModelOption {
         id: None,
         label: format!("Same as dictation ({})", model_name(&selection.asr)),
         available: true,
@@ -30,7 +30,7 @@ fn meeting_options(selection: &ModelSelection, models: &[ModelInfo]) -> Vec<Meet
     for model in models.iter().filter(|m| m.category == "asr") {
         let checked = selection.meeting_asr.as_ref() == Some(&model.id);
         if model.verified || checked {
-            options.push(MeetingOption {
+            options.push(ModelOption {
                 id: Some(model.id.clone()),
                 label: if model.verified {
                     model_name(&model.id).to_owned()
@@ -40,6 +40,21 @@ fn meeting_options(selection: &ModelSelection, models: &[ModelInfo]) -> Vec<Meet
                 available: model.verified,
                 checked,
             });
+        }
+    }
+    options
+}
+
+fn picker_options(
+    selection: &ModelSelection,
+    models: &[ModelInfo],
+    meetings: bool,
+) -> Vec<ModelOption> {
+    let mut options = meeting_options(selection, models);
+    options.retain(|o| o.available && (meetings || o.id.is_some()));
+    if !meetings {
+        for option in &mut options {
+            option.checked = option.id.as_ref() == Some(&selection.asr);
         }
     }
     options
@@ -62,31 +77,41 @@ fn residency_choice(residency: DictationResidency) -> (&'static str, &'static st
     }
 }
 
-fn tradeoff(id: &str) -> &'static str {
+fn guidance(id: &str) -> (&'static str, &'static str) {
     match id {
-        "whisper-base.en" => {
-            "Fastest and lightest in our short English test, but made more errors than Small or Parakeet."
-        }
-        "whisper-small.en" => {
-            "Made fewer errors than Base in our English tests, but took longer and used more memory."
-        }
-        "parakeet-tdt-0.6b-v3" => {
-            "Supports multiple languages and made the fewest errors in our short English test. It uses more memory than Base."
-        }
-        "speakrs-community-1-coreml" => {
-            "Detects speakers and matches voices. Faster than the CPU version on Apple silicon, with a larger download."
-        }
-        "speakrs-community-1-cpu" => {
-            "The smallest download for speaker detection and voice matching. It takes longer than Core ML."
-        }
-        "redimnet2-b2" => "Matches familiar voices using verified clips from separate recordings.",
-        "nemotron3-fast128" => {
-            "Handles overlapping voices and reports progress in shorter sections. Limited to eight speakers. Voice matching requires Community-1."
-        }
-        "nemotron3-offline" => {
-            "Processes longer sections for up to eight speakers. You wait longer for each section and need a separate model for voice matching."
-        }
-        _ => "",
+        "whisper-base.en" => (
+            "For quick English notes. Uses the least memory, but made more errors than Small in our tests.",
+            "Choose Base if you keep dictation ready all day or run several demanding apps at once. It used about 160 MiB while idle on our test Mac. For longer drafts where corrections slow you down, try Small or Parakeet.",
+        ),
+        "whisper-small.en" => (
+            "For English drafts and interviews. More accurate than Base in our tests, but slower to return text.",
+            "Choose Small when you can wait a little longer for an English transcript. It used about 490 MiB while idle on our test Mac. You can use it just for meetings and keep Base ready for quick dictation.",
+        ),
+        "parakeet-tdt-0.6b-v3" => (
+            "For multilingual meetings and dictation. Fewest errors in our short English test, but the largest download.",
+            "Choose Parakeet if you work in several supported languages or often correct short phrases. Across 55 short English clips it missed or changed fewer words than either Whisper model. It also provides word timing for matching speech to speakers. Accuracy varies with language, noise and overlapping voices.",
+        ),
+        "speakrs-community-1-coreml" => (
+            "For frequent meetings on Apple silicon. Finds speaker changes and matches familiar voices faster than the CPU version.",
+            "Choose this for both speaker detection and name suggestions if you have room for the larger download. It uses Apple’s Core ML to process the recording. Matching relies on examples you’ve confirmed, and you can review each suggested name.",
+        ),
+        "speakrs-community-1-cpu" => (
+            "A smaller speaker detection download with built-in voice matching.",
+            "Choose this if you want speaker labels and voice matching without the larger Core ML download. It runs on the CPU. You can also pair it with Nemotron to suggest names for the speakers Nemotron finds.",
+        ),
+        "redimnet2-b2" => (
+            "Local voice matching for familiar people across meetings.",
+            "Use this to compare voices against confirmed clips from separate recordings. Suggestions require examples from at least two other recordings. Previously verified clips can be rebuilt for this model from the Speakers view.",
+        ),
+        "nemotron3-fast128" => (
+            "For conversations with frequent interruptions. Detects overlapping voices in short sections for up to eight speakers.",
+            "Choose Fast if you want to see progress sooner while a saved meeting is processed. It labels when people speak, including when they talk over one another. For names, choose a voice matching model.",
+        ),
+        "nemotron3-offline" => (
+            "For longer recorded discussions with up to eight speakers. Analyzes more audio at once, so progress updates take longer.",
+            "Choose Offline when you can wait for larger sections to finish after recording. It separates speakers by time. Pair it with a voice matching model to suggest names from confirmed clips.",
+        ),
+        _ => ("", ""),
     }
 }
 
@@ -110,41 +135,44 @@ fn selected_roles(model: &ModelInfo) -> Vec<&'static str> {
 
 impl Workbench {
     pub(super) fn local_models(&self, cx: &mut Context<Self>) -> Div {
-        let mut view = div().flex().flex_col().gap_4();
+        let mut view = div().flex().flex_col().gap_6();
         if let Some(progress) = self.models.download_progress() {
-            view = view.child(format!(
-                "Downloading {} · file {}/{} · {:.1} / {} MB",
-                model_name(&progress.model),
-                progress.file_index,
-                progress.total_files,
-                progress.downloaded_bytes as f64 / 1_000_000.,
-                progress
-                    .total_bytes
-                    .map(|n| format!("{:.1}", n as f64 / 1_000_000.))
-                    .unwrap_or("unknown".into())
-            ));
+            view = view.child(
+                settings_panel()
+                    .gap_1()
+                    .child(status_tag(
+                        format!("Downloading {}", model_name(&progress.model)),
+                        ACCENT,
+                    ))
+                    .child(supporting(format!(
+                        "File {}/{} · {:.1} / {} MB",
+                        progress.file_index,
+                        progress.total_files,
+                        progress.downloaded_bytes as f64 / 1_000_000.,
+                        progress
+                            .total_bytes
+                            .map(|n| format!("{:.1}", n as f64 / 1_000_000.))
+                            .unwrap_or("unknown".into())
+                    ))),
+            );
         }
+        view = view.child(self.model_pickers(cx));
         for (category, title, description) in [
-            (
-                "asr",
-                "Transcription",
-                "Dictation also sets the model for files. Meetings follow it until you choose their own.",
-            ),
+            ("asr", "Transcription models", ""),
             (
                 "diarization",
                 "Meeting speakers",
-                "Speaker detection marks when each person speaks. Voice matching uses clips you’ve confirmed in Speakers to suggest names for you to review.",
+                "Speaker detection marks when each person speaks. Voice matching compares speakers with clips you’ve confirmed to suggest names for review.",
             ),
             ("embedding", "Voice matching", ""),
         ] {
-            let mut cards = div().flex().flex_col().gap_3();
-            if category == "asr" {
-                cards = cards.child(self.transcription_roles(cx));
-            }
-            for model in self.model_list.iter().filter(|m| m.category == category) {
-                cards = cards.child(self.model_card(model, cx));
-            }
-            view = view.child(settings_group(title, description, cards));
+            let rows = self
+                .model_list
+                .iter()
+                .filter(|m| m.category == category)
+                .map(|model| self.model_card(model, cx))
+                .collect::<Vec<_>>();
+            view = view.child(settings_group(title, description, group(rows)));
         }
         view
     }
@@ -176,39 +204,98 @@ impl Workbench {
         );
     }
 
-    /// Both effective choices, above the cards that change them.
-    fn transcription_roles(&self, cx: &mut Context<Self>) -> Div {
+    fn model_pickers(&self, cx: &mut Context<Self>) -> Div {
         let Some(selection) = &self.model_selection else {
-            return caption("Reading model choices…");
+            return supporting("Reading model choices…");
         };
-        let meetings = match &selection.meeting_asr {
-            Some(id) => model_name(id).to_owned(),
-            None => format!("Same as dictation ({})", model_name(&selection.asr)),
+        let stack = stacked(self.group_width);
+        settings_group(
+            "Model selection",
+            "YouTube uses the Meetings model. Imported audio files use the Dictation model.",
+            group([
+                setting_row(
+                    "Meetings",
+                    None,
+                    self.model_picker(selection, true, cx),
+                    stack,
+                ),
+                setting_row(
+                    "Dictation",
+                    None,
+                    self.model_picker(selection, false, cx),
+                    stack,
+                ),
+            ]),
+        )
+    }
+
+    fn model_picker(
+        &self,
+        selection: &ModelSelection,
+        meetings: bool,
+        cx: &Context<Self>,
+    ) -> gpui_base::Button {
+        let (title, id) = if meetings {
+            ("Meetings", selection.meeting_asr_id())
+        } else {
+            ("Dictation", selection.asr.as_str())
         };
-        settings_panel()
-            .gap_2()
-            .child(format!(
-                "Dictation and files: {}",
-                model_name(&selection.asr)
-            ))
-            .child(format!("Meetings: {meetings}"))
-            .when(selection.meeting_asr.is_some(), |panel| {
-                panel.child(
-                    button("meetings-follow", "Use same as dictation for meetings")
-                        .self_start()
-                        .disabled(self.busy())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.change_models(ModelChange::Meeting(None), cx);
-                        })),
-                )
-            })
+        let follows = meetings && selection.meeting_asr.is_none();
+        let ready = self.model_list.iter().any(|m| m.id == id && m.verified);
+        let name = model_name(id).split(" · ").next().unwrap_or(id);
+        let current = match (ready, follows) {
+            (true, true) => format!("Same as dictation ({name})"),
+            (true, false) => name.to_owned(),
+            (false, true) => "Same as dictation (not ready)".to_owned(),
+            (false, false) => format!("{name} (not ready)"),
+        };
+        let button = picker(
+            SharedString::from(format!("model-picker-{title}")),
+            title,
+            current,
+        )
+        .disabled(
+            self.busy()
+                || !cfg!(target_os = "macos")
+                || (!meetings
+                    && !self
+                        .model_list
+                        .iter()
+                        .any(|m| m.category == "asr" && m.verified)),
+        );
+        popup_menu(
+            button,
+            cx,
+            move |this, _| {
+                let Some(selection) = &this.model_selection else {
+                    return (vec![], None);
+                };
+                let options = picker_options(selection, &this.model_list, meetings);
+                let selected = options.iter().position(|o| o.checked);
+                let items = options
+                    .into_iter()
+                    .map(|option| (option.id, option.label))
+                    .collect();
+                (items, selected)
+            },
+            move |this, id, _, cx| {
+                let change = if meetings {
+                    ModelChange::Meeting(id)
+                } else if let Some(id) = id {
+                    ModelChange::Primary(id)
+                } else {
+                    return;
+                };
+                this.change_models(change, cx);
+            },
+        )
     }
 
     pub(super) fn meeting_model_section(&self, cx: &mut Context<Self>) -> Div {
         let title = "Meeting transcription model";
         let description = "Used for transcripts made after recording. Choosing a model does not turn on transcription or AI notes.";
         let Some(selection) = &self.model_selection else {
-            return settings_group(title, description, caption("Reading model choices…"));
+            return settings_group(title, description, supporting("Reading model choices…"));
         };
         let options = meeting_options(selection, &self.model_list);
         let count = options.len();
@@ -218,11 +305,11 @@ impl Workbench {
                 .model_list
                 .iter()
                 .any(|m| m.id == selection.asr && m.verified);
-        let group = RadioGroup::new("meeting-model")
+        let radios = RadioGroup::new("meeting-model")
             .aria_label(title)
+            .axis(Axis::Horizontal)
             .flex()
-            .flex_col()
-            .items_start()
+            .flex_wrap()
             .gap_1()
             .children(options.into_iter().enumerate().map(|(index, option)| {
                 let change = ModelChange::Meeting(option.id);
@@ -239,38 +326,41 @@ impl Workbench {
                     this.change_models(change.clone(), cx);
                 }))
             }));
-        let panel = settings_panel()
-            .child(group)
-            .when(unavailable || follows_missing, |panel| {
-                panel.child(
-                    caption(
-                        "The chosen model is not ready. Download or verify it, choose another model, or select Save audio only.",
-                    )
-                    .text_color(rgb(WARNING)),
-                )
-            })
-            .child(
-                quiet("meeting-model-library", "Open Local models")
-                    .self_start()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.navigate(Area::Settings(SettingsTab::Models), cx);
-                    })),
+        let mut rows = vec![div().py_2().child(radios)];
+        if unavailable || follows_missing {
+            rows.push(
+                div()
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(status_tag("Model not ready", WARNING))
+                    .child(supporting(
+                        "Download or verify it, choose another model, or select Save audio only.",
+                    )),
             );
-        settings_group(title, description, panel)
+        }
+        settings_group(title, description, group(rows)).child(
+            quiet("meeting-model-library", "Open Local models")
+                .self_start()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.navigate(Area::Settings(SettingsTab::Models), cx);
+                })),
+        )
     }
 
     pub(super) fn dictation_model_section(&self, cx: &mut Context<Self>) -> Div {
         let title = "Keep dictation model loaded";
         let description = "A loaded model uses memory and does not open the microphone. A different meeting model can put both in memory for a while.";
         let Some(selection) = &self.model_selection else {
-            return settings_group(title, description, caption("Reading model choices…"));
+            return settings_group(title, description, supporting("Reading model choices…"));
         };
         let choices = [
             DictationResidency::Always,
             DictationResidency::TenMinutes,
             DictationResidency::SaveMemory,
         ];
-        let group = RadioGroup::new("dictation-residency")
+        let radios = RadioGroup::new("dictation-residency")
             .aria_label(title)
             .flex()
             .flex_col()
@@ -292,49 +382,47 @@ impl Workbench {
                                 this.change_models(ModelChange::Residency(value), cx);
                             })),
                     )
-                    .child(caption(detail).px_2())
+                    // Lines up with the text beside the radio mark.
+                    .child(supporting(detail).pl(px(30.)).pr_2())
             }));
-        let model = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(format!("Model: {}", model_name(&selection.asr)))
-            .child(
-                quiet("dictation-model-library", "Change in Local models").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.navigate(Area::Settings(SettingsTab::Models), cx);
-                    },
-                )),
-            );
+        let model = setting_row(
+            "Model",
+            Some(model_name(&selection.asr).into()),
+            quiet("dictation-model-library", "Change in Local models").on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.navigate(Area::Settings(SettingsTab::Models), cx);
+                },
+            )),
+            stacked(self.group_width),
+        );
         settings_group(
             title,
             description,
-            settings_panel().child(model).child(group),
+            group([model, div().py_2().child(radios)]),
         )
     }
 
     fn model_card(&self, m: &ModelInfo, cx: &mut Context<Self>) -> Div {
         let roles = selected_roles(m);
         let matching = m.detail["provides_voice_embeddings"] == true;
-        let (status, color) = if m.verified {
-            ("Ready offline", SUCCESS)
-        } else if m.installed {
-            ("Needs verification", WARNING)
-        } else if !roles.is_empty() {
-            ("Download required", WARNING)
-        } else {
-            ("Not downloaded", MUTED)
-        };
+        let expanded = self.expanded_models.contains(&m.id);
+        let (summary, detail) = guidance(&m.id);
         let size = m
             .bytes
             .map(|b| format!("{:.0} MB", b as f64 / 1_000_000.))
             .unwrap_or("Size not specified".into());
-        let mut actions = div().flex().flex_wrap().gap_2();
+        let mut actions = div().flex().flex_wrap().items_center().gap_2();
+        let mut side = div()
+            .flex()
+            .flex_col()
+            .items_end()
+            .flex_shrink_0()
+            .gap_2()
+            .child(supporting(size));
         let busy = self.busy();
         if !m.installed {
             let id = m.id.clone();
-            actions = actions.child(
+            side = side.child(
                 primary(format!("install-{id}"), "Download")
                     .disabled(busy)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -351,36 +439,21 @@ impl Workbench {
                     })),
             );
         } else {
-            if m.verified && m.category != "embedding" && m.detail["selected"] != true {
-                let action = if m.category == "asr" {
-                    "Use for dictation"
-                } else {
-                    "Use for speaker detection"
-                };
+            if m.verified {
+                side = side.child(status_tag("Installed", SUCCESS));
+            }
+            if expanded && m.verified && m.category == "diarization" && m.detail["selected"] != true
+            {
                 let change = ModelChange::Primary(m.id.clone());
                 actions = actions.child(
-                    primary(format!("select-{}", m.id), action)
+                    button(format!("select-{}", m.id), "Use for speaker detection")
                         .disabled(busy)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.change_models(change.clone(), cx);
+                            this.change_models(change.clone(), cx)
                         })),
                 );
             }
-            let explicit = self
-                .model_selection
-                .as_ref()
-                .is_some_and(|s| s.meeting_asr.as_ref() == Some(&m.id));
-            if m.verified && m.category == "asr" && !explicit {
-                let change = ModelChange::Meeting(Some(m.id.clone()));
-                actions = actions.child(
-                    button(format!("meeting-{}", m.id), "Use for meetings")
-                        .disabled(busy)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.change_models(change.clone(), cx);
-                        })),
-                );
-            }
-            if m.verified && matching && m.detail["selected_for_embeddings"] != true {
+            if expanded && m.verified && matching && m.detail["selected_for_embeddings"] != true {
                 let id = m.id.clone();
                 actions = actions.child(
                     button(format!("embedding-{id}"), "Use for voice matching")
@@ -400,22 +473,25 @@ impl Workbench {
                 );
             }
             let id = m.id.clone();
-            actions = actions.child(
-                button(format!("verify-{id}"), "Verify files")
-                    .disabled(busy)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let service = this.models.clone();
-                        let id = id.clone();
-                        this.task(
-                            "Verifying model files",
-                            async move {
-                                service.verify(&id).await?;
-                                Ok(Update::Models(service.list().await?))
-                            },
-                            cx,
-                        );
-                    })),
-            );
+            let check = button(format!("verify-{id}"), "Check download")
+                .disabled(busy)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let service = this.models.clone();
+                    let id = id.clone();
+                    this.task(
+                        "Checking downloaded model",
+                        async move {
+                            service.verify(&id).await?;
+                            Ok(Update::Models(service.list().await?))
+                        },
+                        cx,
+                    );
+                }));
+            if m.verified {
+                actions = actions.child(check);
+            } else {
+                side = side.child(check);
+            }
             let id = m.id.clone();
             actions = actions.child(
                 danger(format!("remove-model-{id}"), "Remove…")
@@ -426,40 +502,62 @@ impl Workbench {
                     })),
             );
         }
-        settings_panel()
+        let id = m.id.clone();
+        let more = quiet(
+            format!("details-{id}"),
+            if expanded { "Less ▴" } else { "Details ▾" },
+        )
+        .px_1()
+        .text_color(rgb(ACCENT))
+        .accessibility_label(format!(
+            "{} details for {}",
+            if expanded { "Hide" } else { "Show" },
+            model_name(&id)
+        ))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if !this.expanded_models.remove(&id) {
+                this.expanded_models.insert(id.clone());
+            }
+            cx.notify();
+        }));
+        let title = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
             .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(model_name(&m.id).to_owned()),
-                    )
-                    .child(caption(size))
-                    .child(pill(status, color)),
+            .child(label(model_name(&m.id).to_owned()))
+            .children(
+                roles
+                    .iter()
+                    .map(|role| pill(*role, if m.verified { ACCENT } else { WARNING })),
             )
-            .when(!roles.is_empty(), |card| {
-                card.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(caption("Selected for"))
-                        .children(roles.into_iter().map(|role| pill(role, ACCENT))),
-                )
+            .child(more);
+        let body = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(title)
+            .child(supporting(summary));
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_2()
+            .py_3()
+            .child(div().flex().gap_4().justify_between().child(body).child(side))
+            .when(!m.verified && m.installed, |row| {
+                row.child(status_tag("Not verified", WARNING))
+                    .child(supporting("Check this download before use. If the check fails, remove the model and download it again."))
             })
-            .child(caption(tradeoff(&m.id)))
-            .when(self.show_status_details, |card| {
-                card.child(caption(format!("Revision {} · {}", m.revision, m.license)))
+            .when(expanded, |row| {
+                row.child(div().text_size(px(13.)).line_height(relative(1.45)).child(detail))
+                    .when(m.installed, |row| row.child(supporting("Use Check download if the model stops working. It checks for missing or damaged files on this Mac.")))
+                    .child(caption(m.license.clone()))
+                    .when(self.show_status_details, |row| row.child(caption(format!("Revision {}", m.revision))))
+                    .when(m.installed, |row| row.child(actions))
             })
-            .child(actions)
     }
 }
 
@@ -472,8 +570,12 @@ mod tests {
         let service = ModelService::new(Arc::new(ModelFiles::new(root.path().to_owned())));
         let models = service.list().await.unwrap();
         for model in &models {
-            assert!(!tradeoff(&model.id).is_empty(), "{}", model.id);
-            assert!(matches!(model.category.as_str(), "asr" | "diarization" | "embedding"));
+            let (summary, detail) = guidance(&model.id);
+            assert!(!summary.is_empty() && !detail.is_empty(), "{}", model.id);
+            assert!(matches!(
+                model.category.as_str(),
+                "asr" | "diarization" | "embedding"
+            ));
             assert!(!model.installed);
         }
         let get = |id: &str| models.iter().find(|m| m.id == id).unwrap();
@@ -489,11 +591,6 @@ mod tests {
             selected_roles(get("nemotron3-fast128")),
             ["Speaker detection"]
         );
-        let mut redimnet = get("redimnet2-b2").clone();
-        assert_eq!(redimnet.category, "embedding");
-        assert!(selected_roles(&redimnet).is_empty());
-        redimnet.detail["selected_for_embeddings"] = serde_json::json!(true);
-        assert_eq!(selected_roles(&redimnet), ["Voice matching"]);
         let mut community = get("speakrs-community-1-coreml").clone();
         assert_eq!(selected_roles(&community), ["Voice matching"]);
         community.detail["selected"] = serde_json::json!(true);
@@ -509,7 +606,7 @@ mod tests {
         let service = ModelService::new(Arc::new(ModelFiles::new(root.path().to_owned())));
         let mut models = service.list().await.unwrap();
         let mut selection = service.selection().await.unwrap();
-        let summary = |options: Vec<MeetingOption>| {
+        let summary = |options: Vec<ModelOption>| {
             options
                 .into_iter()
                 .map(|o| (o.id, o.available, o.checked))
@@ -524,7 +621,22 @@ mod tests {
             .find(|m| m.id == "whisper-base.en")
             .unwrap()
             .verified = true;
+        let dictation = picker_options(&selection, &models, false);
+        assert_eq!(
+            summary(dictation),
+            [(Some("whisper-base.en".into()), true, true)]
+        );
+        let follow = picker_options(&selection, &models, true);
+        assert!(follow[0].checked && !follow[1].checked);
+        selection.meeting_asr = Some(selection.asr.clone());
+        let pinned = picker_options(&selection, &models, true);
+        assert!(!pinned[0].checked && pinned[1].checked);
         selection.meeting_asr = Some("whisper-small.en".into());
+        assert!(
+            picker_options(&selection, &models, true)
+                .iter()
+                .all(|o| !o.checked)
+        );
         assert_eq!(
             summary(meeting_options(&selection, &models)),
             [

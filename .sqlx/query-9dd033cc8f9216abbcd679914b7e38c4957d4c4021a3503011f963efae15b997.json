@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT data AS \"data!: String\" FROM transcript_member_segments\nWHERE recording_id = ?1 AND slot = ?2\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "data!: String",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9dd033cc8f9216abbcd679914b7e38c4957d4c4021a3503011f963efae15b997"
+}

@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT json_extract(r.data, '$.configuration.meeting_finalization_id') AS \"finalization_id: String\",\n       json_extract(r.data, '$.configuration.meeting_analysis_id') AS \"analysis_id: String\"\nFROM transcript_candidate_sources s\nJOIN runs r ON r.recording_id = s.recording_id AND r.id = s.run_id\nWHERE s.candidate_id = ?1\nORDER BY s.track_id\nLIMIT 1\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "finalization_id: String",
+        "ordinal": 0,
+        "type_info": "Null"
+      },
+      {
+        "name": "analysis_id: String",
+        "ordinal": 1,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "50d6473d44fee1888659ebec8d9eaf20bd4fa954a32cb91d2600ce67f0fe4410"
+}

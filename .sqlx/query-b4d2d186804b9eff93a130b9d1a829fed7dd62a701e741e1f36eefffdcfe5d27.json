@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE runs SET status=?2,data=CASE\nWHEN json_extract(data,'$.configuration.cancellation_requested_at') IS NOT NULL\nTHEN json_set(?3,'$.configuration.cancellation_requested_at',json_extract(data,'$.configuration.cancellation_requested_at'))\nELSE ?3 END\nWHERE id=?1 AND status='running'\nAND (json_extract(data,'$.configuration.transcript_candidate') IS NOT NULL)=?4\nAND (json_extract(data,'$.configuration.cancellation_requested_at') IS NULL OR ?2='interrupted')\nRETURNING recording_id\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "recording_id",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b4d2d186804b9eff93a130b9d1a829fed7dd62a701e741e1f36eefffdcfe5d27"
+}

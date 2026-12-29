@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT operation_id, review_id, recording_id, scope, review_revision, library_identity, started_at_ms, completed_at_ms\nFROM transcript_deletions WHERE operation_id = ?1\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "operation_id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "review_id",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "recording_id",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "scope",
+        "ordinal": 3,
+        "type_info": "Text"
+      },
+      {
+        "name": "review_revision",
+        "ordinal": 4,
+        "type_info": "Integer"
+      },
+      {
+        "name": "library_identity",
+        "ordinal": 5,
+        "type_info": "Text"
+      },
+      {
+        "name": "started_at_ms",
+        "ordinal": 6,
+        "type_info": "Integer"
+      },
+      {
+        "name": "completed_at_ms",
+        "ordinal": 7,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "00561c613596c6c76f6d0df938a191ef9c8cc8c983114afcb7b0c7ec22ede8ca"
+}

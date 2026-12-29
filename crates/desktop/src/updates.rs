@@ -39,7 +39,7 @@ pub(super) fn register(view: WeakEntity<Workbench>, window: AnyWindowHandle, cx:
 }
 
 fn check(workbench: &mut Workbench, window: AnyWindowHandle, cx: &mut Context<Workbench>) {
-    if workbench.update_checking {
+    if workbench.update_checking || workbench.quit.in_progress() {
         return;
     }
     workbench.update_checking = true;
@@ -48,6 +48,9 @@ fn check(workbench: &mut Workbench, window: AnyWindowHandle, cx: &mut Context<Wo
         let result = check_and_install(window, &view, &runtime, cx).await;
         let _ = view.update(cx, |workbench, cx| {
             workbench.update_checking = false;
+            if result.is_err() && workbench.update_installing {
+                workbench.restore_meeting_worker(cx);
+            }
             workbench.update_installing = false;
             if workbench.status == "Downloading update…" {
                 workbench.status = "Ready".into();
@@ -160,12 +163,15 @@ async fn check_and_install(
             Ok((engine, artifact, staging))
         })
         .await??;
-    view.update(cx, |workbench, cx| -> Result<()> {
+    let settled = view.update(cx, |workbench, cx| -> Result<_> {
         idle(workbench)?;
         workbench.update_installing = true;
         cx.notify();
-        Ok(())
+        Ok(workbench.meeting_work.drain_for_restart())
     })??;
+    settled
+        .await
+        .context("Waiting for meeting processing to settle")?;
 
     runtime
         .spawn_blocking(move || {
@@ -178,7 +184,9 @@ async fn check_and_install(
 
 fn idle(workbench: &Workbench) -> Result<()> {
     ensure!(
-        workbench.pending == 0
+        !workbench.quit.in_progress()
+            && workbench.pending == 0
+            && workbench.meeting_work.active.is_none()
             && workbench.capture_stop.is_none()
             && workbench.dictation_stop.is_none(),
         "Finish active work, stop playback and turn off hold dictation before installing the update."

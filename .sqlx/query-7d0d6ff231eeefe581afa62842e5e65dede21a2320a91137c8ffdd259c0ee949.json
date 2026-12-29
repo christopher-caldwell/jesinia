@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO transcript_candidates(recording_id, id, base_revision, model, model_revision, whole_recording)\nVALUES (?1, ?2, ?3, ?4, ?5, ?6)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": []
+  },
+  "hash": "7d0d6ff231eeefe581afa62842e5e65dede21a2320a91137c8ffdd259c0ee949"
+}

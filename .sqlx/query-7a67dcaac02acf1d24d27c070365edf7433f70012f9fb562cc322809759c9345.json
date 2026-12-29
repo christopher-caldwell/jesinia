@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "-- Native import metadata records the capture title independently of any\n-- transcript title fallback. Require its source anchor and exact saved value.\nSELECT coalesce((\n    json_extract(metadata, '$.manifest.schema') = 'com.parakeet.local.capture'\n    AND json_extract(metadata, '$.manifest.schemaVersion') IS 1\n    AND source_key = 'parakeet:capture:' || lower(json_extract(metadata, '$.manifest.meeting.id'))\n    AND json_type(metadata, '$.manifest.meeting.title') = 'text'\n    AND json_extract(metadata, '$.manifest.meeting.title') = source_title\n    AND (json_type(original, '$.manifest.meeting.title') IS NULL\n         OR json_extract(original, '$.manifest.meeting.title') = source_title)\n), 0) AS \"proven!: bool\"\nFROM recordings WHERE id = ?1\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "proven!: bool",
+        "ordinal": 0,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "7a67dcaac02acf1d24d27c070365edf7433f70012f9fb562cc322809759c9345"
+}

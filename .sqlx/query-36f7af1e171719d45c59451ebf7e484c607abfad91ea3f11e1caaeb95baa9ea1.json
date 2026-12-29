@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO content_removal_intents\n    (operation_id, review_id, recording_id, review_revision, format_version, reviewed_digest, authorized_at_ms)\nSELECT ?1, r.id, r.recording_id, r.revision, e.format_version, e.digest, ?4\nFROM content_removal_reviews r\nJOIN content_removal_review_evidence e ON e.review_id = r.id\nWHERE r.id = ?2 AND r.revision = ?3 AND r.cancelled_at_ms IS NULL AND r.created_at_ms <= ?4\n    AND NOT EXISTS (SELECT 1 FROM content_removal_intents i\n                    WHERE i.recording_id = r.recording_id AND i.state IN ('pending', 'prepared'))\n    AND NOT EXISTS (SELECT 1 FROM owned_audio_removal_intents a\n                    WHERE a.recording_id = r.recording_id AND a.restored_at_ms IS NULL AND a.released_at_ms IS NULL)\nRETURNING operation_id\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "operation_id",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "36f7af1e171719d45c59451ebf7e484c607abfad91ea3f11e1caaeb95baa9ea1"
+}
