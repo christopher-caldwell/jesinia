@@ -135,9 +135,17 @@ impl Workbench {
             .find(|device| device["uid"].as_str() == Some(uid))
     }
 
+    fn next_meeting_microphone(&self) -> Option<&Value> {
+        let devices = self.recording_devices();
+        let uid = self.audio_preferences.meeting_microphone(|uid| {
+            devices.iter().any(|device| device["uid"].as_str() == Some(uid))
+        })?;
+        devices.iter().find(|device| device["uid"].as_str() == Some(uid))
+    }
+
     pub(super) fn capture_view(&self, cx: &mut Context<Self>) -> Div {
         let sources = self.audio_preferences.meeting_audio_sources;
-        let needs_microphone = sources.includes_microphone() && self.saved_microphone().is_none();
+        let needs_microphone = sources.includes_microphone() && self.next_meeting_microphone().is_none();
         let checking = sources.includes_microphone() && self.capture_setup.refreshing_inputs;
         let active = self.capture_stop.is_some();
         let health = self.capture.status();
@@ -148,11 +156,25 @@ impl Workbench {
         } else if needs_microphone {
             "Choose an available microphone in Recording settings.".to_owned()
         } else {
-            format!(
+            let capture = format!(
                 "{} · {}",
                 source_label(sources),
                 AfterRecording::selected(&self.audio_preferences).label()
-            )
+            );
+            if !active && sources.includes_microphone()
+                && let Some(input) = self.next_meeting_microphone()
+                && let Some(name) = input["name"].as_str()
+            {
+                let role = if input["uid"].as_str()
+                    == self.audio_preferences.meeting_backup_microphone_uid.as_deref() {
+                    "Backup mic"
+                } else {
+                    "Mic"
+                };
+                format!("{capture} · {role}: {name}")
+            } else {
+                capture
+            }
         };
 
         div()
@@ -345,7 +367,8 @@ impl Workbench {
                         self.saved_microphone(),
                         active,
                         cx,
-                    )),
+                    ))
+                    .child(self.backup_microphone_picker(active, cx)),
             ))
             .child(self.after_recording_section(active, cx))
             .child(self.meeting_model_section(cx))
@@ -424,7 +447,11 @@ impl Workbench {
                 } else if devices.is_empty() {
                     Some("Connect a microphone and refresh the list.".into())
                 } else if saved_uid.is_some() && selected_mic.is_none() {
-                    Some("The saved microphone is unavailable. Choose an input to continue.".into())
+                    Some(if self.next_meeting_microphone().is_some() {
+                        "The preferred microphone is unavailable. Meetings will start with the backup."
+                    } else {
+                        "The preferred microphone is unavailable. Choose an input to continue."
+                    }.into())
                 } else {
                     None
                 };
@@ -483,6 +510,9 @@ impl Workbench {
                         let _ = this.update(cx, |this, cx| {
                             let mut preferences = this.audio_preferences.clone();
                             preferences.microphone_uid = Some(uid.clone());
+                            if preferences.meeting_backup_microphone_uid.as_ref() == Some(uid) {
+                                preferences.meeting_backup_microphone_uid = None;
+                            }
                             this.save_recording_preferences(preferences, cx);
                         });
                     }
@@ -494,6 +524,40 @@ impl Workbench {
     #[cfg(not(target_os = "macos"))]
     fn with_microphone_menu(&self, picker: Button, _: &Context<Self>) -> Button {
         picker
+    }
+
+    fn backup_microphone_picker(&self, active: bool, cx: &mut Context<Self>) -> Div {
+        let backup = self.audio_preferences.meeting_backup_microphone_uid.as_deref();
+        let label = backup.map_or("No backup", |uid| {
+            self.recording_devices().iter().find(|device| device["uid"].as_str() == Some(uid))
+                .and_then(|device| device["name"].as_str()).unwrap_or("Backup unavailable")
+        });
+        let menu = popup_menu(
+            button("backup-microphone-picker", format!("Backup microphone · {label}"))
+                .role(Role::ComboBox)
+                .disabled(!cfg!(target_os = "macos") || active || self.capture_setup.refreshing_inputs || self.capture_setup.saving),
+            cx,
+            |this, _| {
+                let current = &this.audio_preferences.meeting_backup_microphone_uid;
+                let primary = this.audio_preferences.microphone_uid.as_deref();
+                let mut devices = vec![(None, "No backup".to_owned())];
+                devices.extend(this.recording_devices().iter().filter_map(|device| {
+                    let uid = device["uid"].as_str()?;
+                    let label = device["name"].as_str().unwrap_or("Unknown input");
+                    (Some(uid) != primary).then(|| (Some(uid.to_owned()), label.to_owned()))
+                }));
+                let selected = devices.iter().position(|(uid, _)| uid == current);
+                (devices, selected)
+            },
+            |this, uid, _, cx| {
+                let mut preferences = this.audio_preferences.clone();
+                preferences.meeting_backup_microphone_uid = uid;
+                this.save_recording_preferences(preferences, cx);
+            },
+        );
+        div()
+            .child(menu)
+            .child(caption("Used at meeting start if the preferred microphone is unavailable."))
     }
 
     fn after_recording_section(&self, active: bool, cx: &mut Context<Self>) -> Div {
@@ -618,13 +682,16 @@ impl Workbench {
                         } else {
                             health["requested_system_audio"] == true
                         };
-                        if h.is_null() || !requested || (complete && !self.show_status_details) {
+                        if !requested || (complete && !self.show_status_details) {
                             return None;
                         }
-                        let (status, color) = if complete {
+                        let failure = &health["source_failures"][source];
+                        let (status, color) = if failure.is_object() {
+                            ("Audio unavailable", WARNING)
+                        } else if complete {
                             ("Finished", MUTED)
                         } else if h["is_receiving"] == true {
-                            ("Receiving audio", SUCCESS)
+                            ("Recording audio", SUCCESS)
                         } else if h["first_buffer_ready"] == true {
                             ("Audio interrupted", WARNING)
                         } else {
@@ -635,7 +702,10 @@ impl Workbench {
                                 .child(
                                     caption(format!("{label} · {status}")).text_color(rgb(color)),
                                 )
-                                .when(self.show_status_details, |view| {
+                                .when_some(failure["message"].as_str(), |view, message| {
+                                    view.child(caption(message.to_owned()))
+                                })
+                                .when(self.show_status_details && h.is_object(), |view| {
                                     view.child(caption(format!(
                                         "{} frames · {} Hz · peak {:.3}",
                                         h["written_frames"],

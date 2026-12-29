@@ -195,6 +195,11 @@ enum Capture {
         sources: Option<String>,
         #[arg(long)]
         analyze_after_stop: Option<bool>,
+        /// Meeting-only input used if the preferred microphone is unavailable.
+        #[arg(long, conflicts_with = "clear_backup_microphone")]
+        backup_microphone_uid: Option<String>,
+        #[arg(long)]
+        clear_backup_microphone: bool,
     },
     Devices,
     Permissions,
@@ -718,12 +723,16 @@ fn writes(command: &Command) -> bool {
                 transcribe_after_stop,
                 sources,
                 analyze_after_stop,
+                backup_microphone_uid,
+                clear_backup_microphone,
             },
     } = command
     {
         return sources.is_some()
             || transcribe_after_stop.is_some()
-            || analyze_after_stop.is_some();
+            || analyze_after_stop.is_some()
+            || backup_microphone_uid.is_some()
+            || *clear_backup_microphone;
     }
     if let Command::Dictation {
         command:
@@ -1540,6 +1549,8 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
                     transcribe_after_stop,
                     sources,
                     analyze_after_stop,
+                    backup_microphone_uid,
+                    clear_backup_microphone,
                 },
         } => {
             let service = AudioSettingsService::new(store.clone(), store.clone());
@@ -1559,7 +1570,11 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
             if let Some(ref source) = sources {
                 preferences.meeting_audio_sources = serde_json::from_value(json!(source))?;
             }
+            if clear_backup_microphone || backup_microphone_uid.is_some() {
+                preferences.meeting_backup_microphone_uid = backup_microphone_uid.clone();
+            }
             if sources.is_some() || transcribe_after_stop.is_some() || analyze_after_stop.is_some()
+                || clear_backup_microphone || backup_microphone_uid.is_some()
             {
                 service.save(&preferences).await?;
             }
@@ -1591,7 +1606,17 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
                 let preferences = AudioSettingsService::new(store.clone(), store.clone())
                     .get()
                     .await?;
-                parakeet_presentation::saved_meeting(&preferences, title, seconds)?
+                let devices = if preferences.meeting_audio_sources.includes_microphone() {
+                    if preferences.meeting_microphone(|_| true).is_none() {
+                        return Err(ValidationError(
+                            "Choose a preferred or backup microphone before recording".into(),
+                        ).into());
+                    }
+                    AudioInspectionService::new(native.clone()).devices().await?
+                } else {
+                    Value::Null
+                };
+                parakeet_presentation::saved_meeting(&preferences, &devices, title, seconds)?
             } else {
                 meeting::RecordMeetingInput {
                     capture: CaptureRecordingInput {

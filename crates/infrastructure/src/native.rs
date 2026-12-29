@@ -373,6 +373,17 @@ impl AudioCapture for NativeBridge {
                             merged.insert(key.clone(), value.clone());
                         }
                     }
+                    if name == "source_failed"
+                        && let Some(source @ ("microphone" | "system")) = event["source"].as_str()
+                    {
+                        let mut failures = merged
+                            .get("source_failures")
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        failures.insert(source.to_owned(), event.clone());
+                        merged.insert("source_failures".into(), Value::Object(failures));
+                    }
                     if name == "completed" || name == "failed" {
                         for source in ["microphone", "system"] {
                             if let Some(health) =

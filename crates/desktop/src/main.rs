@@ -1346,6 +1346,7 @@ impl Workbench {
         }
         let mut request = match parakeet_presentation::saved_meeting(
             &self.audio_preferences,
+            &self.devices,
             format!("Meeting {}", now()),
             7200,
         ) {

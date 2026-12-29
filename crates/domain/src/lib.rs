@@ -334,6 +334,8 @@ impl MeetingAudioSources {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AudioPreferences {
     pub microphone_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meeting_backup_microphone_uid: Option<String>,
     pub system_audio: bool,
     #[serde(default)]
     pub meeting_audio_sources: MeetingAudioSources,
@@ -343,13 +345,32 @@ pub struct AudioPreferences {
     pub analyze_meetings_after_stop: bool,
 }
 impl AudioPreferences {
+    /// Resolve a meeting input from the devices visible at start. Keep the
+    /// resolved UID for the entire recording.
+    pub fn meeting_microphone(&self, mut available: impl FnMut(&str) -> bool) -> Option<&str> {
+        [
+            self.microphone_uid.as_deref(),
+            self.meeting_backup_microphone_uid.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|uid| available(uid))
+    }
+
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if self
-            .microphone_uid
-            .as_ref()
-            .is_some_and(|uid| uid.trim().is_empty())
+        if [self.microphone_uid.as_ref(), self.meeting_backup_microphone_uid.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|uid| uid.trim().is_empty())
         {
             return Err(ValidationError("microphone UID cannot be blank".into()));
+        }
+        if self.meeting_backup_microphone_uid.is_some()
+            && self.meeting_backup_microphone_uid == self.microphone_uid
+        {
+            return Err(ValidationError(
+                "Choose a different microphone for meeting backup".into(),
+            ));
         }
         if self.analyze_meetings_after_stop && !self.transcribe_meetings_after_stop {
             return Err(ValidationError(

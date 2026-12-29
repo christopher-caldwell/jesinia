@@ -351,7 +351,102 @@ func finishCapture(_ writer: TrackWriter, cutoff: Double?) async throws {
     while !writer.reached(cutoff) && monotonic() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
     writer.cut(at: cutoff)
 }
-func startMicrophone(_ uid:String?,_ mic:TrackWriter) async -> (AVAudioEngine?,String?,String?) {
+final class CaptureSessionMicrophone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
+    let writer: TrackWriter
+    let session = AVCaptureSession()
+    let device: AVCaptureDevice
+    private let output = AVCaptureAudioDataOutput()
+    private var runtimeFailure: NSObjectProtocol?
+
+    init(uid: String, writer: TrackWriter) throws {
+        guard let device = AVCaptureDevice(uniqueID: uid), device.isConnected,
+              device.hasMediaType(.audio) else {
+            throw failure("The selected microphone is unavailable to the audio capture session")
+        }
+        self.device = device
+        self.writer = writer
+        super.init()
+        let input = try AVCaptureDeviceInput(device: device)
+        guard session.canAddInput(input), session.canAddOutput(output) else {
+            throw failure("Unable to configure the selected microphone")
+        }
+        session.addInput(input)
+        session.addOutput(output)
+        output.setSampleBufferDelegate(self, queue: DispatchQueue(label: "parakeet.microphone.session"))
+        runtimeFailure = NotificationCenter.default.addObserver(
+            forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil
+        ) { [weak self] notification in
+            let error = notification.userInfo?[AVCaptureSessionErrorKey] as? NSError
+            self?.writer.markFailure(error?.localizedDescription ?? "Microphone capture session failed")
+        }
+    }
+
+    func start() throws {
+        session.startRunning()
+        guard session.isRunning else {
+            throw failure("The selected microphone could not start a capture session")
+        }
+    }
+
+    func stop() {
+        if let runtimeFailure {
+            NotificationCenter.default.removeObserver(runtimeFailure)
+            self.runtimeFailure = nil
+        }
+        output.setSampleBufferDelegate(nil, queue: nil)
+        session.stopRunning()
+    }
+
+    deinit {
+        if let runtimeFailure { NotificationCenter.default.removeObserver(runtimeFailure) }
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard CMSampleBufferDataIsReady(sample),
+              let description = CMSampleBufferGetFormatDescription(sample),
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description),
+              let format = AVAudioFormat(streamDescription: asbd),
+              let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(CMSampleBufferGetNumSamples(sample))) else { return }
+        pcm.frameLength = pcm.frameCapacity
+        guard CMSampleBufferCopyPCMDataIntoAudioBufferList(sample, at: 0, frameCount: Int32(pcm.frameLength), into: pcm.mutableAudioBufferList) == noErr else { return }
+        let timestamp = session.synchronizationClock.map {
+            CMSyncConvertTime(sample.presentationTimeStamp, from: $0, to: CMClockGetHostTimeClock()).seconds
+        }.flatMap { $0.isFinite ? $0 : nil }
+        writer.enqueue(pcm, hostSeconds: timestamp)
+    }
+}
+
+enum LiveMicrophone {
+    case engine(AVAudioEngine)
+    case captureSession(CaptureSessionMicrophone)
+
+    func currentUID() -> String? {
+        switch self {
+        case .engine(let engine):
+            guard let unit = engine.inputNode.audioUnit else { return nil }
+            var device = AudioDeviceID(0)
+            var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+            let status = AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice,
+                kAudioUnitScope_Global, 0, &device, &size)
+            return status == noErr ? stringProperty(device, kAudioDevicePropertyDeviceUID) : nil
+        case .captureSession(let microphone):
+            return microphone.session.isRunning && microphone.device.isConnected
+                ? microphone.device.uniqueID : nil
+        }
+    }
+
+    func stop() {
+        switch self {
+        case .engine(let engine):
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+        case .captureSession(let microphone):
+            microphone.stop()
+        }
+    }
+}
+
+func startMicrophone(_ uid:String?,_ mic:TrackWriter) async -> (LiveMicrophone?,String?,String?) {
     if let uid=uid {
         do {
             let devices=try inputDevices();guard let device=devices.first(where: { ($0["uid"] as? String)==uid }), var deviceID=device["device_id"] as? AudioDeviceID else { throw failure("Selected microphone is unavailable; no silent default fallback") }
@@ -359,7 +454,21 @@ func startMicrophone(_ uid:String?,_ mic:TrackWriter) async -> (AVAudioEngine?,S
             let e=AVAudioEngine();let node=e.inputNode;guard let unit=node.audioUnit else {throw failure("Microphone AudioUnit unavailable")}
             let status=AudioUnitSetProperty(unit,kAudioOutputUnitProperty_CurrentDevice,kAudioUnitScope_Global,0,&deviceID,UInt32(MemoryLayout<AudioDeviceID>.size));guard status==noErr else{throw failure("Cannot select microphone: OSStatus \(status)")}
             var actual=AudioDeviceID(0);var size=UInt32(MemoryLayout<AudioDeviceID>.size);guard AudioUnitGetProperty(unit,kAudioOutputUnitProperty_CurrentDevice,kAudioUnitScope_Global,0,&actual,&size)==noErr, actual==deviceID else{throw failure("Effective microphone differs from selected input")};let effectiveUID=stringProperty(actual,kAudioDevicePropertyDeviceUID)
-            node.installTap(onBus:0,bufferSize:4096,format:nil){buffer,time in if let copy=copyBuffer(buffer){mic.enqueue(copy,hostSeconds:time.isHostTimeValid ? AVAudioTime.seconds(forHostTime:time.hostTime):nil)} };e.prepare();try e.start();return (e,effectiveUID,nil)
+            node.installTap(onBus:0,bufferSize:4096,format:nil){buffer,time in if let copy=copyBuffer(buffer){mic.enqueue(copy,hostSeconds:time.isHostTimeValid ? AVAudioTime.seconds(forHostTime:time.hostTime):nil)} }
+            e.prepare()
+            do {
+                try e.start()
+                return (.engine(e), effectiveUID, nil)
+            } catch let error as NSError {
+                e.stop()
+                node.removeTap(onBus: 0)
+                guard error.code == Int(kAudioUnitErr_FormatNotSupported),
+                      mic.health()["first_buffer_ready"] as? Bool != true else { throw error }
+                let retry = try CaptureSessionMicrophone(uid: uid, writer: mic)
+                try retry.start()
+                emit(["event": "microphone_format_recovered", "source": "microphone"])
+                return (.captureSession(retry), uid, nil)
+            }
         }catch{emit(["event":"source_failed","source":"microphone","message":error.localizedDescription]);return (nil,nil,"microphone: "+error.localizedDescription)}
     }
     return (nil,nil,nil)
@@ -370,7 +479,12 @@ func startSystemAudio(_ enabled:Bool,_ system:TrackWriter) async -> (SCStream?,S
             let content=try await SCShareableContent.excludingDesktopWindows(false,onScreenWindowsOnly:true);guard let display=content.displays.first else{throw failure("No display available for system audio capture")}
             let filter=SCContentFilter(display:display,excludingWindows:[]);let config=SCStreamConfiguration();config.width=2;config.height=2;config.minimumFrameInterval=CMTime(value:1,timescale:1);config.showsCursor=false;config.capturesAudio=true;config.excludesCurrentProcessAudio=true;config.sampleRate=48000;config.channelCount=2
             let output=SystemOutput(system);let capture=SCStream(filter:filter,configuration:config,delegate:output);try capture.addStreamOutput(output,type:.audio,sampleHandlerQueue:DispatchQueue(label:"parakeet.system"));try await capture.startCapture();return (capture,output,nil)
-        }catch{emit(["event":"source_failed","source":"system","message":error.localizedDescription]);return (nil,nil,"system: "+error.localizedDescription)}
+        } catch {
+            let denied = (error as NSError).code == SCStreamError.Code.userDeclined.rawValue
+            let message = denied ? "macOS declined system audio capture for this app" : error.localizedDescription
+            emit(["event":"source_failed", "source":"system", "code":denied ? "permission_denied" : "startup_failed", "message":message])
+            return (nil,nil,"system: "+message)
+        }
     }
     return (nil,nil,nil)
 }
@@ -381,7 +495,7 @@ func record(_ o: [String: Any]) async throws -> [String: Any] {
     let dictation=o["dictation"] as? Bool ?? false
     let origin=monotonic();let mic=TrackWriter(source:"microphone",directory:directory,origin:origin,dictation:dictation);let system=TrackWriter(source:"system",directory:directory,origin:origin)
     let stop=StopFlag();DispatchQueue.global().async { while let line=readLine() { let words=line.split(separator:" "); if words.first == "stop" { stop.stop(at:words.count>1 ? Double(words[1]):nil);return } };stop.stop() }
-    var engine: AVAudioEngine?;var stream: SCStream?;var systemOutput: SystemOutput?;var startupErrors:[String]=[];var effectiveUID:String?;let requestedUID=o["microphone_uid"] as? String
+    var engine: LiveMicrophone?;var stream: SCStream?;var systemOutput: SystemOutput?;var startupErrors:[String]=[];var effectiveUID:String?;let requestedUID=o["microphone_uid"] as? String
     async let microphoneStart=startMicrophone(requestedUID,mic)
     async let systemStart=startSystemAudio(o["system_audio"] as? Bool ?? false,system)
     let (microphoneResult,systemResult)=await (microphoneStart,systemStart)
@@ -391,12 +505,18 @@ func record(_ o: [String: Any]) async throws -> [String: Any] {
     emit(["event":"capture_started","requested_microphone_uid":requestedUID as Any? ?? NSNull(),"effective_microphone_uid":effectiveUID as Any? ?? NSNull()])
     let maximum=(o["maximum_seconds"] as? Double) ?? 7200
     var lastHealth=0.0
-    func checkDevice(_ elapsed:Double) {
-        guard let active=engine,let requested=requestedUID else {return}
-        var actual=AudioDeviceID(0);var size=UInt32(MemoryLayout<AudioDeviceID>.size)
-        let status=active.inputNode.audioUnit.map{AudioUnitGetProperty($0,kAudioOutputUnitProperty_CurrentDevice,kAudioUnitScope_Global,0,&actual,&size)} ?? kAudio_ParamError
-        let uid=status==noErr ? stringProperty(actual,kAudioDevicePropertyDeviceUID):""
-        if uid != requested {active.inputNode.removeTap(onBus:0);active.stop();engine=nil;effectiveUID=uid.isEmpty ? nil:uid;mic.markFailure("Selected microphone disconnected or effective device changed; no silent fallback accepted");startupErrors.append("Microphone device change at \(elapsed) seconds");emit(["event":"source_failed","source":"microphone","effective_microphone_uid":effectiveUID as Any? ?? NSNull(),"message":"Requested and effective input differ"]);if stream==nil{stop.stop()}}
+    func checkDevice(_ elapsed: Double) {
+        guard let active = engine, let requested = requestedUID else { return }
+        let uid = active.currentUID()
+        if uid != requested {
+            active.stop()
+            engine = nil
+            effectiveUID = uid
+            mic.markFailure("Selected microphone disconnected or effective device changed; no fallback accepted")
+            startupErrors.append("Microphone device change at \(elapsed) seconds")
+            emit(["event":"source_failed","source":"microphone","message":"Requested and effective input differ"])
+            if stream == nil { stop.stop() }
+        }
     }
     while stop.requested() == nil && monotonic()-origin<maximum {
         let elapsed=monotonic()-origin
@@ -410,7 +530,7 @@ func record(_ o: [String: Any]) async throws -> [String: Any] {
         try await Task.sleep(nanoseconds: dictation ? 15_000_000 : 100_000_000)
     }
     if dictation { try await finishCapture(mic,cutoff:stop.requested() ?? monotonic()); checkDevice(monotonic()-origin) }
-    engine?.inputNode.removeTap(onBus:0);engine?.stop();if let stream=stream{do{try await stream.stopCapture()}catch{startupErrors.append(error.localizedDescription)}}
+    engine?.stop();if let stream=stream{do{try await stream.stopCapture()}catch{startupErrors.append(error.localizedDescription)}}
     let micReport=try mic.report();let sysReport=try system.report();let duration=Int((monotonic()-origin)*1000)
     let report:[String:Any]=["id":sessionID,"sourceAlignment":["microphone":micReport,"system":sysReport],"elapsedDurationMs":duration,"requestedSystemAudio": o["system_audio"] as? Bool ?? false,"requestedMicrophoneUID":requestedUID as Any? ?? NSNull(),"effectiveMicrophoneUID":effectiveUID as Any? ?? NSNull(),"errors":startupErrors+(systemOutput?.errors ?? [])]
     let data=try JSONSerialization.data(withJSONObject:report,options:[.prettyPrinted,.sortedKeys]);try data.write(to:directory.appendingPathComponent("meeting-recording-metadata.json"),options:.atomic)

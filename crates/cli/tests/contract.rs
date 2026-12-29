@@ -734,7 +734,12 @@ fn saved_capture_uses_shared_settings_and_requires_explicit_sources() {
         assert_eq!(settings["data"]["meeting_audio_sources"], sources);
         let preferences = serde_json::from_value(settings["data"].clone()).unwrap();
         let request =
-            parakeet_presentation::saved_meeting(&preferences, "Test".into(), 30).unwrap();
+            parakeet_presentation::saved_meeting(
+                &preferences,
+                &json!({"devices": [{"uid": microphone}]}),
+                "Test".into(),
+                30,
+            ).unwrap();
         assert_eq!(request.capture.microphone_uid.as_deref(), microphone);
         assert_eq!(request.capture.system_audio, system);
         assert!(request.transcribe_after_stop && request.analyze_speakers);

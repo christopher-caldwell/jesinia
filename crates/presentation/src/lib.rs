@@ -120,17 +120,19 @@ pub fn recent_meetings(recordings: Vec<Recording>) -> Vec<Recording> {
 /// Translate the saved recording form into the same request in either entry point.
 pub fn saved_meeting(
     preferences: &AudioPreferences,
+    devices: &serde_json::Value,
     title: String,
     maximum_seconds: u64,
 ) -> Result<RecordMeetingInput, ValidationError> {
     let sources = preferences.meeting_audio_sources;
     let microphone_uid = if sources.includes_microphone() {
-        Some(
-            preferences
-                .microphone_uid
-                .clone()
-                .ok_or_else(|| ValidationError("Choose a microphone first".into()))?,
-        )
+        let available = devices["devices"].as_array().ok_or_else(|| {
+            ValidationError("Couldn’t check microphones before starting the meeting".into())
+        })?;
+        Some(preferences
+            .meeting_microphone(|uid| available.iter().any(|device| device["uid"].as_str() == Some(uid)))
+            .ok_or_else(|| ValidationError("Choose or connect a preferred or backup microphone before recording".into()))?
+            .to_owned())
     } else {
         None
     };
@@ -152,6 +154,30 @@ pub fn saved_meeting(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_meeting_resolves_only_the_configured_available_input() {
+        let mut saved = AudioPreferences {
+            microphone_uid: Some("airpods".into()),
+            meeting_backup_microphone_uid: Some("webcam".into()),
+            ..Default::default()
+        };
+        let request = |saved: &AudioPreferences, devices| {
+            saved_meeting(saved, &devices, "Test".into(), 30)
+        };
+        let both = request(&saved, serde_json::json!({
+            "devices":[{"uid":"webcam","is_default":true},{"uid":"airpods","is_default":false}]
+        })).unwrap();
+        assert_eq!(both.capture.microphone_uid.as_deref(), Some("airpods"));
+        let backup = request(&saved, serde_json::json!({"devices":[{"uid":"webcam"}]})).unwrap();
+        assert_eq!(backup.capture.microphone_uid.as_deref(), Some("webcam"));
+        assert!(backup.capture.system_audio);
+        assert!(request(&saved, serde_json::json!({"devices":[{"uid":"other","is_default":true}]})).is_err());
+        saved.meeting_audio_sources = parakeet_domain::MeetingAudioSources::System;
+        let system = request(&saved, serde_json::Value::Null).unwrap();
+        assert!(system.capture.microphone_uid.is_none());
+        assert!(system.capture.system_audio);
+    }
 
     #[test]
     fn recent_meetings_skip_native_dictations_even_when_renamed() {
