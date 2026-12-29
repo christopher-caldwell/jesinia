@@ -1441,7 +1441,11 @@ async fn execute(cli: Cli) -> anyhow::Result<Value> {
                     let profiles = speakers.profiles().await?;
                     Ok(json!({"jsonl":library.export_jsonl(&id, &profiles).await?}))
                 }
-                _ => anyhow::bail!("format must be json, jsonl, markdown or text"),
+                "xml" => {
+                    let profiles = speakers.profiles().await?;
+                    Ok(json!({"xml":library.export_xml(&id, &profiles).await?}))
+                }
+                _ => anyhow::bail!("format must be json, jsonl, markdown, text or xml"),
             },
             Meetings::Discover { .. } => unreachable!(),
         },
@@ -1953,6 +1957,7 @@ fn kind(error: &anyhow::Error) -> &'static str {
             InspectTracksError,
             ExportMarkdownError,
             ExportTextError,
+            ExportXmlError,
             PlanImportError,
             DiscoverRecordingsError,
             MediaImportError,

@@ -21,6 +21,7 @@ mod ui;
 #[cfg(target_os = "macos")]
 mod updates;
 use gpui::{div, prelude::*, px, rgb, size, *};
+use gpui_base::Button;
 use gpui_base::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_base::slider::{SliderEvent, SliderState};
 use parakeet_application::{capture::*, dictation::*, processing::*, settings::*, speakers::*, *};
@@ -281,6 +282,55 @@ fn field(input: &Entity<InputState>) -> Div {
         .bg(rgb(SIDEBAR))
         .rounded_md()
         .child(Input::new(input))
+}
+/// Opens a native menu below a picker and reports a different choice.
+/// `options` returns each value with its label, and the selected position.
+fn popup_menu<T: 'static>(
+    picker: Button,
+    cx: &Context<Workbench>,
+    options: impl Fn(&Workbench, &App) -> (Vec<(T, String)>, Option<usize>) + 'static,
+    choose: impl Fn(&mut Workbench, T, &mut Window, &mut Context<Workbench>) + 'static,
+) -> Button {
+    #[cfg(target_os = "macos")]
+    {
+        use gpui_base::ElementExt as _;
+        use std::{cell::Cell, rc::Rc};
+
+        let bounds = Rc::new(Cell::new(Bounds::default()));
+        let painted = bounds.clone();
+        let choose = Rc::new(choose);
+        picker
+            .on_prepaint(move |rect, _, _| painted.set(rect))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let Some(anchor) = native_popup::PopupAnchor::below(window, bounds.get()) else {
+                    return;
+                };
+                let (mut items, selected) = options(this, cx);
+                if items.is_empty() {
+                    return;
+                }
+                let choose = choose.clone();
+                // AppKit handles a nested menu event loop. Open it after the current GPUI update.
+                cx.spawn_in(window, async move |this, cx| {
+                    let choice =
+                        anchor.select(items.iter().map(|(_, label)| label.clone()), selected);
+                    if let Some(index) = choice
+                        && Some(index) != selected
+                        && index < items.len()
+                    {
+                        let value = items.swap_remove(index).0;
+                        let _ =
+                            this.update_in(cx, |this, window, cx| choose(this, value, window, cx));
+                    }
+                })
+                .detach();
+            }))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (cx, options, choose);
+        picker.disabled(true)
+    }
 }
 impl Workbench {
     fn task(

@@ -17,6 +17,14 @@ pub enum RecordingTab {
     Audio,
     Processing,
 }
+#[derive(Clone, Copy)]
+enum TranscriptExport {
+    CopyJsonl,
+    CopyXml,
+    SaveText,
+    SaveJsonl,
+    SaveXml,
+}
 fn recording_kind(recording: &Recording) -> &'static str {
     match recording.source_kind.as_str() {
         "meeting" if parakeet_presentation::is_dictation(recording) => "Dictation",
@@ -897,6 +905,71 @@ impl Workbench {
                 .border_color(rgb(BORDER)),
             )
     }
+    fn export_transcript(&mut self, format: TranscriptExport, cx: &mut Context<Self>) {
+        let Some(detail) = &self.detail else {
+            return;
+        };
+        let id = detail.recording.id.clone();
+        let library = self.library.clone();
+        let speakers = self.speakers.clone();
+        let filename = match format {
+            TranscriptExport::CopyJsonl | TranscriptExport::CopyXml => None,
+            TranscriptExport::SaveText => Some("Transcript.txt"),
+            TranscriptExport::SaveJsonl => Some("Transcript.jsonl"),
+            TranscriptExport::SaveXml => Some("Transcript.xml"),
+        };
+        let prompt = filename.map(|filename| {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/tmp"));
+            cx.prompt_for_new_path(&home, Some(filename))
+        });
+        self.task(
+            "Exporting transcript",
+            async move {
+                let path = match prompt {
+                    Some(prompt) => {
+                        let Some(path) = prompt.await?? else {
+                            return Ok(Update::Message("Export cancelled".into()));
+                        };
+                        Some(path)
+                    }
+                    None => None,
+                };
+                let text = match format {
+                    TranscriptExport::SaveText => library.export_text(&id).await?,
+                    TranscriptExport::CopyJsonl | TranscriptExport::SaveJsonl => {
+                        let profiles = speakers.profiles().await?;
+                        library.export_jsonl(&id, &profiles).await?
+                    }
+                    TranscriptExport::CopyXml | TranscriptExport::SaveXml => {
+                        let profiles = speakers.profiles().await?;
+                        library.export_xml(&id, &profiles).await?
+                    }
+                };
+                if let Some(path) = path {
+                    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                        use std::io::Write;
+                        let directory = path
+                            .parent()
+                            .filter(|parent| !parent.as_os_str().is_empty())
+                            .unwrap_or_else(|| std::path::Path::new("."));
+                        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+                        temporary.write_all(text.as_bytes())?;
+                        temporary.as_file().sync_all()?;
+                        temporary.persist_noclobber(path)?;
+                        Ok(())
+                    })
+                    .await??;
+                    Ok(Update::Message("Transcript exported".into()))
+                } else {
+                    Ok(Update::CopyText(text))
+                }
+            },
+            cx,
+        );
+    }
+
     fn recording_reader(&self, cx: &mut Context<Self>) -> Div {
         let mut reader = div().flex_1().min_w_0().h_full().flex().flex_col();
         let Some(detail) = &self.detail else {
@@ -962,7 +1035,28 @@ impl Workbench {
                         },
                     )))
                     .when(!detail.segments.is_empty(), |row| {
-                        row.child(quiet("copy-transcript", "Copy transcript").on_click(
+                        row.child(popup_menu(
+                            quiet("export-transcript", "Export")
+                                .accessibility_label("Export current transcript"),
+                            cx,
+                            |_, _| {
+                                (
+                                    vec![
+                                        (TranscriptExport::SaveText, "Save plain text…".into()),
+                                        (
+                                            TranscriptExport::SaveJsonl,
+                                            "Save for AI (JSONL)…".into(),
+                                        ),
+                                        (TranscriptExport::CopyJsonl, "Copy for AI (JSONL)".into()),
+                                        (TranscriptExport::SaveXml, "Save for AI (XML)…".into()),
+                                        (TranscriptExport::CopyXml, "Copy for AI (XML)".into()),
+                                    ],
+                                    None,
+                                )
+                            },
+                            |this, format, _, cx| this.export_transcript(format, cx),
+                        ))
+                        .child(quiet("copy-transcript", "Copy transcript").on_click(
                             cx.listener(|this, _, _, cx| {
                                 if let Some(detail) = &this.detail {
                                     let id = detail.recording.id.clone();

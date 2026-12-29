@@ -19,7 +19,7 @@ parakeet_cli meetings export RECORDING_ID --format text
 parakeet_cli speakers undo SEGMENT_ID
 ```
 
-Use `meetings export RECORDING_ID --format jsonl` for the [local agent format](transcript-export.md). The CLI returns the JSONL string as `data.jsonl`.
+Use `meetings export RECORDING_ID --format jsonl` or `--format xml` for a [structured transcript](transcript-export.md). The CLI returns the string as `data.jsonl` or `data.xml`.
 
 The reader searches corrected text case-insensitively. Each row includes displayed `text`, the original `segment`, the active `correction`, model attribution and up to 100 word attributions. Use `meetings show` for complete evidence. The offset counts matching rows. Use segment IDs for edits because positions can change.
 

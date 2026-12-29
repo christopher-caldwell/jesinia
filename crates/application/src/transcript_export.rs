@@ -7,6 +7,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 
 operation_error!(ExportJsonlError,sources{Read:ShowRecordingError=>"nested",Encode:serde_json::Error=>"encoding"},values{});
+operation_error!(ExportXmlError,sources{Read:ShowRecordingError=>"nested"},values{UnsupportedCharacter=>"invalid_input"});
 
 #[derive(Serialize)]
 struct Turn<'a> {
@@ -25,14 +26,52 @@ impl LibraryService {
         profiles: &[SpeakerProfile],
     ) -> Result<String, ExportJsonlError> {
         let detail = self.show(id).await?;
-        Ok(jsonl(&detail, profiles)?)
+        let mut output = String::new();
+        for_each_turn(&detail, profiles, |turn| {
+            output.push_str(&serde_json::to_string(&turn)?);
+            output.push('\n');
+            Ok::<_, serde_json::Error>(())
+        })?;
+        Ok(output)
+    }
+
+    /// Export the same corrected turns as XML 1.0.
+    pub async fn export_xml(
+        &self,
+        id: &str,
+        profiles: &[SpeakerProfile],
+    ) -> Result<String, ExportXmlError> {
+        let detail = self.show(id).await?;
+        let mut output = String::from("<transcript>\n");
+        for_each_turn(&detail, profiles, |turn| {
+            output.push_str("<turn");
+            for (key, value) in [
+                ("start", turn.start.as_str()),
+                ("end", turn.end.as_str()),
+                ("source", turn.source),
+                ("speaker", turn.speaker),
+            ] {
+                output.push(' ');
+                output.push_str(key);
+                output.push_str("=\"");
+                append_xml(&mut output, value, true)?;
+                output.push('"');
+            }
+            output.push('>');
+            append_xml(&mut output, turn.text, false)?;
+            output.push_str("</turn>\n");
+            Ok::<_, ExportXmlError>(())
+        })?;
+        output.push_str("</transcript>\n");
+        Ok(output)
     }
 }
 
-fn jsonl(
+fn for_each_turn<E>(
     detail: &RecordingDetail,
     profiles: &[SpeakerProfile],
-) -> Result<String, serde_json::Error> {
+    mut visit: impl FnMut(Turn<'_>) -> Result<(), E>,
+) -> Result<(), E> {
     let names: HashMap<_, _> = profiles
         .iter()
         .map(|profile| (profile.id.as_str(), profile.name.as_str()))
@@ -56,7 +95,6 @@ fn jsonl(
     }
 
     let mut anonymous = HashMap::new();
-    let mut output = String::new();
     for segment in &detail.segments {
         let correction = histories
             .get(segment.id.as_str())
@@ -92,17 +130,39 @@ fn jsonl(
                 }
             }
         };
-        let line = serde_json::to_string(&Turn {
+        visit(Turn {
             start: timestamp(segment.start_ms),
             end: timestamp(segment.end_ms),
             source,
             speaker,
             text: correction.text.as_deref().unwrap_or(&segment.text),
         })?;
-        output.push_str(&line);
-        output.push('\n');
     }
-    Ok(output)
+    Ok(())
+}
+
+fn append_xml(output: &mut String, value: &str, attribute: bool) -> Result<(), ExportXmlError> {
+    for character in value.chars() {
+        match character {
+            '&' => output.push_str("&amp;"),
+            '<' => output.push_str("&lt;"),
+            '>' => output.push_str("&gt;"),
+            '"' if attribute => output.push_str("&quot;"),
+            '\'' if attribute => output.push_str("&#x27;"),
+            '\t' if attribute => output.push_str("&#x9;"),
+            '\n' if attribute => output.push_str("&#xA;"),
+            '\r' => output.push_str("&#xD;"),
+            '\t' | '\n' => output.push(character),
+            '\0'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => {
+                return Err(ExportXmlError::UnsupportedCharacter(format!(
+                    "XML 1.0 cannot represent U+{:04X} in this transcript. Use JSONL to preserve it.",
+                    character as u32
+                )));
+            }
+            _ => output.push(character),
+        }
+    }
+    Ok(())
 }
 
 fn timestamp(ms: Option<i64>) -> String {
@@ -120,5 +180,21 @@ fn timestamp(ms: Option<i64>) -> String {
         )
     } else {
         format!("{:02}:{:02}.{:03}", seconds / 60, seconds % 60, ms % 1000)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xml_preserves_attribute_whitespace_and_rejects_invalid_characters() {
+        let mut output = String::new();
+        append_xml(&mut output, "\"\t&\r\n'", true).unwrap();
+        assert_eq!(output, "&quot;&#x9;&amp;&#xD;&#xA;&#x27;");
+        assert!(matches!(
+            append_xml(&mut output, "\0", false),
+            Err(ExportXmlError::UnsupportedCharacter(_))
+        ));
     }
 }

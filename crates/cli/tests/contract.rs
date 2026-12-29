@@ -156,6 +156,23 @@ fn json_errors_idempotency_and_durable_title_override() {
         run(&root, &["meetings", "export", id, "--format", "text"]).1["data"]["text"],
         "Earlier\n\nLater"
     );
+    assert_eq!(
+        run(
+            &root,
+            &["speakers", "text", later, "Keep <stage> & \"check\"\nNext"]
+        )
+        .0,
+        0
+    );
+    let (code, exported) = run(&root, &["meetings", "export", id, "--format", "xml"]);
+    assert_eq!(code, 0);
+    let xml = exported["data"]["xml"].as_str().unwrap();
+    assert!(xml.starts_with("<transcript>\n<turn start=\"00:01.000\""));
+    assert!(xml.contains("speaker=\"Unknown\">Earlier</turn>"));
+    assert!(xml.contains(
+        "speaker=\"Fixture speaker\">Keep &lt;stage&gt; &amp; \"check\"\nNext</turn>"
+    ));
+    assert!(xml.ends_with("</transcript>\n"));
     let (code, error) = run(&root, &["does-not-exist"]);
     assert_eq!(code, 2);
     assert_eq!(error["error"]["kind"], "invalid_arguments");
