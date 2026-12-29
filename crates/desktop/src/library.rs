@@ -77,7 +77,7 @@ pub(super) fn date_label(raw: &str) -> String {
         })
         .unwrap_or_else(|_| display::when(raw))
 }
-fn voice_color(id: &str) -> u32 {
+pub(super) fn voice_color(id: &str) -> u32 {
     [0x91b6ff, 0xc4a7ec, 0x90d0b1, 0xe5bc7c, 0xefabab, 0x92cdd4][id
         .bytes()
         .fold(0usize, |sum, b| sum.wrapping_add(b as usize))
@@ -1285,6 +1285,9 @@ impl Workbench {
         }
     }
     fn transcript_view(&self, detail: &reader::Document, cx: &mut Context<Self>) -> Div {
+        if self.transcript_mode == reader::TranscriptMode::Reading && !detail.segments.is_empty() {
+            return self.reading_view(detail, cx);
+        }
         let segments = &self.reader_matches;
         let page = self.segment_page.min(segments.len().saturating_sub(1) / 40);
         let begin = page * 40;
@@ -1296,6 +1299,7 @@ impl Workbench {
             .flex()
             .items_center()
             .gap_2()
+            .child(self.transcript_modes(cx))
             .child(
                 caption(if segments.is_empty() {
                     "No matching speech".into()
@@ -1720,7 +1724,7 @@ impl Workbench {
             .py_3()
             .border_b_1()
             .border_color(rgb(BORDER))
-            .when(is_microphone, |row| row.bg(rgb(0x242932)))
+            .when(is_microphone, |row| row.bg(rgb(MICROPHONE_TINT)))
             .child(
                 div()
                     .w(px(60.))

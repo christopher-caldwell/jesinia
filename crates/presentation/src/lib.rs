@@ -1,4 +1,7 @@
 //! Prepared reader data. Raw evidence stays in RecordingDetail.
+mod reading;
+pub use reading::{Paragraph, ReadingVoice};
+
 use parakeet_application::{
     RecordingDetail, capture::CaptureRecordingInput, meeting::RecordMeetingInput,
 };
@@ -13,6 +16,7 @@ pub struct Document {
     pub row_attributions: Vec<Option<usize>>,
     pub row_word_indices: Vec<Vec<usize>>,
     folded: Vec<String>,
+    pub paragraphs: Vec<Paragraph>,
 }
 impl Deref for Document {
     type Target = RecordingDetail;
@@ -75,14 +79,17 @@ impl Document {
                 Ok(plan)
             })
             .transpose();
-        Self {
+        let mut document = Self {
             detail,
             analysis,
             row_corrections: corrections,
             row_attributions,
             row_word_indices,
             folded,
-        }
+            paragraphs: Vec::new(),
+        };
+        document.paragraphs = document.prepare_paragraphs();
+        document
     }
     pub fn text(&self, index: usize) -> &str {
         self.row_corrections[index]

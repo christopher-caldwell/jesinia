@@ -7,6 +7,7 @@ pub const PANEL: u32 = 0x22252c;
 pub const ELEVATED: u32 = 0x2a2e37;
 pub const BORDER: u32 = 0x343944;
 pub const TEXT: u32 = 0xeeeef2;
+pub const MICROPHONE_TINT: u32 = 0x242932;
 pub const MUTED: u32 = 0xa5abb7;
 pub const ACCENT: u32 = 0x91b6ff;
 pub const SELECTED: u32 = 0x293b59;

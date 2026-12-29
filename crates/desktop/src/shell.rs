@@ -578,6 +578,8 @@ impl Workbench {
             *row = d.recording.clone();
         }
         self.reader_matches = d.matching(&self.transcript_query);
+        self.paragraph_matches = d.matching_paragraphs(&self.transcript_query);
+        self.reset_paragraph_rows();
         self.segment_page = self
             .segment_page
             .min(self.reader_matches.len().saturating_sub(1) / 40);

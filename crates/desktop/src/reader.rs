@@ -7,8 +7,15 @@ impl Workbench {
             .as_ref()
             .map(|d| d.matching(&self.transcript_query))
             .unwrap_or_default();
+        self.paragraph_matches = self
+            .detail
+            .as_ref()
+            .map(|d| d.matching_paragraphs(&self.transcript_query))
+            .unwrap_or_default();
         self.segment_page = 0;
+        self.paragraph_page = 0;
         self.reset_reader_rows(true);
+        self.reset_paragraph_rows();
     }
     /// Invalidate variable-height measurements after page/data/editor changes.
     /// Preserve the logical top when only the row's content changed.
@@ -44,6 +51,248 @@ impl Workbench {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TranscriptMode {
+    Reading,
+    Segments,
+}
+
+const PARAGRAPHS_PER_PAGE: usize = 40;
+
+impl Workbench {
+    pub(super) fn reset_paragraph_rows(&mut self) {
+        self.paragraph_page = self.paragraph_page.min(self.paragraph_last_page());
+        self.paragraph_list.reset(
+            self.paragraph_matches
+                .len()
+                .saturating_sub(self.paragraph_page * PARAGRAPHS_PER_PAGE)
+                .min(PARAGRAPHS_PER_PAGE),
+        );
+    }
+
+    fn paragraph_last_page(&self) -> usize {
+        self.paragraph_matches.len().saturating_sub(1) / PARAGRAPHS_PER_PAGE
+    }
+
+    pub(super) fn transcript_modes(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap_0p5()
+            .rounded_md()
+            .bg(rgb(PANEL))
+            .p_0p5()
+            .children(
+                [
+                    ("reading-view", "Reading", TranscriptMode::Reading),
+                    ("segments-view", "Segments", TranscriptMode::Segments),
+                ]
+                .map(|(id, label, mode)| {
+                    choice(id, label, self.transcript_mode == mode).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.transcript_mode = mode;
+                            cx.notify();
+                        },
+                    ))
+                }),
+            )
+    }
+
+    pub(super) fn reading_view(&self, detail: &Document, cx: &mut Context<Self>) -> Div {
+        let matches = self.paragraph_matches.clone();
+        let begin = self.paragraph_page * PARAGRAPHS_PER_PAGE;
+        let end = (begin + PARAGRAPHS_PER_PAGE).min(matches.len());
+        let toolbar = div()
+            .px_5()
+            .py_2()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(self.transcript_modes(cx))
+            .child(div().flex_1())
+            .child(caption(if matches.is_empty() {
+                "No matching paragraphs".into()
+            } else if matches.len() == 1 {
+                "1 paragraph".into()
+            } else if self.paragraph_last_page() == 0 {
+                format!("{} paragraphs", matches.len())
+            } else {
+                format!("{}–{} of {} paragraphs", begin + 1, end, matches.len())
+            }))
+            .when(self.paragraph_last_page() > 0, |toolbar| {
+                toolbar
+                    .child(
+                        quiet("previous-paragraphs", "Previous")
+                            .disabled(self.paragraph_page == 0)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.paragraph_page = this.paragraph_page.saturating_sub(1);
+                                this.reset_paragraph_rows();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        quiet("next-paragraphs", "Next")
+                            .disabled(self.paragraph_page == self.paragraph_last_page())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.paragraph_page += 1;
+                                this.reset_paragraph_rows();
+                                cx.notify();
+                            })),
+                    )
+            });
+        let view = div().flex_1().min_h_0().flex().flex_col().child(toolbar);
+        if matches.is_empty() {
+            return view.child(
+                div()
+                    .pt_10()
+                    .text_center()
+                    .text_color(rgb(MUTED))
+                    .child("No matching words"),
+            );
+        }
+        let weak = cx.entity().downgrade();
+        let recording_id = detail.recording.id.clone();
+        view.child(
+            list(self.paragraph_list.clone(), move |i, _, cx| {
+                weak.update(cx, |this, cx| {
+                    let Some(detail) = this
+                        .detail
+                        .as_ref()
+                        .filter(|d| d.recording.id == recording_id)
+                    else {
+                        return div().into_any_element();
+                    };
+                    let Some(&index) = matches.get(begin + i) else {
+                        return div().into_any_element();
+                    };
+                    let paragraph = &detail.paragraphs[index];
+                    let new_context = i == 0 || matches[begin + i - 1] + 1 != index;
+                    this.reading_paragraph(detail, paragraph, index, new_context, cx)
+                        .into_any_element()
+                })
+                .unwrap_or_else(|_| div().into_any_element())
+            })
+            .flex_1()
+            .min_h_0()
+            .pb_6(),
+        )
+    }
+
+    fn reading_paragraph(
+        &self,
+        detail: &Document,
+        paragraph: &parakeet_presentation::Paragraph,
+        index: usize,
+        new_context: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        use parakeet_presentation::ReadingVoice;
+        let track = paragraph.track(detail);
+        let source = track
+            .map(|track| library::track_name(&track.kind))
+            .unwrap_or("Unresolved source");
+        let mic = track.is_some_and(|track| track.kind == TrackKind::Microphone);
+        let (label, color) = match &paragraph.voice {
+            ReadingVoice::SourceOnly => (source.into(), MUTED),
+            ReadingVoice::Unknown => ("Unknown speaker".into(), WARNING),
+            ReadingVoice::Anonymous(id) => (anonymous_label(id), library::voice_color(id)),
+            ReadingVoice::Profile(id) => self
+                .profiles
+                .iter()
+                .find(|p| p.id == *id)
+                .map(|p| (p.name.clone(), library::voice_color(id)))
+                .unwrap_or_else(|| ("Unknown speaker".into(), WARNING)),
+        };
+        let time = library::time_label(detail.segments[paragraph.first].start_ms);
+        let timestamp = if let Some(input) = paragraph.playback(detail) {
+            div().child(
+                quiet(("paragraph-play", index), time.clone())
+                    .px_1()
+                    .accessibility_label(format!("Play {source} at {time}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let playback = this.playback.clone();
+                        let input = input.clone();
+                        this.playback_task(
+                            "Playing paragraph audio",
+                            async move {
+                                playback.play(input).await?;
+                                Ok(Update::Message("Playback finished".into()))
+                            },
+                            cx,
+                        );
+                    })),
+            )
+        } else {
+            div().pt_1().pl_1().child(caption(time))
+        };
+        let show_header = paragraph.starts_block || new_context;
+        div()
+            .w_full()
+            .px_5()
+            .pt(px(if paragraph.starts_block && !new_context {
+                15.
+            } else {
+                3.
+            }))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(PROSE_WIDTH + 80.))
+                    .mx_auto()
+                    .flex()
+                    .items_start()
+                    .gap_3()
+                    .px_3()
+                    .py(px(10.))
+                    .rounded_md()
+                    .when(mic, |row| row.bg(rgb(MICROPHONE_TINT)))
+                    .child(timestamp.w(px(61.)).flex_shrink_0())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .when(show_header, |body| {
+                                body.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            caption(label)
+                                                .text_color(rgb(color))
+                                                .font_weight(FontWeight::SEMIBOLD),
+                                        )
+                                        .when(
+                                            paragraph.voice != ReadingVoice::SourceOnly,
+                                            |header| header.child(caption(source)),
+                                        )
+                                        .when(paragraph.uncertain, |header| {
+                                            header.child(
+                                                caption("Uncertain audio").text_color(rgb(WARNING)),
+                                            )
+                                        }),
+                                )
+                            })
+                            .child(
+                                div().text_size(px(15.)).line_height(px(23.)).child(
+                                    gpui_base::SelectableText::new(
+                                        format!("paragraph-{index}"),
+                                        paragraph.text.clone(),
+                                    )
+                                    .document_order(index as u64),
+                                ),
+                            ),
+                    ),
+            )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -55,6 +304,66 @@ mod tests {
                         {"id":"second","recording_id":"r","run_id":"run","track_id":null,"ordinal":1,"start_ms":2000,"end_ms":3000,"text":"Other speech","speaker_claim":null,"evidence":{}}]
         })).unwrap()
     }
+    #[::core::prelude::v1::test]
+    fn reading_groups_continuous_speech_and_respects_source_and_speaker_changes() {
+        use parakeet_domain::reconciliation::SegmentAttribution;
+        use parakeet_presentation::ReadingVoice;
+
+        let mut raw = detail();
+        for (id, kind) in [("system", "system"), ("mic", "microphone")] {
+            raw.tracks.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "recording_id": "r", "kind": kind, "path": "",
+                    "start_offset_ms": 0, "duration_ms": 10000, "available": true,
+                    "provenance": {}
+                }))
+                .unwrap(),
+            );
+        }
+        for segment in &mut raw.segments {
+            segment.track_id = Some("system".into());
+        }
+        let mut mic = raw.segments[1].clone();
+        mic.id = "third".into();
+        mic.ordinal = 2;
+        mic.start_ms = Some(3000);
+        mic.end_ms = Some(4000);
+        mic.track_id = Some("mic".into());
+        raw.segments.push(mic);
+
+        let document = Document::new(raw.clone());
+        assert_eq!(document.paragraphs.len(), 2);
+        assert_eq!(document.paragraphs[0].voice, ReadingVoice::SourceOnly);
+        assert_eq!(document.paragraphs[0].text, "Original words Other speech");
+        assert_eq!(&*document.matching_paragraphs("words other"), &[0]);
+        assert_eq!(
+            document.paragraphs[1].track(&document).unwrap().kind,
+            TrackKind::Microphone
+        );
+
+        raw.attributions = [("first", "a"), ("second", "b")]
+            .map(|(segment_id, speaker)| SegmentAttribution {
+                segment_id: segment_id.into(),
+                state: "anonymous_model_attribution".into(),
+                anonymous_speakers: vec![speaker.into()],
+                speech_coverage: 1.,
+                overlapping_speech: false,
+                overlapping_source_audio: false,
+                possible_cross_source_duplicate: false,
+            })
+            .to_vec();
+        let document = Document::new(raw);
+        assert_eq!(document.paragraphs.len(), 3);
+        assert_eq!(
+            document.paragraphs[0].voice,
+            ReadingVoice::Anonymous("a".into())
+        );
+        assert_eq!(
+            document.paragraphs[1].voice,
+            ReadingVoice::Anonymous("b".into())
+        );
+    }
+
     #[::core::prelude::v1::test]
     fn search_tracks_corrections_and_undo_without_overwriting_source_evidence() {
         let mut raw = detail();

@@ -195,6 +195,10 @@ struct Workbench {
     transcript_find: Entity<InputState>,
     transcript_query: String,
     reader_list: ListState,
+    transcript_mode: reader::TranscriptMode,
+    paragraph_list: ListState,
+    paragraph_matches: std::rc::Rc<Vec<usize>>,
+    paragraph_page: usize,
     reader_editor_focus: FocusHandle,
     reader_matches: std::rc::Rc<Vec<usize>>,
     search_generation: u64,
@@ -480,7 +484,7 @@ impl Workbench {
                                 this.capture_stop = None;
                                 match result {
                                     Ok(d) => {
-                                        this.editing_title=false;this.editing_segment=None;this.segment_page=0;
+                                        this.editing_title=false;this.editing_segment=None;this.segment_page=0;this.paragraph_page=0;
                                         this.recording_tab=library::RecordingTab::Transcript;
                                         this.transcript_query.clear();
                                         this.cluster_review=None;this.selected_clusters.clear();this.candidates.clear();
@@ -659,6 +663,9 @@ impl Workbench {
         self.assistance.change_recording();
         self.reader_matches = Default::default();
         self.reader_list.reset(0);
+        self.paragraph_matches = Default::default();
+        self.paragraph_page = 0;
+        self.reset_paragraph_rows();
         self.cluster_review = None;
         self.selected_clusters.clear();
         self.suggestions.clear();
@@ -1933,6 +1940,10 @@ fn main() -> anyhow::Result<()> {
                             transcript_query: String::new(),
                             reader_list: ListState::new(0, ListAlignment::Top, px(300.))
                                 .measure_all(),
+                            transcript_mode: reader::TranscriptMode::Reading,
+                            paragraph_list: ListState::new(0, ListAlignment::Top, px(300.)),
+                            paragraph_matches: Default::default(),
+                            paragraph_page: 0,
                             reader_editor_focus,
                             reader_matches: Default::default(),
                             search_generation: 0,
