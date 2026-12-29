@@ -1,0 +1,4 @@
+interface:
+  display_name: "macOS Desktop Performance"
+  short_description: "Profile native app memory, CPU and frame latency"
+  default_prompt: "Use $macos-desktop-performance to measure the normal desktop workload and investigate repeatable regressions."

@@ -1,0 +1,475 @@
+{
+  "date_local": "2026-12-28",
+  "platform": "Apple Silicon macOS",
+  "source": "d860667 plus unstaged work through schema 0028",
+  "units": "decimal MB, CPU % of one logical core",
+  "method": "Fresh disposable libraries per launch. Five seconds warmup, 41 samples 250 ms apart via proc_pid_rusage, app process only. No sampled children. Smaller Talk benchmark startup, offline playback fixture, no submission. Parakeet default window, empty library with no listener or loaded models. Native macOS, other host activity uncontrolled.",
+  "idle": {
+    "Smaller Talk 0.9.3": {
+      "sha256": "de85bbf351969f7a968b2a738c5b4c4f58e5a724a7ad958b3192504a95cd3d27",
+      "runs": [
+        {
+          "samples": 41,
+          "median_MB": 71.58,
+          "min_MB": 71.29,
+          "max_MB": 71.89,
+          "CPU_percent": 0.745,
+          "max_children": 0
+        },
+        {
+          "samples": 41,
+          "median_MB": 71.47,
+          "min_MB": 71.01,
+          "max_MB": 71.57,
+          "CPU_percent": 0.646,
+          "max_children": 0
+        },
+        {
+          "samples": 41,
+          "median_MB": 71.3,
+          "min_MB": 70.83,
+          "max_MB": 71.47,
+          "CPU_percent": 0.6,
+          "max_children": 0
+        }
+      ]
+    },
+    "Earlier Parakeet": {
+      "sha256": "0d847a4923563587cb47c2dd5caf154d215be463d20298d104194e6dfc149456",
+      "runs": [
+        {
+          "samples": 41,
+          "median_MB": 67.81,
+          "min_MB": 67.45,
+          "max_MB": 67.98,
+          "CPU_percent": 0.669,
+          "max_children": 0
+        },
+        {
+          "samples": 41,
+          "median_MB": 67.81,
+          "min_MB": 67.47,
+          "max_MB": 67.93,
+          "CPU_percent": 0.617,
+          "max_children": 0
+        }
+      ]
+    },
+    "Current Parakeet": {
+      "sha256": "6c11db22e7513e3911545864a4c5130fb9a37c36523b18bcb6a09777e0b0c89a",
+      "runs": [
+        {
+          "samples": 41,
+          "median_MB": 71.93,
+          "min_MB": 71.29,
+          "max_MB": 71.94,
+          "CPU_percent": 0.517,
+          "max_children": 0
+        },
+        {
+          "samples": 41,
+          "median_MB": 72.52,
+          "min_MB": 72.17,
+          "max_MB": 72.57,
+          "CPU_percent": 0.792,
+          "max_children": 0
+        },
+        {
+          "samples": 41,
+          "median_MB": 72.43,
+          "min_MB": 72.09,
+          "max_MB": 72.5,
+          "CPU_percent": 0.945,
+          "max_children": 0
+        }
+      ]
+    }
+  },
+  "diagnostics": {
+    "old2": {
+      "sqlite_stack_bytes": 345760,
+      "color_management_stack_bytes": 15572992,
+      "drawable_bytes": 34507520
+    },
+    "pk1": {
+      "sqlite_stack_bytes": 1471424,
+      "color_management_stack_bytes": 19909376,
+      "drawable_bytes": 34507520
+    }
+  },
+  "diagnostic_limits": "Separate MallocStackLogging lite launches of earlier (old2) and current (pk1) Parakeet. Size groups >=256 bytes. Stack groups are allocation bytes, not physical footprint. Do not add them to physical footprint.",
+  "replay": {
+    "method": "Instrumented Parakeet release. Three cycles of navigation, 60 and 2000 segment synthetic transcripts. Sampled process tree, 200 ms interval.",
+    "validity": "observed",
+    "issues": [],
+    "dropped": 0,
+    "phases": [
+      {
+        "name": "library",
+        "median_MB": 77.61,
+        "peak_MB": 77.71,
+        "measured_frames": 0,
+        "late_frames": 0,
+        "issues": [],
+        "resource_failures": 0
+      },
+      {
+        "name": "open-short-0",
+        "median_MB": 88.23,
+        "peak_MB": 88.25,
+        "measured_frames": 2,
+        "late_frames": 1,
+        "issues": [],
+        "resource_failures": 0
+      },
+      {
+        "name": "settle-0",
+        "median_MB": 80.12,
+        "peak_MB": 89.33,
+        "measured_frames": 0,
+        "late_frames": 0,
+        "issues": [],
+        "resource_failures": 0
+      },
+      {
+        "name": "navigate-1",
+        "median_MB": 90.92,
+        "peak_MB": 91.33,
+        "measured_frames": 29,
+        "late_frames": 3,
+        "issues": [],
+        "resource_failures": 2
+      },
+      {
+        "name": "open-long-1",
+        "median_MB": 117.77,
+        "peak_MB": 117.9,
+        "measured_frames": 3,
+        "late_frames": 0,
+        "issues": [],
+        "resource_failures": 0
+      },
+      {
+        "name": "scroll-1",
+        "median_MB": 118.23,
+        "peak_MB": 118.29,
+        "measured_frames": 32,
+        "late_frames": 1,
+        "issues": [],
+        "resource_failures": 0
+      },
+      {
+        "name": "find-1",
+        "median_MB": 118.33,
+        "peak_MB": 119.03,
+        "measured_frames": 14,
+        "late_frames": 0,
+        "issues": [],
+        "resource_failures": 0
+      },
+      {
+        "name": "open-short-1",
+        "median_MB": 119.03,
+        "peak_MB": 119.03,
+        "measured_frames": 1,
+        "late_frames": 0,
+        "issues": [],
+        "resource_failures": 0
+      },
+      {
+        "name": "settle-1",
+        "median_MB": 111.33,
+        "peak_MB": 113.79,
+        "measured_frames": 0,
+        "late_frames": 0,
+        "issues": [],
+        "resource_failures": 0
+      },
+      {
+        "name": "navigate-2",
+        "median_MB": 119.15,
+        "peak_MB": 122.6,
+        "measured_frames": 29,
+        "late_frames": 2,
+        "issues": [],
+        "resource_failures": 0
+      },
+      {
+        "name": "open-long-2",
+        "median_MB": 121.83,
+        "peak_MB": 121.83,
+        "measured_frames": 3,
+        "late_frames": 0,
+        "issues": [],
+        "resource_failures": 0
+      },
+      {
+        "name": "scroll-2",
+        "median_MB": 121.9,
+        "peak_MB": 121.9,
+        "measured_frames": 32,
+        "late_frames": 0,
+        "issues": [],
+        "resource_failures": 0
+      },
+      {
+        "name": "find-2",
+        "median_MB": 121.9,
+        "peak_MB": 121.93,
+        "measured_frames": 14,
+        "late_frames": 0,
+        "issues": [],
+        "resource_failures": 0
+      },
+      {
+        "name": "open-short-2",
+        "median_MB": 122.39,
+        "peak_MB": 122.39,
+        "measured_frames": 1,
+        "late_frames": 0,
+        "issues": [],
+        "resource_failures": 0
+      },
+      {
+        "name": "settle-2",
+        "median_MB": 114.69,
+        "peak_MB": 122.39,
+        "measured_frames": 0,
+        "late_frames": 0,
+        "issues": [],
+        "resource_failures": 0
+      },
+      {
+        "name": "navigate-3",
+        "median_MB": 122.42,
+        "peak_MB": 125.83,
+        "measured_frames": 29,
+        "late_frames": 3,
+        "issues": [],
+        "resource_failures": 1
+      },
+      {
+        "name": "open-long-3",
+        "median_MB": 120.01,
+        "peak_MB": 120.01,
+        "measured_frames": 3,
+        "late_frames": 0,
+        "issues": [],
+        "resource_failures": 0
+      },
+      {
+        "name": "scroll-3",
+        "median_MB": 120.03,
+        "peak_MB": 120.06,
+        "measured_frames": 32,
+        "late_frames": 0,
+        "issues": [],
+        "resource_failures": 0
+      },
+      {
+        "name": "find-3",
+        "median_MB": 120.06,
+        "peak_MB": 120.08,
+        "measured_frames": 14,
+        "late_frames": 0,
+        "issues": [],
+        "resource_failures": 0
+      },
+      {
+        "name": "open-short-3",
+        "median_MB": 110.76,
+        "peak_MB": 110.76,
+        "measured_frames": 2,
+        "late_frames": 0,
+        "issues": [],
+        "resource_failures": 0
+      },
+      {
+        "name": "settle-3",
+        "median_MB": 103.07,
+        "peak_MB": 105.51,
+        "measured_frames": 0,
+        "late_frames": 0,
+        "issues": [],
+        "resource_failures": 0
+      }
+    ],
+    "binary_sha256": "b2bff15f5e36464a093e44f9697e793298835580a78b75340f86399d9d4a0881",
+    "date_note": "First run began before local midnight on December 28. Diagnostic repeat ran December 29."
+  },
+  "diagnostic_repeat": {
+    "validity": "observed",
+    "issues": [],
+    "snapshot_note": "Separate replay with footprint and vmmap snapshots during settle phases. Timing may be perturbed.",
+    "phases": [
+      {
+        "name": "library",
+        "median_MB": 76.86,
+        "peak_MB": 88.06,
+        "measured_frames": 0,
+        "late_frames": 0,
+        "resource_failures": 0
+      },
+      {
+        "name": "open-short-0",
+        "median_MB": 88.06,
+        "peak_MB": 88.06,
+        "measured_frames": 2,
+        "late_frames": 1,
+        "resource_failures": 0
+      },
+      {
+        "name": "settle-0",
+        "median_MB": 80.36,
+        "peak_MB": 80.38,
+        "measured_frames": 0,
+        "late_frames": 0,
+        "resource_failures": 0
+      },
+      {
+        "name": "navigate-1",
+        "median_MB": 91.16,
+        "peak_MB": 94.7,
+        "measured_frames": 30,
+        "late_frames": 3,
+        "resource_failures": 1
+      },
+      {
+        "name": "open-long-1",
+        "median_MB": 117.06,
+        "peak_MB": 117.06,
+        "measured_frames": 3,
+        "late_frames": 0,
+        "resource_failures": 0
+      },
+      {
+        "name": "scroll-1",
+        "median_MB": 117.44,
+        "peak_MB": 117.46,
+        "measured_frames": 32,
+        "late_frames": 0,
+        "resource_failures": 0
+      },
+      {
+        "name": "find-1",
+        "median_MB": 117.57,
+        "peak_MB": 117.79,
+        "measured_frames": 14,
+        "late_frames": 1,
+        "resource_failures": 0
+      },
+      {
+        "name": "open-short-1",
+        "median_MB": 118.47,
+        "peak_MB": 118.47,
+        "measured_frames": 2,
+        "late_frames": 0,
+        "resource_failures": 0
+      },
+      {
+        "name": "settle-1",
+        "median_MB": 110.77,
+        "peak_MB": 118.47,
+        "measured_frames": 0,
+        "late_frames": 0,
+        "resource_failures": 0
+      },
+      {
+        "name": "navigate-2",
+        "median_MB": 118.87,
+        "peak_MB": 118.88,
+        "measured_frames": 28,
+        "late_frames": 2,
+        "resource_failures": 1
+      },
+      {
+        "name": "open-long-2",
+        "median_MB": 124.18,
+        "peak_MB": 124.18,
+        "measured_frames": 3,
+        "late_frames": 0,
+        "resource_failures": 0
+      },
+      {
+        "name": "scroll-2",
+        "median_MB": 124.21,
+        "peak_MB": 124.21,
+        "measured_frames": 32,
+        "late_frames": 0,
+        "resource_failures": 0
+      },
+      {
+        "name": "find-2",
+        "median_MB": 124.22,
+        "peak_MB": 124.24,
+        "measured_frames": 14,
+        "late_frames": 1,
+        "resource_failures": 0
+      },
+      {
+        "name": "open-short-2",
+        "median_MB": 124.52,
+        "peak_MB": 124.52,
+        "measured_frames": 2,
+        "late_frames": 0,
+        "resource_failures": 0
+      },
+      {
+        "name": "settle-2",
+        "median_MB": 109.41,
+        "peak_MB": 119.28,
+        "measured_frames": 0,
+        "late_frames": 0,
+        "resource_failures": 0
+      },
+      {
+        "name": "navigate-3",
+        "median_MB": 117.11,
+        "peak_MB": 120.62,
+        "measured_frames": 30,
+        "late_frames": 5,
+        "resource_failures": 1
+      },
+      {
+        "name": "open-long-3",
+        "median_MB": 111.18,
+        "peak_MB": 111.18,
+        "measured_frames": 3,
+        "late_frames": 0,
+        "resource_failures": 0
+      },
+      {
+        "name": "scroll-3",
+        "median_MB": 111.2,
+        "peak_MB": 111.23,
+        "measured_frames": 32,
+        "late_frames": 0,
+        "resource_failures": 0
+      },
+      {
+        "name": "find-3",
+        "median_MB": 111.23,
+        "peak_MB": 111.23,
+        "measured_frames": 14,
+        "late_frames": 0,
+        "resource_failures": 0
+      },
+      {
+        "name": "open-short-3",
+        "median_MB": 111.28,
+        "peak_MB": 111.28,
+        "measured_frames": 1,
+        "late_frames": 0,
+        "resource_failures": 0
+      },
+      {
+        "name": "settle-3",
+        "median_MB": 103.58,
+        "peak_MB": 106.04,
+        "measured_frames": 0,
+        "late_frames": 0,
+        "resource_failures": 0
+      }
+    ]
+  }
+}

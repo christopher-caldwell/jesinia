@@ -1,6 +1,7 @@
 //! Explicit opt-in observation of the real window, not a separate UI workload.
 //! Pattern: Smaller Talk's local benchmark evidence + GPUI frame instrumentation.
 use super::*;
+mod workload;
 use gpui::profiler::{FrameEvent, FrameTimingCollector};
 use serde_json::{Value, json};
 use std::{
@@ -127,6 +128,7 @@ impl Workbench {
         if self.performance.is_none() {
             return;
         }
+        self.replay_fixture(window, cx);
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(100)).await;

@@ -19,4 +19,4 @@ if [ -f "$HOME/Library/Application Support/Parakeet Local/development-signing.sh
   fi
 fi
 parakeet_bundle=${PARAKEET_APP_BUNDLE:-$default_bundle}
-PARAKEET_DATA_ROOT="$parakeet_root" exec "$parakeet_bundle/Contents/MacOS/ParakeetLocal"
+exec "$parakeet_bundle/Contents/MacOS/ParakeetLocal" --data-root "$parakeet_root"

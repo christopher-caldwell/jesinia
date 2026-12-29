@@ -51,7 +51,10 @@ scripts/cargo clippy --workspace --all-targets --locked -- -D warnings
 
 ```sh
 python3 scripts/package_macos.py build
+python3 scripts/benchmark-release.py
 ```
+
+Review [the release benchmark](ui-performance.md#release-check) in `target/release-performance.json` against the last comparable Mac run. Check ordinary idle separately from replay memory and frame timing. If CI reports a skipped measurement, use the local release Mac with a display. Keep the summary with the release evidence.
 
 The output is `target/Parakeet-Local-<version>-macos-arm64.dmg` and its build receipt, `target/Parakeet-Local-<version>-macos-arm64.dmg.json`. Mount the image and check the Applications link, bundle version, and strict signature with `codesign --verify --deep --strict`. Copy the app out and open it with `open -na '<copied app path>' --args --data-root '<temporary library path>'`. Exercise the bundled CLI and the two Swift helpers. Use the synthetic checks in the [Mac mini handoff](mac-mini-handoff.md#checks-on-the-mac-mini) for the capture bridge.
 

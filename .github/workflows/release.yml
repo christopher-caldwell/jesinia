@@ -16,6 +16,8 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.99.1 --profile minimal
       - run: command -v cmake || brew install cmake
+      - name: Test performance report calculations
+        run: python3 scripts/test_ui_performance.py
       - name: Build the Apple Silicon DMG
         env:
           PUBLIC_KEY: ${{ vars.PARAKEET_RELEASE_PUBLIC_KEY }}
@@ -26,6 +28,17 @@ jobs:
             printf '%s\n' "${PUBLIC_KEY:?Missing release public key}" > "$key"
           fi
           python3 scripts/package_macos.py build --public-key "$key"
+      - name: Measure release idle and navigation
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '14.0'
+        run: python3 scripts/benchmark-release.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: release-performance
+          path: target/release-performance.json
+          retention-days: 30
+          if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:
           name: macos-arm64

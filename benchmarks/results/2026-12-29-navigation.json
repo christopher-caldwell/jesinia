@@ -1,0 +1,163 @@
+{
+  "date_local": "2026-12-29",
+  "source": "d860667 plus working tree",
+  "scope": "Apple Silicon Mac, synthetic 60 and 2000 segments, three navigation cycles, no models. Settled medians begin with short transcript. Earlier repeat included diagnostic sampling. Window 1240 x 883 points. First streaming run overlapped Rust tests. Repeat ran separately. Local release binaries used temporary app bundles with existing helpers.",
+  "before": [
+    {
+      "sha256": "b2bff15f5e36464a093e44f9697e793298835580a78b75340f86399d9d4a0881",
+      "late_frames": 10,
+      "measured_frames": 240,
+      "excluded_reads": 3,
+      "settled_MB": [
+        80.12,
+        111.33,
+        114.69,
+        103.07
+      ],
+      "sampled_peak_MB": 125.83,
+      "navigation_p95_prepaint_ms": [
+        10.29,
+        8.69,
+        9.25
+      ],
+      "navigation_p95_frame_work_ms": [
+        13.39,
+        9.55,
+        10.18
+      ],
+      "navigation_p95_input_to_frame_ms": [
+        20.04,
+        17.63,
+        15.81
+      ]
+    },
+    {
+      "sha256": "b2bff15f5e36464a093e44f9697e793298835580a78b75340f86399d9d4a0881",
+      "late_frames": 13,
+      "measured_frames": 242,
+      "excluded_reads": 3,
+      "settled_MB": [
+        80.36,
+        110.77,
+        109.41,
+        103.58
+      ],
+      "sampled_peak_MB": 124.52,
+      "navigation_p95_prepaint_ms": [
+        11.18,
+        9.49,
+        11.43
+      ],
+      "navigation_p95_frame_work_ms": [
+        12.21,
+        10.45,
+        12.54
+      ],
+      "navigation_p95_input_to_frame_ms": [
+        18.04,
+        15.33,
+        18.25
+      ]
+    }
+  ],
+  "explicit_width": {
+    "sha256": "1c2668c8ebae4d5091816de9f288e4dbbb109ac26eb758968be28438f885ea8a",
+    "late_frames": 2,
+    "measured_frames": 235,
+    "excluded_reads": 2,
+    "settled_MB": [
+      80.43,
+      111.25,
+      107.76,
+      113.69
+    ],
+    "sampled_peak_MB": 122.5,
+    "navigation_p95_prepaint_ms": [
+      5.83,
+      6.44,
+      4.41
+    ],
+    "navigation_p95_frame_work_ms": [
+      7.01,
+      7.54,
+      5.35
+    ],
+    "navigation_p95_input_to_frame_ms": [
+      20.2,
+      13.98,
+      10.94
+    ]
+  },
+  "explicit_width_and_streaming": [
+    {
+      "sha256": "f6d0d6db13ed8ed810033522ce6d941af8f7dbe627eb83cde2e1b46772092785",
+      "late_frames": 0,
+      "measured_frames": 239,
+      "excluded_reads": 2,
+      "settled_MB": [
+        80.46,
+        105.53,
+        108.04,
+        103.25
+      ],
+      "sampled_peak_MB": 119.47,
+      "navigation_p95_prepaint_ms": [
+        4.33,
+        3.43,
+        3.51
+      ],
+      "navigation_p95_frame_work_ms": [
+        5.37,
+        4.12,
+        4.27
+      ],
+      "navigation_p95_input_to_frame_ms": [
+        8.22,
+        10.08,
+        8.5
+      ],
+      "ordinary_idle": {
+        "binary_sha256": "1f43a20b4fd12612ff96026a8b15acf7ac32372ffd989b5edb9e8c688aaf8a06",
+        "footprint_mb": 72.795024,
+        "cpu_percent": 0.5880207448584067,
+        "samples": 41,
+        "seconds": 10.257751708151773
+      }
+    },
+    {
+      "sha256": "f6d0d6db13ed8ed810033522ce6d941af8f7dbe627eb83cde2e1b46772092785",
+      "late_frames": 1,
+      "measured_frames": 236,
+      "excluded_reads": 3,
+      "settled_MB": [
+        80.2,
+        104.5,
+        107.81,
+        101.66
+      ],
+      "sampled_peak_MB": 116.8,
+      "navigation_p95_prepaint_ms": [
+        3.47,
+        6.17,
+        3.63
+      ],
+      "navigation_p95_frame_work_ms": [
+        4.59,
+        8.14,
+        4.8
+      ],
+      "navigation_p95_input_to_frame_ms": [
+        9.89,
+        15.66,
+        10.69
+      ],
+      "ordinary_idle": {
+        "binary_sha256": "1f43a20b4fd12612ff96026a8b15acf7ac32372ffd989b5edb9e8c688aaf8a06",
+        "footprint_mb": 72.8442,
+        "cpu_percent": 0.38820787958908093,
+        "samples": 41,
+        "seconds": 10.257219416089356
+      }
+    }
+  ]
+}

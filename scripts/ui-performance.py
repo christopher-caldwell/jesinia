@@ -189,6 +189,28 @@ def input_delta(before, after):
     return dict(p50=at(.5), p95=at(.95), max=at(1), samples=total)
 
 
+def replay_issues(name, ui, counts=(60, 2000)):
+    """Detect a timed replay that never reached the intended UI."""
+    if not ui:
+        return ['no UI observations']
+    if name.startswith('navigate-'):
+        expected = ['capture', 'dictation', 'speakers', 'settings', 'library', 'jobs', 'library'] * 3
+        actual = []
+        for row in ui:
+            if not actual or row['area'] != actual[-1]:
+                actual.append(row['area'])
+        if actual != expected and actual != ['library', *expected]:
+            return ['navigation sequence not fully observed']
+    elif name.startswith(('open-short-', 'settle-')) and ui[-1]['segments'] != counts[0]:
+        return ['short transcript not observed']
+    elif name.startswith(('open-long-', 'scroll-', 'find-')) and ui[-1]['segments'] != counts[1]:
+        return ['long transcript not observed']
+    elif name.startswith('find-') and (max(r['query_characters'] for r in ui) != 12
+                                       or ui[-1]['query_characters'] != 0):
+        return ['find and clear not fully observed']
+    return []
+
+
 def report(root):
     capture = json.loads((root / 'capture-finished.json').read_text())
     correction_path = root / 'accounting-correction.json'
@@ -204,6 +226,13 @@ def report(root):
     events = read_lines(root / 'app-events.jsonl')
     frames = [event for event in events if event['event'] == 'frame']
     observations = [event for event in events if event['event'] == 'ui']
+    capture['window_sizes_pt'] = sorted({
+        (row['data']['window_width'], row['data']['window_height'])
+        for row in observations if 'window_width' in row['data'] and 'window_height' in row['data']
+    })
+    replay = (root / 'replay-fixture').is_file()
+    marker = (root / 'replay-fixture').read_text().strip() if replay else ''
+    counts = json.loads(marker) if marker else (60, 2000)
     summaries = []
     for index, phase in enumerate(phases):
         start = phase['at_unix_s']
@@ -219,7 +248,7 @@ def report(root):
         latency = input_delta(before[-1]['data']['input_latency_buckets_ns'] if before else [],
                               after[-1]['data']['input_latency_buckets_ns'] if after else [])
         measured = [frame for frame in drawn if frame['late'] is not None]
-        issues = []
+        issues = replay_issues(phase['name'], ui, counts) if replay else []
         if len(complete) < 3:
             issues.append('fewer than three complete resource samples')
         if phase['kind'] == 'scroll' and (len(drawn) < 10 or len({row['scroll_y'] for row in ui}) < 3):
@@ -244,6 +273,12 @@ def report(root):
             pending_range=[min((row['pending'] for row in ui),default=None),max((row['pending'] for row in ui),default=None)]))
     finished = [event['data'] for event in events if event['event'] == 'finished']
     issues = []
+    if replay:
+        expected = ['library', 'open-short-0', 'settle-0']
+        expected.extend(f'{action}-{cycle}' for cycle in range(1, 4)
+                        for action in ('navigate', 'open-long', 'scroll', 'find', 'open-short', 'settle'))
+        if [p['name'] for p in phases] != expected or any(p['issues'] for p in summaries):
+            issues.append('incomplete or invalid fixture replay')
     if not finished:
         issues.append('observer did not record a normal finish; evidence may be incomplete')
     elif finished[-1]['dropped_ui_samples']:

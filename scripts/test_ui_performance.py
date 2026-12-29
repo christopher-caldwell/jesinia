@@ -9,6 +9,20 @@ spec.loader.exec_module(performance)
 
 
 class PerformanceEvidenceTests(unittest.TestCase):
+    def test_replay_requires_every_navigation_loop_in_order(self):
+        loop = ['capture', 'dictation', 'speakers', 'settings', 'library', 'jobs', 'library']
+        ui = [dict(area=a) for a in ['library'] + loop * 3 for _ in range(2)]
+        self.assertFalse(performance.replay_issues('navigate-1', ui))
+        self.assertTrue(performance.replay_issues('navigate-1', ui[:-2]))
+
+    def test_replay_requires_expected_document_and_find_dismissal(self):
+        ui = [dict(segments=2000, query_characters=n) for n in (0, 6, 12, 0)]
+        self.assertFalse(performance.replay_issues('find-1', ui))
+        self.assertTrue(performance.replay_issues('find-1', ui[:-1]))
+        self.assertTrue(performance.replay_issues('open-short-1', ui))
+        self.assertTrue(performance.replay_issues('open-long-1', []))
+        self.assertFalse(performance.replay_issues('open-long-1', [{'segments': 100}], [50, 100]))
+
     def test_apple_silicon_mach_ticks_are_scaled_before_cpu_percent(self):
         self.assertEqual(performance.ticks_to_ns(24000000, 125, 3), 1000000000)
         self.assertEqual(performance.ticks_to_ns(1000000000, 1, 1), 1000000000)
