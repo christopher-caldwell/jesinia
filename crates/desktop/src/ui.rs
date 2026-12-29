@@ -14,6 +14,10 @@ pub const SUCCESS: u32 = 0x90d0b1;
 pub const WARNING: u32 = 0xe5bc7c;
 pub const DANGER: u32 = 0xf1a4ab;
 
+pub const PROSE_WIDTH: f32 = 680.;
+const LIBRARY_LIST_WIDTH: f32 = 266.;
+const SIDEBAR_RAIL_WIDTH: f32 = 44.;
+
 fn button_base(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
     let label = label.into();
     Button::new(id)
@@ -58,6 +62,16 @@ pub fn quiet(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button
         .border_color(gpui::transparent_black())
         .text_color(rgb(MUTED))
         .hover(|s| s.bg(rgb(ELEVATED)).text_color(rgb(TEXT)))
+}
+pub fn sidebar_icon_button(id: &'static str, label: &'static str, glyph: &'static str) -> Button {
+    quiet(id, "")
+        .accessibility_label(label)
+        .size(px(32.))
+        .px_0()
+        .py_0()
+        .justify_center()
+        .items_center()
+        .child(icon(glyph).size(px(18.)).text_color(rgb(MUTED)))
 }
 /// A selected control retains its active background while hovered.
 pub fn choice(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool) -> Button {
@@ -229,11 +243,19 @@ pub fn compact_nav(width: Pixels) -> bool {
 }
 pub fn sidebar_width(width: Pixels, collapsed: bool) -> Pixels {
     px(if collapsed {
-        44.
+        SIDEBAR_RAIL_WIDTH
     } else if compact_nav(width) {
         76.
     } else {
         196.
+    })
+}
+
+pub fn library_drawer_width(collapsed: bool) -> Pixels {
+    px(if collapsed {
+        SIDEBAR_RAIL_WIDTH
+    } else {
+        LIBRARY_LIST_WIDTH
     })
 }
 
@@ -256,6 +278,10 @@ impl Render for SidebarHint {
 
 pub fn sidebar_hint(text: String) -> impl Fn(&mut Window, &mut App) -> AnyView {
     move |_, cx| cx.new(|_| SidebarHint(text.clone())).into()
+}
+
+pub fn text_tooltip(text: impl Into<String>) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    sidebar_hint(text.into())
 }
 
 #[cfg(test)]

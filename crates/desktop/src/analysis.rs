@@ -68,6 +68,7 @@ impl Workbench {
             .child(button("analyze-meeting","Analyze or resume meeting").disabled(self.busy()).on_click(cx.listener(|this,_,_,cx|this.analyze_meeting(false,false,cx))))
             .child(quiet("analysis-new-anonymous","New anonymous analysis").disabled(self.busy()).on_click(cx.listener(|this,_,_,cx|this.analyze_meeting(true,false,cx)))))
             .child(caption("Optional identity comparison: enter all three thresholds. Similarity is not a probability; personal thresholds have not been calibrated."))
+            .children(self.voice_pilot_settings(false, cx))
             .child(div().flex().flex_wrap().gap_2().child(field(&self.match_score).w(px(200.))).child(field(&self.match_margin).w(px(160.))).child(field(&self.match_examples).w(px(190.))))
             .child(quiet("analysis-new-matching","Start with voice matching").self_start().disabled(self.busy()).on_click(cx.listener(|this,_,_,cx|this.analyze_meeting(true,true,cx))));
         panel

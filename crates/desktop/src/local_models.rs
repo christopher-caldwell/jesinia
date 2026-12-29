@@ -473,7 +473,7 @@ mod tests {
         let models = service.list().await.unwrap();
         for model in &models {
             assert!(!tradeoff(&model.id).is_empty(), "{}", model.id);
-            assert!(matches!(model.category.as_str(), "asr" | "diarization"));
+            assert!(matches!(model.category.as_str(), "asr" | "diarization" | "embedding"));
             assert!(!model.installed);
         }
         let get = |id: &str| models.iter().find(|m| m.id == id).unwrap();
@@ -489,6 +489,11 @@ mod tests {
             selected_roles(get("nemotron3-fast128")),
             ["Speaker detection"]
         );
+        let mut redimnet = get("redimnet2-b2").clone();
+        assert_eq!(redimnet.category, "embedding");
+        assert!(selected_roles(&redimnet).is_empty());
+        redimnet.detail["selected_for_embeddings"] = serde_json::json!(true);
+        assert_eq!(selected_roles(&redimnet), ["Voice matching"]);
         let mut community = get("speakrs-community-1-coreml").clone();
         assert_eq!(selected_roles(&community), ["Voice matching"]);
         community.detail["selected"] = serde_json::json!(true);

@@ -79,6 +79,10 @@ impl Workbench {
             let e = example.clone();
             let remove = example.id.clone();
             let profile = example.profile_id.clone();
+            let rebuild = example.id.clone();
+            let rebuild_profile = profile.clone();
+            let may_rebuild = self.using_redimnet()
+                && example.model != parakeet_application::speakers::REDIMNET2_B2;
             content = content.child(
                 div()
                     .flex()
@@ -118,6 +122,21 @@ impl Workbench {
                                 );
                             })),
                     )
+                    .when(may_rebuild, |actions| {
+                        actions.child(
+                            button(("example-rebuild", index), "Use with ReDimNet2")
+                                .disabled(self.busy())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let service = this.speakers.clone();
+                                    let id = rebuild.clone();
+                                    let profile = rebuild_profile.clone();
+                                    this.task("Rebuilding verified voice example", async move {
+                                        service.rebuild_example(&id).await?;
+                                        Ok(Update::Examples(profile.clone(), service.examples(Some(&profile)).await?))
+                                    }, cx);
+                                })),
+                        )
+                    })
                     .child(
                         button(("example-remove", index), "Remove…")
                             .self_start()

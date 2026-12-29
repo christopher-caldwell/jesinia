@@ -3,6 +3,19 @@ use gpui_base::{Slider, SliderIndicator, SliderThumb, SliderTrack};
 use parakeet_application::meeting_assistance::is_meeting;
 use parakeet_domain::corrections::{self, SpeakerOverride};
 
+#[cfg(target_os = "macos")]
+const DRAWER_KEY: &str = "ParakeetLibraryDrawerCollapsed";
+
+pub(super) fn saved_drawer_state() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        objc2_foundation::NSUserDefaults::standardUserDefaults()
+            .boolForKey(&objc2_foundation::NSString::from_str(DRAWER_KEY))
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LibraryFilter {
     All,
@@ -105,6 +118,26 @@ fn clip_time_checks_both_fields_and_overflow() {
 }
 
 impl Workbench {
+    fn set_library_drawer_collapsed(&mut self, collapsed: bool) {
+        if self.library_drawer_collapsed == collapsed {
+            return;
+        }
+        self.library_drawer_collapsed = collapsed;
+        #[cfg(target_os = "macos")]
+        objc2_foundation::NSUserDefaults::standardUserDefaults()
+            .setBool_forKey(collapsed, &objc2_foundation::NSString::from_str(DRAWER_KEY));
+        self.reset_reader_rows(false);
+    }
+
+    pub(super) fn focus_library_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(Area::Library, cx);
+        if !single_library_pane(window.viewport_size().width, self.sidebar_collapsed) {
+            self.set_library_drawer_collapsed(false);
+        }
+        self.search.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
     pub(super) fn choose_audio(&mut self, cx: &mut Context<Self>) {
         let prompt = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -747,6 +780,7 @@ impl Workbench {
         )
     }
     fn recording_list(&self, single: bool, cx: &mut Context<Self>) -> Div {
+        let collapsed = !single && self.library_drawer_collapsed;
         let matching = |r: &&Recording| match self.library_filter {
             LibraryFilter::All => true,
             LibraryFilter::Meetings => {
@@ -780,30 +814,37 @@ impl Workbench {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px_2()
+            .px(px(if collapsed { 5. } else { 8. }))
             .pb_2()
             .flex()
             .flex_col()
             .gap_1();
-        for recording in &visible {
+        for (index, recording) in visible.iter().enumerate() {
             let id = recording.id.clone();
             let active = self.requested_recording.as_deref() == Some(id.as_str());
+            let title = display::title(recording);
             let glyph = match recording.source_kind.as_str() {
                 "meeting" if parakeet_presentation::is_dictation(recording) => "keyboard",
                 "meeting" => "mic",
                 "youtube" => "link",
                 _ => "file",
             };
-            rows = rows.child(
-                choice(format!("recording-{id}"), "", active)
-                    .accessibility_label(display::title(recording))
-                    .w_full()
-                    .py_3()
-                    .px_3()
-                    .justify_start()
-                    .gap_2()
-                    .child(icon(glyph).text_color(rgb(if active { ACCENT } else { MUTED })))
-                    .child(
+            let item = choice(format!("recording-{id}"), "", active)
+                .accessibility_label(title.clone())
+                .w_full()
+                .when(collapsed, |item| {
+                    item.h(px(32.))
+                        .px_0()
+                        .py_0()
+                        .justify_center()
+                        .items_center()
+                })
+                .when(!collapsed, |item| {
+                    item.py_3().px_3().justify_start().gap_2()
+                })
+                .child(icon(glyph).text_color(rgb(if active { ACCENT } else { MUTED })))
+                .when(!collapsed, |item| {
+                    item.child(
                         div()
                             .flex_1()
                             .min_w_0()
@@ -820,7 +861,7 @@ impl Workbench {
                                         FontWeight::NORMAL
                                     })
                                     .truncate()
-                                    .child(display::title(recording)),
+                                    .child(title.clone()),
                             )
                             .child(caption(format!(
                                 "{} · {}",
@@ -832,22 +873,34 @@ impl Workbench {
                                 }
                             ))),
                     )
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.open(id.clone(), window, cx)),
-                    ),
-            );
+                })
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.open(id.clone(), window, cx)),
+                );
+            rows = if collapsed {
+                rows.child(
+                    div()
+                        .id(("recording-hint", index))
+                        .tooltip(text_tooltip(title))
+                        .child(item),
+                )
+            } else {
+                rows.child(item)
+            };
         }
-        if visible.is_empty() {
+        if !collapsed && visible.is_empty() {
             rows = rows.child(
                 div()
                     .p_4()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(caption(if self.records.is_empty() {
-                        "No recordings found. Import audio or try another search."
-                    } else {
+                    .child(caption(if !self.records.is_empty() {
                         "No recordings in this category."
+                    } else if !self.search.read(cx).value().is_empty() {
+                        "No recordings match this search."
+                    } else {
+                        "No recordings yet. Import audio to start."
                     }))
                     .child(
                         quiet("clear-library-filters", "Show all recordings")
@@ -861,9 +914,70 @@ impl Workbench {
                     ),
             )
         }
+        let toggle_label = if collapsed {
+            "Expand recordings"
+        } else {
+            "Collapse recordings"
+        };
+        let controls = div()
+            .flex()
+            .gap_1()
+            .when(collapsed, |bar| bar.flex_col().items_center().px(px(5.)))
+            .when(!collapsed, |bar| bar.items_center().pl(px(5.)).pr_3())
+            .py_2()
+            .when(!single, |bar| {
+                bar.child(
+                    div()
+                        .id("library-drawer-hint")
+                        .tooltip(text_tooltip(toggle_label))
+                        .child(
+                            sidebar_icon_button("toggle-library-drawer", toggle_label, "sidebar")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_library_drawer_collapsed(
+                                        !this.library_drawer_collapsed,
+                                    );
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .when(collapsed, |bar| {
+                bar.child(
+                    div()
+                        .id("collapsed-library-search-hint")
+                        .tooltip(text_tooltip("Search library (⌘⇧F)"))
+                        .child(
+                            sidebar_icon_button(
+                                "collapsed-library-search",
+                                "Search library",
+                                "search",
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.focus_library_search(window, cx);
+                                },
+                            )),
+                        ),
+                )
+            })
+            .when(!collapsed, |bar| {
+                bar.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .when(single, |row| {
+                            row.pl_2().child(icon("search").text_color(rgb(MUTED)))
+                        })
+                        .child(field(&self.search).flex_1())
+                        .child(caption("⌘⇧F")),
+                )
+            });
         div()
             .when(single, |v| v.w_full())
-            .when(!single, |v| v.w(px(266.)))
+            .when(!single, |v| v.w(library_drawer_width(collapsed)))
             .flex_shrink_0()
             .h_full()
             .border_r_1()
@@ -871,39 +985,28 @@ impl Workbench {
             .bg(rgb(0x1d2026))
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .p_3()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(icon("search").text_color(rgb(MUTED)))
-                            .child(field(&self.search).flex_1())
-                            .child(caption("⌘⇧F")),
-                    )
-                    .child(filters),
-            )
+            .child(controls)
+            .when(!collapsed, |drawer| {
+                drawer.child(div().px_3().pb_3().child(filters))
+            })
             .child(rows)
-            .child(
-                caption(format!(
-                    "{} {}",
-                    visible.len(),
-                    if visible.len() == 1 {
-                        "recording"
-                    } else {
-                        "recordings"
-                    }
-                ))
-                .px_4()
-                .py_2()
-                .border_t_1()
-                .border_color(rgb(BORDER)),
-            )
+            .when(!collapsed, |drawer| {
+                drawer.child(
+                    caption(format!(
+                        "{} {}",
+                        visible.len(),
+                        if visible.len() == 1 {
+                            "recording"
+                        } else {
+                            "recordings"
+                        }
+                    ))
+                    .px_4()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(rgb(BORDER)),
+                )
+            })
     }
     fn export_transcript(&mut self, format: TranscriptExport, cx: &mut Context<Self>) {
         let Some(detail) = &self.detail else {
@@ -1074,22 +1177,64 @@ impl Workbench {
                     }),
             );
         }
-        heading = heading.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(pill(recording_kind(&detail.recording), ACCENT))
-                .child(caption(date_label(&detail.recording.created_at)))
-                .child(self.generated_title_control(detail, cx))
-                .when(detail.recording.duration_ms.is_some(), |row| {
-                    row.child(caption(time_label(detail.recording.duration_ms)))
+        let metadata = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(pill(recording_kind(&detail.recording), ACCENT))
+            .child(caption(date_label(&detail.recording.created_at)))
+            .child(self.generated_title_control(detail, cx))
+            .when(!detail.tracks.iter().any(|t| t.available), |row| {
+                row.child(pill("Source unavailable", WARNING))
+            })
+            .when(!detail.segments.is_empty(), |row| {
+                row.child(
+                    quiet("recording-actions", if self.reader_actions_open { "Hide actions" } else { "Actions" })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.reader_actions_open = !this.reader_actions_open;
+                            cx.notify();
+                        })),
+                )
+                .when(self.reader_actions_open, |row| {
+                    row.child(
+                        div()
+                            .id("refresh-transcript-hint")
+                            .tooltip(text_tooltip("Reload changes saved by processing or another window"))
+                            .child(
+                                quiet("refresh-transcript-options", "Reload saved transcript")
+                                    .disabled(self.busy())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(id) = this.requested_recording.clone() {
+                                            let library = this.library.clone();
+                                            this.task(
+                                                "Reloading saved transcript",
+                                                async move { Ok(Update::detail(library.show(&id).await?)) },
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            ),
+                    )
                 })
-                .when(!detail.tracks.iter().any(|t| t.available), |row| {
-                    row.child(pill("Source unavailable", WARNING))
-                }),
-        );
+            });
+        heading = heading.child(div().flex().items_center().gap_2().child(metadata).when(
+            self.recording_tab == RecordingTab::Transcript
+                && !detail.segments.is_empty(),
+            |row| {
+                row.child(
+                    field(&self.transcript_find)
+                        .w(px(if self.group_width < px(600.) {
+                            160.
+                        } else {
+                            230.
+                        }))
+                        .flex_shrink_0(),
+                )
+            },
+        ));
         if let Some(track) = self.playback_source() {
             heading = heading.child(self.playback_bar(track, cx));
         }
@@ -1171,37 +1316,30 @@ impl Workbench {
                 })
                 .flex_1(),
             )
-            .child(
-                quiet("find-transcript", "Find").on_click(cx.listener(|this, _, window, cx| {
-                    this.show_transcript_find = !this.show_transcript_find;
-                    if this.show_transcript_find {
-                        this.transcript_find.focus_handle(cx).focus(window, cx);
-                    } else {
-                        this.transcript_query.clear();
-                        this.refresh_reader_matches();
-                        this.transcript_find
-                            .update(cx, |s, cx| s.set_value("", window, cx));
-                    }
-                    cx.notify();
-                })),
-            )
-            .when(!detail.word_attributions.is_empty(), |row| {
-                row.child(
-                    quiet(
-                        "word-evidence",
-                        if self.show_word_evidence {
-                            "Hide word evidence"
-                        } else {
-                            "Word evidence"
-                        },
+            .when(
+                !detail.word_attributions.is_empty()
+                    || detail
+                        .attributions
+                        .iter()
+                        .any(|a| a.overlapping_source_audio),
+                |row| {
+                    row.child(
+                        quiet(
+                            "timing-details",
+                            if self.show_timing_details {
+                                "Hide timing details"
+                            } else {
+                                "Timing details"
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_timing_details = !this.show_timing_details;
+                            this.reset_reader_rows(false);
+                            cx.notify();
+                        })),
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_word_evidence = !this.show_word_evidence;
-                        this.reset_reader_rows(false);
-                        cx.notify();
-                    })),
-                )
-            })
+                },
+            )
             .when(segments.len() > 40, |row| {
                 row.child(
                     quiet("previous-segments", "Previous")
@@ -1224,15 +1362,6 @@ impl Workbench {
                         })),
                 )
             });
-        let mut toolbar = div().flex_shrink_0().flex().flex_col().child(toolbar);
-        if self.show_transcript_find {
-            toolbar = toolbar.child(
-                div()
-                    .px_5()
-                    .pb_2()
-                    .child(field(&self.transcript_find).w_full()),
-            );
-        }
         let indices = std::rc::Rc::clone(segments);
         let weak = cx.entity().downgrade();
         let recording_id = detail.recording.id.clone();
@@ -1269,7 +1398,7 @@ impl Workbench {
             .min_h_0()
             .flex()
             .flex_col();
-        if self.show_word_evidence {
+        if self.show_timing_details && !detail.word_attributions.is_empty() {
             rows = rows.child(caption("Original estimated word timing is separate from your corrections. Unknown words remain unattributed.").px_5().py_3());
         }
         if !segments.is_empty() {
@@ -1416,122 +1545,147 @@ impl Workbench {
                 _ => ("Unknown speaker".into(), false, WARNING),
             },
         };
-        let source = segment
+        let track_kind = segment
             .track_id
             .as_ref()
             .and_then(|id| detail.tracks.iter().find(|t| &t.id == id))
-            .map(|t| track_name(&t.kind))
-            .unwrap_or("Unresolved source");
+            .map(|track| &track.kind);
+        let source = track_kind.map(track_name).unwrap_or("Unresolved source");
+        let is_microphone = track_kind == Some(&TrackKind::Microphone);
         let segment_id = segment.id.clone();
         let play_id = segment.id.clone();
         let recording = detail.recording.id.clone();
         let copy = words.clone();
         let edit_text = words.clone();
         let editing = self.editing_segment.as_deref() == Some(segment.id.as_str());
+        // Time and speaker get their own columns when the reader has room.
+        let columns = self.group_width >= px(720.);
+        let speaker = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .child(
+                div()
+                    .id(format!("speaker-label-{}", segment.id))
+                    .role(Role::Label)
+                    .aria_label(label.clone())
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(color))
+                    .child(label.clone()),
+            )
+            .when(confirmed, |row| row.child(pill("Confirmed", SUCCESS)))
+            .child(caption(source));
+        let time = quiet(
+            format!("play-speech-{}", segment.id),
+            time_label(segment.start_ms),
+        )
+        .px_1()
+        .accessibility_label(format!("Play speech at {}", time_label(segment.start_ms)))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.play_speech(recording.clone(), play_id.clone(), cx)
+        }));
+        let actions = div()
+            .flex()
+            .flex_shrink_0()
+            .gap_1()
+            .child(
+                quiet(format!("copy-segment-{}", segment.id), "Copy").on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                }),
+            )
+            .child(
+                quiet(
+                    format!("edit-segment-{}", segment.id),
+                    if editing { "Close" } else { "Edit" },
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.editing_segment.as_deref() == Some(segment_id.as_str()) {
+                        this.editing_segment = None;
+                    } else {
+                        this.editing_segment = Some(segment_id.clone());
+                        this.edit_text.update(cx, |input, cx| {
+                            input.set_value(edit_text.clone(), window, cx)
+                        });
+                        this.edit_text.focus_handle(cx).focus(window, cx);
+                    }
+                    this.reset_reader_rows(false);
+                    cx.notify();
+                })),
+            );
+        let text = div()
+            .id(format!("segment-accessibility-{}", segment.id))
+            .role(Role::Label)
+            .aria_label(words.clone())
+            .text_size(px(14.))
+            .line_height(px(21.))
+            .debug_selector(move || format!("current-segment-{index}"))
+            .child(
+                gpui_base::SelectableText::new(format!("segment-text-{}", segment.id), words)
+                    .document_order(index as u64),
+            );
         let mut body = div()
             .flex_1()
             .min_w_0()
+            .max_w(px(PROSE_WIDTH))
             .flex()
             .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id(format!("speaker-label-{}", segment.id))
-                            .role(Role::Label)
-                            .aria_label(label.clone())
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(color))
-                            .child(label.clone()),
-                    )
-                    .when(confirmed, |row| row.child(pill("Confirmed", SUCCESS)))
-                    .child(caption(source))
-                    .child(
-                        quiet(
-                            format!("play-speech-{}", segment.id),
-                            time_label(segment.start_ms),
-                        )
-                        .accessibility_label(format!(
-                            "Play speech at {}",
-                            time_label(segment.start_ms)
-                        ))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.play_speech(recording.clone(), play_id.clone(), cx)
-                        })),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        quiet(format!("copy-segment-{}", segment.id), "Copy").on_click(
-                            move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
-                            },
-                        ),
-                    )
-                    .child(
-                        quiet(
-                            format!("edit-segment-{}", segment.id),
-                            if editing { "Close" } else { "Edit" },
-                        )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                if this.editing_segment.as_deref() == Some(segment_id.as_str()) {
-                                    this.editing_segment = None;
-                                } else {
-                                    this.editing_segment = Some(segment_id.clone());
-                                    this.edit_text.update(cx, |input, cx| {
-                                        input.set_value(edit_text.clone(), window, cx)
-                                    });
-                                    this.edit_text.focus_handle(cx).focus(window, cx);
-                                }
-                                this.reset_reader_rows(false);
-                                cx.notify();
-                            },
-                        )),
-                    ),
-            )
-            .child(
-                div()
-                    .id(format!("segment-accessibility-{}", segment.id))
-                    .role(Role::Label)
-                    .aria_label(words.clone())
-                    .text_size(px(15.))
-                    .line_height(relative(1.55))
-                    .child(
-                        gpui_base::SelectableText::new(
-                            format!("segment-text-{}", segment.id),
-                            words,
-                        )
-                        .document_order(index as u64),
-                    ),
-            );
+            .gap_2();
+        let (speaker_column, trailing) = if columns {
+            body = body.child(text);
+            (Some(speaker), Some(actions))
+        } else {
+            body = body
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(speaker)
+                        .child(actions),
+                )
+                .child(text);
+            (None, None)
+        };
         if let Some(a) = attribution {
+            let uncertain = segment.evidence["uncertain_speech"] == true;
+            let ambiguous = a.state == "ambiguous" && correction.speaker.is_none();
+            let timing_overlap = self.show_timing_details && a.overlapping_source_audio;
             let mut evidence = div().flex().flex_wrap().gap_2();
-            if a.overlapping_speech || a.overlapping_source_audio {
-                evidence = evidence.child(pill("Overlapping audio", WARNING));
+            if a.overlapping_speech {
+                evidence = evidence.child(pill("Possible overlapping voices", WARNING));
             }
             if a.possible_cross_source_duplicate {
                 evidence = evidence.child(pill("Possible duplicate across sources", WARNING));
             }
-            if segment.evidence["uncertain_speech"] == true {
+            if uncertain {
                 evidence = evidence.child(pill("Uncertain speech", WARNING));
             }
-            if a.state == "ambiguous" && correction.speaker.is_none() {
+            if ambiguous && !a.overlapping_speech {
                 evidence = evidence.child(caption(
                     "Multiple voices or a turn boundary · identity unresolved",
                 ));
             }
-            body = body.child(evidence);
+            if timing_overlap {
+                evidence = evidence.child(caption("Timing overlaps another audio source"));
+            }
+            if a.overlapping_speech
+                || a.possible_cross_source_duplicate
+                || uncertain
+                || ambiguous
+                || timing_overlap
+            {
+                body = body.child(evidence);
+            }
         }
         if editing {
             body = body.child(self.segment_editor(segment, correction, cx));
         }
-        if self.show_word_evidence {
+        if self.show_timing_details {
             let estimated = detail.row_word_indices[index]
                 .iter()
                 .map(|i| &detail.word_attributions[*i])
@@ -1560,32 +1714,27 @@ impl Workbench {
         }
         div()
             .flex_shrink_0()
-            .py_4()
-            .border_b_1()
-            .border_color(rgb(0x2a2e36))
             .flex()
+            .items_start()
             .gap_3()
+            .py_3()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .when(is_microphone, |row| row.bg(rgb(0x242932)))
             .child(
                 div()
-                    .mt_0p5()
-                    .size(px(30.))
-                    .rounded_full()
-                    .bg(rgba((color << 8) | 0x20))
-                    .text_color(rgb(color))
+                    .w(px(60.))
+                    .flex_shrink_0()
                     .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(if confirmed {
-                        label.chars().take(2).collect::<String>()
-                    } else if label.starts_with("Unknown") {
-                        "?".into()
-                    } else {
-                        "S".into()
-                    }),
+                    .flex_col()
+                    .items_start()
+                    .child(time),
             )
+            .when_some(speaker_column, |row, speaker| {
+                row.child(speaker.w(px(140.)).flex_shrink_0().pt_0p5())
+            })
             .child(body)
+            .when_some(trailing, |row, actions| row.child(actions))
     }
     fn segment_editor(
         &self,
@@ -1616,6 +1765,19 @@ impl Workbench {
                 })),
             );
         }
+        let teaching = match (&correction.speaker, &self.detail) {
+            (Some(corrections::SpeakerOverride::Profile(profile_id)), Some(detail)) => {
+                Some(detail.reviewed_voice_clip(segment).map(|clip| {
+                    TeachSpeakerTurnInput {
+                        segment_id: id.clone(),
+                        profile_id: profile_id.clone(),
+                        clip,
+                        confirmed: false,
+                    }
+                }))
+            }
+            _ => None,
+        };
         let undo_id = id.clone();
         div()
             .p_3()
@@ -1627,6 +1789,21 @@ impl Workbench {
             .flex_col()
             .gap_3()
             .child(people)
+            .child(caption(
+                "Assign after listening. Use Teach this voice to save a separate voice example.",
+            ))
+            .children(teaching.map(|teaching| match teaching {
+                Ok(input) => div().child(
+                    button(format!("teach-voice-{id}"), "Teach this voice…")
+                        .disabled(self.busy())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.confirm_action =
+                                Some(shell::ConfirmAction::TeachVoice(input.clone()));
+                            cx.notify();
+                        })),
+                ),
+                Err(error) => div().child(caption(error.to_string())),
+            }))
             .child(caption(
                 "Assign only after listening. A correction does not enroll a voice example.",
             ))

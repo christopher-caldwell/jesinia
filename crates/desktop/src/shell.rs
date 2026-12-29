@@ -6,6 +6,7 @@ pub enum ConfirmAction {
     DeleteProfile(String),
     RemoveModel(String),
     RemoveExample { id: String, profile: String },
+    TeachVoice(TeachSpeakerTurnInput),
 }
 
 #[cfg(target_os = "macos")]
@@ -44,6 +45,9 @@ impl Workbench {
         self.pending > usize::from(self.dictation_stop.is_some())
     }
     pub(super) fn navigate(&mut self, area: Area, cx: &mut Context<Self>) {
+        if matches!(self.confirm_action, Some(ConfirmAction::TeachVoice(_))) {
+            self.confirm_action = None;
+        }
         self.area = area;
         if area == Area::Library {
             self.library_list_only = true;
@@ -137,14 +141,7 @@ impl Workbench {
             .id("sidebar-hint")
             .tooltip(sidebar_hint(format!("{label} (⌘B)")))
             .child(
-                quiet("toggle-sidebar", "")
-                    .accessibility_label(label)
-                    .size(px(32.))
-                    .px_0()
-                    .py_0()
-                    .justify_center()
-                    .items_center()
-                    .child(icon("sidebar").size(px(18.)).text_color(rgb(MUTED)))
+                sidebar_icon_button("toggle-sidebar", label, "sidebar")
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
             );
         let mut nav = div()
@@ -425,6 +422,16 @@ impl Workbench {
             Some(ConfirmAction::RemoveModel(id)) => {
                 format!("Remove the downloaded files for {}? You can download them again later.",model_name(id))
             }
+            Some(ConfirmAction::TeachVoice(input)) => {
+                let name = self.profiles.iter()
+                    .find(|person| person.id == input.profile_id)
+                    .map(|person| person.name.as_str())
+                    .unwrap_or("the assigned speaker");
+                format!(
+                    "Listen to this {:.1}-second clip. Save it only if you hear {name} speaking alone.",
+                    input.clip.duration_ms as f64 / 1000.
+                )
+            }
             None => String::new(),
         };
         div()
@@ -440,6 +447,27 @@ impl Workbench {
             .items_center()
             .gap_3()
             .child(div().flex_1().min_w_0().whitespace_normal().child(label))
+            .children(match &self.confirm_action {
+                Some(ConfirmAction::TeachVoice(input)) => {
+                    let clip = input.clip.clone();
+                    Some(button("play-teaching-clip", "Play clip")
+                        .flex_shrink_0()
+                        .disabled(self.busy())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let playback = this.playback.clone();
+                            let clip = clip.clone();
+                            this.playback_task(
+                                "Playing the voice example",
+                                async move {
+                                    playback.play(clip).await?;
+                                    Ok(Update::Message("Playback finished".into()))
+                                },
+                                cx,
+                            );
+                        })))
+                }
+                _ => None,
+            })
             .child(
                 quiet("cancel-delete", "Cancel")
                     .flex_shrink_0()
@@ -449,17 +477,15 @@ impl Workbench {
                     })),
             )
             .child(
-                danger(
-                    "confirm-delete",
-                    if matches!(
-                        self.confirm_action,
-                        Some(ConfirmAction::StageCleanup { .. })
-                    ) {
-                        "Move reviewed files"
-                    } else {
-                        "Confirm removal"
-                    },
-                )
+                match self.confirm_action {
+                    Some(ConfirmAction::TeachVoice(_)) => {
+                        primary("confirm-delete", "Save verified voice example")
+                    }
+                    Some(ConfirmAction::StageCleanup { .. }) => {
+                        danger("confirm-delete", "Move reviewed files")
+                    }
+                    _ => danger("confirm-delete", "Confirm removal"),
+                }
                 .flex_shrink_0()
                 .disabled(
                     if matches!(
@@ -512,7 +538,23 @@ impl Workbench {
                                 cx,
                             );
                         }
-                        None => {}
+                    Some(ConfirmAction::TeachVoice(mut input))
+                        if this.area == Area::Library
+                            && this.requested_recording.as_deref()
+                            == Some(input.clip.recording_id.as_str())
+                    => {
+                        input.confirmed = true;
+                        let service = this.speakers.clone();
+                        this.task(
+                            "Saving the verified voice example",
+                            async move {
+                                service.teach_turn(input).await?;
+                                Ok(Update::Message("Verified voice example saved".into()))
+                            },
+                            cx,
+                        );
+                    }
+                    Some(ConfirmAction::TeachVoice(_)) | None => {}
                     }
                     cx.notify();
                 })),

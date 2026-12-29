@@ -194,7 +194,6 @@ struct Workbench {
     editing_segment: Option<String>,
     transcript_find: Entity<InputState>,
     transcript_query: String,
-    show_transcript_find: bool,
     reader_list: ListState,
     reader_editor_focus: FocusHandle,
     reader_matches: std::rc::Rc<Vec<usize>>,
@@ -206,7 +205,8 @@ struct Workbench {
     confirm_action: Option<shell::ConfirmAction>,
     show_location_tools: bool,
     show_run_history: bool,
-    show_word_evidence: bool,
+    show_timing_details: bool,
+    reader_actions_open: bool,
     records: Vec<Recording>,
     detail: Option<reader::Document>,
     profiles: Vec<SpeakerProfile>,
@@ -220,6 +220,8 @@ struct Workbench {
     selected_profile: Option<String>,
     sidebar_collapsed: bool,
     library_list_only: bool,
+    library_drawer_collapsed: bool,
+    group_width: Pixels,
     search: Entity<InputState>,
     title: Entity<InputState>,
     person_name: Entity<InputState>,
@@ -480,7 +482,7 @@ impl Workbench {
                                     Ok(d) => {
                                         this.editing_title=false;this.editing_segment=None;this.segment_page=0;
                                         this.recording_tab=library::RecordingTab::Transcript;
-                                        this.show_transcript_find=false;this.transcript_query.clear();
+                                        this.transcript_query.clear();
                                         this.cluster_review=None;this.selected_clusters.clear();this.candidates.clear();
                                         this.suggestions.clear();this.suggestion_review=None;
                                         this.reader_list.reset(0);
@@ -648,6 +650,9 @@ impl Workbench {
         }
     }
     fn open_recording(&mut self, id: String, cx: &mut Context<Self>) {
+        if matches!(self.confirm_action, Some(shell::ConfirmAction::TeachVoice(_))) {
+            self.confirm_action = None;
+        }
         self.area = Area::Library;
         self.library_list_only = false;
         self.detail = None;
@@ -664,6 +669,7 @@ impl Workbench {
         self.editing_title = false;
         self.editing_segment = None;
         self.recording_tab = library::RecordingTab::Transcript;
+        self.reader_actions_open = false;
         self.transcript_query.clear();
         self.reset_reader_rows(true);
         self.requested_recording = Some(id.clone());
@@ -783,6 +789,11 @@ impl Render for Workbench {
                 .child("Installing update…");
         }
         let began = Instant::now();
+        let width = window.viewport_size().width;
+        self.group_width = width - sidebar_width(width, self.sidebar_collapsed);
+        if !single_library_pane(width, self.sidebar_collapsed) {
+            self.group_width -= library_drawer_width(self.library_drawer_collapsed);
+        }
         let compact = compact_nav(window.viewport_size().width);
         let sidebar = self.sidebar(window.viewport_size().width, cx);
         let mut content = div()
@@ -1014,9 +1025,7 @@ impl Render for Workbench {
             .on_action(cx.listener(|_, _: &NextFocus, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &PreviousFocus, window, cx| window.focus_prev(cx)))
             .on_action(cx.listener(|this, _: &SearchLibrary, window, cx| {
-                this.area = Area::Library;
-                this.library_list_only = true;
-                this.search.focus_handle(cx).focus(window, cx);
+                this.focus_library_search(window, cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &SaveSegmentText, _, cx| this.save_segment_text(cx)))
@@ -1024,16 +1033,14 @@ impl Render for Workbench {
                 if this.area == Area::Dictation {
                     this.dictation_search.focus_handle(cx).focus(window, cx);
                 } else if this.area == Area::Library
-                    && this.detail.is_some()
+                    && this.detail.as_ref().is_some_and(|detail| !detail.segments.is_empty())
                     && (!single_library_pane(window.viewport_size().width, this.sidebar_collapsed)
                         || !this.library_list_only)
                 {
-                    this.show_transcript_find = true;
+                    this.recording_tab = library::RecordingTab::Transcript;
                     this.transcript_find.focus_handle(cx).focus(window, cx);
                 } else {
-                    this.area = Area::Library;
-                    this.library_list_only = true;
-                    this.search.focus_handle(cx).focus(window, cx);
+                    this.focus_library_search(window, cx);
                 }
                 cx.notify();
             }))
@@ -1061,8 +1068,10 @@ impl Render for Workbench {
                 }
                 this.person_form = None;
                 this.confirm_action = None;
-                if this.show_transcript_find {
-                    this.show_transcript_find = false;
+                if this.area == Area::Library
+                    && this.recording_tab == library::RecordingTab::Transcript
+                    && this.transcript_find.focus_handle(cx).is_focused(window)
+                {
                     this.transcript_query.clear();
                     this.refresh_reader_matches();
                     this.transcript_find
@@ -1807,7 +1816,7 @@ fn main() -> anyhow::Result<()> {
                         let search = input(window, cx, "", "Search library");
                         let dictation_search =
                             input(window, cx, "", "Search recent dictations or apps");
-                        let transcript_find = input(window, cx, "", "Find in this transcript");
+                        let transcript_find = input(window, cx, "", "Search transcript");
                         let title = input(window, cx, "", "Recording title");
                         let person_name = input(window, cx, "", "Person's name");
                         let start = input(window, cx, "0", "Start in seconds");
@@ -1922,7 +1931,6 @@ fn main() -> anyhow::Result<()> {
                             editing_segment: None,
                             transcript_find,
                             transcript_query: String::new(),
-                            show_transcript_find: false,
                             reader_list: ListState::new(0, ListAlignment::Top, px(300.))
                                 .measure_all(),
                             reader_editor_focus,
@@ -1935,7 +1943,8 @@ fn main() -> anyhow::Result<()> {
                             confirm_action: None,
                             show_location_tools: false,
                             show_run_history: false,
-                            show_word_evidence: false,
+                            show_timing_details: false,
+                            reader_actions_open: false,
                             records,
                             detail: None,
                             profiles,
@@ -1949,6 +1958,8 @@ fn main() -> anyhow::Result<()> {
                             selected_profile: None,
                             sidebar_collapsed: shell::saved_sidebar_state(),
                             library_list_only: true,
+                            library_drawer_collapsed: library::saved_drawer_state(),
+                            group_width: px(0.),
                             search,
                             title,
                             person_name,
@@ -2092,6 +2103,43 @@ fn main() -> anyhow::Result<()> {
 }
 
 impl Workbench {
+    fn using_redimnet(&self) -> bool {
+        self.model_list.iter().any(|model| {
+            model.id == parakeet_application::speakers::REDIMNET2_B2
+                && model.verified
+                && model.detail["selected_for_embeddings"] == true
+        })
+    }
+
+    fn voice_pilot_settings(
+        &self,
+        for_selected_source: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_base::Button> {
+        self.using_redimnet().then(|| {
+            quiet("voice-pilot-settings", "Load ReDimNet2 pilot settings")
+                .self_start()
+                .disabled(self.busy())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let threshold = if for_selected_source
+                        && this.detail.as_ref().zip(this.selected_track.as_ref()).is_some_and(
+                            |(detail, id)| detail.tracks.iter().any(|track| {
+                                &track.id == id && matches!(track.kind, TrackKind::File | TrackKind::System)
+                            }),
+                        )
+                    {
+                        "0.525"
+                    } else {
+                        "0.55"
+                    };
+                    this.match_score.update(cx, |field, cx| field.set_value(threshold, window, cx));
+                    this.match_margin.update(cx, |field, cx| field.set_value("0.05", window, cx));
+                    this.match_examples.update(cx, |field, cx| field.set_value("2", window, cx));
+                    cx.notify();
+                }))
+        })
+    }
+
     fn compare_interval(&mut self, cx: &mut Context<Self>) {
         let Some(recording_id) = self.detail.as_ref().map(|d| d.recording.id.clone()) else {
             self.status = "Open a recording first".into();
@@ -2248,6 +2296,7 @@ impl Workbench {
                             .child(field(&self.match_examples)),
                     ),
             )
+            .children(self.voice_pilot_settings(true, cx))
             .child(
                 button("compare-voice", "Compare clip")
                     .self_start()
