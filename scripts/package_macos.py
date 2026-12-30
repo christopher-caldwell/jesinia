@@ -15,7 +15,7 @@ import tempfile
 
 
 NAME = "Jesinia"
-BUNDLE_ID = "dev.caldwell.jesinia"
+BUNDLE_ID = "io.github.christopher-caldwell.Jesinia"
 MINIMUM_OS = "14.0"
 TARGET = Path("target")
 EXECUTABLES = ("JesiniaDesktop", "jesinia", "jesinia-bridge", "jesinia-model-runtime")

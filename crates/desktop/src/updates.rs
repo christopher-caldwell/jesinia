@@ -246,7 +246,7 @@ fn verify_app(mount: &Path, key: &str) -> Result<()> {
     );
     let app = apps[0].path();
     ensure!(
-        bundle_property(&app, "CFBundleIdentifier")? == "dev.caldwell.jesinia",
+        bundle_property(&app, "CFBundleIdentifier")? == "io.github.christopher-caldwell.Jesinia",
         "The disk image contains the wrong app bundle identifier"
     );
     ensure!(

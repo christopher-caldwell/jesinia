@@ -17,7 +17,7 @@ version=$(printf '%s' "$metadata" | python3 -c 'import json, sys; print(next(p["
 scripts/build-native
 scripts/build-model-runtime
 name='Jesinia'
-identifier=dev.caldwell.jesinia
+identifier=io.github.christopher-caldwell.Jesinia
 identity=-
 pin="$HOME/Library/Application Support/Parakeet Local/development-signing.sha1"
 if [ "$build_profile" = debug ] && [ -f "$pin" ]; then
