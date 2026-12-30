@@ -35,13 +35,13 @@ git ls-remote --tags origin "refs/tags/v$version" "refs/tags/v$version^{}"
 gh release view "v$version" --repo christopher-caldwell/jesinia --json isDraft,tagName,url,assets
 ```
 
-Use the [Mac build prerequisites](mac-mini-handoff.md#build-and-open-a-fresh-library), plus `gh`, `minisign`, and `op`. Preserve existing work and use a clean checkout for packaging. Use a temporary library for launch and update checks.
+Use the [Mac build prerequisites](mac-mini-handoff.md#build-and-open-a-fresh-library), plus `gh`, `minisign`, and `op-handoff` on the release agent’s `PATH`. Preserve existing work and use a clean checkout for packaging. Use a temporary library for launch and update checks.
 
-### 2. Locate the signing key
+### 2. Check signing access
 
-The Jesinia Minisign private key is the Document named **Parakeet Local release signing key** in 1Password. On the release Mac, use the existing lookup file at `~/.config/parakeet-local/1password-signing-key`, or under `$XDG_CONFIG_HOME` if set. It holds three lines in order, the account address, vault ID, and Document item ID. Keep the lookup file owner-only (mode `0600`) and outside Git. Never publish the vault or item IDs. If the lookup fails, ask the maintainer to confirm the Document before changing the local references or using another signing source. If the 1Password CLI prompts for approval through the desktop app, ask the maintainer to approve it on the Mac and then retry. [1Password CLI setup](https://developer.1password.com/docs/cli/app-integration/) · [Document commands](https://developer.1password.com/docs/cli/reference/management-commands/document/)
+Run `op-handoff check` on the release Mac and confirm the `jesinia` Document is readable. For a new Mac, follow `op-handoff guide setup macos` to import the `jesinia` alias from the private lookup at `~/.config/parakeet-local/1password-signing-key` (or under `$XDG_CONFIG_HOME`) and enroll the existing signing service account in Keychain.
 
-Keep using the key that matches the tracked `release.pub`. Installed apps trust it, and changing it requires a planned trust transition. Let `scripts/sign_release.sh` handle retrieval, signing, verification, and temporary file cleanup. Keep the key contents out of chat, command arguments, logs, and Git. The local recovery copy is `~/.config/parakeet-local/release.key`. Use an explicit key file argument only for an authorized recovery or the Actions signing job.
+Installed apps trust the key that matches the tracked `release.pub`. `scripts/sign_release.sh` uses `op-handoff` to retrieve that existing key for a single invocation and verify the result. For an authorized recovery or the existing Actions signing job, the script also accepts an explicit key file as its second argument. Keep signing keys and lookup files outside Git.
 
 ### 3. Merge and build the release version
 
