@@ -357,6 +357,29 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_backup_is_reported_while_system_audio_continues() {
+        let warnings = live_warnings(&json!({
+            "state": "recording",
+            "health_events": {
+                "microphone:backup_microphone": {"source": "microphone", "code": "backup_microphone"},
+                "microphone:startup_failed": {"source": "microphone", "code": "startup_failed"}
+            },
+            "microphone": {"terminal_code": "startup_failed", "is_receiving": false},
+            "system": {"is_receiving": true}
+        }));
+        for expected in [
+            "the backup was tried",
+            "Microphone couldn’t start",
+            "Still receiving: System audio",
+        ] {
+            assert!(
+                warnings.iter().any(|warning| warning.contains(expected)),
+                "{expected}: {warnings:?}"
+            );
+        }
+    }
+
+    #[test]
     fn user_stop_still_surfaces_partial_coverage_from_the_save_receipt() {
         let mut saved = SavedMeeting {
             recording_id: "fixture".into(),

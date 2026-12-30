@@ -280,8 +280,8 @@ mod tests {
     #[test]
     fn saved_meeting_resolves_only_the_configured_available_input() {
         let mut saved = AudioPreferences {
-            microphone_uid: Some("airpods".into()),
-            meeting_backup_microphone_uid: Some("webcam".into()),
+            microphone_uid: Some("input-z".into()),
+            meeting_backup_microphone_uid: Some("input-a".into()),
             ..Default::default()
         };
         let request = |saved: &AudioPreferences, devices| {
@@ -290,32 +290,32 @@ mod tests {
         let both = request(
             &saved,
             serde_json::json!({
-                "devices":[{"uid":"webcam","is_default":true},{"uid":"airpods","is_default":false}]
+                "devices":[{"uid":"unconfigured","is_default":true},{"uid":"input-a"},{"uid":"input-z"}]
             }),
         )
         .unwrap();
-        assert_eq!(both.capture.microphone_uid.as_deref(), Some("airpods"));
+        assert_eq!(both.capture.microphone_uid.as_deref(), Some("input-z"));
         assert_eq!(
             both.capture.backup_microphone_uid.as_deref(),
-            Some("webcam")
+            Some("input-a")
         );
         both.capture.validate().unwrap();
-        let backup = request(&saved, serde_json::json!({"devices":[{"uid":"webcam"}]})).unwrap();
-        assert_eq!(backup.capture.microphone_uid.as_deref(), Some("webcam"));
+        let backup = request(&saved, serde_json::json!({"devices":[{"uid":"input-a"}]})).unwrap();
+        assert_eq!(backup.capture.microphone_uid.as_deref(), Some("input-a"));
         assert!(backup.capture.backup_microphone_uid.is_none());
         assert!(backup.capture.system_audio);
         assert!(
             request(
                 &saved,
-                serde_json::json!({"devices":[{"uid":"other","is_default":true}]})
+                serde_json::json!({"devices":[{"uid":"unconfigured","is_default":true}]})
             )
             .is_err()
         );
         let unplugged =
-            request(&saved, serde_json::json!({"devices":[{"uid":"airpods"}]})).unwrap();
+            request(&saved, serde_json::json!({"devices":[{"uid":"input-z"}]})).unwrap();
         assert_eq!(
             unplugged.capture.backup_microphone_uid.as_deref(),
-            Some("webcam")
+            Some("input-a")
         );
         saved.meeting_audio_sources = jesinia_domain::MeetingAudioSources::System;
         let system = request(&saved, serde_json::Value::Null).unwrap();

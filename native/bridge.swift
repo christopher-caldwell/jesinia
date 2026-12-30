@@ -947,6 +947,49 @@ enum LiveMicrophone {
     }
 }
 
+// Binds AVAudioEngine to one input, with a session retry if the engine rejects its format.
+func openEngineMicrophone(_ uid: String, _ device: AudioDeviceID, _ mic: TrackWriter, _ details: inout [String: Any],
+                          _ stage: inout String, _ send: ([String: Any]) -> Void) throws -> (live: LiveMicrophone, uid: String) {
+    var deviceID = device
+    stage = "bind_audio_unit"
+    let e=AVAudioEngine();let node=e.inputNode;guard let unit=node.audioUnit else {throw failure("Microphone AudioUnit unavailable")}
+    let status=AudioUnitSetProperty(unit,kAudioOutputUnitProperty_CurrentDevice,kAudioUnitScope_Global,0,&deviceID,UInt32(MemoryLayout<AudioDeviceID>.size))
+    details["set_device_status"] = status
+    guard status==noErr else{throw failure("Cannot select microphone: OSStatus \(status)")}
+    stage = "verify_audio_unit_device"
+    var actual=AudioDeviceID(0);var size=UInt32(MemoryLayout<AudioDeviceID>.size)
+    let readStatus = AudioUnitGetProperty(unit,kAudioOutputUnitProperty_CurrentDevice,kAudioUnitScope_Global,0,&actual,&size)
+    details["current_device_status"] = readStatus
+    if readStatus == noErr { details["observed_device_id"] = actual }
+    guard readStatus == noErr, actual == deviceID else { throw failure("Effective microphone differs from selected input") }
+    let effectiveUID=stringProperty(actual,kAudioDevicePropertyDeviceUID)
+    var selected = details
+    selected["event"] = "microphone_device_bound"
+    selected["observed_microphone_uid"] = effectiveUID
+    send(selected)
+    node.installTap(onBus:0,bufferSize:4096,format:nil){buffer,time in if mic.isAccepting(), let copy=copyBuffer(buffer){mic.enqueue(copy,hostSeconds:time.isHostTimeValid ? AVAudioTime.seconds(forHostTime:time.hostTime):nil)} }
+    e.prepare()
+    stage = "start_audio_engine"
+    do {
+        try e.start()
+        return (.engine(e), effectiveUID)
+    } catch let error as NSError {
+        e.stop()
+        node.removeTap(onBus: 0)
+        guard error.code == Int(kAudioUnitErr_FormatNotSupported),
+              mic.snapshot().frames == 0 else { throw error }
+        details["engine_error_domain"] = error.domain
+        details["engine_error_code"] = error.code
+        stage = "start_audio_capture_session"
+        guard mic.isAccepting() else { throw failure("Microphone startup was abandoned") }
+        let retry = try CaptureSessionMicrophone(uid: uid, writer: mic)
+        try retry.start()
+        details["event"] = "microphone_format_recovered"
+        send(details)
+        return (.captureSession(retry), uid)
+    }
+}
+
 // The device-touching steps of microphone startup, replaceable by the self-test.
 struct MicrophoneStartup {
     var devices: () throws -> [[String: Any]] = inputDevices
@@ -955,6 +998,8 @@ struct MicrophoneStartup {
     var directSession: (String, TrackWriter) throws -> any SessionMicrophone = {
         try CaptureSessionMicrophone(uid: $0, writer: $1, fixedFormat: true)
     }
+    var engine: (String, AudioDeviceID, TrackWriter, inout [String: Any], inout String,
+                 ([String: Any]) -> Void) throws -> (live: LiveMicrophone, uid: String) = openEngineMicrophone
     var send: ([String: Any]) -> Void = emit
 }
 // Fails the track once the live route no longer reads back as the selected input.
@@ -981,7 +1026,7 @@ func startMicrophone(_ uid:String?,_ mic:TrackWriter, meeting: Bool,
         func send(_ event: [String: Any]) { if mic.isAccepting() { startup.send(event) } }
         func checkWanted() throws { guard mic.isAccepting() else { throw failure("Microphone startup was abandoned") } }
         do {
-            let devices=try startup.devices();guard let device=devices.first(where: { ($0["uid"] as? String)==uid }), var deviceID=device["device_id"] as? AudioDeviceID else { throw failure("Selected microphone is unavailable; no silent default fallback") }
+            let devices=try startup.devices();guard let device=devices.first(where: { ($0["uid"] as? String)==uid }), let deviceID=device["device_id"] as? AudioDeviceID else { throw failure("Selected microphone is unavailable; no silent default fallback") }
             details["requested_device_id"] = deviceID
             stage = "microphone_permission"
             let permission=await startup.permission();guard permission else { throw failure("Microphone permission denied") }
@@ -1006,43 +1051,9 @@ func startMicrophone(_ uid:String?,_ mic:TrackWriter, meeting: Bool,
                 send(selected)
                 return (.captureSession(direct), uid, nil)
             }
-            stage = "bind_audio_unit"
-            let e=AVAudioEngine();let node=e.inputNode;guard let unit=node.audioUnit else {throw failure("Microphone AudioUnit unavailable")}
-            let status=AudioUnitSetProperty(unit,kAudioOutputUnitProperty_CurrentDevice,kAudioUnitScope_Global,0,&deviceID,UInt32(MemoryLayout<AudioDeviceID>.size))
-            details["set_device_status"] = status
-            guard status==noErr else{throw failure("Cannot select microphone: OSStatus \(status)")}
-            stage = "verify_audio_unit_device"
-            var actual=AudioDeviceID(0);var size=UInt32(MemoryLayout<AudioDeviceID>.size)
-            let readStatus = AudioUnitGetProperty(unit,kAudioOutputUnitProperty_CurrentDevice,kAudioUnitScope_Global,0,&actual,&size)
-            details["current_device_status"] = readStatus
-            if readStatus == noErr { details["observed_device_id"] = actual }
-            guard readStatus == noErr, actual == deviceID else { throw failure("Effective microphone differs from selected input") }
-            let effectiveUID=stringProperty(actual,kAudioDevicePropertyDeviceUID)
-            var selected = details
-            selected["event"] = "microphone_device_bound"
-            selected["observed_microphone_uid"] = effectiveUID
-            send(selected)
-            node.installTap(onBus:0,bufferSize:4096,format:nil){buffer,time in if mic.isAccepting(), let copy=copyBuffer(buffer){mic.enqueue(copy,hostSeconds:time.isHostTimeValid ? AVAudioTime.seconds(forHostTime:time.hostTime):nil)} }
-            e.prepare()
-            stage = "start_audio_engine"
-            do {
-                try e.start()
-                return (.engine(e), effectiveUID, nil)
-            } catch let error as NSError {
-                e.stop()
-                node.removeTap(onBus: 0)
-                guard error.code == Int(kAudioUnitErr_FormatNotSupported),
-                      mic.snapshot().frames == 0 else { throw error }
-                details["engine_error_domain"] = error.domain
-                details["engine_error_code"] = error.code
-                stage = "start_audio_capture_session"
-                try checkWanted()
-                let retry = try CaptureSessionMicrophone(uid: uid, writer: mic)
-                try retry.start()
-                details["event"] = "microphone_format_recovered"
-                send(details)
-                return (.captureSession(retry), uid, nil)
-            }
+            stage = "open_audio_engine"
+            let opened = try startup.engine(uid, deviceID, mic, &details, &stage, send)
+            return (opened.live, opened.uid, nil)
         } catch let error as NSError {
             details["event"] = "source_failed"
             details["stage"] = stage
@@ -1758,8 +1769,8 @@ func bluetoothInputSelfTest(_ directory: URL) async throws -> [String] {
     var routeUID: String? = "input"
     var startup = MicrophoneStartup()
     // Two devices share a name; only the exact UID's input traits decide.
-    startup.devices = { [["device_id": AudioDeviceID(1), "uid": "input-other", "name": "Headset", "is_default": true],
-                         ["device_id": AudioDeviceID(2), "uid": "input", "name": "Headset", "is_default": false]] }
+    startup.devices = { [["device_id": AudioDeviceID(1), "uid": "input-other", "name": "Shared name", "is_default": true],
+                         ["device_id": AudioDeviceID(2), "uid": "input", "name": "Shared name", "is_default": false]] }
     var inspected: [AudioDeviceID] = []
     startup.traits = { inspected.append($0); return mono }
     startup.permission = { true }
@@ -1857,9 +1868,13 @@ func captureStartupSelfTest(_ directory: URL) async throws -> [String] {
         return condition()
     }
 
+    func listed(_ id: AudioDeviceID, _ uid: String, isDefault: Bool = false) -> [String: Any] {
+        ["device_id": id, "uid": uid, "name": "Shared name", "is_default": isDefault]
+    }
     struct Run { let folder: URL; let report: [String: Any]; let probe: CaptureProbe; let seconds: Double }
     final class Sources: @unchecked Sendable {
         var session: FakeSessionMicrophone?; var writer: TrackWriter?; var systemStops = 0
+        var opened: [String] = []
         var backup: FakeSessionMicrophone?; var backupStarts = 0; var preferredStopsAtBackup = -1; var probe: CaptureProbe?
         let microphoneFeed = SyntheticFeed(); let systemFeed = SyntheticFeed()
         let gate = DispatchSemaphore(value: 0)
@@ -1874,11 +1889,11 @@ func captureStartupSelfTest(_ directory: URL) async throws -> [String] {
         sources.probe = probe
         probe.onEvent = { event, probe in if stopWhen(event, probe) { probe.stop() } }
         var environment = CaptureEnvironment()
-        environment.microphone.devices = { [["device_id": AudioDeviceID(2), "uid": "input", "name": "Headset", "is_default": false],
-                                             ["device_id": AudioDeviceID(3), "uid": "backup", "name": "Webcam", "is_default": true]] }
+        environment.microphone.devices = { [listed(4, "unconfigured", isDefault: true), listed(3, "backup"), listed(2, "input")] }
         environment.microphone.traits = { _ in InputTraits(transport: kAudioDeviceTransportTypeBluetooth, channels: 1) }
         environment.microphone.permission = { true }
-        environment.microphone.directSession = { uid, writer in
+        func open(_ path: String, _ uid: String, _ writer: TrackWriter) -> FakeSessionMicrophone {
+            sources.opened.append(path + ":" + uid)
             let session = FakeSessionMicrophone(uid: uid)
             if uid == "backup" {
                 sources.backupStarts += 1; sources.preferredStopsAtBackup = sources.session?.stops ?? 0; sources.backup = session
@@ -1890,6 +1905,12 @@ func captureStartupSelfTest(_ directory: URL) async throws -> [String] {
             session.onStop = { sources.microphoneFeed.cancel(); onStop?() }
             sources.session = session; sources.writer = writer
             return session
+        }
+        environment.microphone.directSession = { open("direct", $0, $1) }
+        environment.microphone.engine = { uid, _, writer, _, _, _ in
+            let session = open("engine", uid, writer)
+            try session.start()
+            return (.captureSession(session), uid)
         }
         environment.startSystem = { writer, _ in
             let buffer = AVAudioPCMBuffer(pcmFormat: AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!, frameCapacity: 2400)!
@@ -2072,7 +2093,7 @@ func captureStartupSelfTest(_ directory: URL) async throws -> [String] {
     func failover(_ run: Run) -> [String: Any] { run.report["microphoneFailover"] as? [String: Any] ?? [:] }
     func usedBackup(_ run: Run, _ sources: Sources) -> Bool {
         sources.backupStarts == 1 && run.report["requestedMicrophoneUID"] as? String == "input"
-            && run.report["effectiveMicrophoneUID"] as? String == "backup" && run.report["effectiveMicrophoneName"] as? String == "Webcam"
+            && run.report["effectiveMicrophoneUID"] as? String == "backup" && run.report["effectiveMicrophoneName"] as? String == "Shared name"
             && run.report["backupMicrophoneUID"] as? String == "backup" && failover(run)["backup_microphone_uid"] as? String == "backup"
             && health(run, "microphone", "backup_microphone") != nil && health(run, "microphone", "startup_failed") == nil
             && health(run, "microphone", "stalled") == nil && health(run, "microphone", "format_changed") == nil
@@ -2087,7 +2108,7 @@ func captureStartupSelfTest(_ directory: URL) async throws -> [String] {
 
     sources = Sources()
     result = try await run("backup-missing", sources: sources, configure: {
-        $0.microphone.devices = { [["device_id": AudioDeviceID(3), "uid": "backup", "name": "Webcam", "is_default": true]] }
+        $0.microphone.devices = { [listed(4, "unconfigured", isDefault: true), listed(3, "backup")] }
     }, backup: "backup", onBackup: deliverBackup(sources), stopWhen: backupReady)
     try require(usedBackup(result, sources) && failover(result)["primary_stage"] as? String == "enumerate_inputs", "missing preferred: \(result.report)")
     passed.append("backup_missing_preferred")
@@ -2226,10 +2247,53 @@ func captureStartupSelfTest(_ directory: URL) async throws -> [String] {
     try require(keptPreferred(result, sources) && systemSaved(result), "write failure: \(result.report)")
     passed.append("backup_refused_write_failure")
 
+    // Each input takes the path its own capabilities select, whatever the other one is or where it is listed.
+    for (preferredDirect, fallbackDirect) in [(true, true), (true, false), (false, true), (false, false)] {
+        for preferredFirst in [true, false] {
+            sources = Sources()
+            let name = "paths-\(preferredDirect)-\(fallbackDirect)-\(preferredFirst)"
+            result = try await run(name, sources: sources, onStart: { _ in throw failure("synthetic failure") }, configure: {
+                let pair = [listed(2, "input"), listed(3, "backup")]
+                let inputs = [listed(4, "unconfigured", isDefault: true)] + (preferredFirst ? pair : pair.reversed())
+                $0.microphone.devices = { inputs }
+                $0.microphone.traits = { id in
+                    (id == 2 ? preferredDirect : fallbackDirect) ? InputTraits(transport: kAudioDeviceTransportTypeBluetooth, channels: 1)
+                        : InputTraits(transport: kAudioDeviceTransportTypeUSB, channels: 2)
+                }
+            }, backup: "backup", onBackup: deliverBackup(sources), stopWhen: backupReady)
+            try require(usedBackup(result, sources) && sources.opened == [
+                (preferredDirect ? "direct" : "engine") + ":input", (fallbackDirect ? "direct" : "engine") + ":backup",
+            ], name + ": \(sources.opened) \(result.report)")
+        }
+    }
+    passed.append("backup_capability_paths")
+
+    sources = Sources()
+    result = try await run("backup-fails-system-continues", sources: sources, onStart: { _ in throw failure("synthetic preferred failure") },
+                           backup: "backup", onBackup: { _ in throw failure("synthetic backup failure") },
+                           stopWhen: { event, probe in
+        // Several heartbeats after both inputs have failed.
+        event["event"] as? String == "health" && probe.all().contains(where: failed("startup_failed"))
+            && probe.named("health").count >= 8
+    })
+    try require(result.report["stop_reason"] as? String == "user_stop" && sources.backupStarts == 1 && systemSaved(result)
+        && sources.opened == ["direct:input", "direct:backup"] && track(result, "microphone")["terminal_code"] as? String == "startup_failed"
+        && health(result, "microphone", "backup_microphone") != nil && health(result, "microphone", "startup_failed") != nil
+        && backupRefusedBecause(result, "synthetic backup failure") && written(result, "microphone") == 0, "fallback failure: \(result.report)")
+    passed.append("backup_failure_keeps_system")
+
+    sources = Sources()
+    result = try await run("backup-absent", sources: sources, onStart: { _ in throw failure("synthetic preferred failure") }, configure: {
+        $0.microphone.devices = { [listed(4, "unconfigured", isDefault: true), listed(2, "input")] }
+    }, backup: "backup", stopWhen: afterHealth(failed("startup_failed")))
+    try require(sources.opened == ["direct:input"] && systemSaved(result) && result.report["effectiveMicrophoneUID"] is NSNull
+        && backupRefusedBecause(result, "unavailable"), "implicit default used: \(sources.opened) \(result.report)")
+    passed.append("backup_no_default")
+
     // Dictation and a backup matching the preferred input are ignored.
     sources = Sources()
     result = try await run("backup-dictation", sources: sources, system: false, dictation: true, configure: {
-        $0.microphone.devices = { [["device_id": AudioDeviceID(3), "uid": "backup", "name": "Webcam", "is_default": true]] }
+        $0.microphone.devices = { [listed(4, "unconfigured", isDefault: true), listed(3, "backup")] }
         $0.microphone.traits = { _ in fatalError("dictation opened the backup") }
     }, backup: "backup", stopWhen: { _, _ in false })
     try require(keptPreferred(result, sources) && result.report["backupMicrophoneUID"] is NSNull
