@@ -1,0 +1,541 @@
+//! One eligibility decision per control: a `Blocker` both disables it and says why.
+use super::*;
+use crate::activity::MeetingStatus;
+use gpui_base::Radio;
+
+/// A real condition that makes a control unavailable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Blocker {
+    Quitting,
+    InstallingUpdate,
+    RecordingMeeting,
+    SavingMeeting,
+    NoActiveMeeting,
+    SavingRecordingSettings,
+    CheckingMicrophones,
+    MicrophoneCheckFailed,
+    NoMicrophoneFound,
+    NoMicrophoneChosen,
+    ChosenMicrophoneUnavailable,
+    NotOnThisPlatform,
+    DictationAlreadyOn,
+    DictationOff,
+    DictationStopping,
+    RecordingShortcut,
+    NoShortcut,
+    ShortcutsOff,
+    CheckingLoginItem,
+    LoadingRecentMeetings,
+    PlayingAudio,
+    WorkInProgress,
+    ModelNotReady,
+}
+
+impl Blocker {
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::Quitting => "Jesinia is quitting.",
+            Self::InstallingUpdate => "An update is being installed.",
+            Self::RecordingMeeting => "A meeting is being recorded.",
+            Self::SavingMeeting => "The meeting recording is being saved.",
+            Self::NoActiveMeeting => "No meeting is being recorded.",
+            Self::SavingRecordingSettings => "Recording settings are being saved.",
+            Self::CheckingMicrophones => "Microphones are being checked.",
+            Self::MicrophoneCheckFailed => "Jesinia couldn’t check the microphones.",
+            Self::NoMicrophoneFound => "No microphone was found.",
+            Self::NoMicrophoneChosen => "No microphone is chosen.",
+            Self::ChosenMicrophoneUnavailable => "The chosen microphone isn’t available.",
+            Self::NotOnThisPlatform => "Microphone choice is only available on macOS.",
+            Self::DictationAlreadyOn => "Dictation is already on.",
+            Self::DictationOff => "Dictation is off.",
+            Self::DictationStopping => "Dictation is stopping.",
+            Self::RecordingShortcut => "A new shortcut is being recorded.",
+            Self::NoShortcut => "Dictation has no shortcut.",
+            Self::ShortcutsOff => "No hold shortcut is enabled. Escape alone doesn’t count.",
+            Self::CheckingLoginItem => "The login setting is being checked.",
+            Self::LoadingRecentMeetings => "Recent meetings are loading.",
+            Self::PlayingAudio => "Audio is playing.",
+            Self::WorkInProgress => "Jesinia is finishing another task.",
+            Self::ModelNotReady => "This model isn’t downloaded and checked.",
+        }
+    }
+
+    pub(super) fn remedy(self) -> &'static str {
+        match self {
+            Self::Quitting => "Wait for it to close, or cancel the quit prompt.",
+            Self::InstallingUpdate => "Wait for the update to finish.",
+            Self::RecordingMeeting => "Stop and save the meeting first.",
+            Self::SavingMeeting | Self::DictationStopping => "Wait for it to finish.",
+            Self::NoActiveMeeting => "Start a meeting recording first.",
+            Self::SavingRecordingSettings
+            | Self::CheckingMicrophones
+            | Self::CheckingLoginItem
+            | Self::LoadingRecentMeetings
+            | Self::WorkInProgress => "Try again in a moment.",
+            Self::MicrophoneCheckFailed => "Choose Refresh in Settings → Recording.",
+            Self::NoMicrophoneFound => "Connect a microphone, then choose Refresh.",
+            Self::NoMicrophoneChosen => "Choose one in Settings → Recording.",
+            Self::ChosenMicrophoneUnavailable => {
+                "Connect it, or choose another in Settings → Recording."
+            }
+            Self::NotOnThisPlatform => "Use Jesinia on a Mac to choose a microphone.",
+            Self::DictationAlreadyOn => "Turn it off before turning it on again.",
+            Self::DictationOff => "Turn dictation on first.",
+            Self::RecordingShortcut => "Finish or cancel it in Settings → Dictation.",
+            Self::NoShortcut => "Add one in Settings → Dictation.",
+            Self::ShortcutsOff => "Enable or add one in Settings → Dictation.",
+            Self::PlayingAudio => "Stop playback or wait for it to end.",
+            Self::ModelNotReady => "Download or check it in Settings → Local models.",
+        }
+    }
+
+    pub(super) fn explanation(self) -> String {
+        format!("{} {}", self.reason(), self.remedy())
+    }
+}
+
+/// A control that can be turned off and described.
+pub(super) trait Gate: StatefulInteractiveElement + IntoElement {
+    fn set_disabled(self, disabled: bool) -> Self;
+}
+
+impl Gate for Button {
+    fn set_disabled(self, disabled: bool) -> Self {
+        self.disabled(disabled)
+    }
+}
+
+impl Gate for Radio {
+    fn set_disabled(self, disabled: bool) -> Self {
+        self.disabled(disabled)
+    }
+}
+
+/// Disables `control` when something blocks it and explains why on hover and to
+/// accessibility clients. A disabled control ignores input, so a separate layer
+/// above it receives the pointer. The wrapper is present in both states, which
+/// keeps the layout still when availability changes. Put sizing on the wrapper.
+pub(super) fn gated(
+    id: impl Into<ElementId>,
+    control: impl Gate,
+    blocker: Option<Blocker>,
+) -> Stateful<Div> {
+    let id = id.into();
+    let selector = id.to_string();
+    let control = describe(control, blocker);
+    div()
+        .id(id)
+        .debug_selector({
+            let selector = selector.clone();
+            move || selector
+        })
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .max_w_full()
+        .child(control)
+        .when_some(blocker, |wrapper, blocker| {
+            wrapper.child(
+                // A changed reason is a new element, so an open tooltip never
+                // keeps an old one.
+                div()
+                    .id(("blocked", blocker as usize))
+                    .debug_selector(move || format!("blocked:{selector}"))
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .block_mouse_except_scroll()
+                    .tooltip(move |_, cx| cx.new(|_| Explanation(blocker)).into()),
+            )
+        })
+}
+
+/// The state the control itself carries, including for accessibility clients.
+fn describe<C: Gate>(control: C, blocker: Option<Blocker>) -> C {
+    control
+        .set_disabled(blocker.is_some())
+        .when_some(blocker, |control, blocker| {
+            control.aria_description(blocker.explanation())
+        })
+}
+
+struct Explanation(Blocker);
+
+impl Render for Explanation {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let blocker = self.0;
+        content_surface()
+            .debug_selector(move || format!("reason:{blocker:?}"))
+            .shadow_md()
+            .px_2()
+            .py_1()
+            .max_w(px(300.))
+            .whitespace_normal()
+            .text_color(rgb(TEXT))
+            .text_size(px(12.))
+            .child(blocker.explanation())
+    }
+}
+
+impl Workbench {
+    pub(super) fn shutdown_blocker(&self) -> Option<Blocker> {
+        if self.update_installing {
+            Some(Blocker::InstallingUpdate)
+        } else if self.quit.in_progress() {
+            Some(Blocker::Quitting)
+        } else {
+            None
+        }
+    }
+
+    /// Editing waits for every other task except the idle dictation listener.
+    pub(super) fn busy_blocker(&self) -> Option<Blocker> {
+        self.busy().then(|| {
+            if self.capture_stop.is_some() {
+                Blocker::RecordingMeeting
+            } else if self.playback_abort.is_some() {
+                Blocker::PlayingAudio
+            } else {
+                Blocker::WorkInProgress
+            }
+        })
+    }
+
+    /// Recording settings are fixed for the length of a meeting.
+    pub(super) fn recording_settings_blocker(&self) -> Option<Blocker> {
+        if self.capture_stop.is_some() {
+            Some(match self.meeting_status() {
+                MeetingStatus::Saving => Blocker::SavingMeeting,
+                _ => Blocker::RecordingMeeting,
+            })
+        } else if self.capture_setup.saving {
+            Some(Blocker::SavingRecordingSettings)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn microphone_refresh_blocker(&self) -> Option<Blocker> {
+        if self.capture_stop.is_some() {
+            self.recording_settings_blocker()
+        } else {
+            self.capture_setup
+                .refreshing_inputs
+                .then_some(Blocker::CheckingMicrophones)
+        }
+    }
+
+    /// A backup can be cleared without any connected input.
+    pub(super) fn backup_microphone_blocker(&self) -> Option<Blocker> {
+        if !cfg!(target_os = "macos") {
+            return Some(Blocker::NotOnThisPlatform);
+        }
+        self.recording_settings_blocker()
+            .or_else(|| self.microphone_refresh_blocker())
+    }
+
+    pub(super) fn microphone_blocker(&self) -> Option<Blocker> {
+        self.backup_microphone_blocker().or_else(|| {
+            self.devices["devices"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+                .then(|| {
+                    if self.capture_setup.input_error.is_some() {
+                        Blocker::MicrophoneCheckFailed
+                    } else {
+                        Blocker::NoMicrophoneFound
+                    }
+                })
+        })
+    }
+
+    pub(super) fn meeting_start_blocker(&self) -> Option<Blocker> {
+        if let Some(blocker) = self
+            .shutdown_blocker()
+            .or_else(|| self.recording_settings_blocker())
+        {
+            return Some(blocker);
+        }
+        if self
+            .audio_preferences
+            .meeting_audio_sources
+            .includes_microphone()
+            && self.capture_setup.refreshing_inputs
+        {
+            return Some(Blocker::CheckingMicrophones);
+        }
+        (!self.meeting_input_available()).then(|| self.missing_microphone())
+    }
+
+    fn missing_microphone(&self) -> Blocker {
+        if self.capture_setup.input_error.is_some() {
+            Blocker::MicrophoneCheckFailed
+        } else if self.devices["devices"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+        {
+            Blocker::NoMicrophoneFound
+        } else if self.audio_preferences.microphone_uid.is_none()
+            && self
+                .audio_preferences
+                .meeting_backup_microphone_uid
+                .is_none()
+        {
+            Blocker::NoMicrophoneChosen
+        } else {
+            Blocker::ChosenMicrophoneUnavailable
+        }
+    }
+
+    pub(super) fn meeting_stop_blocker(&self) -> Option<Blocker> {
+        let Some(stop) = &self.capture_stop else {
+            return Some(Blocker::NoActiveMeeting);
+        };
+        (self.meeting_status() == MeetingStatus::Saving || stop.load(Ordering::SeqCst))
+            .then_some(Blocker::SavingMeeting)
+    }
+
+    pub(super) fn dictation_enable_blocker(&self) -> Option<Blocker> {
+        if let Some(stop) = &self.dictation_stop {
+            return Some(if stop.load(Ordering::SeqCst) {
+                Blocker::DictationStopping
+            } else {
+                Blocker::DictationAlreadyOn
+            });
+        }
+        if let Some(blocker) = self.shutdown_blocker() {
+            return Some(blocker);
+        }
+        if self.recording_shortcut.is_some() {
+            return Some(Blocker::RecordingShortcut);
+        }
+        if self.shortcuts.is_empty() {
+            return Some(Blocker::NoShortcut);
+        }
+        (!self
+            .shortcuts
+            .iter()
+            .any(|b| b.enabled && !b.key.eq_ignore_ascii_case("escape")))
+        .then_some(Blocker::ShortcutsOff)
+    }
+
+    pub(super) fn dictation_disable_blocker(&self) -> Option<Blocker> {
+        if self.quit.draining() {
+            return Some(Blocker::Quitting);
+        }
+        match &self.dictation_stop {
+            None => Some(Blocker::DictationOff),
+            Some(stop) => stop
+                .load(Ordering::SeqCst)
+                .then_some(Blocker::DictationStopping),
+        }
+    }
+
+    pub(super) fn login_blocker(&self) -> Option<Blocker> {
+        self.shutdown_blocker().or_else(|| {
+            self.login_update_pending
+                .then_some(Blocker::CheckingLoginItem)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Blocker, describe, gated};
+    use crate::ui::button;
+    use gpui::{
+        Bounds, Context, Element as _, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
+        Pixels, Point, Render, RenderOnce as _, Role, TestAppContext, VisualTestContext, Window,
+        accesskit, canvas, div, point, prelude::*, px,
+    };
+    use std::{cell::Cell, rc::Rc, sync::Mutex, time::Duration};
+
+    #[derive(Default)]
+    struct Harness {
+        blocker: Option<Blocker>,
+        clicks: Rc<Cell<usize>>,
+        parent_clicks: Rc<Cell<usize>>,
+    }
+
+    impl Render for Harness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let clicks = self.clicks.clone();
+            let parent_clicks = self.parent_clicks.clone();
+            div()
+                .id("parent")
+                .tab_group()
+                .size_full()
+                .p_4()
+                .flex()
+                .flex_col()
+                .items_start()
+                .on_click(move |_, _, _| parent_clicks.set(parent_clicks.get() + 1))
+                .child(gated(
+                    "action",
+                    button("action", "Record").on_click(move |_, _, cx| {
+                        clicks.set(clicks.get() + 1);
+                        cx.stop_propagation();
+                    }),
+                    self.blocker,
+                ))
+                .child(div().debug_selector(|| "below".into()).child("Below"))
+        }
+    }
+
+    fn bounds(visual: &mut VisualTestContext, selector: &'static str) -> Option<Bounds<Pixels>> {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.debug_bounds(selector)
+    }
+
+    fn hover(visual: &mut VisualTestContext, position: Point<Pixels>) {
+        visual.simulate_mouse_move(position, None, Modifiers::none());
+        visual.executor().advance_clock(Duration::from_secs(1));
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    fn keys(visual: &mut VisualTestContext) {
+        visual.update(|window, cx| {
+            window.focus_next(cx);
+            window.draw(cx).clear(cx);
+        });
+        for key in ["enter", "space"] {
+            let keystroke = Keystroke::parse(key).unwrap();
+            visual.simulate_event(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            visual.simulate_event(KeyUpEvent { keystroke });
+        }
+    }
+
+    #[gpui::test]
+    fn a_blocked_control_explains_itself_on_hover_and_ignores_input(cx: &mut TestAppContext) {
+        let harness = Harness::default();
+        let (clicks, parent_clicks) = (harness.clicks.clone(), harness.parent_clicks.clone());
+        let (view, visual) = cx.add_window_view(|_, _| harness);
+        let set = |visual: &mut VisualTestContext, blocker| {
+            visual.update(|_, cx| {
+                view.update(cx, |view, cx| {
+                    view.blocker = blocker;
+                    cx.notify();
+                })
+            })
+        };
+
+        let enabled = bounds(visual, "action").unwrap();
+        let below = bounds(visual, "below").unwrap();
+        assert!(bounds(visual, "blocked:action").is_none());
+        hover(visual, enabled.center());
+        assert!(bounds(visual, "reason:NoShortcut").is_none());
+
+        set(visual, Some(Blocker::NoShortcut));
+        assert_eq!(
+            bounds(visual, "action").unwrap(),
+            enabled,
+            "no layout shift"
+        );
+        assert_eq!(bounds(visual, "below").unwrap(), below, "no layout shift");
+        assert_eq!(bounds(visual, "blocked:action").unwrap(), enabled);
+        hover(visual, point(px(300.), px(300.)));
+        hover(visual, enabled.center());
+        assert!(bounds(visual, "reason:NoShortcut").is_some());
+
+        visual.simulate_click(enabled.center(), Modifiers::none());
+        keys(visual);
+        assert_eq!(clicks.get(), 0);
+        assert_eq!(parent_clicks.get(), 0, "the click must not fall through");
+
+        // An open tooltip never outlives the reason it gave.
+        hover(visual, point(px(300.), px(300.)));
+        hover(visual, enabled.center());
+        set(visual, Some(Blocker::RecordingShortcut));
+        assert!(bounds(visual, "reason:NoShortcut").is_none());
+        hover(visual, enabled.center() + point(px(1.), px(0.)));
+        assert!(bounds(visual, "reason:RecordingShortcut").is_some());
+
+        set(visual, None);
+        assert!(bounds(visual, "reason:RecordingShortcut").is_none());
+        assert!(bounds(visual, "blocked:action").is_none());
+        visual.simulate_click(enabled.center(), Modifiers::none());
+        assert_eq!(clicks.get(), 1);
+        keys(visual);
+        assert_eq!(clicks.get(), 3);
+    }
+
+    #[gpui::test]
+    fn accessibility_clients_get_the_reason_and_the_disabled_state(cx: &mut TestAppContext) {
+        type Captured = std::sync::Arc<Mutex<Vec<accesskit::Node>>>;
+        struct Probe(Captured);
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let captured = self.0.clone();
+                canvas(
+                    move |_, window, cx| {
+                        *captured.lock().unwrap() = [None, Some(Blocker::NoShortcut)]
+                            .map(|blocker| {
+                                let mut node = accesskit::Node::new(Role::Button);
+                                describe(button("probe", "Record"), blocker)
+                                    .render(window, cx)
+                                    .into_element()
+                                    .write_a11y_info(&mut node);
+                                node
+                            })
+                            .into();
+                    },
+                    |_, _, _, _| {},
+                )
+            }
+        }
+
+        let captured = Captured::default();
+        let result = captured.clone();
+        let (_, visual) = cx.add_window_view(move |_, _| Probe(captured));
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let nodes = result.lock().unwrap();
+        assert!(!nodes[0].is_disabled());
+        assert_eq!(nodes[0].description(), None);
+        assert!(nodes[1].is_disabled());
+        assert_eq!(nodes[1].label(), Some("Record"));
+        assert_eq!(
+            nodes[1].description(),
+            Some("Dictation has no shortcut. Add one in Settings → Dictation.")
+        );
+    }
+
+    #[test]
+    fn every_blocker_gives_a_reason_and_a_remedy() {
+        use Blocker::*;
+        for blocker in [
+            Quitting,
+            InstallingUpdate,
+            RecordingMeeting,
+            SavingMeeting,
+            NoActiveMeeting,
+            SavingRecordingSettings,
+            CheckingMicrophones,
+            MicrophoneCheckFailed,
+            NoMicrophoneFound,
+            NoMicrophoneChosen,
+            ChosenMicrophoneUnavailable,
+            NotOnThisPlatform,
+            DictationAlreadyOn,
+            DictationOff,
+            DictationStopping,
+            RecordingShortcut,
+            NoShortcut,
+            ShortcutsOff,
+            CheckingLoginItem,
+            LoadingRecentMeetings,
+            PlayingAudio,
+            WorkInProgress,
+            ModelNotReady,
+        ] {
+            assert!(blocker.reason().ends_with('.'), "{blocker:?}");
+            assert!(blocker.remedy().ends_with('.'), "{blocker:?}");
+        }
+    }
+}

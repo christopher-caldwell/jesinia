@@ -1410,3 +1410,11 @@ No frame built more than 13 rows at either size. Process CPU for the whole workl
 Reading these: the old wheel steps stopped at the end of its 40-row page, so the two wheel figures do not cover the same rows. Open times at 845 varied from 12 to 38 ms on the old reader. The 10,000-row filter reset and width change are about 0.3 and 0.5 ms slower, since they now touch every row. Frames are drawn but not presented, so GPU time, display latency and dropped frames are not measured.
 
 Not exercised: the running app on a display, trackpad momentum, a physical keyboard, VoiceOver or a real transcript. The reader has no scroll bar, so reaching a far place takes scrolling, Home or End, or search. Page keys need keyboard focus somewhere in the recording view. Scrolling into rows never drawn uses estimates, so the distance covered is approximate. The separate preview of a new transcript still has its own 40-row pages.
+
+### Disabled controls, part 7a, December 30, 2026
+
+Recording, dictation, their settings and the native status menu now take enabled state and explanation from one decision ([disabled controls](disabled-controls.md), which also lists what is left). Availability conditions are unchanged.
+
+Synthetic GPUI tests move the pointer over disabled controls and find the explanation, check that bounds do not change between states, that clicks, Enter and Space do nothing and do not reach a parent, that a changed reason replaces an open tooltip, and that the control node carries the disabled flag and description. A desktop test with the simulated helper covers missing and unavailable microphones, microphone checking, recording, saving, no shortcut, shortcuts off, shortcut recording, other work and update installation, with the same reasons in the status menu state. Row visibility and blockers for the status menu are tested as a function; the AppKit items themselves are not created in tests. One headless render confirmed the tooltip wraps and is legible. The workspace suite passed 523 tests with 8 ignored and Clippy passed with warnings denied.
+
+Not exercised: the running app, a physical pointer or keyboard, VoiceOver, or hovering a disabled item in the real status menu.

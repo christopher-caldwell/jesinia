@@ -360,7 +360,7 @@ impl Workbench {
                     )
                     .when(playing && short, |row| row.child(stop()))
                     .when(
-                        activity.stop_meeting && (short || self.area != Area::Capture),
+                        activity.stop_meeting.is_none() && (short || self.area != Area::Capture),
                         |row| {
                             row.child(
                                 div()

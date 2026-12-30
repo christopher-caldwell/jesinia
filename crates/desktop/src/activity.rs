@@ -127,11 +127,12 @@ pub(super) struct Activity {
     pub(super) failed: bool,
     pub(super) capture_attention: bool,
     pub(super) recovery_attention: bool,
-    pub(super) enable_dictation: bool,
-    pub(super) disable_dictation: bool,
-    pub(super) start_meeting: bool,
-    pub(super) stop_meeting: bool,
-    pub(super) quit: bool,
+    /// Each command carries what blocks it, so menus can say why.
+    pub(super) enable_dictation: Option<Blocker>,
+    pub(super) disable_dictation: Option<Blocker>,
+    pub(super) start_meeting: Option<Blocker>,
+    pub(super) stop_meeting: Option<Blocker>,
+    pub(super) quit: Option<Blocker>,
 }
 
 impl Activity {
@@ -200,11 +201,11 @@ impl Workbench {
             capture_attention: self.capture_setup.saved_warning.is_some()
                 || !jesinia_presentation::capture_health::live_warnings(&self.meeting_health())
                     .is_empty(),
-            enable_dictation: self.can_enable_dictation(),
-            disable_dictation: self.can_disable_dictation(),
-            start_meeting: self.can_start_meeting(),
-            stop_meeting: self.can_stop_meeting(),
-            quit: !self.quit.in_progress() && !self.update_installing,
+            enable_dictation: self.dictation_enable_blocker(),
+            disable_dictation: self.dictation_disable_blocker(),
+            start_meeting: self.meeting_start_blocker(),
+            stop_meeting: self.meeting_stop_blocker(),
+            quit: self.shutdown_blocker(),
         }
     }
 }

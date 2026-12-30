@@ -113,7 +113,7 @@ fn interrupted_capture_startup_busy_review_and_scoped_import() {
         cx.update(|cx| {
             let state = view.read(cx);
             assert_eq!(state.capture_recovery.count(), 0);
-            assert!(state.activity().start_meeting);
+            assert!(state.activity().start_meeting.is_none());
             assert!(!state.activity().recovery_attention);
         });
     }
@@ -126,8 +126,8 @@ fn interrupted_capture_startup_busy_review_and_scoped_import() {
         let state = view.read(cx);
         assert!(state.area == Area::Library);
         assert!(state.activity().recovery_attention);
-        assert!(state.activity().start_meeting);
-        assert!(state.activity().enable_dictation);
+        assert!(state.activity().start_meeting.is_none());
+        assert!(state.activity().enable_dictation.is_none());
     });
     assert!(
         runtime

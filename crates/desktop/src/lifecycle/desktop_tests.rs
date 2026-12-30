@@ -1,3 +1,5 @@
+#[path = "availability_checks.rs"]
+mod availability_checks;
 #[path = "reader_benchmark.rs"]
 mod reader_benchmark;
 #[path = "reader_checks.rs"]
@@ -266,7 +268,7 @@ fn shared_controls_survive_hidden_close_reopen_and_preserve_quit_settlement() {
     menu_action(&cx, &events, Control::EnableDictation);
     until(&cx, |state| {
         assert_ne!(state.dictation, DictationStatus::Listening);
-        state.dictation == DictationStatus::Failed && state.enable_dictation
+        state.dictation == DictationStatus::Failed && state.enable_dictation.is_none()
     });
     cx.update(|cx| {
         assert!(
@@ -287,7 +289,7 @@ fn shared_controls_survive_hidden_close_reopen_and_preserve_quit_settlement() {
     }
     until(&cx, |state| state.dictation == DictationStatus::Listening);
     for _ in 0..3 {
-        assert!(hide_and_reopen(&mut visual).disable_dictation);
+        assert!(hide_and_reopen(&mut visual).disable_dictation.is_none());
         cx.update(|cx| {
             assert!(Arc::ptr_eq(
                 owner.read(cx).dictation_stop.as_ref().unwrap(),
@@ -307,7 +309,7 @@ fn shared_controls_survive_hidden_close_reopen_and_preserve_quit_settlement() {
     fs::write(root.join("fail-record"), []).unwrap();
     window_action(&cx, Control::StartMeeting);
     until(&cx, |state| {
-        state.meeting == MeetingStatus::Failed && state.start_meeting
+        state.meeting == MeetingStatus::Failed && state.start_meeting.is_none()
     });
     assert!(read(&cx).needs_attention());
     fs::remove_file(root.join("fail-record")).unwrap();
@@ -334,7 +336,7 @@ fn shared_controls_survive_hidden_close_reopen_and_preserve_quit_settlement() {
     for _ in 0..3 {
         let hidden = hide_and_reopen(&mut visual);
         assert_eq!(hidden.meeting, MeetingStatus::Recording);
-        assert!(hidden.stop_meeting);
+        assert!(hidden.stop_meeting.is_none());
         cx.update(|cx| {
             assert!(Arc::ptr_eq(
                 owner.read(cx).capture_stop.as_ref().unwrap(),
@@ -345,7 +347,7 @@ fn shared_controls_survive_hidden_close_reopen_and_preserve_quit_settlement() {
     cx.simulate_window_visibility_change(window, WindowVisibility::Hidden);
     window_action(&cx, Control::StopMeeting);
     assert_eq!(read(&cx).meeting, MeetingStatus::Saving);
-    assert!(!read(&cx).stop_meeting);
+    assert!(read(&cx).stop_meeting.is_some());
     menu_action(&cx, &events, Control::StopMeeting);
     until(&cx, |state| state.meeting == MeetingStatus::Idle);
     assert_eq!(
@@ -366,7 +368,7 @@ fn shared_controls_survive_hidden_close_reopen_and_preserve_quit_settlement() {
         .unwrap();
     cx.run_until_parked();
     assert!(
-        read(&cx).stop_meeting,
+        read(&cx).stop_meeting.is_none(),
         "a former session cannot change the current one"
     );
     menu_action(&cx, &events, Control::StopMeeting);
@@ -378,11 +380,13 @@ fn shared_controls_survive_hidden_close_reopen_and_preserve_quit_settlement() {
     menu_action(&cx, &events, Control::Quit);
     assert!(cx.has_pending_prompt());
     cx.simulate_prompt_answer("Cancel");
-    until(&cx, |state| state.quit && state.stop_meeting);
+    until(&cx, |state| {
+        state.quit.is_none() && state.stop_meeting.is_none()
+    });
     menu_action(&cx, &events, Control::Quit);
     cx.simulate_prompt_answer("Stop and Save");
     until(&cx, |state| {
-        !state.quit && state.meeting == MeetingStatus::Idle
+        state.quit.is_some() && state.meeting == MeetingStatus::Idle
     });
     cx.update(|cx| assert!(owner.read(cx).quit.phase == QuitPhase::Exiting));
     runtime.block_on(async {
@@ -445,7 +449,7 @@ fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
     visual.simulate_resize(gpui::size(gpui::px(560.), gpui::px(420.)));
     menu_action(&cx, &events, Control::StartMeeting);
     until(&cx, |state| state.meeting == MeetingStatus::Recording);
-    assert!(read(&cx).stop_meeting);
+    assert!(read(&cx).stop_meeting.is_none());
     assert!(!read(&cx).needs_attention());
     cx.update(|cx| assert_eq!(owner.read(cx).meeting_health()["elapsed_seconds"], 7201));
     let directory = fs::read_dir(root.join("captures"))
@@ -463,7 +467,7 @@ fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
     fs::write(root.join("degrade"), []).unwrap();
     until(&cx, |state| {
         let health = cx.update(|cx| owner.read(cx).meeting_health());
-        assert!(state.stop_meeting);
+        assert!(state.stop_meeting.is_none());
         health["microphone"]["terminal_code"] == "disconnected" && state.needs_attention()
     });
     let warnings = cx.update(|cx| capture_health::live_warnings(&owner.read(cx).meeting_health()));
@@ -487,7 +491,7 @@ fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
     assert!(visual.debug_bounds("saving-notice").is_none());
     fs::write(root.join("force-stop"), []).unwrap();
     until(&cx, |state| state.meeting == MeetingStatus::Saving);
-    assert!(!read(&cx).stop_meeting);
+    assert!(read(&cx).stop_meeting.is_some());
     // Saving explains itself and leaves no empty bordered health panel.
     cx.update(|cx| owner.update(cx, |_, cx| cx.notify()));
     visual.run_until_parked();
@@ -541,7 +545,7 @@ fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
     fs::remove_file(root.join("health-fixture")).unwrap();
     visual.simulate_visibility_change(WindowVisibility::Visible);
     cx.update(|cx| owner.update(cx, |view, cx| view.navigate(Area::Capture, cx)));
-    until(&cx, |state| state.start_meeting);
+    until(&cx, |state| state.start_meeting.is_none());
     menu_action(&cx, &events, Control::StartMeeting);
     assert!(
         !read(&cx).capture_attention,
@@ -576,7 +580,7 @@ fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
     fs::write(root.join("no-audio"), []).unwrap();
     menu_action(&cx, &events, Control::StartMeeting);
     until(&cx, |state| {
-        state.meeting == MeetingStatus::Failed && state.start_meeting
+        state.meeting == MeetingStatus::Failed && state.start_meeting.is_none()
     });
     cx.update(|cx| {
         let view = owner.read(cx);
@@ -748,7 +752,7 @@ fn silent_startup_uses_prerequisites_and_acknowledged_listener_state() {
         activity.dictation == DictationStatus::Listening
     });
     assert_eq!(listener_preferences(root).unwrap(), saved);
-    assert!(!read(&cx).enable_dictation);
+    assert!(read(&cx).enable_dictation.is_some());
     window_action(&cx, Control::DisableDictation);
     until(&cx, |activity| activity.dictation == DictationStatus::Off);
     assert!(!listener_preferences(root).unwrap().listener_requested);
@@ -921,12 +925,12 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
 
     window_action(&cx, Control::StartMeeting);
     until(&cx, |state| {
-        state.meeting == MeetingStatus::Recording && state.stop_meeting
+        state.meeting == MeetingStatus::Recording && state.stop_meeting.is_none()
     });
     window_action(&cx, Control::StopMeeting);
     let a = next_run(&cx, &mut started);
     until(&cx, |state| {
-        state.meeting == MeetingStatus::Idle && state.start_meeting
+        state.meeting == MeetingStatus::Idle && state.start_meeting.is_none()
     });
     until(&cx, |_| {
         cx.update(|cx| {
@@ -976,7 +980,7 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
     assert!(!visual.update(|window, _| window.is_visible()));
     menu_action(&cx, &events, Control::StartMeeting);
     until(&cx, |state| {
-        state.meeting == MeetingStatus::Recording && state.stop_meeting
+        state.meeting == MeetingStatus::Recording && state.stop_meeting.is_none()
     });
     assert_eq!(run(&a.id).status, "running");
     cx.update(|cx| assert_eq!(owner.read(cx).activity_count(), 2));
@@ -995,7 +999,7 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
     });
     menu_action(&cx, &events, Control::StopMeeting);
     until(&cx, |state| {
-        state.meeting == MeetingStatus::Idle && state.start_meeting
+        state.meeting == MeetingStatus::Idle && state.start_meeting.is_none()
     });
     until(&cx, |_| {
         cx.update(|cx| {
@@ -1193,12 +1197,12 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
 
     menu_action(&cx, &events, Control::StartMeeting);
     until(&cx, |state| {
-        state.meeting == MeetingStatus::Recording && state.stop_meeting
+        state.meeting == MeetingStatus::Recording && state.stop_meeting.is_none()
     });
     menu_action(&cx, &events, Control::Quit);
     cx.simulate_prompt_answer("Stop and Save");
     until(&cx, |state| {
-        state.meeting == MeetingStatus::Idle && !state.quit
+        state.meeting == MeetingStatus::Idle && state.quit.is_some()
     });
     let c: Recording = recordings()
         .into_iter()

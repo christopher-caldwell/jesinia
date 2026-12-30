@@ -313,18 +313,21 @@ impl Workbench {
             .gap_1()
             .children(options.into_iter().enumerate().map(|(index, option)| {
                 let change = ModelChange::Meeting(option.id);
-                recording_radio(
+                let blocker = (!option.available)
+                    .then_some(Blocker::ModelNotReady)
+                    .or_else(|| self.busy_blocker());
+                let radio = recording_radio(
                     ("meeting-model", index),
                     option.label.clone(),
                     option.checked,
                 )
                 .set_position(index + 1, count)
-                .disabled(self.busy() || !option.available)
                 .child(radio_mark(option.checked))
                 .child(option.label)
                 .on_change(radio_listener(cx, move |this, _, cx| {
                     this.change_models(change.clone(), cx);
-                }))
+                }));
+                gated(("meeting-model-gate", index), radio, blocker)
             }));
         let mut rows = vec![div().py_2().child(radios)];
         if unavailable || follows_missing {
@@ -372,16 +375,17 @@ impl Workbench {
                 div()
                     .flex()
                     .flex_col()
-                    .child(
+                    .child(gated(
+                        ("dictation-residency-gate", index),
                         recording_radio(("dictation-residency", index), label, checked)
                             .set_position(index + 1, choices.len())
-                            .disabled(self.busy())
                             .child(radio_mark(checked))
                             .child(label)
                             .on_change(radio_listener(cx, move |this, _, cx| {
                                 this.change_models(ModelChange::Residency(value), cx);
                             })),
-                    )
+                        self.busy_blocker(),
+                    ))
                     // Lines up with the text beside the radio mark.
                     .child(supporting(detail).pl(px(30.)).pr_2())
             }));

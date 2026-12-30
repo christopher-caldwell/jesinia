@@ -1,5 +1,6 @@
 mod activity;
 mod analysis;
+mod availability;
 mod capture_recovery;
 mod capture_view;
 mod conversation;
@@ -30,6 +31,7 @@ mod transcript_review;
 mod ui;
 #[cfg(target_os = "macos")]
 mod updates;
+use availability::{Blocker, gated};
 use capture_recovery::DictationCaptureEvent;
 use gpui::{div, prelude::*, px, rgb, size, *};
 use gpui_base::Button;
