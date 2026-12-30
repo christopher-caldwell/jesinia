@@ -1,6 +1,6 @@
 use async_trait::async_trait;
-use parakeet_application::{CapabilityError, settings::TextTransformation};
-use parakeet_domain::PromptProfile;
+use jesinia_application::{CapabilityError, settings::TextTransformation};
+use jesinia_domain::PromptProfile;
 use std::{process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},

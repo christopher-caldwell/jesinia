@@ -1,6 +1,6 @@
 use async_trait::async_trait;
-use parakeet_application::{capture::*, *};
-use parakeet_domain::*;
+use jesinia_application::{capture::*, *};
+use jesinia_domain::*;
 use serde_json::{Value, json};
 use std::{
     os::unix::process::ExitStatusExt,
@@ -15,24 +15,103 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command,
+    time::Instant,
 };
+
+mod recovery;
+pub use recovery::{CaptureDiscoveryPriority, LocalCaptureSourceInspection};
+pub(crate) use recovery::{inspect_exact_capture, maintenance_capture_available};
+
+struct CaptureWatchdog {
+    started: Instant,
+    finite_deadline: Option<Instant>,
+    heartbeat: Option<Instant>,
+    stopping: Option<Instant>,
+}
+
+impl CaptureWatchdog {
+    fn new(duration: CaptureDuration, now: Instant) -> Self {
+        Self {
+            started: now,
+            finite_deadline: duration
+                .maximum_seconds()
+                .map(|seconds| now + Duration::from_secs(seconds + 20)),
+            heartbeat: None,
+            stopping: None,
+        }
+    }
+
+    fn event(&mut self, event: &str, now: Instant) {
+        match event {
+            "capture_started" => self.heartbeat = Some(now),
+            "health" if self.heartbeat.is_some() => self.heartbeat = Some(now),
+            "capture_finalizing" | "completed" => self.stop(now),
+            _ => {}
+        }
+    }
+
+    fn stop(&mut self, now: Instant) {
+        self.stopping.get_or_insert(now);
+    }
+
+    fn expired(&self, now: Instant) -> Option<CaptureStopReason> {
+        if let Some(stopping) = self.stopping {
+            return (now.saturating_duration_since(stopping) >= Duration::from_secs(10))
+                .then_some(CaptureStopReason::StopTimeout);
+        }
+        if let Some(heartbeat) = self.heartbeat {
+            if now.saturating_duration_since(heartbeat) >= Duration::from_secs(10) {
+                return Some(CaptureStopReason::HeartbeatTimeout);
+            }
+        } else if now.saturating_duration_since(self.started) >= Duration::from_secs(20) {
+            return Some(CaptureStopReason::StartupTimeout);
+        }
+        self.finite_deadline
+            .filter(|deadline| now >= *deadline)
+            .map(|_| CaptureStopReason::StopTimeout)
+    }
+}
+
+async fn write_controller_stop(directory: &std::path::Path, reason: CaptureStopReason) {
+    // There may already be too little space for a recovery receipt. Preserve
+    // the original error and the audio in that case.
+    let path = directory.join("controller-stop.json");
+    if let Ok(mut file) = tokio::fs::File::create(path).await
+        && let Ok(data) = serde_json::to_vec(&json!({"stop_reason": reason}))
+        && file.write_all(&data).await.is_ok()
+    {
+        let _ = file.sync_all().await;
+    }
+}
 
 fn capture_failure(status: std::process::ExitStatus, microphone: bool) -> &'static str {
     // An abort may come from TCC before the bridge can emit an event. The
     // signal alone cannot distinguish a privacy violation from another crash.
     if microphone && status.signal() == Some(libc::SIGABRT) {
-        "Microphone capture aborted. Check the macOS crash report. If it mentions NSMicrophoneUsageDescription, launch Parakeet Local from Finder or run the CLI in Terminal so macOS can request microphone access"
+        "Microphone capture aborted. Check the macOS crash report. If it mentions NSMicrophoneUsageDescription, launch Jesinia from Finder or run the CLI in Terminal so macOS can request microphone access"
     } else {
         "native capture failed"
     }
 }
 
+type MeetingProgressObserver = dyn Fn(&Arc<AtomicBool>, MeetingCaptureProgress) + Send + Sync;
+
 #[derive(Clone)]
 pub struct NativeBridge {
     state: Arc<std::sync::Mutex<Value>>,
+    meeting_progress: Option<Arc<MeetingProgressObserver>>,
+    discovery_priority: Option<Arc<CaptureDiscoveryPriority>>,
     pub executable: PathBuf,
     pub root: PathBuf,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeetingCaptureProgress {
+    Starting,
+    Recording,
+    Saving,
+}
+
 impl NativeBridge {
     pub fn new(executable: PathBuf, root: PathBuf) -> Self {
         Self {
@@ -41,6 +120,36 @@ impl NativeBridge {
             state: Arc::new(std::sync::Mutex::new(
                 json!({"event":"idle","state":"idle"}),
             )),
+            meeting_progress: None,
+            discovery_priority: None,
+        }
+    }
+
+    pub fn with_discovery_priority(mut self, priority: Arc<CaptureDiscoveryPriority>) -> Self {
+        self.discovery_priority = Some(priority);
+        self
+    }
+
+    /// Observe status initialization, first audio and the transition to saving.
+    /// The stop token identifies the request that produced the event.
+    pub fn with_meeting_progress(
+        mut self,
+        observe: impl Fn(&Arc<AtomicBool>, MeetingCaptureProgress) + Send + Sync + 'static,
+    ) -> Self {
+        self.meeting_progress = Some(Arc::new(observe));
+        self
+    }
+
+    fn capture_failed(&self, reason: CaptureStopReason) {
+        if let Ok(mut state) = self.state.lock() {
+            state["event"] = json!("failed");
+            state["state"] = json!("failed");
+            state["stop_reason"] = json!(reason);
+            for source in ["microphone", "system"] {
+                if let Some(health) = state[source].as_object_mut() {
+                    health.insert("is_receiving".into(), json!(false));
+                }
+            }
         }
     }
     pub async fn query(&self, mode: &str) -> Result<Value, CapabilityError> {
@@ -65,7 +174,7 @@ impl NativeBridge {
         target: &gestures::InsertionTarget,
         text: &str,
         expires_at: f64,
-    ) -> Result<parakeet_application::dictation::InsertionReport, CapabilityError> {
+    ) -> Result<jesinia_application::dictation::InsertionReport, CapabilityError> {
         tokio::fs::create_dir_all(&self.root)
             .await
             .map_err(CapabilityError::new)?;
@@ -107,19 +216,26 @@ impl NativeBridge {
                 ),
             ));
         }
-        if result["inserted"] != true {
+        let inserted = result["inserted"].as_bool();
+        let report: jesinia_application::dictation::InsertionReport =
+            serde_json::from_value(result).map_err(CapabilityError::new)?;
+        let confirmed = report.confirmed() && inserted == Some(true);
+        let dispatched = report.method == "clipboard"
+            && report.verification == "paste_dispatched"
+            && inserted == Some(false);
+        if !confirmed && !dispatched {
             return Err(CapabilityError::message(
                 "insertion did not report success; inspect original target before retrying",
             ));
         }
-        serde_json::from_value(result).map_err(CapabilityError::new)
+        Ok(report)
     }
 }
 #[async_trait]
-impl parakeet_application::dictation::TextInsertionRecovery for NativeBridge {
+impl jesinia_application::dictation::TextInsertionRecovery for NativeBridge {
     async fn recover(
         &self,
-    ) -> Result<parakeet_application::dictation::InsertionRecoveryReport, CapabilityError> {
+    ) -> Result<jesinia_application::dictation::InsertionRecoveryReport, CapabilityError> {
         let directory = self.root.join("clipboard-recovery");
         if !directory.exists() {
             return Ok(Default::default());
@@ -157,185 +273,43 @@ impl AudioCapture for NativeBridge {
     async fn permissions(&self) -> Result<Value, CapabilityError> {
         self.query("permissions").await
     }
-    async fn recoverable(&self) -> Result<Value, CapabilityError> {
-        let mut sessions = vec![];
-        let root = self.root.join("captures");
-        if !root.exists() {
-            return Ok(json!({"sessions":sessions}));
-        }
-        let mut directories = tokio::fs::read_dir(root)
-            .await
-            .map_err(CapabilityError::new)?;
-        while let Some(entry) = directories
-            .next_entry()
-            .await
-            .map_err(CapabilityError::new)?
-        {
-            if !entry
-                .file_type()
-                .await
-                .map_err(CapabilityError::new)?
-                .is_dir()
-            {
-                continue;
-            }
-            let directory = entry.path();
-            let manifest = directory.join("manifest.json").exists();
-            let metadata = directory.join("meeting-recording-metadata.json").exists();
-            let has_audio = directory.join("microphone-raw.caf").exists()
-                || directory.join("system-raw.caf").exists();
-            sessions.push(json!({"directory":directory,"manifest":manifest,"metadata":metadata,"has_audio":has_audio,"state":if manifest&&metadata{"finalized_or_partial_inspect_capture_report"}else{"interrupted_recoverable_do_not_delete"}}));
-        }
-        Ok(json!({"sessions":sessions}))
-    }
-    async fn recover(&self, directory: &std::path::Path) -> Result<ImportBundle, CapabilityError> {
-        let base =
-            std::fs::canonicalize(self.root.join("captures")).map_err(CapabilityError::new)?;
-        let directory = std::fs::canonicalize(directory).map_err(CapabilityError::new)?;
-        if !directory.starts_with(&base) || directory == base {
-            return Err(CapabilityError::message(
-                "recovery is restricted to this application's capture directories; external recordings are never repaired",
-            ));
-        }
-        let lease = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.root.join("capture.lock"))
-            .map_err(CapabilityError::new)?;
-        fs2::FileExt::try_lock_exclusive(&lease).map_err(|_| {
-            CapabilityError::message("capture is active; recovery cannot touch a live session")
-        })?;
-        let options: Value = serde_json::from_slice(
-            &tokio::fs::read(directory.join("session.json"))
-                .await
-                .map_err(CapabilityError::new)?,
-        )
-        .map_err(CapabilityError::new)?;
-        let events = tokio::fs::read_to_string(directory.join("events.jsonl"))
-            .await
-            .unwrap_or_default();
-        let events: Vec<Value> = events
-            .lines()
-            .filter_map(|s| serde_json::from_str(s).ok())
-            .collect();
-        let mut alignment = serde_json::Map::new();
-        let mut maximum = None::<i64>;
-        let mut unknown = false;
-        let mut usable = 0;
-        for source in ["microphone", "system"] {
-            let path = directory.join(format!("{source}-raw.caf"));
-            if !path.exists() {
-                continue;
-            }
-            let probe = crate::audio::probe(&path).await?;
-            let duration = probe["duration_ms"]
-                .as_i64()
-                .ok_or_else(|| CapabilityError::message("recovered audio has unknown duration"))?;
-            if duration <= 0 {
-                continue;
-            }
-            let first = events
-                .iter()
-                .find(|e| e["event"] == "first_buffer" && e["source"] == source);
-            let offset = first.and_then(|e| e["start_offset_ms"].as_i64());
-            if let Some(o) = offset {
-                maximum = Some(maximum.unwrap_or(0).max(o + duration));
-            } else {
-                unknown = true;
-            }
-            let rate = probe["sample_rate"].as_u64().unwrap_or(48000);
-            alignment.insert(source.into(),json!({"startOffsetMs":offset,"sampleRate":rate,"writtenFrameCount":duration as u64*rate/1000,"recoveredMediaDurationMs":duration,"gaps":"unknown_after_interruption"}));
-            usable += 1;
-        }
-        if usable == 0 {
-            return Err(CapabilityError::message(
-                "no decodable retained audio; all files preserved",
-            ));
-        }
-        let metadata = json!({"sourceAlignment":alignment,"requestedMicrophoneUID":options["microphone_uid"],"requestedSystemAudio":options["system_audio"],"recovered":true,"errors":["Interrupted capture: coverage and stream gaps require inspection"]});
-        let manifest = json!({"schema":"com.parakeet.local.capture","schemaVersion":1,"meeting":{"id":options["id"],"title":options["title"],"createdAt":options["created_at"],"durationMs":if unknown{None}else{maximum}}});
-        for (name, value) in [
-            ("meeting-recording-metadata.json", metadata),
-            ("manifest.json", manifest),
-        ] {
-            let path = directory.join(name);
-            if path.exists() {
-                let preserved = directory.join(format!("pre-recovery-{}-{name}", new_id()));
-                tokio::fs::copy(&path, preserved)
-                    .await
-                    .map_err(CapabilityError::new)?;
-            }
-            let tmp = directory.join(format!("{name}.partial"));
-            tokio::fs::write(
-                &tmp,
-                serde_json::to_vec_pretty(&value).map_err(CapabilityError::new)?,
-            )
-            .await
-            .map_err(CapabilityError::new)?;
-            tokio::fs::rename(tmp, path)
-                .await
-                .map_err(CapabilityError::new)?;
-        }
-        let mut discovery = crate::artifacts::MacParakeetArtifacts
-            .discover(&directory)
-            .await?;
-        let mut bundle = discovery
-            .recordings
-            .pop()
-            .ok_or_else(|| CapabilityError::message("recovery artifacts cannot be normalized"))?;
-        bundle
-            .warnings
-            .push("Recovered partial capture; timeline gaps may be unknown".into());
-        bundle.recording.metadata["state"] = json!("recovered_partial");
-        bundle.recording.metadata["capture_mode"] = json!(if options["dictation"] == true {
-            "dictation"
-        } else {
-            "meeting"
-        });
-        if let Some(is_fallback) = options["app_fallback_title"].as_bool() {
-            bundle.recording.metadata["app_fallback_title"] = json!(is_fallback);
-        }
-        bundle.recording.metadata["requested_final_transcription"] =
-            options["final_transcription"].clone();
-        Ok(bundle)
-    }
     async fn record(
         &self,
         request: &CaptureRecordingInput,
         stop: Arc<AtomicBool>,
-    ) -> Result<ImportBundle, CapabilityError> {
+    ) -> Result<CapturedAudio, CapabilityError> {
+        request.validate().map_err(CapabilityError::new)?;
         tokio::fs::create_dir_all(&self.root)
             .await
             .map_err(CapabilityError::new)?;
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(self.root.join("capture.lock"))
-            .map_err(CapabilityError::new)?;
-        fs2::FileExt::try_lock_exclusive(&lock)
-            .map_err(|e| CapabilityError::message(format!("another process owns capture: {e}")))?;
+        let mut lock = if let Some(priority) = &self.discovery_priority {
+            priority.acquire_capture(&self.root).await?
+        } else {
+            recovery::CaptureLock::for_recording(&self.root)?
+        };
         if let Ok(mut state) = self.state.lock() {
             *state = json!({"event":"starting","state":"starting","first_buffer_ready":false,"requested_microphone_uid":request.microphone_uid,"requested_system_audio":request.system_audio});
         }
-        let id = new_id();
-        let directory = self.root.join("captures").join(&id);
-        tokio::fs::create_dir_all(&directory)
-            .await
-            .map_err(CapabilityError::new)?;
+        let dictating = request.release.is_some();
+        let progress = self.meeting_progress.as_ref().filter(|_| !dictating);
+        if let Some(observe) = progress {
+            observe(&stop, MeetingCaptureProgress::Starting);
+        }
+        let id = CaptureSessionId::parse(&new_id()).map_err(CapabilityError::new)?;
+        let directory = self.root.join("captures").join(id.as_str());
+        lock.create_session_directory(id.clone())?;
         let options = directory.join("session.json");
         let created_at = now();
-        let value = json!({"id":id,"created_at":created_at,"directory":directory,"title":request.title,"microphone_uid":request.microphone_uid,"system_audio":request.system_audio,"maximum_seconds":request.maximum_seconds,"final_transcription":request.final_transcription,"app_fallback_title":request.app_fallback_title,"dictation":request.release.is_some(),"state":"starting"});
+        let value = json!({"id":id,"created_at":created_at,"directory":directory,"title":request.title,"microphone_uid":request.microphone_uid,"system_audio":request.system_audio,"duration":request.duration,"maximum_seconds":request.duration.maximum_seconds(),"final_transcription":request.final_transcription,"app_fallback_title":request.app_fallback_title,"dictation":request.release.is_some(),"state":"starting"});
         tokio::fs::write(
             &options,
             serde_json::to_vec_pretty(&value).map_err(CapabilityError::new)?,
         )
         .await
         .map_err(CapabilityError::new)?;
-        let mut child = Command::new(&self.executable)
+        let mut command = Command::new(&self.executable);
+        lock.inherit_in(&mut command);
+        let mut child = command
             // Terminal Ctrl-C must reach the controller first so the writer can finalize.
             .process_group(0)
             .arg("record")
@@ -354,37 +328,61 @@ impl AudioCapture for NativeBridge {
             .stdout
             .take()
             .ok_or_else(|| CapabilityError::message("capture event pipe unavailable"))?;
-        let dictating = request.release.is_some();
+        let user_stopped = request.duration == CaptureDuration::UserStopped;
         let event_path = directory.join("events.jsonl");
         let state = self.state.clone();
-        let events = tokio::spawn(async move {
+        let mut first_audio = progress.cloned();
+        let capture_token = stop.clone();
+        let watchdog = Arc::new(std::sync::Mutex::new(CaptureWatchdog::new(
+            request.duration,
+            Instant::now(),
+        )));
+        let event_watchdog = watchdog.clone();
+        let event_lease = lock.retain();
+        let mut events = tokio::spawn(async move {
+            let _lease = event_lease;
             let mut lines = BufReader::new(output).lines();
             let mut file = tokio::fs::File::create(event_path).await?;
             while let Some(line) = lines.next_line().await? {
-                file.write_all(line.as_bytes()).await?;
-                file.write_all(b"\n").await?;
-                if let Ok(event) = serde_json::from_str::<Value>(&line)
-                    && let Ok(mut latest) = state.lock()
+                let event = serde_json::from_str::<Value>(&line).unwrap_or(Value::Null);
+                let name = event["event"].as_str().unwrap_or("unknown");
+                // An older helper would interpret an absent duration limit as
+                // 7200 seconds. Require explicit acknowledgement in open mode.
+                if (name != "capture_started"
+                    || !user_stopped
+                    || event["duration_mode"] == "user_stopped")
+                    && let Ok(mut watchdog) = event_watchdog.lock()
                 {
-                    let name = event["event"].as_str().unwrap_or("unknown").to_owned();
+                    watchdog.event(name, Instant::now());
+                }
+                // Heartbeats are live observations. Recovery only needs transitions,
+                // first-buffer offsets, terminal reports and the finite health codes.
+                if name != "health" {
+                    file.write_all(line.as_bytes()).await?;
+                    file.write_all(b"\n").await?;
+                }
+                if let Ok(mut latest) = state.lock() {
                     let mut merged = latest.as_object().cloned().unwrap_or_default();
-                    if let Some(fields) = event.as_object() {
+                    if name == "capture_health" {
+                        let key = format!(
+                            "{}:{}",
+                            event["source"].as_str().unwrap_or("session"),
+                            event["code"].as_str().unwrap_or("unknown")
+                        );
+                        let warnings = merged.entry("health_events").or_insert_with(|| json!({}));
+                        warnings[key.as_str()] = event.clone();
+                    } else if let Some(fields) = event.as_object() {
                         for (key, value) in fields {
                             merged.insert(key.clone(), value.clone());
                         }
                     }
-                    if name == "source_failed"
-                        && let Some(source @ ("microphone" | "system")) = event["source"].as_str()
+                    if let Some(reason) = event
+                        .pointer("/report/stop_reason")
+                        .filter(|reason| reason.is_string())
                     {
-                        let mut failures = merged
-                            .get("source_failures")
-                            .and_then(Value::as_object)
-                            .cloned()
-                            .unwrap_or_default();
-                        failures.insert(source.to_owned(), event.clone());
-                        merged.insert("source_failures".into(), Value::Object(failures));
+                        merged.insert("stop_reason".into(), reason.clone());
                     }
-                    if name == "completed" || name == "failed" {
+                    if matches!(name, "capture_finalizing" | "completed" | "failed") {
                         for source in ["microphone", "system"] {
                             if let Some(health) =
                                 merged.get_mut(source).and_then(Value::as_object_mut)
@@ -398,51 +396,66 @@ impl AudioCapture for NativeBridge {
                             .get(*source)
                             .is_some_and(|health| health["is_receiving"] == true)
                     });
-                    let state = match name.as_str() {
+                    let state = match name {
                         "first_buffer" => "recording",
                         "health" if ready => "recording",
                         "health" => "waiting_or_stalled",
-                        "capture_started" => "starting",
+                        "capture_started" if ready => "recording",
+                        "capture_finalizing" => "saving",
                         "completed" => "completed",
                         "failed" => "failed",
                         "source_failed" => "source_failed",
-                        _ => "starting",
+                        _ => latest["state"].as_str().unwrap_or("starting"),
                     };
                     merged.insert("state".into(), json!(state));
                     *latest = Value::Object(merged);
-                }
-                // Dictation reports can contain device identifiers and helper errors.
-                // Keep them in the private capture directory, out of stderr.
-                if !dictating {
-                    eprintln!("capture: {line}");
+                    drop(latest);
+                    if (name == "first_buffer" || ready)
+                        && let Some(observe) = first_audio.take()
+                    {
+                        observe(&capture_token, MeetingCaptureProgress::Recording);
+                    }
                 }
             }
+            file.flush().await?;
             Ok::<_, std::io::Error>(())
         });
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_secs(request.maximum_seconds + 20);
         // Dictation has a short release-to-insert budget. Keep meeting polling
         // unchanged and wake immediately when the dictation helper exits.
-        let mut stopping = None;
+        let mut stop_sent = false;
         let status = loop {
             if let Some(status) = child.try_wait().map_err(CapabilityError::new)? {
                 break status;
             }
-            if stop.load(Ordering::SeqCst) && stopping.is_none() {
+            let now = Instant::now();
+            if stop.load(Ordering::SeqCst) && !stop_sent {
                 let command = match request.release.as_ref().and_then(|at| at.get()) {
                     Some(at) => format!("stop {at}\n"),
                     None => "stop\n".into(),
                 };
-                let _ = stdin.write_all(command.as_bytes()).await;
-                stopping = Some(tokio::time::Instant::now());
+                if let Ok(mut watchdog) = watchdog.lock() {
+                    watchdog.stop(now);
+                }
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    stdin.write_all(command.as_bytes()),
+                )
+                .await;
+                stop_sent = true;
             }
-            if tokio::time::Instant::now() >= deadline
-                || stopping.is_some_and(|time| time.elapsed() > Duration::from_secs(10))
-            {
-                let _ = child.kill().await;
+            let expired = watchdog
+                .lock()
+                .ok()
+                .and_then(|watchdog| watchdog.expired(now));
+            if let Some(reason) = expired {
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.kill()).await;
+                events.abort();
                 let _ = events.await;
+                write_controller_stop(&directory, reason).await;
+                self.capture_failed(reason);
                 return Err(CapabilityError::message(format!(
-                    "native capture did not settle; retained recovery audio in {}",
+                    "native capture did not settle ({}); retained recovery audio in {}",
+                    json!(reason),
                     directory.display()
                 )));
             }
@@ -455,23 +468,49 @@ impl AudioCapture for NativeBridge {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         };
-        events
-            .await
-            .map_err(CapabilityError::new)?
-            .map_err(CapabilityError::new)?;
+        match tokio::time::timeout(Duration::from_secs(2), &mut events).await {
+            Ok(Ok(Ok(()))) => {}
+            _ => {
+                events.abort();
+                write_controller_stop(&directory, CaptureStopReason::HelperFailed).await;
+                self.capture_failed(CaptureStopReason::HelperFailed);
+                return Err(CapabilityError::message(format!(
+                    "native capture event stream did not settle; retained session in {}",
+                    directory.display()
+                )));
+            }
+        }
         if !status.success() {
+            write_controller_stop(&directory, CaptureStopReason::HelperFailed).await;
             let explanation = self
                 .state
                 .lock()
                 .ok()
+                .filter(|s| s["event"] == "failed")
                 .and_then(|s| s["message"].as_str().map(str::to_owned))
                 .unwrap_or_else(|| {
                     capture_failure(status, request.microphone_uid.is_some()).into()
                 });
+            self.capture_failed(CaptureStopReason::HelperFailed);
             return Err(CapabilityError::message(format!(
                 "{explanation} ({status}); retained session in {}",
                 directory.display()
             )));
+        }
+        if user_stopped
+            && !watchdog
+                .lock()
+                .is_ok_and(|watchdog| watchdog.heartbeat.is_some())
+        {
+            write_controller_stop(&directory, CaptureStopReason::HelperFailed).await;
+            self.capture_failed(CaptureStopReason::HelperFailed);
+            return Err(CapabilityError::message(format!(
+                "native helper did not acknowledge user-stopped capture; retained session in {}",
+                directory.display()
+            )));
+        }
+        if let Some(observe) = progress {
+            observe(&stop, MeetingCaptureProgress::Saving);
         }
         let discovery = crate::artifacts::MacParakeetArtifacts
             .discover(&directory)
@@ -479,53 +518,108 @@ impl AudioCapture for NativeBridge {
         let mut bundle = discovery.recordings.into_iter().next().ok_or_else(|| {
             CapabilityError::message("native capture did not produce readable artifacts")
         })?;
+        if bundle.recording.source_key != id.source_key()
+            || bundle.recording.id != id.recording_id()
+            || bundle.recording.metadata["manifest"]["schemaVersion"] != 1
+            || bundle.recording.metadata["source_id"] != id.as_str()
+            || bundle.recording.metadata["capture"]
+                .get("id")
+                .is_some_and(|value| value != id.as_str())
+        {
+            self.capture_failed(CaptureStopReason::HelperFailed);
+            return Err(CapabilityError::message(format!(
+                "native capture artifacts do not match session {}; retained evidence in {}",
+                id.as_str(),
+                directory.display()
+            )));
+        }
         let report = &bundle.recording.metadata["capture"]["sourceAlignment"];
-        let has_real_frames = ["microphone", "system"].iter().any(|source| {
-            report[source]["firstBufferReceived"] == true
+        let has_usable_source = bundle.tracks.iter().any(|track| {
+            let source = match track.kind {
+                TrackKind::Microphone => "microphone",
+                TrackKind::System => "system",
+                _ => return false,
+            };
+            track.available
+                && track.duration_ms.is_some_and(|duration| duration > 0)
+                && report[source]["firstBufferReceived"] == true
                 && report[source]["writtenFrameCount"]
                     .as_u64()
-                    .is_some_and(|n| n > 0)
+                    .is_some_and(|frames| frames > 0)
         });
-        if !has_real_frames
-            || !bundle
-                .tracks
-                .iter()
-                .any(|t| t.available && t.duration_ms.is_some_and(|d| d > 0))
-        {
-            return Err(CapabilityError::message(
-                "capture has no usable audio; retained session for recovery",
-            ));
+        if !has_usable_source {
+            let stop_reason =
+                serde_json::from_value(bundle.recording.metadata["capture"]["stop_reason"].clone())
+                    .unwrap_or(CaptureStopReason::SourcesUnavailable);
+            self.capture_failed(stop_reason);
+            let reason = bundle.recording.metadata["capture"]["stop_reason"]
+                .as_str()
+                .unwrap_or("unknown");
+            return Err(CapabilityError::message(format!(
+                "capture has no usable audio ({reason}); retained session in {}",
+                directory.display()
+            )));
         }
         bundle.recording.metadata["state"] = json!(if bundle.warnings.is_empty() {
             "ready_for_transcription"
         } else {
             "partial_needs_inspection"
         });
-        Ok(bundle)
+        if !dictating {
+            // The helper has closed its writers. Sync the files before their
+            // directory entries, while this session still owns capture.
+            let files = [
+                "session.json",
+                "events.jsonl",
+                "manifest.json",
+                "meeting-recording-metadata.json",
+            ]
+            .map(|name| directory.join(name));
+            let audio = bundle
+                .tracks
+                .iter()
+                .filter(|track| track.available)
+                .map(|track| PathBuf::from(&track.path));
+            for path in files.into_iter().chain(audio).chain([
+                directory,
+                self.root.join("captures"),
+                self.root.clone(),
+            ]) {
+                let file = tokio::fs::File::open(path)
+                    .await
+                    .map_err(CapabilityError::new)?;
+                file.sync_all().await.map_err(CapabilityError::new)?;
+            }
+        }
+        lock.helper_settled();
+        Ok(CapturedAudio {
+            bundle,
+            lease: Box::new(lock),
+        })
     }
 }
 #[async_trait]
-impl parakeet_application::dictation::TextInsertion for NativeBridge {
+impl jesinia_application::dictation::TextInsertion for NativeBridge {
     async fn insert(
         &self,
         target: &gestures::InsertionTarget,
         text: &str,
         expires_at: f64,
-    ) -> Result<parakeet_application::dictation::InsertionReport, CapabilityError> {
+    ) -> Result<jesinia_application::dictation::InsertionReport, CapabilityError> {
         NativeBridge::insert(self, target, text, expires_at).await
     }
 }
 
 struct NativeShortcutStream {
-    _lease: std::fs::File,
     child: tokio::process::Child,
     lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    _lease: std::fs::File,
 }
 #[async_trait]
-impl parakeet_application::dictation::ShortcutStream for NativeShortcutStream {
+impl jesinia_application::dictation::ShortcutStream for NativeShortcutStream {
     async fn next_event(
         &mut self,
-    ) -> Result<Option<parakeet_application::dictation::ShortcutEvent>, CapabilityError> {
+    ) -> Result<Option<jesinia_application::dictation::ShortcutEvent>, CapabilityError> {
         loop {
             let Some(line) = self.lines.next_line().await.map_err(CapabilityError::new)? else {
                 let status = self.child.wait().await.map_err(CapabilityError::new)?;
@@ -552,14 +646,54 @@ impl parakeet_application::dictation::ShortcutStream for NativeShortcutStream {
     }
 }
 #[async_trait]
-impl parakeet_application::dictation::GlobalShortcuts for NativeBridge {
+impl jesinia_application::dictation::GlobalShortcuts for NativeBridge {
     async fn listen(
         &self,
         bindings: &[gestures::Shortcut],
-    ) -> Result<Box<dyn parakeet_application::dictation::ShortcutStream>, CapabilityError> {
-        tokio::fs::create_dir_all(&self.root)
-            .await
-            .map_err(CapabilityError::new)?;
+    ) -> Result<Box<dyn jesinia_application::dictation::ShortcutStream>, CapabilityError> {
+        self.start_shortcuts(bindings, None).await
+    }
+
+    async fn listen_without_prompt(
+        &self,
+        bindings: &[gestures::Shortcut],
+        microphone_uid: &str,
+    ) -> Result<Box<dyn jesinia_application::dictation::ShortcutStream>, CapabilityError> {
+        let device_list = self.query("devices").await?;
+        let present = device_list["devices"].as_array().is_some_and(|devices| {
+            devices
+                .iter()
+                .any(|device| device["uid"].as_str() == Some(microphone_uid))
+        });
+        if !present {
+            return Err(CapabilityError::message(
+                "The selected microphone is unavailable",
+            ));
+        }
+        let permissions = self.query("permissions").await?;
+        if permissions["microphone_status"].as_u64() != Some(3)
+            || permissions["accessibility"].as_bool() != Some(true)
+            || permissions["input_monitoring"].as_bool() != Some(true)
+        {
+            return Err(CapabilityError::message(
+                "Dictation needs Microphone, Accessibility and Input Monitoring permissions",
+            ));
+        }
+        self.start_shortcuts(bindings, Some(microphone_uid)).await
+    }
+}
+
+impl NativeBridge {
+    async fn start_shortcuts(
+        &self,
+        bindings: &[gestures::Shortcut],
+        silent_microphone: Option<&str>,
+    ) -> Result<Box<dyn jesinia_application::dictation::ShortcutStream>, CapabilityError> {
+        if silent_microphone.is_none() {
+            tokio::fs::create_dir_all(&self.root)
+                .await
+                .map_err(CapabilityError::new)?;
+        }
         let lease = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -572,16 +706,21 @@ impl parakeet_application::dictation::GlobalShortcuts for NativeBridge {
                 "another process owns global dictation shortcuts: {e}"
             ))
         })?;
-        let file = self.root.join(format!("hotkeys-{}.json", new_id()));
-        tokio::fs::write(
-            &file,
-            serde_json::to_vec(bindings).map_err(CapabilityError::new)?,
-        )
-        .await
-        .map_err(CapabilityError::new)?;
-        let mut child = Command::new(&self.executable)
-            .arg("hotkeys")
-            .arg(&file)
+        let mut file = tempfile::Builder::new()
+            .prefix("hotkeys-")
+            .tempfile_in(&self.root)
+            .map_err(CapabilityError::new)?;
+        serde_json::to_writer(file.as_file_mut(), bindings).map_err(CapabilityError::new)?;
+        let mut command = Command::new(&self.executable);
+        match silent_microphone {
+            Some(uid) => {
+                command.arg("hotkeys-silent").arg(file.path()).arg(uid);
+            }
+            None => {
+                command.arg("hotkeys").arg(file.path());
+            }
+        }
+        let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true)
@@ -591,17 +730,38 @@ impl parakeet_application::dictation::GlobalShortcuts for NativeBridge {
             .stdout
             .take()
             .ok_or_else(|| CapabilityError::message("native shortcut event stream unavailable"))?;
+        let mut lines = BufReader::new(output).lines();
+        let ready = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .map_err(|_| CapabilityError::message("Native shortcut listener did not become ready"))?
+            .map_err(CapabilityError::new)?
+            .ok_or_else(|| {
+                CapabilityError::message("Native shortcut listener exited before it was ready")
+            })?;
+        let ready: Value = serde_json::from_str(&ready).map_err(CapabilityError::new)?;
+        if ready["event"] != "hotkeys_ready" {
+            return Err(CapabilityError::message(
+                ready["message"]
+                    .as_str()
+                    .unwrap_or("Unexpected native shortcut readiness response"),
+            ));
+        }
+        if silent_microphone.is_some() && ready["active"].as_u64() != Some(bindings.len() as u64) {
+            return Err(CapabilityError::message(
+                "Native shortcut listener did not acknowledge all enabled bindings",
+            ));
+        }
         Ok(Box::new(NativeShortcutStream {
             _lease: lease,
             child,
-            lines: BufReader::new(output).lines(),
+            lines,
         }))
     }
 }
 // The full event is for the local UI. Never mirror text, field snapshots or
 // arbitrary helper errors into terminal logs.
 fn dictation_diagnostic(event: &Value) -> Value {
-    let timings = serde_json::from_value::<parakeet_application::dictation::DictationTimings>(
+    let timings = serde_json::from_value::<jesinia_application::dictation::DictationTimings>(
         event["receipt"]["timings"].clone(),
     )
     .ok();
@@ -609,8 +769,8 @@ fn dictation_diagnostic(event: &Value) -> Value {
 }
 #[derive(Default)]
 pub struct StderrDictationObserver;
-impl parakeet_application::dictation::DictationObserver for StderrDictationObserver {
-    fn preload(&self, diagnostic: parakeet_application::processing::PreloadDiagnostic) {
+impl jesinia_application::dictation::DictationObserver for StderrDictationObserver {
+    fn preload(&self, diagnostic: jesinia_application::processing::PreloadDiagnostic) {
         eprintln!("dictation: {}", json!({"preload": diagnostic}));
     }
     fn event(&self, event: Value) {
@@ -622,6 +782,189 @@ impl parakeet_application::dictation::DictationObserver for StderrDictationObser
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn watchdog_tracks_startup_heartbeats_and_both_stop_paths() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut meeting = CaptureWatchdog::new(CaptureDuration::UserStopped, start);
+        // A source can deliver audio before the helper finishes starting the other source.
+        meeting.event("first_buffer", at(1));
+        assert_eq!(
+            meeting.expired(at(20)),
+            Some(CaptureStopReason::StartupTimeout)
+        );
+        meeting.event("capture_started", at(2));
+        for second in 3..=7201 {
+            meeting.event("health", at(second));
+            assert_eq!(meeting.expired(at(second)), None);
+        }
+        assert_eq!(
+            meeting.expired(at(7211)),
+            Some(CaptureStopReason::HeartbeatTimeout)
+        );
+        meeting.event("capture_finalizing", at(7202));
+        assert_eq!(meeting.expired(at(7211)), None);
+        assert_eq!(
+            meeting.expired(at(7212)),
+            Some(CaptureStopReason::StopTimeout)
+        );
+
+        let mut timed = CaptureWatchdog::new(CaptureDuration::Timed { maximum_seconds: 5 }, start);
+        timed.event("capture_started", at(1));
+        timed.event("health", at(24));
+        assert_eq!(timed.expired(at(25)), Some(CaptureStopReason::StopTimeout));
+        timed.stop(at(4));
+        assert_eq!(timed.expired(at(13)), None);
+        assert_eq!(timed.expired(at(14)), Some(CaptureStopReason::StopTimeout));
+
+        let mut dictation = CaptureWatchdog::new(CaptureDuration::Dictation, start);
+        dictation.event("capture_started", at(1));
+        dictation.event("health", at(139));
+        assert_eq!(
+            dictation.expired(at(140)),
+            Some(CaptureStopReason::StopTimeout)
+        );
+    }
+
+    #[tokio::test]
+    async fn user_stopped_capture_preserves_native_health_and_available_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let helper = temp.path().join("bridge");
+        let fixture = include_str!("../../../scripts/fixtures/meeting-capture.sh");
+        let fixture = fixture
+            .replace(
+                "    read -r command\n    [ \"$command\" = stop ]\n    reason=user_stop",
+                r#"    [ "$(/usr/bin/plutil -extract duration.mode raw -o - "$session")" = user_stopped ]
+    printf '%s\n' '{"event":"capture_started","duration_mode":"user_stopped"}'
+    printf '%s\n' '{"event":"health","elapsed_seconds":7201,"system":{"is_receiving":true}}'
+    printf '%s\n' '{"event":"capture_health","code":"disconnected","source":"microphone"}'
+    printf '%s\n' '{"event":"capture_health","code":"low_disk","available_bytes":134217728}'
+    printf '%s\n' '{"event":"capture_finalizing","stop_reason":"low_disk"}'
+    reason=low_disk"#,
+            )
+            .replace(
+                r#""sourceAlignment""#,
+                r#""health_events":[{"code":"disconnected","source":"microphone"},{"code":"low_disk"}],"sourceAlignment""#,
+            );
+        std::fs::write(&helper, fixture).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let bridge = NativeBridge::new(helper, temp.path().join("library"));
+        let request = CaptureRecordingInput {
+            microphone_uid: Some("fixture-mic".into()),
+            system_audio: true,
+            title: "Partial fixture".into(),
+            duration: CaptureDuration::UserStopped,
+            app_fallback_title: false,
+            final_transcription: None,
+            release: None,
+        };
+        let CapturedAudio { bundle, lease: _ } =
+            AudioCapture::record(&bridge, &request, Arc::new(AtomicBool::new(false)))
+                .await
+                .unwrap();
+        let status = bridge.current_status();
+        assert_eq!(
+            status["health_events"]["session:low_disk"]["available_bytes"],
+            134217728
+        );
+        assert_eq!(
+            status["health_events"]["microphone:disconnected"]["code"],
+            "disconnected"
+        );
+        assert_eq!(status["stop_reason"], "low_disk");
+        assert_eq!(status["elapsed_seconds"], 7201);
+        assert_eq!(
+            bundle.recording.metadata["capture"]["stop_reason"],
+            "low_disk"
+        );
+        assert_eq!(
+            bundle.recording.metadata["state"],
+            "partial_needs_inspection"
+        );
+        let system = bundle
+            .tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::System)
+            .unwrap();
+        let mic = bundle
+            .tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::Microphone)
+            .unwrap();
+        assert!(system.available);
+        assert!(!mic.available);
+        assert_eq!(mic.start_offset_ms, None);
+        let directory = std::path::Path::new(&system.path).parent().unwrap();
+        let session: Value =
+            serde_json::from_slice(&std::fs::read(directory.join("session.json")).unwrap())
+                .unwrap();
+        assert!(session["maximum_seconds"].is_null());
+        let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+        assert!(!events.contains("\"elapsed_seconds\""));
+        assert!(events.contains("\"code\":\"low_disk\""));
+        let access = bridge.exclusive_access().await.unwrap().unwrap();
+        let session_id = bridge.session_id_for_directory(directory).unwrap();
+        let recovered = access.prepare(&session_id).await.unwrap();
+        assert_eq!(
+            recovered.recording.metadata["capture"]["stop_reason"],
+            "low_disk"
+        );
+    }
+
+    #[tokio::test]
+    async fn unexpected_helper_exit_releases_lease_and_records_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let helper = temp.path().join("bridge");
+        std::fs::write(
+            &helper,
+            r#"#!/bin/sh
+echo '{"event":"capture_started","duration_mode":"user_stopped"}'
+echo '{"event":"health","system":{"is_receiving":true}}'
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let bridge = NativeBridge::new(helper, temp.path().join("library"));
+        let request = CaptureRecordingInput {
+            microphone_uid: None,
+            system_audio: true,
+            title: "Helper death fixture".into(),
+            duration: CaptureDuration::UserStopped,
+            app_fallback_title: false,
+            final_transcription: None,
+            release: None,
+        };
+        let failure = tokio::time::timeout(
+            Duration::from_secs(3),
+            AudioCapture::record(&bridge, &request, Arc::new(AtomicBool::new(false))),
+        )
+        .await
+        .unwrap()
+        .err()
+        .expect("fixture capture must fail");
+        assert!(failure.to_string().contains("retained session"));
+        assert_eq!(bridge.current_status()["stop_reason"], "helper_failed");
+        assert_eq!(bridge.current_status()["system"]["is_receiving"], false);
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(bridge.root.join("capture.lock"))
+            .unwrap();
+        fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+        let directory = std::fs::read_dir(bridge.root.join("captures"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let receipt: Value =
+            serde_json::from_slice(&std::fs::read(directory.join("controller-stop.json")).unwrap())
+                .unwrap();
+        assert_eq!(receipt["stop_reason"], "helper_failed");
+    }
+
     #[test]
     fn diagnostics_exclude_private_fields() {
         let event = json!({"state":"inserted","message":"PRIVATE","receipt":{
@@ -672,7 +1015,7 @@ d=$(dirname "$2")
 read -r command
 printf '%s' "$command" > "$d/stop"
 cp "{audio}" "$d/microphone-raw.caf"
-printf '{{"schema":"com.parakeet.local.capture","schemaVersion":1,"meeting":{{"id":"m"}}}}' > "$d/manifest.json"
+printf '{{"schema":"com.parakeet.local.capture","schemaVersion":1,"meeting":{{"id":"%s"}}}}' "$(basename "$d")" > "$d/manifest.json"
 printf '{{"requestedMicrophoneUID":"mic","requestedSystemAudio":false,"sourceAlignment":{{"microphone":{{"startOffsetMs":0,"sampleRate":16000,"writtenFrameCount":16000,"timelineFrameCount":16000,"droppedBuffers":0,"gaps":[],"errors":{errors},"firstBufferReceived":true}}}},"errors":{session_errors}}}' > "$d/meeting-recording-metadata.json"
 "#,
                 audio = audio.display()
@@ -685,14 +1028,19 @@ printf '{{"requestedMicrophoneUID":"mic","requestedSystemAudio":false,"sourceAli
             microphone_uid: Some("mic".into()),
             system_audio: false,
             title: "Synthetic".into(),
-            maximum_seconds: 5,
+            duration: if release.is_some() {
+                CaptureDuration::Dictation
+            } else {
+                CaptureDuration::Timed { maximum_seconds: 5 }
+            },
             app_fallback_title: false,
             final_transcription: None,
             release,
         };
-        let bundle = AudioCapture::record(&bridge, &request, Arc::new(AtomicBool::new(true)))
-            .await
-            .unwrap();
+        let CapturedAudio { bundle, lease: _ } =
+            AudioCapture::record(&bridge, &request, Arc::new(AtomicBool::new(true)))
+                .await
+                .unwrap();
         let directory = PathBuf::from(&bundle.tracks[0].path)
             .parent()
             .unwrap()
@@ -710,7 +1058,7 @@ printf '{{"requestedMicrophoneUID":"mic","requestedSystemAudio":false,"sourceAli
         let helper = tmp.path().join("helper");
         std::fs::write(
             &helper,
-            "#!/bin/sh\ncp \"$2\" \"$(dirname \"$0\")/request.json\"\necho '{\"inserted\":true,\"method\":\"fixture\",\"verification\":\"fixture\"}'\n",
+            "#!/bin/sh\ncp \"$2\" \"$(dirname \"$0\")/request.json\"\necho '{\"inserted\":true,\"method\":\"fixture\",\"verification\":\"value_readback\"}'\n",
         )
         .unwrap();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -721,25 +1069,34 @@ printf '{{"requestedMicrophoneUID":"mic","requestedSystemAudio":false,"sourceAli
             element_token: "fixture".into(),
         };
         // Long past on any running clock: the adapter must not refresh or convert it.
-        parakeet_application::dictation::TextInsertion::insert(&bridge, &target, "text", 12.5)
+        jesinia_application::dictation::TextInsertion::insert(&bridge, &target, "text", 12.5)
             .await
             .unwrap();
         let request: Value =
             serde_json::from_slice(&std::fs::read(tmp.path().join("request.json")).unwrap())
                 .unwrap();
         assert_eq!(request["expires_at"], 12.5);
+        std::fs::write(
+            &bridge.executable,
+            "#!/bin/sh\necho '{\"inserted\":false,\"method\":\"clipboard\",\"verification\":\"paste_dispatched\",\"clipboard_status\":\"restored\"}'\n",
+        )
+        .unwrap();
+        let report = bridge.insert(&target, "text", 12.5).await.unwrap();
+        assert!(!report.confirmed());
+        assert_eq!(report.verification, "paste_dispatched");
+        assert_eq!(report.clipboard_status.as_deref(), Some("restored"));
     }
 
     /// A misnamed field would read as absent and silently stop every insertion.
     #[test]
     fn key_up_line_carries_the_continuous_release_instant() {
-        let up: parakeet_application::dictation::ShortcutEvent = serde_json::from_value(
+        let up: jesinia_application::dictation::ShortcutEvent = serde_json::from_value(
             json!({"event":"up","binding":"f6","released_at":1.5,"released_continuous":1801.5}),
         )
         .unwrap();
         assert!(matches!(
             up,
-            parakeet_application::dictation::ShortcutEvent::Up {
+            jesinia_application::dictation::ShortcutEvent::Up {
                 released_continuous: Some(at),
                 ..
             } if at == 1801.5
@@ -767,5 +1124,99 @@ printf '{{"requestedMicrophoneUID":"mic","requestedSystemAudio":false,"sourceAli
         // A failure of the whole session can leave the track's own report clean.
         let (bundle, ..) = record(None, "[]", r#"["No usable buffers within 12 seconds"]"#).await;
         assert_eq!(bundle.warnings.len(), 1, "{:?}", bundle.warnings);
+    }
+}
+
+/// Service Management must run in the signed main app's process.
+pub struct MainAppLoginItem;
+
+#[cfg(target_os = "macos")]
+#[link(name = "ServiceManagement", kind = "framework")]
+unsafe extern "C" {}
+
+impl jesinia_application::settings::LoginItem for MainAppLoginItem {
+    fn status(&self) -> jesinia_application::settings::LoginRegistration {
+        use jesinia_application::settings::LoginRegistration::*;
+        #[cfg(target_os = "macos")]
+        {
+            objc2::rc::autoreleasepool(|_| {
+                let service: Option<objc2::rc::Retained<objc2::runtime::AnyObject>> =
+                    unsafe { objc2::msg_send![objc2::class!(SMAppService), mainAppService] };
+                let Some(service) = service else {
+                    return Unknown;
+                };
+                let status: isize = unsafe { objc2::msg_send![&*service, status] };
+                match status {
+                    0 => NotRegistered,
+                    1 => Enabled,
+                    2 => RequiresApproval,
+                    _ => Unknown,
+                }
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        Unavailable
+    }
+
+    fn set_registered(&self, enabled: bool) -> Result<(), CapabilityError> {
+        use jesinia_application::settings::LoginRegistration::*;
+        match (enabled, self.status()) {
+            (true, Enabled | RequiresApproval) | (false, NotRegistered) => return Ok(()),
+            (_, Unavailable | Unknown) => {
+                return Err(CapabilityError::message(
+                    "macOS login registration is unavailable",
+                ));
+            }
+            _ => {}
+        }
+        #[cfg(target_os = "macos")]
+        {
+            objc2::rc::autoreleasepool(|_| {
+                let service: Option<objc2::rc::Retained<objc2::runtime::AnyObject>> =
+                    unsafe { objc2::msg_send![objc2::class!(SMAppService), mainAppService] };
+                let service =
+                    service.ok_or_else(|| CapabilityError::message("No macOS login service"))?;
+                let mut error: *mut objc2::runtime::AnyObject = std::ptr::null_mut();
+                let changed: objc2::runtime::Bool = unsafe {
+                    if enabled {
+                        objc2::msg_send![&*service, registerAndReturnError: &mut error as *mut _]
+                    } else {
+                        objc2::msg_send![&*service, unregisterAndReturnError: &mut error as *mut _]
+                    }
+                };
+                if changed.as_bool() {
+                    Ok(())
+                } else {
+                    let code: Option<isize> = unsafe { error.as_ref() }
+                        .map(|error| unsafe { objc2::msg_send![error, code] });
+                    Err(CapabilityError::message(match code {
+                        Some(code) => {
+                            format!("macOS could not change login registration (error {code})")
+                        }
+                        None => "macOS could not change login registration".into(),
+                    }))
+                }
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        Err(CapabilityError::message(
+            "macOS login registration is unavailable",
+        ))
+    }
+}
+
+/// Held for the desktop lifetime. Lock the existing directory itself so a
+/// duplicate exits before composition and a rejected startup creates no lockfile.
+pub fn claim_desktop(root: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    let directory = std::fs::File::open(root)?;
+    if !directory.metadata()?.is_dir() {
+        return Err(std::io::Error::other(
+            "The selected library root is not a directory",
+        ));
+    }
+    match fs2::FileExt::try_lock_exclusive(&directory) {
+        Ok(()) => Ok(Some(directory)),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error),
     }
 }

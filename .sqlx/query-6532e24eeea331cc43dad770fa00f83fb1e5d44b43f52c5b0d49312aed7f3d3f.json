@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT recording_id, id AS track_id,\n       CASE WHEN json_type(data, '$.path') = 'text'\n           AND length(CAST(json_extract(data, '$.path') AS BLOB)) <= ?1 THEN json_extract(data, '$.path')\n       END AS \"path?: String\"\nFROM tracks\nWHERE id >= ?2 AND id IS NOT ?3\n    AND NOT EXISTS (\n        SELECT 1 FROM owned_audio_removal_intents i\n        WHERE i.recording_id = tracks.recording_id AND i.restored_at_ms IS NULL\n            AND i.settled_at_ms IS NOT NULL\n            AND json_extract(tracks.data, '$.provenance.intentional_removal_plan_id') = i.plan_id\n    )\nORDER BY id\nLIMIT ?4\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "recording_id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "track_id",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "path?: String",
+        "ordinal": 2,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "6532e24eeea331cc43dad770fa00f83fb1e5d44b43f52c5b0d49312aed7f3d3f"
+}

@@ -1,0 +1,587 @@
+{
+  "candidate_selection": {
+    "ami": {
+      "current": {
+        "clean": 8,
+        "review_audio_ms": 87468,
+        "windows": 6,
+        "windows_with_clean_clip": 5
+      },
+      "several_excerpts": {
+        "ambiguous": 4,
+        "clean": 9,
+        "review_audio_ms": 128710,
+        "windows": 6,
+        "windows_with_clean_clip": 5
+      },
+      "trim_overlap": {
+        "ambiguous": 2,
+        "clean": 8,
+        "review_audio_ms": 83901,
+        "windows": 6,
+        "windows_with_clean_clip": 5
+      }
+    },
+    "vox": {
+      "current": {
+        "clean": 5,
+        "review_audio_ms": 53783,
+        "windows": 3,
+        "windows_with_clean_clip": 3
+      },
+      "several_excerpts": {
+        "clean": 6,
+        "review_audio_ms": 63970,
+        "windows": 3,
+        "windows_with_clean_clip": 3
+      },
+      "trim_overlap": {
+        "ambiguous": 1,
+        "clean": 5,
+        "review_audio_ms": 56087,
+        "windows": 3,
+        "windows_with_clean_clip": 3
+      }
+    }
+  },
+  "fixture_config_sha256": "d55985ce1cc8f43547c716adf594b04932d659f23dca1238aac7d478e56d4aa7",
+  "microphone_interference": {
+    "redimnet2-b2": {
+      "background_only": {
+        "tested": 8,
+        "unknown": 8
+      },
+      "owner_clean": {
+        "owner_suggested": 5,
+        "tested": 8,
+        "unknown": 3
+      },
+      "owner_plus_background_minus_12db": {
+        "owner_suggested": 6,
+        "tested": 8,
+        "unknown": 2
+      },
+      "owner_plus_background_minus_6db": {
+        "owner_suggested": 5,
+        "tested": 8,
+        "unknown": 3
+      },
+      "owner_plus_other_equal_level": {
+        "owner_suggested": 4,
+        "tested": 8,
+        "unknown": 4
+      },
+      "quiet_owner": {
+        "owner_suggested": 5,
+        "tested": 8,
+        "unknown": 3
+      }
+    },
+    "speakrs-community-1-coreml": {
+      "background_only": {
+        "tested": 8,
+        "unknown": 8
+      },
+      "owner_clean": {
+        "owner_suggested": 3,
+        "tested": 8,
+        "unknown": 5
+      },
+      "owner_plus_background_minus_12db": {
+        "owner_suggested": 2,
+        "tested": 8,
+        "unknown": 6
+      },
+      "owner_plus_background_minus_6db": {
+        "owner_suggested": 2,
+        "tested": 8,
+        "unknown": 6
+      },
+      "owner_plus_other_equal_level": {
+        "owner_suggested": 2,
+        "tested": 8,
+        "unknown": 6
+      },
+      "quiet_owner": {
+        "no_embedding": 1,
+        "owner_suggested": 6,
+        "tested": 8,
+        "unknown": 1
+      }
+    }
+  },
+  "production_cli_matches_replay_windows": 9,
+  "reference_replay": {
+    "redimnet2-b2": {
+      "ES2002/current": {
+        "0": {
+          "known": 1,
+          "known_unknown": 1,
+          "listen_samples": 123264,
+          "review_actions": 2,
+          "stranger": 1,
+          "stranger_unknown": 1
+        },
+        "1": {
+          "correct": 1,
+          "known": 1,
+          "listen_samples": 123264,
+          "review_actions": 2,
+          "stranger": 1,
+          "stranger_unknown": 1
+        },
+        "2": {
+          "correct": 1,
+          "known": 1,
+          "listen_samples": 123264,
+          "review_actions": 2,
+          "stranger": 1,
+          "stranger_unknown": 1
+        },
+        "3": {
+          "correct": 1,
+          "known": 1,
+          "listen_samples": 123264,
+          "review_actions": 2,
+          "stranger": 1,
+          "stranger_unknown": 1
+        }
+      },
+      "ES2002/several_excerpts": {
+        "0": {
+          "ambiguous": 4,
+          "ambiguous_unknown": 4,
+          "known": 2,
+          "known_unknown": 2,
+          "listen_samples": 1050256,
+          "review_actions": 7,
+          "stranger": 1,
+          "stranger_unknown": 1
+        },
+        "1": {
+          "ambiguous": 4,
+          "ambiguous_named_wrong": 2,
+          "ambiguous_unknown": 2,
+          "correct": 2,
+          "known": 2,
+          "listen_samples": 1050256,
+          "review_actions": 7,
+          "stranger": 1,
+          "stranger_unknown": 1
+        },
+        "2": {
+          "ambiguous": 4,
+          "ambiguous_named_wrong": 3,
+          "ambiguous_unknown": 1,
+          "correct": 2,
+          "known": 2,
+          "listen_samples": 1050256,
+          "review_actions": 7,
+          "stranger": 1,
+          "stranger_unknown": 1
+        },
+        "3": {
+          "ambiguous": 4,
+          "ambiguous_named_wrong": 3,
+          "ambiguous_unknown": 1,
+          "correct": 2,
+          "known": 2,
+          "listen_samples": 1050256,
+          "review_actions": 7,
+          "stranger": 1,
+          "stranger_unknown": 1
+        }
+      },
+      "ES2002/trim_overlap": {
+        "0": {
+          "ambiguous": 2,
+          "ambiguous_unknown": 2,
+          "known": 2,
+          "known_unknown": 2,
+          "listen_samples": 406464,
+          "review_actions": 4
+        },
+        "1": {
+          "ambiguous": 2,
+          "ambiguous_named_wrong": 1,
+          "ambiguous_unknown": 1,
+          "correct": 2,
+          "known": 2,
+          "listen_samples": 406464,
+          "review_actions": 4
+        },
+        "2": {
+          "ambiguous": 2,
+          "ambiguous_named_wrong": 1,
+          "ambiguous_unknown": 1,
+          "correct": 2,
+          "known": 2,
+          "listen_samples": 406464,
+          "review_actions": 4
+        },
+        "3": {
+          "ambiguous": 2,
+          "ambiguous_named_wrong": 1,
+          "ambiguous_unknown": 1,
+          "correct": 2,
+          "known": 2,
+          "listen_samples": 406464,
+          "review_actions": 4
+        }
+      },
+      "ES2003/current": {
+        "0": {
+          "known": 4,
+          "known_unknown": 4,
+          "listen_samples": 1276224,
+          "review_actions": 6,
+          "stranger": 2,
+          "stranger_unknown": 2
+        },
+        "1": {
+          "correct": 4,
+          "known": 4,
+          "listen_samples": 1276224,
+          "review_actions": 6,
+          "stranger": 2,
+          "stranger_unknown": 2
+        },
+        "2": {
+          "correct": 4,
+          "known": 4,
+          "listen_samples": 1276224,
+          "review_actions": 6,
+          "stranger": 2,
+          "stranger_unknown": 2
+        },
+        "3": {
+          "correct": 4,
+          "known": 4,
+          "listen_samples": 1276224,
+          "review_actions": 6,
+          "stranger": 2,
+          "stranger_unknown": 2
+        }
+      },
+      "ES2003/several_excerpts": {
+        "0": {
+          "known": 4,
+          "known_unknown": 4,
+          "listen_samples": 1040304,
+          "review_actions": 6,
+          "stranger": 2,
+          "stranger_unknown": 2
+        },
+        "1": {
+          "correct": 4,
+          "known": 4,
+          "listen_samples": 1040304,
+          "review_actions": 6,
+          "stranger": 2,
+          "stranger_unknown": 2
+        },
+        "2": {
+          "correct": 4,
+          "known": 4,
+          "listen_samples": 1040304,
+          "review_actions": 6,
+          "stranger": 2,
+          "stranger_unknown": 2
+        },
+        "3": {
+          "correct": 4,
+          "known": 4,
+          "listen_samples": 1040304,
+          "review_actions": 6,
+          "stranger": 2,
+          "stranger_unknown": 2
+        }
+      },
+      "ES2003/trim_overlap": {
+        "0": {
+          "known": 4,
+          "known_unknown": 4,
+          "listen_samples": 935952,
+          "review_actions": 6,
+          "stranger": 2,
+          "stranger_unknown": 2
+        },
+        "1": {
+          "correct": 4,
+          "known": 4,
+          "listen_samples": 935952,
+          "review_actions": 6,
+          "stranger": 2,
+          "stranger_unknown": 2
+        },
+        "2": {
+          "correct": 4,
+          "known": 4,
+          "listen_samples": 935952,
+          "review_actions": 6,
+          "stranger": 2,
+          "stranger_unknown": 2
+        },
+        "3": {
+          "correct": 4,
+          "known": 4,
+          "listen_samples": 935952,
+          "review_actions": 6,
+          "stranger": 2,
+          "stranger_unknown": 2
+        }
+      }
+    },
+    "speakrs-community-1-coreml": {
+      "ES2002/current": {
+        "0": {
+          "known": 1,
+          "known_unknown": 1,
+          "listen_samples": 123264,
+          "review_actions": 2,
+          "stranger": 1,
+          "stranger_unknown": 1
+        },
+        "1": {
+          "correct": 1,
+          "known": 1,
+          "listen_samples": 123264,
+          "review_actions": 2,
+          "stranger": 1,
+          "stranger_named_wrong": 1
+        },
+        "2": {
+          "correct": 1,
+          "known": 1,
+          "listen_samples": 123264,
+          "review_actions": 2,
+          "stranger": 1,
+          "stranger_named_wrong": 1
+        },
+        "3": {
+          "correct": 1,
+          "known": 1,
+          "listen_samples": 123264,
+          "review_actions": 2,
+          "stranger": 1,
+          "stranger_unknown": 1
+        }
+      },
+      "ES2002/several_excerpts": {
+        "0": {
+          "ambiguous": 4,
+          "ambiguous_unknown": 4,
+          "known": 2,
+          "known_unknown": 2,
+          "listen_samples": 1050256,
+          "review_actions": 7,
+          "stranger": 1,
+          "stranger_unknown": 1
+        },
+        "1": {
+          "ambiguous": 4,
+          "ambiguous_named_wrong": 2,
+          "ambiguous_unknown": 2,
+          "correct": 1,
+          "known": 2,
+          "known_unknown": 1,
+          "listen_samples": 1050256,
+          "review_actions": 7,
+          "stranger": 1,
+          "stranger_unknown": 1
+        },
+        "2": {
+          "ambiguous": 4,
+          "ambiguous_named_wrong": 2,
+          "ambiguous_unknown": 2,
+          "correct": 2,
+          "known": 2,
+          "listen_samples": 1050256,
+          "review_actions": 7,
+          "stranger": 1,
+          "stranger_unknown": 1
+        },
+        "3": {
+          "ambiguous": 4,
+          "ambiguous_named_wrong": 3,
+          "ambiguous_unknown": 1,
+          "correct": 2,
+          "known": 2,
+          "listen_samples": 1050256,
+          "review_actions": 7,
+          "stranger": 1,
+          "stranger_unknown": 1
+        }
+      },
+      "ES2002/trim_overlap": {
+        "0": {
+          "ambiguous": 2,
+          "ambiguous_unknown": 2,
+          "known": 2,
+          "known_unknown": 2,
+          "listen_samples": 406464,
+          "review_actions": 4
+        },
+        "1": {
+          "ambiguous": 2,
+          "ambiguous_named_wrong": 1,
+          "ambiguous_unknown": 1,
+          "correct": 1,
+          "known": 2,
+          "known_unknown": 1,
+          "listen_samples": 406464,
+          "review_actions": 4
+        },
+        "2": {
+          "ambiguous": 2,
+          "ambiguous_named_wrong": 1,
+          "ambiguous_unknown": 1,
+          "correct": 2,
+          "known": 2,
+          "listen_samples": 406464,
+          "review_actions": 4
+        },
+        "3": {
+          "ambiguous": 2,
+          "ambiguous_named_wrong": 1,
+          "ambiguous_unknown": 1,
+          "correct": 2,
+          "known": 2,
+          "listen_samples": 406464,
+          "review_actions": 4
+        }
+      },
+      "ES2003/current": {
+        "0": {
+          "known": 4,
+          "known_unknown": 4,
+          "listen_samples": 1276224,
+          "review_actions": 6,
+          "stranger": 2,
+          "stranger_unknown": 2
+        },
+        "1": {
+          "known": 4,
+          "known_named_wrong": 1,
+          "known_unknown": 3,
+          "listen_samples": 1276224,
+          "review_actions": 6,
+          "stranger": 2,
+          "stranger_unknown": 2
+        },
+        "2": {
+          "known": 4,
+          "known_named_wrong": 1,
+          "known_unknown": 3,
+          "listen_samples": 1276224,
+          "review_actions": 6,
+          "stranger": 2,
+          "stranger_unknown": 2
+        },
+        "3": {
+          "known": 4,
+          "known_unknown": 4,
+          "listen_samples": 1276224,
+          "review_actions": 6,
+          "stranger": 2,
+          "stranger_unknown": 2
+        }
+      },
+      "ES2003/several_excerpts": {
+        "0": {
+          "known": 4,
+          "known_unknown": 4,
+          "listen_samples": 1040304,
+          "review_actions": 6,
+          "stranger": 2,
+          "stranger_unknown": 2
+        },
+        "1": {
+          "known": 4,
+          "known_unknown": 4,
+          "listen_samples": 1040304,
+          "review_actions": 6,
+          "stranger": 2,
+          "stranger_unknown": 2
+        },
+        "2": {
+          "known": 4,
+          "known_unknown": 4,
+          "listen_samples": 1040304,
+          "review_actions": 6,
+          "stranger": 2,
+          "stranger_unknown": 2
+        },
+        "3": {
+          "known": 4,
+          "known_unknown": 4,
+          "listen_samples": 1040304,
+          "review_actions": 6,
+          "stranger": 2,
+          "stranger_unknown": 2
+        }
+      },
+      "ES2003/trim_overlap": {
+        "0": {
+          "known": 4,
+          "known_unknown": 4,
+          "listen_samples": 935952,
+          "review_actions": 6,
+          "stranger": 2,
+          "stranger_unknown": 2
+        },
+        "1": {
+          "correct": 1,
+          "known": 4,
+          "known_unknown": 3,
+          "listen_samples": 935952,
+          "review_actions": 6,
+          "stranger": 2,
+          "stranger_unknown": 2
+        },
+        "2": {
+          "correct": 1,
+          "known": 4,
+          "known_unknown": 3,
+          "listen_samples": 935952,
+          "review_actions": 6,
+          "stranger": 2,
+          "stranger_unknown": 2
+        },
+        "3": {
+          "correct": 1,
+          "known": 4,
+          "known_unknown": 3,
+          "listen_samples": 935952,
+          "review_actions": 6,
+          "stranger": 2,
+          "stranger_unknown": 2
+        }
+      }
+    }
+  },
+  "scope": "Public benchmark only. Simulated microphone input, no physical device, personal identity or ASR suppression test.",
+  "second_diarizer_exploratory": {
+    "additional_corroborated_candidates": 0,
+    "standalone_clean": 4
+  },
+  "storage_cleanup": {
+    "free_bytes_after": 149651238912,
+    "free_bytes_before": 149651337216,
+    "observed_change_bytes": -98304,
+    "removed": [
+      "verified Core ML evaluation clone",
+      "verified Nemotron evaluation clone"
+    ]
+  },
+  "teach_replay": {
+    "after_removing_reference": "Unknown",
+    "after_second_reference": "suggested",
+    "before_second_reference": "Unknown",
+    "diagnostic_policy": "score -1, margin 0, minimum 2 to isolate the count gate",
+    "earlier_suggestion_receipt_preserved": true,
+    "profile_created_with_zero_examples": true,
+    "unconfirmed_attempt": "confirmation_required"
+  },
+  "walkthrough_audio_seconds": 15.128
+}

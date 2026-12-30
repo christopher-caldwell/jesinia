@@ -2,22 +2,36 @@
 mod reading;
 pub use reading::{Paragraph, ReadingVoice};
 
-use parakeet_application::{
-    RecordingDetail, capture::CaptureRecordingInput, meeting::RecordMeetingInput,
+use jesinia_application::{
+    RecordingDetail,
+    capture::{CaptureDuration, CaptureRecordingInput},
+    meeting::RecordMeetingInput,
+    playback::ReaderSpeaker,
 };
-use parakeet_domain::corrections::{self, CorrectionState};
-use parakeet_domain::{AudioPreferences, Recording, ValidationError};
+use jesinia_domain::corrections::{CorrectionHistory, CorrectionState, SpeakerOverride};
+use jesinia_domain::{AudioPreferences, Recording, ValidationError};
 use std::{collections::HashMap, ops::Deref, rc::Rc};
+
+pub mod capture_health;
 
 pub struct Document {
     detail: RecordingDetail,
-    pub analysis: Result<Option<parakeet_application::analysis::MeetingAnalysis>, String>,
+    pub analysis: Result<Option<jesinia_application::analysis::MeetingAnalysis>, String>,
+    pub capture_warnings: Vec<String>,
     pub row_corrections: Vec<CorrectionState>,
     pub row_attributions: Vec<Option<usize>>,
     pub row_word_indices: Vec<Vec<usize>>,
     folded: Vec<String>,
+    playback_rows: Vec<PlaybackRow>,
     pub paragraphs: Vec<Paragraph>,
 }
+struct PlaybackRow {
+    start: i64,
+    end: i64,
+    row: usize,
+    longest_through_here: usize,
+}
+
 impl Deref for Document {
     type Target = RecordingDetail;
     fn deref(&self) -> &Self::Target {
@@ -56,10 +70,21 @@ impl Document {
                 }
             }
         }
+        let mut histories = HashMap::<_, CorrectionHistory>::new();
+        for event in detail.corrections.iter().rev() {
+            let target = event.segment_id.as_str();
+            if rows.contains_key(target) {
+                histories.entry(target).or_default().visit(event);
+            }
+        }
+        let states = histories
+            .into_iter()
+            .map(|(target, history)| (target, history.finish()))
+            .collect::<HashMap<_, _>>();
         let corrections = detail
             .segments
             .iter()
-            .map(|s| corrections::resolve(&s.id, &detail.corrections))
+            .map(|segment| states.get(segment.id.as_str()).cloned().unwrap_or_default())
             .collect::<Vec<_>>();
         let folded = detail
             .segments
@@ -73,24 +98,103 @@ impl Document {
             .get("meeting_analysis")
             .filter(|v| !v.is_null())
             .map(|v| {
-                let plan: parakeet_application::analysis::MeetingAnalysis =
+                let plan: jesinia_application::analysis::MeetingAnalysis =
                     serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
                 plan.validate().map_err(|e| e.to_string())?;
                 Ok(plan)
             })
             .transpose();
+        let mut playback_rows: Vec<_> = detail
+            .segments
+            .iter()
+            .enumerate()
+            .filter_map(|(row, segment)| {
+                let (start, end) = jesinia_application::playback::recording_interval(segment)?;
+                Some(PlaybackRow {
+                    start,
+                    end,
+                    row,
+                    longest_through_here: 0,
+                })
+            })
+            .collect();
+        playback_rows.sort_by_key(|row| (row.start, row.row));
+        let mut longest = 0;
+        for i in 0..playback_rows.len() {
+            if playback_rows[i].end > playback_rows[longest].end {
+                longest = i;
+            }
+            playback_rows[i].longest_through_here = longest;
+        }
+        let capture_warnings = capture_health::recording_warnings(&detail);
         let mut document = Self {
             detail,
+            capture_warnings,
             analysis,
             row_corrections: corrections,
             row_attributions,
             row_word_indices,
             folded,
+            playback_rows,
             paragraphs: Vec::new(),
         };
         document.paragraphs = document.prepare_paragraphs();
         document
     }
+    pub fn row_playing_at(&self, ms: i64) -> Option<usize> {
+        let index = self
+            .playback_rows
+            .partition_point(|row| row.start <= ms)
+            .checked_sub(1)?;
+        let row = &self.playback_rows[index];
+        let covered = if ms < row.end {
+            row
+        } else {
+            &self.playback_rows[row.longest_through_here]
+        };
+        (ms < covered.end).then_some(covered.row)
+    }
+
+    pub fn speaker_provenance(&self, index: usize) -> ReaderSpeaker<'_> {
+        match &self.row_corrections[index].speaker {
+            Some(SpeakerOverride::Profile(profile_id)) => {
+                ReaderSpeaker::ManualProfile { profile_id }
+            }
+            Some(SpeakerOverride::Unknown) => ReaderSpeaker::ManualUnknown,
+            None => {
+                let segment = &self.segments[index];
+                let imported = segment.run_id.starts_with("import:");
+                if let Some(label) = segment.speaker_claim.as_deref().filter(|_| imported) {
+                    ReaderSpeaker::ImportedUnverified { label }
+                } else if self.row_attributions[index]
+                    .is_some_and(|i| self.attributions[i].state == "anonymous_model_attribution")
+                {
+                    ReaderSpeaker::AnonymousModel
+                } else {
+                    ReaderSpeaker::Unknown
+                }
+            }
+        }
+    }
+
+    pub fn timing_confidence(&self, index: usize) -> &'static str {
+        let segment = &self.segments[index];
+        if jesinia_application::playback::recording_interval(segment).is_some() {
+            if segment.run_id.starts_with("import:") {
+                "imported_recording_clock"
+            } else {
+                "recording_clock"
+            }
+        } else if matches!(
+            (segment.evidence["local_start_ms"].as_i64(), segment.evidence["local_end_ms"].as_i64()),
+            (Some(start), Some(end)) if start >= 0 && end > start
+        ) {
+            "source_local_only"
+        } else {
+            "unavailable"
+        }
+    }
+
     pub fn text(&self, index: usize) -> &str {
         self.row_corrections[index]
             .text
@@ -113,7 +217,7 @@ impl Document {
 /// generated source title, never a user rename or an imported meeting title.
 pub fn is_dictation(recording: &Recording) -> bool {
     recording.source_kind == "meeting"
-        && !parakeet_application::meeting_assistance::is_meeting(recording)
+        && !jesinia_application::meeting_assistance::is_meeting(recording)
 }
 
 pub fn recent_meetings(recordings: Vec<Recording>) -> Vec<Recording> {
@@ -129,17 +233,28 @@ pub fn saved_meeting(
     preferences: &AudioPreferences,
     devices: &serde_json::Value,
     title: String,
-    maximum_seconds: u64,
+    duration: CaptureDuration,
 ) -> Result<RecordMeetingInput, ValidationError> {
     let sources = preferences.meeting_audio_sources;
     let microphone_uid = if sources.includes_microphone() {
         let available = devices["devices"].as_array().ok_or_else(|| {
             ValidationError("Couldn’t check microphones before starting the meeting".into())
         })?;
-        Some(preferences
-            .meeting_microphone(|uid| available.iter().any(|device| device["uid"].as_str() == Some(uid)))
-            .ok_or_else(|| ValidationError("Choose or connect a preferred or backup microphone before recording".into()))?
-            .to_owned())
+        Some(
+            preferences
+                .meeting_microphone(|uid| {
+                    available
+                        .iter()
+                        .any(|device| device["uid"].as_str() == Some(uid))
+                })
+                .ok_or_else(|| {
+                    ValidationError(
+                        "Choose or connect a preferred or backup microphone before recording"
+                            .into(),
+                    )
+                })?
+                .to_owned(),
+        )
     } else {
         None
     };
@@ -148,7 +263,7 @@ pub fn saved_meeting(
             microphone_uid,
             system_audio: sources.includes_system(),
             title,
-            maximum_seconds,
+            duration,
             app_fallback_title: false,
             final_transcription: None,
             release: None,
@@ -170,17 +285,27 @@ mod tests {
             ..Default::default()
         };
         let request = |saved: &AudioPreferences, devices| {
-            saved_meeting(saved, &devices, "Test".into(), 30)
+            saved_meeting(saved, &devices, "Test".into(), CaptureDuration::UserStopped)
         };
-        let both = request(&saved, serde_json::json!({
-            "devices":[{"uid":"webcam","is_default":true},{"uid":"airpods","is_default":false}]
-        })).unwrap();
+        let both = request(
+            &saved,
+            serde_json::json!({
+                "devices":[{"uid":"webcam","is_default":true},{"uid":"airpods","is_default":false}]
+            }),
+        )
+        .unwrap();
         assert_eq!(both.capture.microphone_uid.as_deref(), Some("airpods"));
         let backup = request(&saved, serde_json::json!({"devices":[{"uid":"webcam"}]})).unwrap();
         assert_eq!(backup.capture.microphone_uid.as_deref(), Some("webcam"));
         assert!(backup.capture.system_audio);
-        assert!(request(&saved, serde_json::json!({"devices":[{"uid":"other","is_default":true}]})).is_err());
-        saved.meeting_audio_sources = parakeet_domain::MeetingAudioSources::System;
+        assert!(
+            request(
+                &saved,
+                serde_json::json!({"devices":[{"uid":"other","is_default":true}]})
+            )
+            .is_err()
+        );
+        saved.meeting_audio_sources = jesinia_domain::MeetingAudioSources::System;
         let system = request(&saved, serde_json::Value::Null).unwrap();
         assert!(system.capture.microphone_uid.is_none());
         assert!(system.capture.system_audio);

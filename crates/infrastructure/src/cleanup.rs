@@ -4,14 +4,14 @@ use crate::{
     storage::LocalStorageInspection,
 };
 use async_trait::async_trait;
-use parakeet_application::{
+use jesinia_application::{
     audio_locations::AudioLocationWrites,
     cleanup::*,
     jobs::{ProcessingLease, ProcessingOwnership},
     storage::*,
     *,
 };
-use parakeet_domain::{AudioTrack, ImportBundle};
+use jesinia_domain::{AudioTrack, ImportBundle};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::CString,
@@ -47,6 +47,10 @@ impl StorageGate {
             path: database.with_file_name(name),
         })
     }
+    pub(crate) fn lock_path(&self) -> &Path {
+        &self.path
+    }
+
     pub async fn acquire(&self, exclusive: bool) -> Result<StorageAccess, CapabilityError> {
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
@@ -94,6 +98,23 @@ impl LibraryWrites for GuardedAudioWrites {
         }
         self.library.import(bundle).await
     }
+    async fn publish_capture(
+        &self,
+        bundle: &ImportBundle,
+        lease: &dyn capture::CaptureLease,
+    ) -> Result<bool, PersistenceError> {
+        // A freshly created native directory cannot contain a removal target.
+        // Keep recovery, external imports and relinks on the storage gate.
+        if lease
+            .verify_new_session(bundle)
+            .map_err(PersistenceError::new)?
+        {
+            self.library.import(bundle).await
+        } else {
+            self.import(bundle).await
+        }
+    }
+
     async fn rename(&self, id: &str, title: &str) -> Result<bool, PersistenceError> {
         self.library.rename(id, title).await
     }
@@ -283,7 +304,7 @@ impl CleanupAccess for Access {
 fn cstr(name: &str) -> io::Result<CString> {
     CString::new(name).map_err(io::Error::other)
 }
-fn components(relative: &str) -> io::Result<Vec<&str>> {
+pub(crate) fn components(relative: &str) -> io::Result<Vec<&str>> {
     let parts: Vec<_> = relative.split('/').collect();
     if parts.is_empty()
         || parts
@@ -294,7 +315,7 @@ fn components(relative: &str) -> io::Result<Vec<&str>> {
     }
     Ok(parts)
 }
-fn directory(root: &File, parts: &[&str], create: bool) -> io::Result<File> {
+pub(crate) fn directory(root: &File, parts: &[&str], create: bool) -> io::Result<File> {
     let mut current = root.try_clone()?;
     for part in parts {
         let name = cstr(part)?;
@@ -321,7 +342,7 @@ fn directory(root: &File, parts: &[&str], create: bool) -> io::Result<File> {
     }
     Ok(current)
 }
-fn open_file(parent: &File, name: &str) -> io::Result<File> {
+pub(crate) fn open_file(parent: &File, name: &str) -> io::Result<File> {
     let name = cstr(name)?;
     let fd = unsafe {
         libc::openat(
@@ -335,7 +356,7 @@ fn open_file(parent: &File, name: &str) -> io::Result<File> {
     }
     Ok(unsafe { File::from_raw_fd(fd) })
 }
-fn known_path<'a>(relative: &'a str, run_id: &str) -> io::Result<Vec<&'a str>> {
+pub(crate) fn known_path<'a>(relative: &'a str, run_id: &str) -> io::Result<Vec<&'a str>> {
     let p = components(relative)?;
     if p.len() < 4
         || p[0] != "models"
@@ -359,7 +380,7 @@ fn known_path<'a>(relative: &'a str, run_id: &str) -> io::Result<Vec<&'a str>> {
     }
     Ok(p)
 }
-fn signature(meta: &std::fs::Metadata) -> (u64, u64, u64, i128, i128, u64) {
+pub(crate) fn signature(meta: &std::fs::Metadata) -> (u64, u64, u64, i128, i128, u64) {
     (
         meta.dev(),
         meta.ino(),
@@ -480,20 +501,7 @@ fn transfer(
         ));
     }
     open_file(source, source_name)?.sync_all()?;
-    let old = cstr(source_name)?;
-    let new = cstr(destination_name)?;
-    let result = unsafe {
-        libc::renameatx_np(
-            source.as_raw_fd(),
-            old.as_ptr(),
-            destination.as_raw_fd(),
-            new.as_ptr(),
-            libc::RENAME_EXCL,
-        )
-    };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    rename_exclusive(source, source_name, destination, destination_name)?;
     source.sync_all()?;
     destination.sync_all()?;
     root.sync_all()?;
@@ -510,3 +518,28 @@ fn transfer(
     }
     Ok(())
 }
+
+pub(crate) fn rename_exclusive(
+    source: &File,
+    source_name: &str,
+    destination: &File,
+    destination_name: &str,
+) -> io::Result<()> {
+    let old = cstr(source_name)?;
+    let new = cstr(destination_name)?;
+    let result = unsafe {
+        libc::renameatx_np(
+            source.as_raw_fd(),
+            old.as_ptr(),
+            destination.as_raw_fd(),
+            new.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub(crate) mod observation;

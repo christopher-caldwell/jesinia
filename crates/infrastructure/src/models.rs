@@ -1,9 +1,9 @@
 use async_trait::async_trait;
-use parakeet_application::{
+use jesinia_application::speakers::REDIMNET2_B2;
+use jesinia_application::{
     CapabilityError, DictationResidency, LocalModels, ModelDownloadProgress, ModelInfo,
     ModelSelection,
 };
-use parakeet_application::speakers::REDIMNET2_B2;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -17,6 +17,7 @@ use std::{
 };
 use tokio::process::Command;
 
+pub(crate) const MODEL_ACCESS_LOCK: &str = "model-access.lock";
 pub const PARAKEET_ID: &str = "parakeet-tdt-0.6b-v3";
 const PARAKEET_REV: &str = "14bad591109f9512ad41f964d38c55b3c5d4a67e";
 pub const WHISPER_REV: &str = "5359861c739e955e79d9a303bcbc70fb988958b1";
@@ -87,6 +88,18 @@ impl ModelFiles {
     pub(crate) fn dictation_identity(&self) -> Option<String> {
         self.cache_identity(&self.read_selection().ok()?.asr).ok()
     }
+    /// Read-only check for silent listener startup. Uses the same verified
+    /// model identity as inference, without creating a lease or verifying files.
+    pub fn check_dictation_installation(&self) -> Result<(), CapabilityError> {
+        let selection = self.read_selection()?;
+        if catalog(&selection.asr)?.0 != "asr" {
+            return Err(CapabilityError::message(
+                "The selected model cannot transcribe dictation",
+            ));
+        }
+        self.cache_identity(&selection.asr).map(|_| ())
+    }
+
     pub fn directory(&self, id: &str) -> Result<PathBuf, CapabilityError> {
         catalog(id)?;
         Ok(self.root.join(id))
@@ -94,7 +107,20 @@ impl ModelFiles {
     /// Called while holding the model lease. Cached runtimes are reusable only
     /// for the same verified revision and exact current weight fingerprints.
     pub fn cache_identity(&self, id: &str) -> Result<String, CapabilityError> {
+        self.cache_identity_for_revision(id, None)
+    }
+
+    pub(crate) fn cache_identity_for_revision(
+        &self,
+        id: &str,
+        expected_revision: Option<&str>,
+    ) -> Result<String, CapabilityError> {
         let inspected = self.inspect(id, false)?;
+        if expected_revision.is_some_and(|revision| revision != inspected.revision) {
+            return Err(CapabilityError::message(
+                "model revision changed before inference",
+            ));
+        }
         if !inspected.verified {
             return Err(CapabilityError::message(
                 "model verification is unavailable or stale; refusing cached inference",
@@ -123,7 +149,7 @@ impl ModelFiles {
             .truncate(false)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(self.root.join("model-access.lock"))
+            .open(self.root.join(MODEL_ACCESS_LOCK))
             .map_err(CapabilityError::new)?;
         let metadata = file.metadata().map_err(CapabilityError::new)?;
         if !metadata.is_file() || metadata.nlink() != 1 {
@@ -163,7 +189,9 @@ impl ModelFiles {
             REDIMNET2_B2 => "ReDimNet2 B2 / ONNX Runtime CPU",
             PARAKEET_ID => "parakeet-rs 0.5.0 / ONNX Runtime CPU INT8",
             "whisper-base.en" | "whisper-small.en" => "whisper-rs 0.16.0 / whisper.cpp",
-            "nemotron3-fast128" | "nemotron3-offline" => "FluidAudio Nemotron subset 1b0ed50d / CoreML CPU+GPU",
+            "nemotron3-fast128" | "nemotron3-offline" => {
+                "FluidAudio Nemotron subset 1b0ed50d / CoreML CPU+GPU"
+            }
             "speakrs-community-1-cpu" => "speakrs 0.7.0 / native CPU",
             _ => "speakrs 0.7.0 / CoreML",
         };
@@ -196,9 +224,9 @@ impl ModelFiles {
                 }
             }
             if verified {
-                let cache = json!({"revision":revision,"files":fingerprints,"verified_at":parakeet_application::now()});
+                let cache = json!({"revision":revision,"files":fingerprints,"verified_at":jesinia_application::now()});
                 let temporary =
-                    directory.join(format!(".verified-{}", parakeet_application::new_id()));
+                    directory.join(format!(".verified-{}", jesinia_application::new_id()));
                 std::fs::write(
                     &temporary,
                     serde_json::to_vec(&cache).map_err(CapabilityError::new)?,
@@ -366,7 +394,11 @@ impl LocalModels for ModelFiles {
         match category {
             "asr" => selected.asr = id.into(),
             "diarization" => selected.diarization = id.into(),
-            _ => return Err(CapabilityError::message("Use the voice matching model selector")),
+            _ => {
+                return Err(CapabilityError::message(
+                    "Use the voice matching model selector",
+                ));
+            }
         }
         self.save_selection(&selected).await
     }
@@ -395,9 +427,12 @@ impl LocalModels for ModelFiles {
     async fn select_embedding(&self, id: &str) -> Result<(), CapabilityError> {
         let _lease = self.acquire()?;
         if !self.inspect(id, false)?.detail["provides_voice_embeddings"]
-            .as_bool().unwrap_or(false)
+            .as_bool()
+            .unwrap_or(false)
         {
-            return Err(CapabilityError::message("This model does not supply voice embeddings"));
+            return Err(CapabilityError::message(
+                "This model does not supply voice embeddings",
+            ));
         }
         self.cache_identity(id)?;
         let mut selection = self.selection().await?;
@@ -457,14 +492,14 @@ impl LocalModels for ModelFiles {
         let directory = self.directory(id)?;
         let stage = self
             .root
-            .join(format!(".install-{}", parakeet_application::new_id()));
+            .join(format!(".install-{}", jesinia_application::new_id()));
         std::fs::create_dir(&stage).map_err(CapabilityError::new)?;
         let mut manifest = InstalledManifest {
             id: id.into(),
             revision: revision.into(),
             files: BTreeMap::new(),
             bytes: 0,
-            installed_at: parakeet_application::now(),
+            installed_at: jesinia_application::now(),
             upstream: json!({"repository":repo,"revision":revision,"category":category}),
         };
         for (index, relative) in files.iter().enumerate() {

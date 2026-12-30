@@ -1,6 +1,6 @@
 //! Metadata-only accounting. No source directory traversal, content reads, cleanup
 //! or model initialization occurs here; symlinks inside the root are not followed.
-use parakeet_application::{CapabilityError, storage::*};
+use jesinia_application::{CapabilityError, storage::*};
 use std::{
     collections::{BTreeMap, BTreeSet},
     os::unix::fs::MetadataExt,
@@ -318,7 +318,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("owned");
         std::fs::create_dir(&root).unwrap();
-        let database = root.join("parakeet.db");
+        let database = root.join("jesinia.db");
         std::fs::write(&database, b"database").unwrap();
         let outside = tmp.path().join("original.wav");
         std::fs::write(&outside, b"preserved original").unwrap();
@@ -363,3 +363,16 @@ mod tests {
         assert!(root.join("loop").is_symlink());
     }
 }
+
+mod artifact_inventory;
+pub use artifact_inventory::LocalRecoveryArtifactInspection;
+mod content_activity;
+pub(crate) mod content_audio;
+mod exact_files;
+pub use exact_files::LocalExactOwnedFileInspection;
+mod processing_inventory;
+pub use content_activity::LocalContentActivity;
+pub(crate) use content_activity::playback_access;
+pub use content_audio::{LocalAudioPayloadRelease, LocalAudioRemovalLocking};
+
+pub use processing_inventory::LocalProcessingArtifactInspection;

@@ -1,6 +1,10 @@
 //! Optional text work over the current, corrected meeting transcript.
 use super::*;
-use parakeet_domain::{
+use crate::recording_work::{
+    RecordingAdmissionError, RecordingWorkAdmission, RecordingWorkError, RecordingWorkLease,
+    RecordingWorkOwnership, RecordingWorkQueries, finish_recording_work,
+};
+use jesinia_domain::{
     corrections::{SpeakerOverride, resolve},
     meeting_assistance::*,
 };
@@ -13,12 +17,13 @@ operation_error!(MeetingAssistanceSettingsError,sources{Invalid:ValidationError=
 operation_error!(MeetingConnectionError,sources{Invalid:ValidationError=>"invalid_input",Provider:CapabilityError=>"provider"},values{InvalidOutput=>"invalid_output"});
 operation_error!(MeetingNotesHistoryError,sources{Read:ShowRecordingError=>"nested",Persistence:PersistenceError=>"persistence"},values{NotFound=>"not_found",NotMeeting=>"not_meeting"});
 operation_error!(SaveMeetingTemplateError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence"},values{});
-operation_error!(MeetingGenerationError,sources{Read:ShowRecordingError=>"nested",Persistence:PersistenceError=>"persistence",Invalid:ValidationError=>"invalid_input",Provider:CapabilityError=>"provider"},values{Disabled=>"assistance_disabled",NotMeeting=>"not_meeting",NoTranscript=>"no_transcript",InvalidOutput=>"invalid_output",NotFound=>"not_found",TooLong=>"transcript_too_long",TimedOut=>"timed_out"});
+operation_error!(MeetingGenerationError,sources{Read:ShowRecordingError=>"nested",Persistence:PersistenceError=>"persistence",Invalid:ValidationError=>"invalid_input",Provider:CapabilityError=>"provider",RecordingWork:RecordingWorkError=>"recording_work_ownership"},values{Disabled=>"assistance_disabled",NotMeeting=>"not_meeting",NoTranscript=>"no_transcript",InvalidOutput=>"invalid_output",NotFound=>"not_found",TooLong=>"transcript_too_long",TimedOut=>"timed_out",RemovalInProgress=>"content_removal_in_progress"});
 
 #[derive(Clone, Debug, Serialize)]
 pub struct MeetingProviderStatus {
     pub provider: MeetingProvider,
     pub compatible: bool,
+    pub models: Vec<String>,
     pub detail: String,
 }
 
@@ -67,8 +72,8 @@ pub enum MeetingTitleResult {
 
 #[async_trait]
 pub trait MeetingTextGeneration: Send + Sync {
-    /// Compatibility only. Sign-in and model access are checked by a separate, explicit test.
-    async fn check(&self, provider: MeetingProvider) -> Result<(), CapabilityError>;
+    /// Local model suggestions only. Sign-in and model access are checked by a separate, explicit test.
+    async fn check(&self, provider: MeetingProvider) -> Result<Vec<String>, CapabilityError>;
     async fn generate(
         &self,
         route: &MeetingRoute,
@@ -78,8 +83,15 @@ pub trait MeetingTextGeneration: Send + Sync {
     ) -> Result<Value, CapabilityError>;
 }
 
+#[derive(Clone, Copy)]
+pub struct AutomaticMeetingPublication<'a> {
+    pub recording_id: &'a str,
+    pub finalization_id: &'a str,
+    pub candidate_id: &'a str,
+}
+
 #[async_trait]
-pub trait MeetingAssistanceQueries: Send + Sync {
+pub trait MeetingAssistanceQueries: RecordingWorkQueries {
     async fn assistance_preferences(
         &self,
     ) -> Result<MeetingAssistancePreferences, PersistenceError>;
@@ -88,6 +100,11 @@ pub trait MeetingAssistanceQueries: Send + Sync {
         &self,
         recording_id: &str,
     ) -> Result<Vec<SavedMeetingNotes>, PersistenceError>;
+    async fn automatic_publication_is_current(
+        &self,
+        publication: AutomaticMeetingPublication<'_>,
+    ) -> Result<bool, PersistenceError>;
+
     async fn automatic_assistance(
         &self,
         recording_id: &str,
@@ -111,8 +128,7 @@ pub trait MeetingAssistanceWrites: Send + Sync {
     /// A durable claim before starting optional generation prevents automatic replay after interruption.
     async fn claim_automatic(
         &self,
-        recording_id: &str,
-        finalization_id: &str,
+        publication: AutomaticMeetingPublication<'_>,
         kind: &str,
         started_at: &str,
     ) -> Result<bool, PersistenceError>;
@@ -131,21 +147,22 @@ pub struct MeetingAssistanceService {
     queries: Arc<dyn MeetingAssistanceQueries>,
     writes: Arc<dyn MeetingAssistanceWrites>,
     generation: Arc<dyn MeetingTextGeneration>,
+    recording_work: RecordingWorkAdmission,
 }
 
 #[derive(Clone, Copy)]
-enum RequestMode {
-    Manual,
-    AutomaticTitle,
-    AutomaticNotes,
+enum RequestMode<'a> {
+    Manual(&'a Arc<dyn RecordingWorkLease>),
+    AutomaticTitle(AutomaticMeetingPublication<'a>),
+    AutomaticNotes(AutomaticMeetingPublication<'a>),
 }
-impl RequestMode {
+impl RequestMode<'_> {
     fn permitted(self, preferences: &MeetingAssistancePreferences) -> bool {
         preferences.authorized
             && match self {
-                Self::Manual => true,
-                Self::AutomaticTitle => preferences.automatic_titles,
-                Self::AutomaticNotes => preferences.automatic_notes,
+                Self::Manual(_) => true,
+                Self::AutomaticTitle(_) => preferences.automatic_titles,
+                Self::AutomaticNotes(_) => preferences.automatic_notes,
             }
     }
 }
@@ -157,13 +174,16 @@ impl MeetingAssistanceService {
         queries: Arc<dyn MeetingAssistanceQueries>,
         writes: Arc<dyn MeetingAssistanceWrites>,
         generation: Arc<dyn MeetingTextGeneration>,
+        recording_work: Arc<dyn RecordingWorkOwnership>,
     ) -> Self {
+        let recording_work = RecordingWorkAdmission::new(recording_work, queries.clone());
         Self {
             library,
             speakers,
             queries,
             writes,
             generation,
+            recording_work,
         }
     }
 
@@ -201,12 +221,19 @@ impl MeetingAssistanceService {
             (MeetingProvider::Codex, codex),
         ]
         .into_iter()
-        .map(|(provider, result)| MeetingProviderStatus {
-            provider,
-            compatible: result.is_ok(),
-            detail: result.err().map(|e| e.to_string()).unwrap_or_else(|| {
-                "Available. Test the connection to check sign-in and model access.".into()
-            }),
+        .map(|(provider, result)| match result {
+            Ok(models) => MeetingProviderStatus {
+                provider,
+                compatible: true,
+                models,
+                detail: "Available. Test the connection to check sign-in and model access.".into(),
+            },
+            Err(error) => MeetingProviderStatus {
+                provider,
+                compatible: false,
+                models: vec![],
+                detail: error.to_string(),
+            },
         })
         .collect()
     }
@@ -258,8 +285,7 @@ impl MeetingAssistanceService {
         let fingerprint = if revisions.is_empty() {
             String::new()
         } else {
-            let profiles = self.speakers.profiles().await?;
-            Transcript::from_detail(&detail, &profiles).fingerprint()
+            self.transcript(&detail).await?.fingerprint()
         };
         Ok(MeetingAssistanceHistory {
             revisions: revisions
@@ -294,20 +320,38 @@ impl MeetingAssistanceService {
         &self,
         recording_id: &str,
     ) -> Result<MeetingTitleResult, MeetingGenerationError> {
-        self.title(recording_id, RequestMode::Manual).await
+        let lease = self.admit_manual(recording_id).await?;
+        self.title(recording_id, RequestMode::Manual(&lease)).await
     }
 
     pub async fn generate_notes(
         &self,
         input: GenerateMeetingNotesInput,
     ) -> Result<MeetingNotesRevision, MeetingGenerationError> {
-        self.notes(input, RequestMode::Manual).await
+        let lease = self.admit_manual(&input.recording_id).await?;
+        self.notes(input, RequestMode::Manual(&lease)).await
+    }
+
+    async fn admit_manual(
+        &self,
+        recording_id: &str,
+    ) -> Result<Arc<dyn RecordingWorkLease>, MeetingGenerationError> {
+        self.recording_work
+            .admit(recording_id)
+            .await
+            .map_err(|error| match error {
+                RecordingAdmissionError::Blocked => {
+                    MeetingGenerationError::RemovalInProgress(error.to_string())
+                }
+                RecordingAdmissionError::Ownership(error) => error.into(),
+                RecordingAdmissionError::Persistence(error) => error.into(),
+            })
     }
 
     async fn title(
         &self,
         recording_id: &str,
-        mode: RequestMode,
+        mode: RequestMode<'_>,
     ) -> Result<MeetingTitleResult, MeetingGenerationError> {
         let route = self.route(mode).await?;
         let detail = self.meeting(recording_id).await?;
@@ -340,11 +384,14 @@ impl MeetingAssistanceService {
         };
         let output = self.process(&route, mode, transcript, request).await?;
         let title = generated_meeting_title(&decode_output::<Title>(output)?.title)?;
-        if self
-            .writes
-            .publish_generated_title(&detail.recording, &title)
-            .await?
-        {
+        let writes = self.writes.clone();
+        let recording = detail.recording;
+        let (published, title) = settle_generation(mode, async move {
+            let published = writes.publish_generated_title(&recording, &title).await?;
+            Ok((published, title))
+        })
+        .await?;
+        if published {
             Ok(MeetingTitleResult::Generated { title })
         } else {
             Ok(MeetingTitleResult::PreservedTitle)
@@ -354,7 +401,7 @@ impl MeetingAssistanceService {
     async fn notes(
         &self,
         input: GenerateMeetingNotesInput,
-        mode: RequestMode,
+        mode: RequestMode<'_>,
     ) -> Result<MeetingNotesRevision, MeetingGenerationError> {
         let route = self.route(mode).await?;
         let detail = self.meeting(&input.recording_id).await?;
@@ -398,7 +445,12 @@ impl MeetingAssistanceService {
         };
         let current = self.meeting(&saved.recording_id).await?;
         let stale = self.transcript(&current).await?.fingerprint() != saved.transcript_fingerprint;
-        self.writes.append_notes(&saved).await?;
+        let writes = self.writes.clone();
+        let saved = settle_generation(mode, async move {
+            writes.append_notes(&saved).await?;
+            Ok(saved)
+        })
+        .await?;
         Ok(MeetingNotesRevision { saved, stale })
     }
 
@@ -417,7 +469,7 @@ impl MeetingAssistanceService {
         Ok(Transcript::from_detail(detail, &profiles))
     }
 
-    async fn route(&self, mode: RequestMode) -> Result<MeetingRoute, MeetingGenerationError> {
+    async fn route(&self, mode: RequestMode<'_>) -> Result<MeetingRoute, MeetingGenerationError> {
         let preferences = self.queries.assistance_preferences().await?;
         if mode.permitted(&preferences)
             && let Some(route) = preferences.route
@@ -433,7 +485,7 @@ impl MeetingAssistanceService {
     async fn send(
         &self,
         route: &MeetingRoute,
-        mode: RequestMode,
+        mode: RequestMode<'_>,
         instruction: &str,
         data: &Value,
         schema: &Value,
@@ -442,6 +494,20 @@ impl MeetingAssistanceService {
             return Err(MeetingGenerationError::Disabled(
                 "The meeting CLI or model changed. Generate again with the saved settings.".into(),
             ));
+        }
+        if let RequestMode::AutomaticTitle(publication) | RequestMode::AutomaticNotes(publication) =
+            mode
+            && !self
+                .queries
+                .automatic_publication_is_current(publication)
+                .await?
+        {
+            return Err(MeetingGenerationError::Disabled(
+                "The first meeting transcript changed before automatic generation.".into(),
+            ));
+        }
+        if let RequestMode::Manual(lease) = mode {
+            lease.verify().await?;
         }
         Ok(self
             .generation
@@ -452,7 +518,7 @@ impl MeetingAssistanceService {
     async fn process(
         &self,
         route: &MeetingRoute,
-        mode: RequestMode,
+        mode: RequestMode<'_>,
         transcript: Transcript,
         request: prompts::OutputRequest<'_>,
     ) -> Result<Value, MeetingGenerationError> {
@@ -468,16 +534,36 @@ impl MeetingAssistanceService {
         })?
     }
 
-    pub(crate) async fn automatic_enabled(&self) -> Result<bool, PersistenceError> {
+    pub(crate) async fn automatic_enabled(
+        &self,
+        plan: &crate::meeting::MeetingFinalization,
+        candidate_id: &str,
+    ) -> Result<bool, PersistenceError> {
         let preferences = self.queries.assistance_preferences().await?;
-        Ok(preferences.authorized && (preferences.automatic_titles || preferences.automatic_notes))
+        Ok(preferences.authorized
+            && preferences.route.is_some()
+            && (preferences.automatic_titles || preferences.automatic_notes)
+            && self
+                .queries
+                .automatic_publication_is_current(AutomaticMeetingPublication {
+                    recording_id: &plan.recording_id,
+                    finalization_id: &plan.id,
+                    candidate_id,
+                })
+                .await?)
     }
 
-    /// Invoked by the finalization transition after complete local work. No read path calls this.
+    /// Continues the finalization checkpoint after verified first publication.
     pub(crate) async fn after_finalization(
         &self,
         plan: &crate::meeting::MeetingFinalization,
+        candidate_id: &str,
     ) -> Result<(), PersistenceError> {
+        let publication = AutomaticMeetingPublication {
+            recording_id: &plan.recording_id,
+            finalization_id: &plan.id,
+            candidate_id,
+        };
         let detail = match self.library.show(&plan.recording_id).await {
             Ok(detail) => detail,
             Err(ShowRecordingError::Persistence(error)) => return Err(error),
@@ -492,26 +578,26 @@ impl MeetingAssistanceService {
         let preferences = self.queries.assistance_preferences().await?;
         let id = plan.recording_id.as_str();
         for (kind, mode) in [
-            ("title", RequestMode::AutomaticTitle),
-            ("notes", RequestMode::AutomaticNotes),
+            ("title", RequestMode::AutomaticTitle(publication)),
+            ("notes", RequestMode::AutomaticNotes(publication)),
         ] {
             if !mode.permitted(&preferences)
                 || (kind == "title" && !can_generate_title(&detail.recording))
                 || !self
                     .writes
-                    .claim_automatic(id, &plan.id, kind, &now())
+                    .claim_automatic(publication, kind, &now())
                     .await?
             {
                 continue;
             }
             let result = match mode {
-                RequestMode::AutomaticTitle => {
+                RequestMode::AutomaticTitle(_) => {
                     self.title(id, mode).await.map(|result| match result {
                         MeetingTitleResult::Generated { .. } => "Title saved.",
                         MeetingTitleResult::PreservedTitle => "Existing title kept.",
                     })
                 }
-                RequestMode::AutomaticNotes => self
+                RequestMode::AutomaticNotes(_) => self
                     .notes(
                         GenerateMeetingNotesInput {
                             recording_id: id.into(),
@@ -521,7 +607,7 @@ impl MeetingAssistanceService {
                     )
                     .await
                     .map(|_| "Notes saved."),
-                RequestMode::Manual => unreachable!(),
+                RequestMode::Manual(_) => unreachable!(),
             };
             let outcome = result
                 .map(str::to_owned)
@@ -562,6 +648,22 @@ pub fn is_meeting(recording: &Recording) -> bool {
                         .is_some_and(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).is_ok()))
             }
         }
+}
+
+/// SQLite can finish a dispatched write after the awaiting task is cancelled.
+/// Once settlement begins, its worker owns the lease until the write returns.
+async fn settle_generation<T: Send + 'static>(
+    mode: RequestMode<'_>,
+    write: impl std::future::Future<Output = Result<T, PersistenceError>> + Send + 'static,
+) -> Result<T, MeetingGenerationError> {
+    if let RequestMode::Manual(lease) = mode {
+        lease.verify().await?;
+        let result = finish_recording_work(lease.clone(), |_| write)
+            .await
+            .map_err(CapabilityError::new)?;
+        return result.map_err(Into::into);
+    }
+    write.await.map_err(Into::into)
 }
 
 pub fn can_generate_title(recording: &Recording) -> bool {

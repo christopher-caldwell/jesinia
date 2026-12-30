@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT json_array(c.recording_id, c.id, c.base_revision, c.model, c.model_revision, c.whole_recording) AS \"header!: String\",\n       NULL AS \"body?: String\",\n       coalesce((NOT EXISTS (SELECT 1 FROM transcript_state t WHERE t.recording_id = c.recording_id AND t.revision >= c.base_revision)\n        OR NOT EXISTS (SELECT 1 FROM transcript_candidate_sources s WHERE s.candidate_id = c.id)), 0) AS \"invalid!: bool\"\nFROM transcript_candidates c WHERE c.recording_id = ?1\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "header!: String",
+        "ordinal": 0,
+        "type_info": "Null"
+      },
+      {
+        "name": "body?: String",
+        "ordinal": 1,
+        "type_info": "Null"
+      },
+      {
+        "name": "invalid!: bool",
+        "ordinal": 2,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "e48892b564664dfaeac4927310f153b0e23b9603735400db2a996907c92747fa"
+}

@@ -172,10 +172,10 @@ impl ClusterEditingService {
         let cluster = format!("manual:{id}");
         let output = match &input.edit {
             ClusterEdit::Split { speaker, at_ms } => {
-                parakeet_domain::cluster_edits::split(&intervals, speaker, *at_ms, &cluster)?
+                jesinia_domain::cluster_edits::split(&intervals, speaker, *at_ms, &cluster)?
             }
             ClusterEdit::Merge { speakers } => {
-                parakeet_domain::cluster_edits::merge(&intervals, speakers, &cluster)?
+                jesinia_domain::cluster_edits::merge(&intervals, speakers, &cluster)?
             }
             ClusterEdit::Undo => {
                 let previous = parent.configuration["human_edit_parent_run"]
@@ -217,7 +217,7 @@ impl ClusterEditingService {
             status: "running".into(),
             started_at: now(),
             completed_at: None,
-            configuration: json!({"track":parent.configuration["track"],"human_edit_parent_run":previous_state,"human_edit_source_run":parent.id,"human_edit":input.edit,"receipt":receipt()}),
+            configuration: json!({"track":parent.configuration["track"],"human_edit_parent_run":previous_state,"human_edit_source_run":parent.id,"attribution_transcription_run_id":parent.configuration["attribution_transcription_run_id"],"human_edit":input.edit,"receipt":receipt()}),
             result: serde_json::Value::Null,
             error: None,
         };

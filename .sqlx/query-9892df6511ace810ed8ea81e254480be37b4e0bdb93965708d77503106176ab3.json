@@ -1,0 +1,68 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id,\n       status = 'running' AS \"active!: bool\",\n       coalesce(json_type(data, '$.configuration') <> 'null', 0) AS \"has_config!: bool\",\n       coalesce(json_type(data, '$.configuration.request') = 'object', 0) AS \"has_request!: bool\",\n       coalesce(\n           json_extract(data, '$.id') = id\n           AND json_extract(data, '$.recording_id') = recording_id\n           AND json_extract(data, '$.configuration.request.recording_id') = recording_id\n           AND json_type(data, '$.model') = 'text'\n           AND json_extract(data, '$.model') = json_extract(data, '$.configuration.request.model')\n           AND json_type(data, '$.configuration.request.track_id') = 'text'\n           AND json_extract(data, '$.configuration.request.track_id') <> ''\n           AND json_extract(data, '$.configuration.request.track_id') = json_extract(data, '$.configuration.track.id')\n           AND json_extract(data, '$.configuration.track.recording_id') = recording_id\n           AND json_type(data, '$.configuration.request.start_ms') = 'integer'\n           AND json_extract(data, '$.configuration.request.start_ms') >= 0,\n           0\n       ) AS \"bound!: bool\",\n       CASE WHEN json_type(data, '$.model') = 'text'\n                  AND length(CAST(json_extract(data, '$.model') AS BLOB)) <= 128\n            THEN json_extract(data, '$.model') END AS \"model?: String\",\n       CASE WHEN json_type(data, '$.configuration.request.track_id') = 'text'\n                  AND length(CAST(json_extract(data, '$.configuration.request.track_id') AS BLOB)) <= 256\n            THEN json_extract(data, '$.configuration.request.track_id') END AS \"track_id?: String\",\n       coalesce(json_type(data, '$.result') <> 'null', 0) AS \"has_result!: bool\",\n       coalesce(json_type(data, '$.result.raw') <> 'null', 0) AS \"has_raw!: bool\"\nFROM runs\nWHERE recording_id = ?1 AND id >= coalesce(?2, '') AND id IS NOT ?2\nORDER BY id LIMIT ?3\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "active!: bool",
+        "ordinal": 1,
+        "type_info": "Null"
+      },
+      {
+        "name": "has_config!: bool",
+        "ordinal": 2,
+        "type_info": "Null"
+      },
+      {
+        "name": "has_request!: bool",
+        "ordinal": 3,
+        "type_info": "Null"
+      },
+      {
+        "name": "bound!: bool",
+        "ordinal": 4,
+        "type_info": "Null"
+      },
+      {
+        "name": "model?: String",
+        "ordinal": 5,
+        "type_info": "Null"
+      },
+      {
+        "name": "track_id?: String",
+        "ordinal": 6,
+        "type_info": "Null"
+      },
+      {
+        "name": "has_result!: bool",
+        "ordinal": 7,
+        "type_info": "Null"
+      },
+      {
+        "name": "has_raw!: bool",
+        "ordinal": 8,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "9892df6511ace810ed8ea81e254480be37b4e0bdb93965708d77503106176ab3"
+}

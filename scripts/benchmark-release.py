@@ -15,16 +15,16 @@ import tempfile
 import time
 
 perf = runpy.run_path(str(Path(__file__).with_name("ui-performance.py")))
-APP = Path("target/Parakeet Local.app")
-BIN = Path("Contents/MacOS/ParakeetLocal")
+APP = Path("target/Jesinia.app")
+BIN = Path("Contents/MacOS/JesiniaDesktop")
 
 
 @contextmanager
 def desktop(executable, library, run=None):
     env = os.environ.copy()
-    env.pop("PARAKEET_PERFORMANCE_DIR", None)
+    env.pop("JESINIA_PERFORMANCE_DIR", None)
     if run:
-        env["PARAKEET_PERFORMANCE_DIR"] = str(run)
+        env["JESINIA_PERFORMANCE_DIR"] = str(run)
     process = subprocess.Popen([executable, "--data-root", library], env=env)
     try:
         yield process
@@ -104,14 +104,14 @@ def main():
         print("::warning::No Metal device or display. Run the release benchmark on the release Mac.")
         return
     subprocess.run(["scripts/cargo", "build", "--release", "--locked", "-p",
-                    "parakeet-desktop", "--features", "performance"], check=True)
+                    "jesinia-desktop", "--features", "performance"], check=True)
     metadata = json.loads(subprocess.check_output(
         ["scripts/cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]))
-    instrumented = Path(metadata["target_directory"]) / "release/parakeet-desktop"
-    with tempfile.TemporaryDirectory(prefix="parakeet-benchmark-") as temp:
+    instrumented = Path(metadata["target_directory"]) / "release/jesinia-desktop"
+    with tempfile.TemporaryDirectory(prefix="jesinia-benchmark-") as temp:
         root = Path(temp).resolve()
         library = root / "library"
-        cli = [args.app / BIN.parent / "parakeet", "--data-root", library]
+        cli = [args.app / BIN.parent / "jesinia", "--data-root", library]
         for action in ("create", "migrate"):
             subprocess.run([*cli, "db", action], check=True, stdout=subprocess.DEVNULL)
         result["release_idle"] = idle(args.app / BIN, library)

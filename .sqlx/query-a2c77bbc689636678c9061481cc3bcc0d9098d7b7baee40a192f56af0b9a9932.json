@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO transcript_members(recording_id, slot, kind, source_id)\nSELECT s.recording_id, slot.name, 'run', s.run_id\nFROM transcript_candidate_sources s\nCROSS JOIN (SELECT 'original' AS name UNION ALL SELECT 'current') slot\nWHERE s.candidate_id = ?1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "a2c77bbc689636678c9061481cc3bcc0d9098d7b7baee40a192f56af0b9a9932"
+}

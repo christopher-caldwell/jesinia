@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO capture_recovery_exclusions(recording_id, state)\nSELECT ?1, 'dismissed'\nWHERE NOT EXISTS (SELECT 1 FROM recordings WHERE id = ?1)\nON CONFLICT(recording_id) DO NOTHING\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "d3efd7fb98a8540017aa14d0b7252cce4595cc514e25c587f966da9512f91766"
+}

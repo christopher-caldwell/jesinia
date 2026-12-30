@@ -1,4 +1,4 @@
-use parakeet_application::DictationResidency;
+use jesinia_application::DictationResidency;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},

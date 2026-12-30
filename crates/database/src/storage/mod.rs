@@ -1,6 +1,6 @@
 use super::*;
-use parakeet_application::storage::*;
-use parakeet_domain::storage::RetentionPolicy;
+use jesinia_application::storage::*;
+use jesinia_domain::storage::RetentionPolicy;
 #[async_trait::async_trait]
 impl StorageQueries for SqliteStore {
     async fn storage_runs(&self) -> Result<Vec<StorageRunFact>, PersistenceError> {
@@ -89,5 +89,33 @@ impl StoragePolicyWrites for SqliteStore {
                 })
             })
             .transpose()
+    }
+}
+
+mod artifact_inventory;
+mod automatic_retention;
+mod capture_inventory;
+mod content;
+mod content_audio;
+mod content_evidence;
+mod content_inventory;
+mod content_preview;
+mod content_removal;
+mod content_removal_intent;
+mod content_removal_journal;
+mod content_removal_review;
+mod exact_file_references;
+mod exact_files;
+mod exact_review;
+mod processing_inventory;
+mod transcript_deletion;
+
+#[async_trait::async_trait]
+impl jesinia_application::recording_work::RecordingWorkQueries for SqliteStore {
+    async fn recording_work_blocked(&self, recording_id: &str) -> Result<bool, PersistenceError> {
+        sqlx::query_file_scalar!("src/storage/recording_work_blocked.sql", recording_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(PersistenceError::new)
     }
 }

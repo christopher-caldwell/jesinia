@@ -1,20 +1,24 @@
 use super::*;
 use async_trait::async_trait;
-use parakeet_application::jobs::{ProcessingQueries, RecoveryWrites};
-use parakeet_application::processing::RunWrites;
+use jesinia_application::jobs::{ProcessingQueries, RecoveryWrites};
+use jesinia_application::processing::RunWrites;
+use jesinia_application::transcripts::TRANSCRIPT_CANDIDATE_KEY;
+use sqlx::SqliteConnection;
+
+pub(crate) mod candidates;
 #[async_trait]
 impl ProcessingQueries for SqliteStore {
     async fn control_state(
         &self,
         id: &str,
-    ) -> Result<Option<parakeet_application::processing_control::RunControlState>, PersistenceError>
+    ) -> Result<Option<jesinia_application::processing_control::RunControlState>, PersistenceError>
     {
         Ok(sqlx::query_file!("src/runs/control.sql", id)
             .fetch_optional(&self.pool)
             .await
             .map_err(PersistenceError::new)?
             .map(
-                |r| parakeet_application::processing_control::RunControlState {
+                |r| jesinia_application::processing_control::RunControlState {
                     status: r.status,
                     cancellation_requested_at: r.cancellation_requested_at,
                 },
@@ -58,63 +62,104 @@ impl RecoveryWrites for SqliteStore {
 #[async_trait]
 impl RunWrites for SqliteStore {
     async fn start(&self, run: &ProcessingRun) -> Result<(), PersistenceError> {
-        let data = encode(run)?;
-        sqlx::query_file!(
-            "src/runs/start.sql",
-            run.id,
-            run.recording_id,
-            run.kind,
-            run.status,
-            data
+        if !run.configuration[TRANSCRIPT_CANDIDATE_KEY].is_null() {
+            return Err(run_write_error(
+                "start isolated runs through the transcript candidate",
+            ));
+        }
+        insert_run(
+            &mut *self.pool.acquire().await.map_err(PersistenceError::new)?,
+            run,
         )
-        .execute(&self.pool)
         .await
-        .map_err(PersistenceError::new)?;
-        Ok(())
     }
     async fn finish(
         &self,
         run: &ProcessingRun,
         segments: &[TranscriptSegment],
     ) -> Result<(), PersistenceError> {
+        if !run.configuration[TRANSCRIPT_CANDIDATE_KEY].is_null() {
+            return Err(run_write_error(
+                "settle isolated runs through the transcript candidate",
+            ));
+        }
         let mut tx = self.pool.begin().await.map_err(PersistenceError::new)?;
         let data = encode(run)?;
-        let result = sqlx::query_file!("src/runs/finish.sql", run.id, run.status, data)
-            .execute(&mut *tx)
-            .await
-            .map_err(PersistenceError::new)?;
-        if result.rows_affected() != 1 {
+        let Some(settled) =
+            sqlx::query_file!("src/runs/finish.sql", run.id, run.status, data, false)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(PersistenceError::new)?
+        else {
             return Err(PersistenceError::new(std::io::Error::other(
                 "run has already settled or is missing",
             )));
-        }
-        for s in segments {
-            let data = encode(s)?;
-            let ordinal = s.ordinal as i64;
-            sqlx::query_file!(
-                "src/library/segment.sql",
-                s.id,
-                s.recording_id,
-                s.run_id,
-                s.start_ms,
-                ordinal,
-                data
-            )
-            .execute(&mut *tx)
-            .await
-            .map_err(PersistenceError::new)?;
-        }
+        };
+        insert_run_segments(&mut tx, &settled.recording_id, &run.id, segments).await?;
         tx.commit().await.map_err(PersistenceError::new)?;
         Ok(())
     }
 }
 
+fn run_write_error(message: &'static str) -> PersistenceError {
+    PersistenceError::new(std::io::Error::other(message))
+}
+
+async fn insert_run(
+    db: &mut SqliteConnection,
+    run: &ProcessingRun,
+) -> Result<(), PersistenceError> {
+    let data = encode(run)?;
+    sqlx::query_file!(
+        "src/runs/start.sql",
+        run.id,
+        run.recording_id,
+        run.kind,
+        run.status,
+        data
+    )
+    .execute(db)
+    .await
+    .map_err(PersistenceError::new)?;
+    Ok(())
+}
+
+async fn insert_run_segments(
+    db: &mut SqliteConnection,
+    recording_id: &str,
+    run_id: &str,
+    segments: &[TranscriptSegment],
+) -> Result<(), PersistenceError> {
+    for s in segments {
+        if s.recording_id != recording_id || s.run_id != run_id {
+            return Err(PersistenceError::new(std::io::Error::other(
+                "settlement cannot append segments to another recording or run",
+            )));
+        }
+        let data = encode(s)?;
+        let ordinal = s.ordinal as i64;
+        sqlx::query_file!(
+            "src/library/segment.sql",
+            s.id,
+            s.recording_id,
+            s.run_id,
+            s.start_ms,
+            ordinal,
+            data
+        )
+        .execute(&mut *db)
+        .await
+        .map_err(PersistenceError::new)?;
+    }
+    Ok(())
+}
+
 #[async_trait]
-impl parakeet_application::processing_control::RunControlWrites for SqliteStore {
+impl jesinia_application::processing_control::RunControlWrites for SqliteStore {
     async fn save_progress(
         &self,
         id: &str,
-        p: &parakeet_application::processing_control::RunProgress,
+        p: &jesinia_application::processing_control::RunProgress,
     ) -> Result<bool, PersistenceError> {
         let data = encode(p)?;
         Ok(sqlx::query_file!("src/runs/progress.sql", id, data)

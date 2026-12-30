@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM transcript_members WHERE recording_id = ?1 AND slot = 'current'\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "397b207a837015d0199ef255e693e057a9ffc4bba4c1fbc47b3977180397f5ca"
+}

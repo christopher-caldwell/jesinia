@@ -1,8 +1,8 @@
-# Parakeet Local development
+# Jesinia development
 
 ## Releases
 
-The maintainer publishes through an agent. For a requested version, start at the [agent release runbook](docs/releases.md#agent-release-runbook) and follow it through public download and update verification. Build and publish from the local Apple Silicon Mac, following Smaller Talk’s release flow. Local signing uses the existing **Parakeet Local release signing key** Document in the personal 1Password Private vault via `scripts/sign_release.sh`. The runbook gives the item reference path and recovery steps. Use a disposable library for installer and update checks.
+The maintainer publishes through an agent. For a requested version, start at the [agent release runbook](docs/releases.md#agent-release-runbook) and follow it through public download and update verification. Build and publish from the local Apple Silicon Mac, following Smaller Talk’s release flow. Local signing uses the existing **Parakeet Local release signing key** Document in 1Password, selected by the release Mac’s private lookup file, via `scripts/sign_release.sh`. The runbook gives the item reference path and recovery steps. Use a disposable library for installer and update checks.
 
 ## Development
 

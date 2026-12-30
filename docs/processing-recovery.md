@@ -3,9 +3,9 @@
 New speech runs and derived cluster-edit runs acquire an application-owned processing lease before publishing `running`, and retain it through terminal persistence. The filesystem adapter scopes locks to the canonical database path, so a CLI database override or symlink alias uses the same ownership scope. These per-run locks are separate from the model-access lease that limits inference/install/removal resource contention.
 
 ```sh
-target/debug/parakeet --data-root .local/app jobs pending
-target/debug/parakeet --data-root .local/app jobs recover
-target/debug/parakeet --data-root .local/app jobs retry RUN_ID
+target/debug/jesinia --data-root .local/jesinia jobs pending
+target/debug/jesinia --data-root .local/jesinia jobs recover
+target/debug/jesinia --data-root .local/jesinia jobs retry RUN_ID
 ```
 
 `pending` is read-only and creates neither a database nor a lock directory. `recover` is an explicit mutation. For each ownership-aware running row it attempts the run's lock without waiting. A held lock means active; a free lock permits a compare-and-set to `interrupted`. Concurrent completion wins safely. Recovery preserves source audio, request/configuration, partial evidence, segments and prior corrections. It records why and when the job was recovered. It does not resume inference automatically or claim successful transcription.

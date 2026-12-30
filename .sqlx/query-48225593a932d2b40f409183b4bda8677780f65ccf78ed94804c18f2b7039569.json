@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE automatic_retention_jobs\nSET enabled_token = ?2, evidence_revision = ?3, due_at_ms = ?4\nWHERE operation_id = ?1\nAND EXISTS (SELECT 1 FROM content_retention_policy\n    WHERE id = 1 AND enabled_token = ?2 AND evidence_revision = ?3 AND revision = ?5)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "48225593a932d2b40f409183b4bda8677780f65ccf78ed94804c18f2b7039569"
+}

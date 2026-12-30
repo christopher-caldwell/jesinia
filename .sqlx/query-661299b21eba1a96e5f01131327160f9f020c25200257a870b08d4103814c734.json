@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH plan AS (\n    SELECT id, json_extract(metadata, '$.meeting_finalization') AS data\n    FROM recordings\n    WHERE id = ?1 AND source_kind = 'meeting'\n      AND json_extract(metadata, '$.meeting_finalization.id') = ?2\n      AND json_extract(metadata, '$.meeting_finalization.status') = 'completed'\n)\nSELECT EXISTS (\n    SELECT 1 FROM plan\n    WHERE json_array_length(plan.data, '$.track_ids') > 0\n      AND json_array_length(plan.data, '$.track_ids') = json_array_length(plan.data, '$.completed')\n      AND json_array_length(plan.data, '$.track_ids') = (\n          SELECT count(*) FROM transcript_members m WHERE m.recording_id = plan.id AND m.slot = 'current'\n      )\n      AND NOT EXISTS (\n          SELECT 1 FROM json_each(plan.data, '$.track_ids') source\n          WHERE NOT EXISTS (\n              SELECT 1 FROM json_each(plan.data, '$.completed') checkpoint\n              JOIN transcript_members m ON m.recording_id = plan.id\n                  AND m.slot = 'current' AND m.kind = 'run'\n                  AND m.source_id = json_extract(checkpoint.value, '$.run_id')\n              JOIN runs r ON r.recording_id = m.recording_id AND r.id = m.source_id\n              JOIN tracks t ON t.recording_id = m.recording_id AND t.id = source.value\n              WHERE json_extract(checkpoint.value, '$.track_id') = source.value\n                AND json_extract(r.data, '$.configuration.transcript_candidate.track_id') = source.value\n                AND json_extract(t.data, '$.available') = 1\n                AND json_extract(t.data, '$.kind') IS NOT 'playback'\n          )\n      )\n) AS \"eligible!: bool\"\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "eligible!: bool",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "661299b21eba1a96e5f01131327160f9f020c25200257a870b08d4103814c734"
+}

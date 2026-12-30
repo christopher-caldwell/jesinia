@@ -5,18 +5,18 @@ if [ "$#" -ne 1 ]; then
   echo 'Usage: scripts/run-desktop <existing-data-root>' >&2
   exit 2
 fi
-parakeet_root=$(cd "$1" && pwd)
-if [ ! -f "$parakeet_root/parakeet.db" ]; then
-  echo 'No library database. Run parakeet db create, then parakeet db migrate with this data root.' >&2
+jesinia_root=$(cd "$1" && pwd)
+if [ ! -f "$jesinia_root/jesinia.db" ]; then
+  echo 'No library database. Run jesinia db create, then jesinia db migrate with this data root.' >&2
   exit 1
 fi
-default_bundle='target/Parakeet Local.app'
+default_bundle='target/Jesinia.app'
 if [ -f "$HOME/Library/Application Support/Parakeet Local/development-signing.sha1" ]; then
-  default_bundle='target/Parakeet Local Dev.app'
+  default_bundle='target/Jesinia Dev.app'
   # Launch through macOS so privacy prompts belong to the signed app.
-  if [ -z "${PARAKEET_APP_BUNDLE:-}" ]; then
-    exec /usr/bin/open -n -W "$default_bundle" --args --data-root "$parakeet_root"
+  if [ -z "${JESINIA_APP_BUNDLE:-}" ]; then
+    exec /usr/bin/open -n -W "$default_bundle" --args --data-root "$jesinia_root"
   fi
 fi
-parakeet_bundle=${PARAKEET_APP_BUNDLE:-$default_bundle}
-exec "$parakeet_bundle/Contents/MacOS/ParakeetLocal" --data-root "$parakeet_root"
+jesinia_bundle=${JESINIA_APP_BUNDLE:-$default_bundle}
+exec "$jesinia_bundle/Contents/MacOS/JesiniaDesktop" --data-root "$jesinia_root"

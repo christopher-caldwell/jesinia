@@ -1,14 +1,20 @@
-# Parakeet Local
+# Jesinia
 
-A personal Apple Silicon macOS transcription workbench: one Rust application core, a JSON CLI, and a native GPUI desktop. This is an initial working implementation, not a completed or human-validated MacParakeet replacement.
+<img src="assets/Jesinia.png" width="112" alt="Ivory quill shaped like a J on a plum background" align="right">
+
+Jesinia is a free Mac app for dictation and meeting transcription. Record conversations, search transcripts, and teach Jesinia to recognize speakers. Speech processing runs locally on Apple Silicon. You can choose different models for dictation and meetings.
+
+Previously called **Parakeet Local**. Releases through v0.0.2 use the old name. [Switching to Jesinia](docs/releases.md#switching-from-parakeet-local)
 
 See the [macOS release guide](docs/releases.md) for installing a packaged build, checking for updates, or publishing a release.
 
+The [core implementation plan](docs/core-build-plan.md) sets out the next six milestones and their acceptance checks.
+
 ## Start on a fresh Mac
 
-Clone the repository and follow the [Mac mini development handoff](docs/mac-mini-handoff.md) to install build prerequisites, create a separate library and run the app. Each checkout starts without a library or model weights. The command examples below use `.local/app`; substitute the data root of the library you want to open.
+Clone the repository and follow the [Mac mini development handoff](docs/mac-mini-handoff.md) to install build prerequisites, create a separate library and run the app. Each checkout starts without a library or model weights. The command examples below use `.local/jesinia`; substitute the data root of the library you want to open.
 
-The original development library lives outside version control and references original recordings in place. If you already have that library on this Mac, open it with `scripts/run-desktop .local/app`.
+Jesinia uses `~/Library/Application Support/Jesinia/jesinia.db` by default. To open an existing Jesinia development library, run `scripts/run-desktop .local/jesinia` with its data directory. Keep each library in its own directory.
 
 [Meeting assistance](docs/meeting-assistance.md) explains how to enable generated titles and notes with an installed Claude Code or Codex CLI. Meeting transcript sharing is off by default.
 
@@ -19,23 +25,23 @@ See the [desktop-to-CLI action map and repeatable speech test](docs/cli-parity.m
 All normal results are JSON envelopes (`schema_version: 1`, `ok`, `data` or `error`). Progress is stderr. Help/version are plain text. Exit codes: 0 success, 2 invalid input, 3 missing entity, 4 confirmation required, 5 conflict, 6 cancelled processing, 1 other failure. Use `--data-root` and optionally `--database` to isolate experiments. `--json` is accepted; JSON is already the default.
 
 ```sh
-target/debug/parakeet --data-root .local/app meetings discover
-target/debug/parakeet meetings import /path/to/audio-or-artifacts --dry-run
-target/debug/parakeet --data-root .local/app meetings import /path/to/artifacts
-target/debug/parakeet --data-root .local/app meetings import-source-db /path/to/macparakeet.db
-target/debug/parakeet --data-root .local/app meetings show RECORDING_ID
-target/debug/parakeet --data-root .local/app meetings tracks RECORDING_ID
-target/debug/parakeet --data-root .local/app meetings fingerprint RECORDING_ID --track TRACK_ID
-target/debug/parakeet --data-root .local/app meetings relink RECORDING_ID --track TRACK_ID /path/to/moved-audio --dry-run
-target/debug/parakeet --data-root .local/app meetings rename RECORDING_ID 'My title'
-target/debug/parakeet --data-root .local/app meetings export RECORDING_ID --format markdown
-target/debug/parakeet --data-root .local/app meetings play RECORDING_ID --track TRACK_ID --start-ms 10000 --duration-ms 5000
-target/debug/parakeet --data-root .local/app transcribe RECORDING_ID --track TRACK_ID --model selected-asr
-target/debug/parakeet --data-root .local/app transcribe-all RECORDING_ID --model selected-diarization
+target/debug/jesinia --data-root .local/jesinia meetings discover
+target/debug/jesinia meetings import /path/to/audio-or-artifacts --dry-run
+target/debug/jesinia --data-root .local/jesinia meetings import /path/to/artifacts
+target/debug/jesinia --data-root .local/jesinia meetings import-source-db /path/to/macparakeet.db
+target/debug/jesinia --data-root .local/jesinia meetings show RECORDING_ID
+target/debug/jesinia --data-root .local/jesinia meetings tracks RECORDING_ID
+target/debug/jesinia --data-root .local/jesinia meetings fingerprint RECORDING_ID --track TRACK_ID
+target/debug/jesinia --data-root .local/jesinia meetings relink RECORDING_ID --track TRACK_ID /path/to/moved-audio --dry-run
+target/debug/jesinia --data-root .local/jesinia meetings rename RECORDING_ID 'My title'
+target/debug/jesinia --data-root .local/jesinia meetings export RECORDING_ID --format markdown
+target/debug/jesinia --data-root .local/jesinia meetings play RECORDING_ID --track TRACK_ID --start-ms 10000 --duration-ms 5000
+target/debug/jesinia --data-root .local/jesinia transcribe RECORDING_ID --track TRACK_ID --model selected-asr
+target/debug/jesinia --data-root .local/jesinia transcribe-all RECORDING_ID --model selected-diarization
 # Explicit experimental model-estimated word evidence, separate from corrections:
-target/debug/parakeet --data-root .local/app transcribe RECORDING_ID --track TRACK_ID --word-timestamps
+target/debug/jesinia --data-root .local/jesinia transcribe RECORDING_ID --track TRACK_ID --word-timestamps
 # Read-only anonymous speaker-word evaluation, without a database:
-target/debug/parakeet benchmark score-speakers reference.json prediction.json
+target/debug/jesinia benchmark score-speakers reference.json prediction.json
 ```
 
 `meetings import --dry-run` inspects candidates without opening or creating a destination database. Mutating imports are additive and idempotent. Re-import does not refresh or overwrite local overrides. Processing creates new runs and retains old output/corrections. `transcribe-all` attempts every available authoritative source, preserves partial results, and reports failure if any source fails. Relinking is explicit and requires a matching saved content hash (or a still-readable unchanged original to establish one). Dry-run leaves saved locators untouched. Fingerprint legacy references before moving them; a missing source without an identity hash is refused. Native Library controls use the same operations. Playback and exports are deliberate side effects; exports are returned in JSON rather than silently writing arbitrary files.
@@ -58,11 +64,11 @@ Speakers expose profile creation/rename/deletion, verified `enroll`, `examples`,
 
 **Keep dictation model loaded** in Settings → Dictation offers three choices. **Always ready** (default) loads the model when the library opens, even with shortcuts off. **Keep for 10 minutes** and **Save memory** load it at first use and unload it after 10 minutes or one minute without use. Use `models dictation-residency always|ten-minutes|save-memory` and check `models selected`; `models dictation-preload on|off` remains an alias for always and save-memory. Each process has its own cache. Older builds drop the meeting choice and the 10-minute setting if they rewrite the preferences.
 
-`capture devices`, `permissions` and `recoverable` are inspections. `capture record` accepts `--saved` or an explicit microphone UID and/or `--system`; `capture recover` is restricted to this application's own capture directories. `dictation listen` starts the configured native hold bindings. `dictation history` and `dictation show ID` expose retained results. `dictation audio-settings` without flags is read-only; `--microphone-uid UID`, `--clear-microphone` and `--system true|false` change only the requested preferences. Shortcut settings accept editable JSON through `shortcuts set FILE` and are also editable in GPUI. Meeting finalization and analysis on the same data root give way to dictation at [model-specific safe points](docs/architecture.md#dictation-priority). `meetings play-segment RECORDING_ID SEGMENT_ID` resolves playback from the shared timeline service.
+`capture devices`, `permissions` and `recoverable` are inspections. `capture record` accepts `--saved` or an explicit microphone UID and/or `--system`; `capture recover --session-id ID` imports retained audio explicitly. Inspect, dismiss and restore by session ID, or use the desktop’s **Processing → Interrupted captures**. The legacy directory form is restricted to this library’s own capture folders. See the [capture recovery JSON contract](docs/cli-parity.md#interrupted-captures). `dictation listen` starts the configured native hold bindings. `dictation history` and `dictation show ID` expose retained results. `dictation audio-settings` without flags is read-only; `--microphone-uid UID`, `--clear-microphone` and `--system true|false` change only the requested preferences. Shortcut settings accept editable JSON through `shortcuts set FILE` and are also editable in GPUI. Meeting finalization and analysis on the same data root give way to dictation at [model-specific safe points](docs/architecture.md#dictation-priority). `meetings play-segment RECORDING_ID SEGMENT_ID` resolves playback from the shared timeline service.
 
 `prompts put FILE` saves a disabled authorization state unless `--authorize` is explicitly supplied; `prompts revoke ID` revokes it. Profiles specify an exact bundle identifier, user prompt, absolute CLI executable, argument array, declared local/remote route and timeout. `prompts test BUNDLE_ID TEXT --dry-run` resolves without execution. No remote route has been authorized during development.
 
-`media inspect URL` reads metadata, `media import URL` downloads locally, and `media transcribe URL` also runs selected local ASR. Configure `PARAKEET_YT_DLP` if yt-dlp is not on PATH. The desktop additionally checks the existing MacParakeet bundled executable. Reliable source titles and explicit title overrides survive reprocessing. An ASR failure returns `ok: false`, exit 1 and a `retained_result` identifying the saved import, rather than reporting complete success or discarding the download.
+`media inspect URL` reads metadata, `media import URL` downloads locally, and `media transcribe URL` also runs selected local ASR. Configure `JESINIA_YT_DLP` if yt-dlp is not on PATH. The desktop additionally checks the existing MacParakeet bundled executable. Reliable source titles and explicit title overrides survive reprocessing. An ASR failure returns `ok: false`, exit 1 and a `retained_result` identifying the saved import, rather than reporting complete success or discarding the download.
 
 ## Evidence and next checkpoint
 

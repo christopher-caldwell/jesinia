@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT s.data AS \"data?\"\nFROM transcript_candidate_sources owner\nLEFT JOIN segments s ON s.recording_id = owner.recording_id AND s.run_id = owner.run_id\nWHERE owner.candidate_id = ?1 AND owner.track_id = ?2 AND owner.run_id = ?3\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "data?",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d4f39711fd29359c6d89f9c3fd5ff69f410219c837c370baa3f652288cad2d8e"
+}

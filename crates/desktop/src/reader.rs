@@ -1,5 +1,5 @@
 use super::*;
-pub(super) use parakeet_presentation::Document;
+pub(super) use jesinia_presentation::Document;
 impl Workbench {
     pub(super) fn refresh_reader_matches(&mut self) {
         self.reader_matches = self
@@ -15,7 +15,7 @@ impl Workbench {
         self.segment_page = 0;
         self.paragraph_page = 0;
         self.reset_reader_rows(true);
-        self.reset_paragraph_rows();
+        self.reset_paragraph_rows(true);
     }
     /// Invalidate variable-height measurements after page/data/editor changes.
     /// Preserve the logical top when only the row's content changed.
@@ -60,18 +60,43 @@ pub(super) enum TranscriptMode {
 const PARAGRAPHS_PER_PAGE: usize = 40;
 
 impl Workbench {
-    pub(super) fn reset_paragraph_rows(&mut self) {
-        self.paragraph_page = self.paragraph_page.min(self.paragraph_last_page());
+    pub(super) fn reset_paragraph_rows(&mut self, from_top: bool) {
+        let offset = self.paragraph_list.logical_scroll_top();
+        let page = self.paragraph_page.min(self.paragraph_last_page());
         self.paragraph_list.reset(
             self.paragraph_matches
                 .len()
-                .saturating_sub(self.paragraph_page * PARAGRAPHS_PER_PAGE)
+                .saturating_sub(page * PARAGRAPHS_PER_PAGE)
                 .min(PARAGRAPHS_PER_PAGE),
         );
+        if !from_top && self.paragraph_page == page {
+            self.paragraph_list.scroll_to(offset);
+        }
+        self.paragraph_page = page;
     }
 
     fn paragraph_last_page(&self) -> usize {
         self.paragraph_matches.len().saturating_sub(1) / PARAGRAPHS_PER_PAGE
+    }
+
+    pub(super) fn reveal_playing_paragraph(&mut self, row: usize) {
+        let Some(paragraph) = self
+            .detail
+            .as_ref()
+            .and_then(|doc| doc.paragraph_at_segment(row))
+        else {
+            return;
+        };
+        let Ok(found) = self.paragraph_matches.binary_search(&paragraph) else {
+            return;
+        };
+        let page = found / PARAGRAPHS_PER_PAGE;
+        if page != self.paragraph_page {
+            self.paragraph_page = page;
+            self.reset_paragraph_rows(true);
+        }
+        self.paragraph_list
+            .scroll_to_reveal_item(found % PARAGRAPHS_PER_PAGE);
     }
 
     pub(super) fn transcript_modes(&self, cx: &mut Context<Self>) -> Div {
@@ -91,6 +116,7 @@ impl Workbench {
                     choice(id, label, self.transcript_mode == mode).on_click(cx.listener(
                         move |this, _, _, cx| {
                             this.transcript_mode = mode;
+                            this.reveal_playing_row();
                             cx.notify();
                         },
                     ))
@@ -121,14 +147,16 @@ impl Workbench {
             } else {
                 format!("{}–{} of {} paragraphs", begin + 1, end, matches.len())
             }))
+            .children(self.follow_control(cx))
             .when(self.paragraph_last_page() > 0, |toolbar| {
                 toolbar
                     .child(
                         quiet("previous-paragraphs", "Previous")
                             .disabled(self.paragraph_page == 0)
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.suspend_playback_follow(cx);
                                 this.paragraph_page = this.paragraph_page.saturating_sub(1);
-                                this.reset_paragraph_rows();
+                                this.reset_paragraph_rows(true);
                                 cx.notify();
                             })),
                     )
@@ -136,8 +164,9 @@ impl Workbench {
                         quiet("next-paragraphs", "Next")
                             .disabled(self.paragraph_page == self.paragraph_last_page())
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.suspend_playback_follow(cx);
                                 this.paragraph_page += 1;
-                                this.reset_paragraph_rows();
+                                this.reset_paragraph_rows(true);
                                 cx.notify();
                             })),
                     )
@@ -167,7 +196,9 @@ impl Workbench {
                     let Some(&index) = matches.get(begin + i) else {
                         return div().into_any_element();
                     };
-                    let paragraph = &detail.paragraphs[index];
+                    let Some(paragraph) = detail.paragraphs.get(index) else {
+                        return div().into_any_element();
+                    };
                     let new_context = i == 0 || matches[begin + i - 1] + 1 != index;
                     this.reading_paragraph(detail, paragraph, index, new_context, cx)
                         .into_any_element()
@@ -183,12 +214,12 @@ impl Workbench {
     fn reading_paragraph(
         &self,
         detail: &Document,
-        paragraph: &parakeet_presentation::Paragraph,
+        paragraph: &jesinia_presentation::Paragraph,
         index: usize,
         new_context: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        use parakeet_presentation::ReadingVoice;
+        use jesinia_presentation::ReadingVoice;
         let track = paragraph.track(detail);
         let source = track
             .map(|track| library::track_name(&track.kind))
@@ -198,6 +229,7 @@ impl Workbench {
             ReadingVoice::SourceOnly => (source.into(), MUTED),
             ReadingVoice::Unknown => ("Unknown speaker".into(), WARNING),
             ReadingVoice::Anonymous(id) => (anonymous_label(id), library::voice_color(id)),
+            ReadingVoice::ImportedUnverified(label) => (format!("{label} · unverified"), WARNING),
             ReadingVoice::Profile(id) => self
                 .profiles
                 .iter()
@@ -205,23 +237,23 @@ impl Workbench {
                 .map(|p| (p.name.clone(), library::voice_color(id)))
                 .unwrap_or_else(|| ("Unknown speaker".into(), WARNING)),
         };
-        let time = library::time_label(detail.segments[paragraph.first].start_ms);
-        let timestamp = if let Some(input) = paragraph.playback(detail) {
+        let segment = &detail.segments[paragraph.first];
+        let time = if detail.timing_confidence(paragraph.first) == "source_local_only" {
+            "Source only".into()
+        } else {
+            library::time_label(
+                jesinia_application::playback::recording_interval(segment).map(|(start, _)| start),
+            )
+        };
+        let timestamp = if library::speech_is_playable(detail, paragraph.first) {
+            let recording = detail.recording.id.clone();
+            let segment = segment.id.clone();
             div().child(
                 quiet(("paragraph-play", index), time.clone())
                     .px_1()
-                    .accessibility_label(format!("Play {source} at {time}"))
+                    .accessibility_label(format!("Play speech · {time}"))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let playback = this.playback.clone();
-                        let input = input.clone();
-                        this.playback_task(
-                            "Playing paragraph audio",
-                            async move {
-                                playback.play(input).await?;
-                                Ok(Update::Message("Playback finished".into()))
-                            },
-                            cx,
-                        );
+                        this.play_speech(recording.clone(), segment.clone(), cx);
                     })),
             )
         } else {
@@ -248,6 +280,12 @@ impl Workbench {
                     .py(px(10.))
                     .rounded_md()
                     .when(mic, |row| row.bg(rgb(MICROPHONE_TINT)))
+                    .when(
+                        self.conversation
+                            .active_row
+                            .is_some_and(|row| paragraph.contains_segment(row)),
+                        |row| row.bg(rgb(PLAYING_TINT)),
+                    )
                     .child(timestamp.w(px(61.)).flex_shrink_0())
                     .child(
                         div()
@@ -306,8 +344,8 @@ mod tests {
     }
     #[::core::prelude::v1::test]
     fn reading_groups_continuous_speech_and_respects_source_and_speaker_changes() {
-        use parakeet_domain::reconciliation::SegmentAttribution;
-        use parakeet_presentation::ReadingVoice;
+        use jesinia_domain::reconciliation::SegmentAttribution;
+        use jesinia_presentation::ReadingVoice;
 
         let mut raw = detail();
         for (id, kind) in [("system", "system"), ("mic", "microphone")] {
@@ -331,11 +369,15 @@ mod tests {
         mic.track_id = Some("mic".into());
         raw.segments.push(mic);
 
+        raw.attributions = jesinia_domain::reconciliation::reconcile(&raw.segments, &[]);
         let document = Document::new(raw.clone());
         assert_eq!(document.paragraphs.len(), 2);
         assert_eq!(document.paragraphs[0].voice, ReadingVoice::SourceOnly);
         assert_eq!(document.paragraphs[0].text, "Original words Other speech");
         assert_eq!(&*document.matching_paragraphs("words other"), &[0]);
+        assert_eq!(document.paragraph_at_segment(1), Some(0));
+        assert_eq!(document.paragraph_at_segment(2), Some(1));
+        assert_eq!(document.paragraph_at_segment(3), None);
         assert_eq!(
             document.paragraphs[1].track(&document).unwrap().kind,
             TrackKind::Microphone
@@ -362,6 +404,37 @@ mod tests {
             document.paragraphs[1].voice,
             ReadingVoice::Anonymous("b".into())
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn reading_keeps_imported_names_unverified_and_source_local_time_separate() {
+        use jesinia_presentation::ReadingVoice;
+
+        let mut raw = detail();
+        raw.tracks.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "system", "recording_id": "r", "kind": "system", "path": "",
+                "start_offset_ms": 0, "duration_ms": 10000, "available": true,
+                "provenance": {}
+            }))
+            .unwrap(),
+        );
+        for segment in &mut raw.segments {
+            segment.track_id = Some("system".into());
+            segment.run_id = "import:fixture".into();
+            segment.speaker_claim = Some("Guest".into());
+        }
+        raw.segments[1].evidence = serde_json::json!({
+            "timing_space": "track_local_only", "local_start_ms": 2000, "local_end_ms": 3000
+        });
+        let document = Document::new(raw);
+        assert_eq!(document.paragraphs.len(), 2);
+        assert_eq!(
+            document.paragraphs[0].voice,
+            ReadingVoice::ImportedUnverified("Guest".into())
+        );
+        assert_eq!(document.timing_confidence(1), "source_local_only");
+        assert!(library::speech_is_playable(&document, 1));
     }
 
     #[::core::prelude::v1::test]
@@ -396,7 +469,7 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn evidence_indices_keep_source_order_and_bounds_without_losing_raw_words() {
-        use parakeet_domain::{reconciliation::SegmentAttribution, word_timing::*};
+        use jesinia_domain::{reconciliation::SegmentAttribution, word_timing::*};
         let mut raw = detail();
         let attribution = |id: &str| SegmentAttribution {
             segment_id: id.into(),

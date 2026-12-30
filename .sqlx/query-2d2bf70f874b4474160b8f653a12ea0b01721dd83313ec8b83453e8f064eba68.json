@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO content_removal_reviews\n    (id, recording_id, scope, library, summary, created_at_ms)\nVALUES (?1, ?2, ?3, ?4, ?5, ?6)\nRETURNING id, recording_id, scope, library, summary, created_at_ms, revision, cancelled_at_ms\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "recording_id",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "scope",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "library",
+        "ordinal": 3,
+        "type_info": "Text"
+      },
+      {
+        "name": "summary",
+        "ordinal": 4,
+        "type_info": "Text"
+      },
+      {
+        "name": "created_at_ms",
+        "ordinal": 5,
+        "type_info": "Integer"
+      },
+      {
+        "name": "revision",
+        "ordinal": 6,
+        "type_info": "Integer"
+      },
+      {
+        "name": "cancelled_at_ms",
+        "ordinal": 7,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "2d2bf70f874b4474160b8f653a12ea0b01721dd83313ec8b83453e8f064eba68"
+}

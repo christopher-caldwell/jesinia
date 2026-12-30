@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE owned_audio_removal_intents SET restored_at_ms = max(?3, restoring_at_ms)\nWHERE plan_id = ?1 AND reviewed_digest = ?2\n    AND restoring_at_ms IS NOT NULL AND restored_at_ms IS NULL\n    AND settled_at_ms IS NULL\nRETURNING restored_at_ms AS \"restored_at_ms!: i64\"\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "restored_at_ms!: i64",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "12785ee476b89bd214d0704d8a054616c124b57fbc93198cf12b5fecba642016"
+}

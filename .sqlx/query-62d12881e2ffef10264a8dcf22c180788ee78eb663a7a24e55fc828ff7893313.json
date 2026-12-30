@@ -1,0 +1,56 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT p.recording_id, p.evidence, p.digest, p.cancelled_at_ms,\n    i.plan_id AS \"reserved_plan_id?: String\",\n    h.restored_at_ms AS \"restored_at_ms?: i64\",\n    h.settled_at_ms AS \"settled_at_ms?: i64\"\nFROM owned_audio_removal_plans p\nLEFT JOIN owned_audio_removal_intents i ON i.recording_id = p.recording_id AND i.restored_at_ms IS NULL AND i.released_at_ms IS NULL\nLEFT JOIN owned_audio_removal_intents h ON h.plan_id = p.id\nWHERE p.id = ?1\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "recording_id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "evidence",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "digest",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "cancelled_at_ms",
+        "ordinal": 3,
+        "type_info": "Integer"
+      },
+      {
+        "name": "reserved_plan_id?: String",
+        "ordinal": 4,
+        "type_info": "Text"
+      },
+      {
+        "name": "restored_at_ms?: i64",
+        "ordinal": 5,
+        "type_info": "Integer"
+      },
+      {
+        "name": "settled_at_ms?: i64",
+        "ordinal": 6,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "62d12881e2ffef10264a8dcf22c180788ee78eb663a7a24e55fc828ff7893313"
+}

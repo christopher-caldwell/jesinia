@@ -1,10 +1,10 @@
 //! Native controls over the shared durable analysis controller.
 use super::*;
-use parakeet_application::analysis::AnalyzeMeetingInput;
+use jesinia_application::analysis::AnalyzeMeetingInput;
 impl Workbench {
     pub(super) fn analysis_panel(&self, detail: &reader::Document, cx: &mut Context<Self>) -> Div {
         let mut panel=settings_panel()
-            .child(settings_intro("Speaker analysis", "Transcribe the audio and separate voices. You can listen to clips before naming each speaker."));
+            .child(settings_group("Speaker analysis", "Transcribe the audio and separate voices. You can listen to clips before naming each speaker.", div()));
         match &detail.analysis {
             Ok(Some(plan)) => {
                 panel = panel
@@ -83,7 +83,7 @@ impl Workbench {
                 self.match_examples.read(cx).value().parse::<usize>(),
             ) {
                 (Ok(minimum_score), Ok(minimum_margin), Ok(minimum_examples)) => {
-                    Some(parakeet_domain::recognition::MatchPolicy {
+                    Some(jesinia_domain::recognition::MatchPolicy {
                         minimum_score,
                         minimum_margin,
                         minimum_examples,

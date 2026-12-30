@@ -1,4 +1,4 @@
-# Parakeet Local
+# Jesinia
 
 The October 27, 2026 user brief is the product authority. This workspace implements a personal Apple Silicon macOS tool with a Rust application core, SQLx/SQLite persistence, CLI, and native GPUI entry point. No HTTP frontend, accounts, synchronization, analytics, or cloud transcription.
 

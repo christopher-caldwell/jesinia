@@ -21,7 +21,7 @@ def main():
     if not 40 <= args.segments <= 20000:
         parser.error('segments must be between 40 and 20000')
     args.directory.mkdir(parents=True, mode=0o700, exist_ok=False)
-    manifest = {'meeting': {'id': f'parakeet-ui-performance-v1-{args.segments}',
+    manifest = {'meeting': {'id': f'jesinia-ui-performance-v1-{args.segments}',
                  'title': 'UI performance fixture', 'createdAt': '2026-01-01T00:00:00Z'}}
     segments = []
     for index in range(args.segments):

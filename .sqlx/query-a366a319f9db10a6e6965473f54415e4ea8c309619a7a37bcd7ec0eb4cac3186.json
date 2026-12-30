@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    (SELECT count(*) FROM transcript_member_segments WHERE recording_id = ?1 AND slot = 'current') AS \"current!: i64\",\n    (SELECT count(*) FROM transcript_member_segments WHERE recording_id = ?1 AND slot = 'original') AS \"original!: i64\"\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "current!: i64",
+        "ordinal": 0,
+        "type_info": "Integer"
+      },
+      {
+        "name": "original!: i64",
+        "ordinal": 1,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "a366a319f9db10a6e6965473f54415e4ea8c309619a7a37bcd7ec0eb4cac3186"
+}

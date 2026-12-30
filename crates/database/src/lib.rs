@@ -1,11 +1,12 @@
-use parakeet_application::*;
-use parakeet_domain::*;
+use jesinia_application::*;
+use jesinia_domain::*;
 use sqlx::{
     SqlitePool,
     migrate::Migrate,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
 use std::{path::Path, time::Duration};
+mod capture_recovery;
 mod library;
 mod meeting_assistance;
 mod meetings;
@@ -102,7 +103,7 @@ async fn check_ownership(path: &Path) -> Result<(), sqlx::Error> {
     }
     pool.close().await;
     if !owned {
-        return Err(sqlx::Error::Protocol("refusing foreign database: expected a Parakeet Local database; use meetings import-source-db for MacParakeet".into()));
+        return Err(sqlx::Error::Protocol("refusing foreign database: expected a Jesinia database; use meetings import-source-db for MacParakeet".into()));
     }
     Ok(())
 }
@@ -142,7 +143,7 @@ pub async fn library_schema(path: &Path) -> Result<LibrarySchema, sqlx::Error> {
     let migrations = sqlx::migrate!("./migrations");
     if applied.len() > migrations.iter().len() {
         return Err(sqlx::Error::Protocol(
-            "This library needs a newer version of Parakeet Local".into(),
+            "This library needs a newer version of Jesinia".into(),
         ));
     }
     for (migration, expected) in applied.iter().zip(migrations.iter()) {
@@ -167,7 +168,7 @@ mod startup_schema_tests {
     #[tokio::test]
     async fn setup_check_leaves_missing_and_unmigrated_libraries_untouched() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("parakeet.db");
+        let path = directory.path().join("jesinia.db");
         assert!(matches!(
             library_schema(&path).await.unwrap(),
             LibrarySchema::Missing

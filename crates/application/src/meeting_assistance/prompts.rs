@@ -44,7 +44,7 @@ pub(super) fn notes_schema() -> Value {
 pub(super) async fn generate(
     service: &MeetingAssistanceService,
     route: &MeetingRoute,
-    mode: RequestMode,
+    mode: RequestMode<'_>,
     transcript: Transcript,
     output: OutputRequest<'_>,
 ) -> Result<Value, MeetingGenerationError> {
@@ -114,7 +114,7 @@ fn insert_template(data: &mut Value, template: Option<&NotesTemplate>) {
 async fn extract(
     service: &MeetingAssistanceService,
     route: &MeetingRoute,
-    mode: RequestMode,
+    mode: RequestMode<'_>,
     schema: &Value,
     instruction: &str,
     mut data: Value,

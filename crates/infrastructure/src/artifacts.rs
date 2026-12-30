@@ -1,6 +1,6 @@
 use async_trait::async_trait;
-use parakeet_application::*;
-use parakeet_domain::*;
+use jesinia_application::*;
+use jesinia_domain::*;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -34,6 +34,16 @@ pub fn track_at(
     alignment: &Value,
 ) -> AudioTrack {
     let meta = std::fs::metadata(&path).ok();
+    track_from_metadata(path, recording_id, kind, alignment, meta.as_ref())
+}
+
+pub(crate) fn track_from_metadata(
+    path: PathBuf,
+    recording_id: &str,
+    kind: TrackKind,
+    alignment: &Value,
+    meta: Option<&std::fs::Metadata>,
+) -> AudioTrack {
     let key = format!("{:?}", kind).to_lowercase();
     AudioTrack {
         id: stable_id("track", &format!("{recording_id}:{key}")),
@@ -51,8 +61,8 @@ pub fn track_at(
             .zip(alignment["sampleRate"].as_f64())
             .filter(|(_, rate)| *rate > 0.)
             .map(|(n, rate)| (n * 1000. / rate).round() as i64),
-        available: meta.as_ref().is_some_and(|m| m.is_file() && m.len() > 0),
-        size_bytes: meta.as_ref().map(|m| m.len()),
+        available: meta.is_some_and(|m| m.is_file() && m.len() > 0),
+        size_bytes: meta.map(|m| m.len()),
         modified_unix_ms: meta
             .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -126,6 +136,23 @@ fn parse_folder(folder: &Path) -> Result<ImportBundle, CapabilityError> {
             "{source_id}: capture session errors; inspect source report"
         ));
     }
+    if native {
+        if let Ok(reason) = serde_json::from_value::<jesinia_application::capture::CaptureStopReason>(
+            metadata["stop_reason"].clone(),
+        ) && reason.is_abnormal()
+        {
+            warnings.push(format!(
+                "{source_id}: capture stopped ({})",
+                metadata["stop_reason"]
+            ));
+        }
+        if metadata["health_events"]
+            .as_array()
+            .is_some_and(|events| events.iter().any(|event| event["code"] == "sleep_wake"))
+        {
+            warnings.push(format!("{source_id}: system sleep interrupted capture"));
+        }
+    }
     let mut tracks = vec![];
     for (kind, key, current, legacy) in [
         (
@@ -177,6 +204,9 @@ fn parse_folder(folder: &Path) -> Result<ImportBundle, CapabilityError> {
         );
         if native {
             track.provenance["ownership"] = json!("application_owned");
+            if metadata["sourceAlignment"][key]["readable"] == false {
+                track.available = false;
+            }
         }
         if !track.available {
             warnings.push(format!("{source_id}: missing {key} source audio"));
@@ -194,32 +224,14 @@ fn parse_folder(folder: &Path) -> Result<ImportBundle, CapabilityError> {
             &json!({"startOffsetMs":0}),
         ));
     }
-    let mut segments = vec![];
     let run_id = format!("import:{id}");
-    if let Some(values) = transcript["transcriptSegments"].as_array() {
-        for (ordinal, s) in values.iter().enumerate() {
-            let Some(text) = s["text"].as_str() else {
-                warnings.push(format!("{source_id}: segment {ordinal} missing text"));
-                continue;
-            };
-            let mut start = s["startMs"].as_i64();
-            let mut end = s["endMs"].as_i64();
-            if !matches!((start,end),(Some(a),Some(b)) if a>=0 && b>=a) {
-                if start.is_some() || end.is_some() {
-                    warnings.push(format!(
-                        "{source_id}: segment {ordinal} has invalid timing; retained untimed"
-                    ));
-                }
-                start = None;
-                end = None;
-            }
-            let external = s["id"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| ordinal.to_string());
-            segments.push(TranscriptSegment{id:stable_id("segment",&format!("{id}:{external}:{ordinal}")),recording_id:id.clone(),run_id:run_id.clone(),track_id:None,ordinal,start_ms:start,end_ms:end,text:text.into(),speaker_claim:s["speakerLabel"].as_str().or_else(||s["speakerId"].as_str()).map(str::to_owned),evidence:json!({"origin":"imported_unverified","source_segment":s,"source_attribution":"unknown"})});
-        }
-    }
+    let mut segments = imported_turns(
+        &transcript["transcriptSegments"],
+        &recording,
+        "imported_unverified",
+        "source_segment",
+        &mut warnings,
+    );
     if segments.is_empty()
         && let Some(text) = transcript["transcript"]
             .as_str()
@@ -248,6 +260,55 @@ fn parse_folder(folder: &Path) -> Result<ImportBundle, CapabilityError> {
         warnings,
     })
 }
+fn imported_turns(
+    rows: &Value,
+    recording: &Recording,
+    origin: &str,
+    evidence_key: &str,
+    warnings: &mut Vec<String>,
+) -> Vec<TranscriptSegment> {
+    let Some(rows) = rows.as_array() else {
+        return Vec::new();
+    };
+    let id = &recording.id;
+    let run_id = format!("import:{id}");
+    rows.iter().enumerate().filter_map(|(ordinal, row)| {
+        let Some(text) = row["text"].as_str() else {
+            warnings.push(format!("{id}: segment {ordinal} missing text"));
+            return None;
+        };
+        let supplied = row["startMs"].as_i64().zip(row["endMs"].as_i64());
+        let bounds = supplied.filter(|(start, end)| {
+            *start >= 0 && *end > *start && recording.duration_ms
+                .filter(|duration| *duration > 0)
+                .is_none_or(|duration| *end <= duration.saturating_add(1))
+        });
+        if bounds.is_none() && (!row["startMs"].is_null() || !row["endMs"].is_null()) {
+            warnings.push(format!("{id}: segment {ordinal} has invalid timing; retained untimed"));
+        }
+        let external = row["id"].as_str().map(str::to_owned).unwrap_or_else(|| ordinal.to_string());
+        let mut evidence = json!({
+            "origin": origin,
+            "source_attribution": "unknown",
+            "timing_space": if bounds.is_some() { "recording" } else { "unknown" },
+            "timing_quality": if bounds.is_some() { "imported_recording_clock" } else { "unavailable" },
+        });
+        evidence[evidence_key] = row.clone();
+        Some(TranscriptSegment {
+            id: stable_id("segment", &format!("{id}:{external}:{ordinal}")),
+            recording_id: id.clone(),
+            run_id: run_id.clone(),
+            track_id: None,
+            ordinal,
+            start_ms: bounds.map(|(start, _)| start),
+            end_ms: bounds.map(|(_, end)| end),
+            text: text.into(),
+            speaker_claim: row["speakerLabel"].as_str().or_else(|| row["speakerId"].as_str()).map(str::to_owned),
+            evidence,
+        })
+    }).collect()
+}
+
 #[async_trait]
 impl RecordingSource for MacParakeetArtifacts {
     async fn discover(&self, root: &Path) -> Result<Discovery, CapabilityError> {
@@ -421,43 +482,25 @@ impl LegacyNormalization for MacParakeetArtifacts {
                 .and_then(|s| serde_json::from_str::<Value>(s).ok())
                 .unwrap_or(Value::Null)
         };
-        let mut segments = vec![];
-        let raw_segments = parse("transcriptSegments");
+        let recording = Recording {
+            id: id.clone(),
+            source_key: key,
+            source_kind: source.source_type.clone(),
+            source_title: source.title.clone(),
+            title_override: None,
+            generated_title: None,
+            created_at: source.created_at.clone(),
+            duration_ms: source.duration_ms.filter(|ms| *ms >= 0),
+            metadata: json!({"source_id":source.source_id,"source_url":source.original["sourceURL"],"channel":source.original["channelName"],"origin":"macparakeet_database_read_only","imported_claims_verified":false}),
+        };
         let run_id = format!("import:{id}");
-        if let Some(list) = raw_segments.as_array() {
-            for (ordinal, s) in list.iter().enumerate() {
-                let Some(text) = s["text"].as_str() else {
-                    continue;
-                };
-                let start = s["startMs"].as_i64();
-                let end = s["endMs"].as_i64();
-                let timed = matches!((start,end),(Some(a),Some(b))if a>=0&&b>=a);
-                segments.push(TranscriptSegment {
-                    id: stable_id(
-                        "segment",
-                        &format!(
-                            "{id}:{}:{ordinal}",
-                            s["id"]
-                                .as_str()
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| ordinal.to_string())
-                        ),
-                    ),
-                    recording_id: id.clone(),
-                    run_id: run_id.clone(),
-                    track_id: None,
-                    ordinal,
-                    start_ms: if timed { start } else { None },
-                    end_ms: if timed { end } else { None },
-                    text: text.into(),
-                    speaker_claim: s["speakerLabel"]
-                        .as_str()
-                        .or_else(|| s["speakerId"].as_str())
-                        .map(str::to_owned),
-                    evidence: json!({"origin":"imported_database_unverified","original":s}),
-                });
-            }
-        }
+        let mut segments = imported_turns(
+            &parse("transcriptSegments"),
+            &recording,
+            "imported_database_unverified",
+            "original",
+            &mut warnings,
+        );
         if segments.is_empty()
             && let Some(text) = source.original["cleanTranscript"]
                 .as_str()
@@ -479,17 +522,7 @@ impl LegacyNormalization for MacParakeetArtifacts {
         }
         order_segments(&mut segments);
         Ok(ImportBundle {
-            recording: Recording {
-                id,
-                source_key: key,
-                source_kind: source.source_type.clone(),
-                source_title: source.title.clone(),
-                title_override: None,
-                generated_title: None,
-                created_at: source.created_at.clone(),
-                duration_ms: source.duration_ms,
-                metadata: json!({"source_id":source.source_id,"source_url":source.original["sourceURL"],"channel":source.original["channelName"],"origin":"macparakeet_database_read_only"}),
-            },
+            recording,
             tracks,
             segments,
             original: source.original.clone(),
@@ -498,7 +531,7 @@ impl LegacyNormalization for MacParakeetArtifacts {
     }
 }
 async fn fingerprint_import(track: &mut AudioTrack) -> Result<(), CapabilityError> {
-    let identity = parakeet_application::audio_locations::AudioFileIdentityReader::identify(
+    let identity = jesinia_application::audio_locations::AudioFileIdentityReader::identify(
         &crate::audio::LocalAudioIdentity,
         Path::new(&track.path),
     )

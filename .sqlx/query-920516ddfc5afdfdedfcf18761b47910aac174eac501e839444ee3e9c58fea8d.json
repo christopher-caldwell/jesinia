@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO owned_audio_removal_plans (id, recording_id, evidence, digest)\nSELECT ?1, ?2, ?3, ?4\nFROM content_retention_policy\nWHERE id = 1 AND revision = ?5 AND evidence_revision = ?6\n    AND NOT EXISTS (SELECT 1 FROM owned_audio_removal_intents WHERE recording_id = ?2 AND restored_at_ms IS NULL AND released_at_ms IS NULL)\nRETURNING id\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "920516ddfc5afdfdedfcf18761b47910aac174eac501e839444ee3e9c58fea8d"
+}

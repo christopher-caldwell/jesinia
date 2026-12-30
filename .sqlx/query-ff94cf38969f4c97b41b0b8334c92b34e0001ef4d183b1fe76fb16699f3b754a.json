@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT json_array(s.id, s.recording_id) AS \"header!: String\",\n       s.data AS \"body?: String\",\n       coalesce((json_type(s.data) IS NOT 'object'\n        OR (json_type(s.data, '$.id') IS NOT NULL AND json_extract(s.data, '$.id') IS NOT s.id)\n        OR (json_type(s.data, '$.recording_id') IS NOT NULL AND json_extract(s.data, '$.recording_id') IS NOT s.recording_id)\n        OR (json_extract(s.data, '$.track_id') IS NOT NULL AND NOT EXISTS (\n            SELECT 1 FROM tracks t WHERE t.id = json_extract(s.data, '$.track_id') AND t.recording_id = s.recording_id))), 0) AS \"invalid!: bool\"\nFROM speaker_suggestions s INDEXED BY suggestions_recording WHERE s.recording_id = ?1 ORDER BY s.rowid\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "header!: String",
+        "ordinal": 0,
+        "type_info": "Null"
+      },
+      {
+        "name": "body?: String",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "invalid!: bool",
+        "ordinal": 2,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      null,
+      false,
+      null
+    ]
+  },
+  "hash": "ff94cf38969f4c97b41b0b8334c92b34e0001ef4d183b1fe76fb16699f3b754a"
+}

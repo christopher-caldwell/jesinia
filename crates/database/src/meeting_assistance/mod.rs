@@ -1,7 +1,33 @@
 use super::*;
 use async_trait::async_trait;
-use parakeet_application::meeting_assistance::*;
-use parakeet_domain::meeting_assistance::*;
+use jesinia_application::meeting_assistance::*;
+use jesinia_domain::meeting_assistance::*;
+
+async fn automatic_publication_is_current(
+    db: &mut sqlx::SqliteConnection,
+    publication: AutomaticMeetingPublication<'_>,
+) -> Result<bool, PersistenceError> {
+    let saved = crate::runs::candidates::current_publication(
+        db,
+        publication.recording_id,
+        publication.candidate_id,
+    )
+    .await?;
+    if !saved.is_some_and(|saved| {
+        saved.current_revision == saved.revision
+            && saved.finalization_id.as_deref() == Some(publication.finalization_id)
+    }) {
+        return Ok(false);
+    }
+    sqlx::query_file_scalar!(
+        "src/meeting_assistance/automatic_plan.sql",
+        publication.recording_id,
+        publication.finalization_id
+    )
+    .fetch_one(db)
+    .await
+    .map_err(PersistenceError::new)
+}
 
 #[async_trait]
 impl MeetingAssistanceQueries for SqliteStore {
@@ -38,6 +64,16 @@ impl MeetingAssistanceQueries for SqliteStore {
             .iter()
             .map(|data| decode(data))
             .collect()
+    }
+
+    async fn automatic_publication_is_current(
+        &self,
+        publication: AutomaticMeetingPublication<'_>,
+    ) -> Result<bool, PersistenceError> {
+        let mut tx = self.pool.begin().await.map_err(PersistenceError::new)?;
+        let eligible = automatic_publication_is_current(&mut tx, publication).await?;
+        tx.commit().await.map_err(PersistenceError::new)?;
+        Ok(eligible)
     }
 
     async fn automatic_assistance(
@@ -126,23 +162,46 @@ impl MeetingAssistanceWrites for SqliteStore {
 
     async fn claim_automatic(
         &self,
-        recording_id: &str,
-        finalization_id: &str,
+        publication: AutomaticMeetingPublication<'_>,
         kind: &str,
         started_at: &str,
     ) -> Result<bool, PersistenceError> {
-        Ok(sqlx::query_file!(
+        // Arbitrate consent, membership and insertion under the same write lock.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(PersistenceError::new)?;
+        let preferences: MeetingAssistancePreferences =
+            sqlx::query_file_scalar!("src/meeting_assistance/preferences.sql")
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(PersistenceError::new)?
+                .map(|data| decode(&data))
+                .transpose()?
+                .unwrap_or_default();
+        let enabled = preferences.authorized
+            && preferences.route.is_some()
+            && match kind {
+                "title" => preferences.automatic_titles,
+                "notes" => preferences.automatic_notes,
+                _ => false,
+            };
+        if !enabled || !automatic_publication_is_current(&mut tx, publication).await? {
+            return Ok(false);
+        }
+        let result = sqlx::query_file!(
             "src/meeting_assistance/claim_automatic.sql",
-            recording_id,
-            finalization_id,
+            publication.recording_id,
+            publication.finalization_id,
             kind,
             started_at
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
-        .map_err(PersistenceError::new)?
-        .rows_affected()
-            == 1)
+        .map_err(PersistenceError::new)?;
+        tx.commit().await.map_err(PersistenceError::new)?;
+        Ok(result.rows_affected() == 1)
     }
 
     async fn settle_automatic(

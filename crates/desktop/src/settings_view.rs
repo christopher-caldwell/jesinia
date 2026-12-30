@@ -23,7 +23,7 @@ impl Workbench {
             .flex()
             .flex_col()
             .gap_3()
-            .mb_2()
+            .mb_3()
             .child(page_title("Settings"))
             .child(
                 Tabs::new("settings-tabs")
@@ -48,9 +48,398 @@ impl Workbench {
             )
     }
 
+    pub(super) fn privacy_settings(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .child(self.meeting_assistance_settings(cx))
+            .child(self.writing_assistance(cx))
+            .when(self.editing_prompt, |view| {
+                view.child(self.writing_assistance_editor(cx))
+            })
+    }
+
+    fn edit_prompt(
+        &mut self,
+        profile: Option<PromptProfile>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = |value: fn(&PromptProfile) -> &String| {
+            profile.as_ref().map(value).cloned().unwrap_or_default()
+        };
+        self.profile_prompt.update(cx, |state, cx| {
+            state.set_value(text(|p| &p.prompt), window, cx)
+        });
+        self.editing_prompt = true;
+        self.prompt_id = profile.as_ref().map(|p| p.id.clone());
+        self.prompt_route = profile
+            .as_ref()
+            .map(|p| p.route.clone())
+            .unwrap_or_else(|| "remote".into());
+        let arguments = profile.as_ref().map_or_else(
+            || "[]".into(),
+            |p| serde_json::to_string(&p.arguments).unwrap_or_default(),
+        );
+        for (entity, value) in [
+            (&self.profile_bundle, text(|p| &p.bundle_id)),
+            (&self.profile_name, text(|p| &p.application_name)),
+            (&self.profile_executable, text(|p| &p.executable)),
+            (&self.profile_arguments, arguments),
+        ] {
+            entity.update(cx, |state, cx| state.set_value(value, window, cx));
+        }
+        cx.notify();
+    }
+
+    fn writing_assistance(&self, cx: &mut Context<Self>) -> Div {
+        let stack = stacked(self.group_width);
+        let rows = self.prompts.iter().enumerate().map(|(index, profile)| {
+            let edit = profile.clone();
+            let revoke = profile.clone();
+            let state = if profile.authorized && profile.enabled {
+                "On"
+            } else if profile.authorized {
+                "Off"
+            } else {
+                "Not authorized"
+            };
+            let actions = div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    button(("edit-prompt", index), "Edit")
+                        .accessibility_label(format!("Edit {}", profile.application_name))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.edit_prompt(Some(edit.clone()), window, cx)
+                        })),
+                )
+                .child(
+                    quiet(("revoke-prompt", index), "Revoke")
+                        .accessibility_label(format!("Revoke {}", profile.application_name))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let mut p = revoke.clone();
+                            p.authorized = false;
+                            p.enabled = false;
+                            let service = this.settings.clone();
+                            this.task(
+                                "Revoking AI route",
+                                async move {
+                                    service.save_prompt(&p).await?;
+                                    Ok(Update::Settings(
+                                        service.shortcuts().await?,
+                                        service.prompts().await?,
+                                    ))
+                                },
+                                cx,
+                            );
+                        })),
+                );
+            setting_row(
+                profile.application_name.clone(),
+                Some(format!("{} route · {state}", display::label(&profile.route)).into()),
+                actions,
+                stack,
+            )
+        });
+        let list = if self.prompts.is_empty() {
+            group([supporting("No apps are set up for rewriting.").py_3()])
+        } else {
+            group(rows)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(section_header(
+                "Writing assistance",
+                button("new-prompt", "Add app")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.edit_prompt(None, window, cx)
+                    })),
+            ))
+            .child(supporting(
+                "Transcription and speaker detection run on this Mac. Choose how to rewrite dictation for each app. Your original words are saved.",
+            ))
+            .child(list)
+            .child(supporting(
+                "Check the instructions and provider before allowing a tool to send text off this Mac.",
+            ))
+    }
+
+    fn writing_assistance_editor(&self, cx: &mut Context<Self>) -> Div {
+        let labeled = |title: &'static str, control: Div| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(label(title))
+                .child(control)
+        };
+        let routes = div().flex().flex_wrap().gap_1().children(
+            [("remote", "Remote"), ("local", "Local")]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (route, title))| {
+                    choice(("prompt-route", index), title, self.prompt_route == route).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.prompt_route = route.into();
+                            cx.notify();
+                        }),
+                    )
+                }),
+        );
+        let editor = settings_panel()
+            .child(labeled("Application bundle identifier", field(&self.profile_bundle)))
+            .child(labeled("Application name", field(&self.profile_name)))
+            .child(labeled(
+                "Your transformation prompt",
+                div()
+                    .p_2()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(SIDEBAR))
+                    .child(Textarea::new(&self.profile_prompt)),
+            ))
+            .child(labeled(
+                "AI CLI executable (absolute path)",
+                field(&self.profile_executable),
+            ))
+            .child(labeled(
+                "CLI arguments (JSON array, no shell expansion)",
+                field(&self.profile_arguments),
+            ))
+            .child(labeled("Route", routes))
+            .child(supporting(
+                "Declare local only if you have verified that the CLI runs inference on this device. A remote route may send your transcript to its provider.",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        primary("authorize-prompt", "Authorize this route & save").on_click(
+                            cx.listener(|this, _, _, cx| this.save_prompt(true, cx)),
+                        ),
+                    )
+                    .child(button("save-prompt-draft", "Save disabled draft").on_click(
+                        cx.listener(|this, _, _, cx| this.save_prompt(false, cx)),
+                    ))
+                    .child(quiet("close-prompt", "Close").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.editing_prompt = false;
+                            cx.notify();
+                        },
+                    ))),
+            );
+        settings_group(
+            "App settings",
+            "Review how this app should handle your dictation.",
+            editor,
+        )
+    }
+
+    pub(super) fn can_enable_dictation(&self) -> bool {
+        self.dictation_stop.is_none()
+            && !self.quit.in_progress()
+            && !self.update_installing
+            && self.recording_shortcut.is_none()
+            && self
+                .shortcuts
+                .iter()
+                .any(|b| b.enabled && !b.key.eq_ignore_ascii_case("escape"))
+    }
+
+    pub(super) fn can_disable_dictation(&self) -> bool {
+        !self.quit.draining()
+            && self
+                .dictation_stop
+                .as_ref()
+                .is_some_and(|stop| !stop.load(Ordering::SeqCst))
+    }
+
+    pub(super) fn stop_dictation(&mut self, cx: &mut Context<Self>) {
+        if self.can_disable_dictation()
+            && let Some(stop) = &self.dictation_stop
+        {
+            stop.store(true, Ordering::SeqCst);
+        }
+        if !self.quit.in_progress() && !self.update_installing {
+            self.set_listener_request(false, cx);
+            cx.notify();
+        }
+    }
+
+    fn save_listener_startup(
+        &mut self,
+        preferences: jesinia_application::settings::ListenerStartupPreferences,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.listener_preferences == preferences {
+            return true;
+        }
+        match startup::save_listener_preferences(&self.startup_root, preferences) {
+            Ok(()) => {
+                self.listener_preferences = preferences;
+                cx.notify();
+                true
+            }
+            Err(error) => {
+                self.last_error = Some(format!(
+                    "Could not save the listener startup preference. {error}"
+                ));
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    pub(super) fn set_listener_request(&mut self, requested: bool, cx: &mut Context<Self>) -> bool {
+        let mut preferences = self.listener_preferences;
+        preferences.listener_requested = requested;
+        self.save_listener_startup(preferences, cx)
+    }
+
+    fn change_login(&mut self, requested: Option<bool>, cx: &mut Context<Self>) {
+        let Some(login) = self.login_settings.clone() else {
+            return;
+        };
+        if self.login_update_pending || self.quit.in_progress() || self.update_installing {
+            return;
+        }
+        self.login_update_pending = true;
+        let root = self.startup_root.clone();
+        self.task(
+            "Checking login registration",
+            async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    let result = requested.map_or(Ok(()), |requested| {
+                        login
+                            .set(&root, requested)
+                            .map_err(|error| format!("{error:#}"))
+                    });
+                    (login.snapshot(), result)
+                })
+                .await;
+                let (snapshot, result) = match result {
+                    Ok(result) => result,
+                    Err(error) => (
+                        startup::LoginSnapshot {
+                            requested_root: Err(anyhow::anyhow!(
+                                "Could not read login preferences"
+                            )),
+                            registration: jesinia_application::settings::LoginRegistration::Unknown,
+                        },
+                        Err(format!("Could not check login registration. {error}")),
+                    ),
+                };
+                Ok(Update::LoginChanged(snapshot, result))
+            },
+            cx,
+        );
+    }
+
+    fn startup_settings(&self, cx: &mut Context<Self>) -> Div {
+        use jesinia_application::settings::LoginRegistration;
+        let stack = stacked(self.group_width);
+        let restore = self.listener_preferences.restore_listener;
+        let requested = self.listener_preferences.listener_requested;
+        let busy = self.quit.in_progress() || self.update_installing;
+        let mut rows = vec![setting_row(
+            "Restore previously enabled dictation",
+            Some(if requested {
+                "This library’s last listener request was Enable.".into()
+            } else {
+                "This library has no saved Enable request.".into()
+            }),
+            div()
+                .flex()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    button(
+                        "restore-listener",
+                        if restore {
+                            "Turn restoration off"
+                        } else {
+                            "Turn restoration on"
+                        },
+                    )
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let mut preferences = this.listener_preferences;
+                        preferences.restore_listener = !preferences.restore_listener;
+                        this.save_listener_startup(preferences, cx);
+                    })),
+                )
+                .when(requested && self.dictation_stop.is_none(), |actions| {
+                    actions.child(
+                        quiet("clear-listener-request", "Clear enable request")
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                Control::DisableDictation.dispatch(this, cx)
+                            })),
+                    )
+                }),
+            stack,
+        )];
+        if let Some(snapshot) = &self.login_snapshot {
+            let observed = match snapshot.registration {
+                LoginRegistration::Unavailable => "Unavailable",
+                LoginRegistration::NotRegistered => "Not registered",
+                LoginRegistration::Enabled => "Registered",
+                LoginRegistration::RequiresApproval => "Needs approval in System Settings",
+                LoginRegistration::Unknown => "Unavailable or unknown",
+            };
+            let request = match &snapshot.requested_root {
+                Ok(Some(root)) => format!("On for {}", root.display()),
+                Ok(None) => "Off".into(),
+                Err(_) => "Unreadable".into(),
+            };
+            let actions_disabled = busy || self.login_update_pending;
+            rows.push(setting_row(
+                "Launch at login",
+                Some(format!("Saved request: {request} · macOS: {observed}").into()),
+                div()
+                    .flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        button("login-on", "Use this library at login")
+                            .disabled(actions_disabled)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.change_login(Some(true), cx)),
+                            ),
+                    )
+                    .child(
+                        quiet("login-off", "Turn off")
+                            .disabled(actions_disabled)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.change_login(Some(false), cx)),
+                            ),
+                    )
+                    .child(
+                        quiet("login-refresh", "Refresh status")
+                            .disabled(actions_disabled)
+                            .on_click(cx.listener(|this, _, _, cx| this.change_login(None, cx))),
+                    ),
+                stack,
+            ));
+        }
+        settings_group(
+            "Startup",
+            "Choose whether macOS opens Jesinia at login and whether this library restores dictation on restart.",
+            group(rows),
+        )
+    }
+
     fn dictation_action(&self, cx: &mut Context<Self>) -> gpui_base::Button {
-        if let Some(stop) = &self.dictation_stop {
-            let stopping = stop.load(Ordering::SeqCst);
+        if self.dictation_stop.is_some() {
+            let stopping = !self.can_disable_dictation();
             button(
                 "stop-listening",
                 if stopping {
@@ -60,24 +449,19 @@ impl Workbench {
                 },
             )
             .disabled(stopping)
-            .on_click(cx.listener(|this, _, _, cx| {
-                if let Some(stop) = &this.dictation_stop {
-                    stop.store(true, Ordering::SeqCst);
-                }
-                cx.notify();
-            }))
+            .on_click(cx.listener(|this, _, _, cx| Control::DisableDictation.dispatch(this, cx)))
         } else {
             primary("start-listening", "Enable dictation")
-                .disabled(
-                    self.recording_shortcut.is_some() || !self.shortcuts.iter().any(|b| b.enabled),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.start_dictation(cx)))
+                .disabled(!self.can_enable_dictation())
+                .on_click(cx.listener(|this, _, _, cx| Control::EnableDictation.dispatch(this, cx)))
         }
     }
 
     pub(super) fn dictation_header(&self, cx: &mut Context<Self>) -> Div {
         let action = self.dictation_action(cx);
-        div().flex().flex_col().gap_2().mb_2()
+        use crate::activity::DictationStatus;
+        let status = self.activity().dictation;
+        div().flex().flex_col().gap_2()
             .child(page_header("Dictation", action))
             .when_some(self.last_error.as_deref().filter(|e| e.contains("Privacy & Security")), |view, error| {
                 let mut links = div().flex().flex_wrap().gap_2();
@@ -93,10 +477,20 @@ impl Workbench {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap_3()
-                    .child(caption(self.shortcut_hint()))
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(status_tag(status.label(), if matches!(status, DictationStatus::Listening | DictationStatus::Recording | DictationStatus::Saving) { SUCCESS } else { MUTED }))
+                            .child(supporting(self.shortcut_hint())),
+                    )
                     .child(
                         quiet("dictation-settings-link", "Dictation settings").on_click(
                             cx.listener(|this, _, _, cx| {
@@ -116,13 +510,19 @@ impl Workbench {
             .collect::<Vec<_>>();
         if shortcuts.is_empty() {
             "Choose a hold key in Dictation settings.".into()
-        } else if self.dictation_stop.is_some() {
-            format!(
-                "Hold {} to speak. Release to insert.",
-                shortcuts.join(" or ")
-            )
         } else {
-            format!("Enable dictation to use {}.", shortcuts.join(" or "))
+            use crate::activity::DictationStatus::*;
+            match self.activity().dictation {
+                Listening | Recording | Saving => {
+                    format!(
+                        "Hold {} to speak. Release to insert.",
+                        shortcuts.join(" or ")
+                    )
+                }
+                Starting | Stopping => String::new(),
+                Failed => "Review the listener error before trying again.".into(),
+                Off => format!("Enable dictation to use {}.", shortcuts.join(" or ")),
+            }
         }
     }
 
@@ -217,62 +617,66 @@ impl Workbench {
 
     pub(super) fn dictation_settings(&self, cx: &mut Context<Self>) -> Div {
         let busy = self.busy();
-        let mut shortcuts = settings_panel();
+        let stack = stacked(self.group_width);
+        let listening = self.dictation_stop.is_some();
+        // A saved binding only works while the listener runs.
+        let mut shortcuts = vec![setting_row(
+            "Dictation listener",
+            Some(self.activity().dictation.label().into()),
+            self.dictation_action(cx),
+            stack,
+        )];
         for (index, binding) in self.shortcuts.iter().enumerate() {
             let toggle = binding.id.clone();
             let remove = binding.id.clone();
-            shortcuts = shortcuts.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .flex_wrap()
-                    .when(index > 0, |v| {
-                        v.border_t_1().border_color(rgb(BORDER)).pt_3()
-                    })
-                    .child(div().flex_1().child(shortcut_label(binding)))
-                    .child(pill(
-                        if !binding.enabled {
-                            "Off"
-                        } else if self.dictation_stop.is_some() {
-                            "Active"
-                        } else {
-                            "Saved"
-                        },
-                        if binding.enabled && self.dictation_stop.is_some() {
-                            SUCCESS
-                        } else {
-                            MUTED
-                        },
-                    ))
-                    .child(
-                        button(
-                            ("toggle-binding", index),
-                            if binding.enabled { "Disable" } else { "Enable" },
-                        )
+            let name = shortcut_label(binding);
+            let actions = div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
+                .child(if !binding.enabled {
+                    status_tag("Off", MUTED)
+                } else if listening {
+                    status_tag("Active", SUCCESS)
+                } else {
+                    status_tag("Saved", MUTED)
+                })
+                .child(
+                    button(
+                        ("toggle-binding", index),
+                        if binding.enabled { "Disable" } else { "Enable" },
+                    )
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let mut bindings = this.shortcuts.clone();
+                        if let Some(b) = bindings.iter_mut().find(|b| b.id == toggle) {
+                            b.enabled = !b.enabled;
+                            this.persist_shortcuts(bindings, cx);
+                        }
+                    })),
+                )
+                .child(
+                    quiet(("remove-binding", index), "Remove")
                         .disabled(busy)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let mut bindings = this.shortcuts.clone();
-                            if let Some(b) = bindings.iter_mut().find(|b| b.id == toggle) {
-                                b.enabled = !b.enabled;
-                                this.persist_shortcuts(bindings, cx);
-                            }
+                            this.persist_shortcuts(
+                                this.shortcuts
+                                    .iter()
+                                    .filter(|b| b.id != remove)
+                                    .cloned()
+                                    .collect(),
+                                cx,
+                            );
                         })),
-                    )
-                    .child(
-                        quiet(("remove-binding", index), "Remove")
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.persist_shortcuts(
-                                    this.shortcuts
-                                        .iter()
-                                        .filter(|b| b.id != remove)
-                                        .cloned()
-                                        .collect(),
-                                    cx,
-                                );
-                            })),
-                    ),
+                );
+            shortcuts.push(setting_row(name, None, actions, stack));
+        }
+        if self.shortcuts.is_empty() {
+            shortcuts.push(
+                div()
+                    .py_3()
+                    .child(supporting("Add a shortcut below to enable dictation.")),
             );
         }
         let mut controls = div().flex().items_center().flex_wrap().gap_2();
@@ -338,48 +742,42 @@ impl Workbench {
         } else {
             "Choose a right-side modifier, F1–F20, or a combination like Control + D. Some keyboards handle Fn internally."
         };
-        if self.shortcuts.is_empty() {
-            shortcuts = shortcuts.child(caption("Add a shortcut below to enable dictation."));
-        }
-        shortcuts =
-            shortcuts
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .items_center()
-                        .child(self.dictation_action(cx))
-                        .child(quiet("go-to-dictation", "Open Dictation").on_click(
-                            cx.listener(|this, _, _, cx| this.navigate(Area::Dictation, cx)),
-                        ))
-                        .child(
-                            quiet("dictation-microphone-link", "Microphone settings").on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.navigate(Area::Settings(SettingsTab::Recording), cx)
-                                }),
-                            ),
-                        ),
-                )
-                .when(self.dictation_stop.is_some(), |v| {
-                    v.child(caption(
-                        "Changing shortcuts stops dictation. Enable it again after editing.",
-                    ))
-                });
+        let links = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                quiet("go-to-dictation", "Open Dictation")
+                    .on_click(cx.listener(|this, _, _, cx| this.navigate(Area::Dictation, cx))),
+            )
+            .child(
+                quiet("dictation-microphone-link", "Microphone settings").on_click(cx.listener(
+                    |this, _, _, cx| this.navigate(Area::Settings(SettingsTab::Recording), cx),
+                )),
+            );
         div()
             .flex()
             .flex_col()
-            .gap_5()
-            .child(settings_group(
-                "Hold to dictate",
-                "Hold a key while you speak, then release it to insert the text.",
-                shortcuts,
-            ))
+            .gap_6()
+            .child(
+                settings_group(
+                    "Hold to dictate",
+                    "Hold a key while you speak, then release it to insert the text.",
+                    group(shortcuts),
+                )
+                .when(listening, |view| {
+                    view.child(supporting(
+                        "Changing shortcuts stops dictation. Enable it again after editing.",
+                    ))
+                })
+                .child(links),
+            )
             .child(settings_group(
                 "Add a shortcut",
                 guidance,
-                settings_panel().child(controls),
+                group([div().py_2().child(controls)]),
             ))
+            .child(self.startup_settings(cx))
             .child(self.dictation_model_section(cx))
     }
 }

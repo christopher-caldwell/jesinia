@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id, updated_at,\n       CASE WHEN length(CAST(data AS BLOB)) <= 524288\n                 AND (SELECT count(*) FROM json_each(data) WHERE key = 'files') = 1\n                 AND json_type(data, '$.files') = 'array'\n                 AND json_array_length(data, '$.files') BETWEEN 1 AND 128\n            THEN data END AS \"bounded?: String\"\nFROM cleanup_reviews WHERE id >= coalesce(?1, '') AND id IS NOT ?1\nORDER BY id LIMIT 8\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "updated_at",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "bounded?: String",
+        "ordinal": 2,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "f4e1e2ef5c61fc4bb157c373b6d27338f3b41c65da039d933a50ad2acc730c2c"
+}

@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (\n    SELECT 1 FROM content_removal_review_evidence WHERE review_id = ?1\n        AND format_version = ?2 AND digest = ?3 AND payload = ?4\n) AS \"matches!: bool\"\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "matches!: bool",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ed75bd04c5fef6a9d1872958f80823beb4cdb7c004bd4c83784e79ccd446afb0"
+}

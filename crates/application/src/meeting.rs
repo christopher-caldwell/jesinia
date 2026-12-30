@@ -1,11 +1,13 @@
 //! Durable post-capture work. Raw audio is imported before any inference begins.
 use super::*;
 use crate::{
-    capture::{CaptureRecordingInput, CaptureService},
-    jobs::ProcessingOwnership,
-    processing::{ProcessingService, RunProcessingInput},
+    capture::{CaptureRecordingInput, CaptureService, CaptureStopReason},
+    jobs::{ProcessingLease, ProcessingOwnership},
+    processing::{CheckpointAsr, CheckpointWorkflow, ProcessingService, RunProcessingInput},
 };
 use std::sync::atomic::AtomicBool;
+
+pub mod worker;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CompletedMeetingTrack {
@@ -33,6 +35,9 @@ pub struct MeetingFinalization {
     /// Queue visibility is independent of completion and never discards checkpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dismissed_at: Option<String>,
+    /// Only the split capture-and-save workflow opts into background dispatch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background_dispatch: bool,
     pub attempts: u32,
     pub updated_at: String,
 }
@@ -58,6 +63,15 @@ impl MeetingFinalization {
         {
             return Err(ValidationError(
                 "invalid finalization source identities".into(),
+            ));
+        }
+        Ok(())
+    }
+    fn validate_for_recording(&self, recording_id: &str) -> Result<(), ValidationError> {
+        self.validate()?;
+        if self.recording_id != recording_id {
+            return Err(ValidationError(
+                "saved finalization belongs to another recording".into(),
             ));
         }
         Ok(())
@@ -143,13 +157,27 @@ impl FinalizeMeetingError {
     }
 }
 #[derive(Debug, thiserror::Error)]
-pub enum RecordMeetingError {
+pub enum SaveMeetingError {
     #[error(transparent)]
     Capture(#[from] crate::capture::CaptureRecordingError),
     #[error(transparent)]
     Preparation(#[from] FinalizeMeetingError),
     #[error("speaker analysis preflight failed before capture: {0}")]
     AnalysisPreparation(#[source] Box<crate::analysis::AnalyzeMeetingError>),
+}
+impl SaveMeetingError {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Capture(e) => e.kind(),
+            Self::AnalysisPreparation(e) => e.kind(),
+            Self::Preparation(e) => e.kind(),
+        }
+    }
+}
+#[derive(Debug, thiserror::Error)]
+pub enum RecordMeetingError {
+    #[error(transparent)]
+    Save(#[from] SaveMeetingError),
     #[error("recording {recording_id} is saved, but meeting processing did not complete: {source}")]
     Finalization {
         recording_id: String,
@@ -160,9 +188,8 @@ pub enum RecordMeetingError {
 impl RecordMeetingError {
     pub fn kind(&self) -> &'static str {
         match self {
-            Self::Capture(e) => e.kind(),
-            Self::AnalysisPreparation(e) => e.kind(),
-            Self::Preparation(e) | Self::Finalization { source: e, .. } => e.kind(),
+            Self::Save(e) => e.kind(),
+            Self::Finalization { source, .. } => source.kind(),
         }
     }
     pub fn retained_recording_id(&self) -> Option<&str> {
@@ -171,6 +198,15 @@ impl RecordMeetingError {
             _ => None,
         }
     }
+}
+#[derive(Debug)]
+pub struct SavedMeeting {
+    pub recording_id: String,
+    /// The import included a pending finalization plan.
+    pub pending_work: bool,
+    /// Absent for older helpers and capture ports without a native stop report.
+    pub stop_reason: Option<CaptureStopReason>,
+    pub warnings: Vec<String>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RecordedMeeting {
@@ -280,15 +316,26 @@ impl MeetingService {
             completed: vec![],
             failures: vec![],
             dismissed_at: None,
+            background_dispatch: false,
             attempts: 0,
             updated_at: now(),
         })
     }
-    pub async fn record(
+    /// Capture and import audio with its frozen plan before any inference or assistance.
+    pub async fn capture_and_save(
         &self,
         input: RecordMeetingInput,
         stop: Arc<AtomicBool>,
-    ) -> Result<RecordedMeeting, RecordMeetingError> {
+    ) -> Result<SavedMeeting, SaveMeetingError> {
+        self.save_capture(input, stop, true).await
+    }
+
+    async fn save_capture(
+        &self,
+        input: RecordMeetingInput,
+        stop: Arc<AtomicBool>,
+        background_dispatch: bool,
+    ) -> Result<SavedMeeting, SaveMeetingError> {
         let RecordMeetingInput {
             capture: mut request,
             transcribe_after_stop,
@@ -299,6 +346,7 @@ impl MeetingService {
             .map_err(crate::capture::CaptureRecordingError::Invalid)?;
         request.final_transcription = if transcribe_after_stop || analyze_speakers {
             let mut plan = self.plan("selected-asr").await?;
+            plan.background_dispatch = background_dispatch;
             if analyze_speakers {
                 let service = self.analysis.as_ref().ok_or_else(|| {
                     FinalizeMeetingError::Conflict(
@@ -308,7 +356,7 @@ impl MeetingService {
                 let recipe = service
                     .prepare_recipe()
                     .await
-                    .map_err(|source| RecordMeetingError::AnalysisPreparation(Box::new(source)))?;
+                    .map_err(|source| SaveMeetingError::AnalysisPreparation(Box::new(source)))?;
                 if recipe.asr.id != plan.model || recipe.asr.revision != plan.model_revision {
                     return Err(FinalizeMeetingError::Conflict(
                         "ASR selection changed during preflight; retry".into(),
@@ -321,9 +369,30 @@ impl MeetingService {
         } else {
             None
         };
+        let pending_work = request.final_transcription.is_some();
         let bundle = self.capture.record(request, stop).await?;
-        let recording_id = bundle.recording.id;
-        let finalization = if transcribe_after_stop || analyze_speakers {
+        let stop_reason =
+            serde_json::from_value(bundle.recording.metadata["capture"]["stop_reason"].clone())
+                .ok();
+        Ok(SavedMeeting {
+            recording_id: bundle.recording.id,
+            pending_work,
+            stop_reason,
+            warnings: bundle.warnings,
+        })
+    }
+
+    pub async fn record(
+        &self,
+        input: RecordMeetingInput,
+        stop: Arc<AtomicBool>,
+    ) -> Result<RecordedMeeting, RecordMeetingError> {
+        let SavedMeeting {
+            recording_id,
+            pending_work,
+            ..
+        } = self.save_capture(input, stop, false).await?;
+        let finalization = if pending_work {
             Some(
                 self.finalize(crate::meeting::FinalizeMeetingInput {
                     id: recording_id.to_string(),
@@ -357,14 +426,19 @@ impl MeetingService {
     ) -> Result<Vec<(Recording, MeetingFinalization)>, ListPendingMeetingsError> {
         let mut result = vec![];
         for recording in self.queries.list(None).await? {
-            if let Some(plan) = Self::read_plan(&recording)?
-                && plan.dismissed_at.is_none()
-                && plan.needs_attention(&recording)
-            {
+            if let Some(plan) = Self::pending_plan(&recording)? {
                 result.push((recording, plan));
             }
         }
         Ok(result)
+    }
+
+    /// Use the same attention rules for a single changed recording and a full queue read.
+    pub fn pending_plan(
+        recording: &Recording,
+    ) -> Result<Option<MeetingFinalization>, ValidationError> {
+        Ok(Self::read_plan(recording)?
+            .filter(|plan| plan.dismissed_at.is_none() && plan.needs_attention(recording)))
     }
 
     /// Hide or restore a queue item without marking incomplete work successful.
@@ -397,6 +471,8 @@ impl MeetingService {
         let mut next = plan.clone();
         next.updated_at = now();
         next.dismissed_at = dismissed.then(|| next.updated_at.clone());
+        // Restoring visibility still requires the user's explicit Resume.
+        next.background_dispatch = false;
         self.save(&plan, &next).await?;
         Ok(next)
     }
@@ -411,12 +487,7 @@ impl MeetingService {
         };
         let plan: MeetingFinalization = serde_json::from_value(value.clone())
             .map_err(|e| ValidationError(format!("invalid saved finalization: {e}")))?;
-        plan.validate()?;
-        if plan.recording_id != recording.id {
-            return Err(ValidationError(
-                "saved finalization belongs to another recording".into(),
-            ));
-        }
+        plan.validate_for_recording(&recording.id)?;
         Ok(Some(plan))
     }
     async fn save(
@@ -443,7 +514,7 @@ impl MeetingService {
     ) -> Result<MeetingFinalization, FinalizeMeetingError> {
         let id = input.id.as_str();
         let model = input.model.as_deref();
-        let mut detail = self
+        let detail = self
             .queries
             .detail(id)
             .await?
@@ -476,21 +547,31 @@ impl MeetingService {
             return Err(FinalizeMeetingError::Conflict("this recording already has a pinned finalization; use explicit transcribe-all for a new model".into()));
         }
         let prior_plan_id = plan.id.clone();
-        let _lease = self.ownership.try_acquire(&plan.id).await?.ok_or_else(|| {
+        let lease = self.ownership.try_acquire(&plan.id).await?.ok_or_else(|| {
             FinalizeMeetingError::Conflict("another process is finalizing this recording".into())
         })?;
-        detail = self
+        let detail = self
             .queries
             .detail(id)
             .await?
             .ok_or_else(|| FinalizeMeetingError::NotFound(id.into()))?;
-        let mut plan = Self::read_plan(&detail.recording)?
+        let plan = Self::read_plan(&detail.recording)?
             .ok_or_else(|| FinalizeMeetingError::Conflict("saved plan disappeared".into()))?;
         if plan.id != prior_plan_id {
             return Err(FinalizeMeetingError::Conflict(
                 "saved plan was replaced while acquiring ownership".into(),
             ));
         }
+        self.finalize_owned(detail, plan, lease).await
+    }
+
+    async fn finalize_owned(
+        &self,
+        detail: RecordingDetail,
+        mut plan: MeetingFinalization,
+        lease: Box<dyn ProcessingLease>,
+    ) -> Result<MeetingFinalization, FinalizeMeetingError> {
+        let id = detail.recording.id.as_str();
         if plan.status == "completed" {
             if !plan.track_ids.is_empty()
                 && plan.track_ids.iter().all(|t| {
@@ -503,11 +584,30 @@ impl MeetingService {
                                     && r.model == plan.model
                                     && r.model_revision == plan.model_revision
                                     && r.configuration["meeting_finalization_id"] == plan.id
+                                    && r.configuration["track"]["id"] == *t
                                     && r.configuration["request"]["track_id"] == *t
+                                    && r.configuration["request"]["start_ms"] == 0
+                                    && r.configuration["request"]
+                                        .get("duration_ms")
+                                        .is_some_and(Value::is_null)
+                                    && !r.configuration["request"]["word_timestamps"]
+                                        .as_bool()
+                                        .unwrap_or_default()
                             })
                     })
                 })
             {
+                self.processing
+                    .checkpoint_publication(
+                        id,
+                        CheckpointWorkflow::Meeting(&plan.id),
+                        &plan.track_ids,
+                        plan.completed
+                            .iter()
+                            .map(|source| (source.track_id.as_str(), source.run_id.as_str())),
+                    )
+                    .await
+                    .map_err(|error| FinalizeMeetingError::Conflict(error.to_string()))?;
                 if plan.dismissed_at.is_some() {
                     let prior = plan.clone();
                     plan.dismissed_at = None;
@@ -530,14 +630,23 @@ impl MeetingService {
         plan.failures.clear();
         plan.updated_at = now();
         self.save(&prior, &plan).await?;
-        let ready = self.models.readiness(&plan.model).await;
-        match ready {
-            Ok(m) if m.verified && m.category == "asr" && m.revision == plan.model_revision => {}
-            other => {
-                let message = match other { Err(e)=>e.to_string(), _=>"pinned model revision/readiness changed; restore and verify it before resuming".into() };
+        let mut checkpoint = plan.clone();
+        // On first dispatch, verify the pinned role before preparing source work.
+        // A resume with durable attempts can reconcile them without loading a model.
+        if !detail
+            .runs
+            .iter()
+            .any(|run| run.configuration["meeting_finalization_id"] == plan.id)
+        {
+            let ready = self.models.readiness(&plan.model).await;
+            if !matches!(&ready, Ok(model) if model.verified && model.category == "asr" && model.revision == plan.model_revision)
+            {
                 plan.failures.push(MeetingTrackFailure {
                     track_id: None,
-                    message,
+                    message: ready.err().map_or_else(
+                        || "pinned model revision/readiness changed; restore and verify it before resuming".into(),
+                        |error| error.to_string(),
+                    ),
                 });
             }
         }
@@ -549,85 +658,81 @@ impl MeetingService {
         }
         if plan.failures.is_empty() {
             for track_id in plan.track_ids.clone() {
-                let previous = plan.clone();
                 let mut cancelled = false;
-                plan.completed.retain(|c| c.track_id != track_id);
-                if !detail
-                    .tracks
-                    .iter()
-                    .any(|t| t.id == track_id && t.kind != TrackKind::Playback)
-                {
-                    plan.failures.push(MeetingTrackFailure {
-                        track_id: Some(track_id.clone()),
-                        message: "planned source is missing or is derived playback".into(),
-                    });
-                    plan.updated_at = now();
-                    self.save(&previous, &plan).await?;
-                    continue;
-                }
-                // Trust durable run evidence, not the workflow's summary alone.
-                let completed = detail.runs.iter().find(|r| {
-                    r.kind == "transcription"
-                        && r.status == "completed"
-                        && r.model == plan.model
-                        && r.model_revision == plan.model_revision
-                        && r.configuration["meeting_finalization_id"] == plan.id
-                        && r.configuration["request"]["track_id"] == track_id
-                });
-                if let Some(run) = completed {
-                    plan.completed.retain(|c| c.track_id != track_id);
-                    plan.completed.push(CompletedMeetingTrack {
-                        track_id: track_id.clone(),
-                        run_id: run.id.clone(),
-                    });
-                } else if detail.runs.iter().any(|r| {
-                    r.status == "running"
-                        && r.configuration["meeting_finalization_id"] == plan.id
-                        && r.configuration["request"]["track_id"] == track_id
-                }) {
-                    plan.failures.push(MeetingTrackFailure{track_id:Some(track_id.clone()),message:"an earlier source run is still running; use jobs recover to inspect abandoned ownership before retrying".into()});
-                } else {
-                    match self
-                        .processing
-                        .run_meeting(
-                            RunProcessingInput {
-                                recording_id: id.into(),
-                                track_id: track_id.clone(),
-                                model: plan.model.clone(),
-                                start_ms: 0,
-                                duration_ms: None,
-                                word_timestamps: false,
-                            },
-                            &plan.id,
-                            &plan.model_revision,
-                        )
-                        .await
-                    {
-                        Ok(run) => {
-                            plan.completed.retain(|c| c.track_id != track_id);
-                            plan.completed.push(CompletedMeetingTrack {
-                                track_id: track_id.clone(),
-                                run_id: run.id,
-                            });
-                        }
-                        Err(e) => {
-                            cancelled =
-                                matches!(e, crate::processing::ProcessingError::Cancelled(_));
-                            plan.failures.push(MeetingTrackFailure {
-                                track_id: Some(track_id.clone()),
-                                message: e.to_string(),
-                            });
-                        }
+                let result = self
+                    .processing
+                    .run_meeting(
+                        RunProcessingInput {
+                            recording_id: id.into(),
+                            track_id: track_id.clone(),
+                            model: plan.model.clone(),
+                            start_ms: 0,
+                            duration_ms: None,
+                            word_timestamps: false,
+                        },
+                        &CheckpointAsr {
+                            workflow: CheckpointWorkflow::Meeting(&plan.id),
+                            revision: &plan.model_revision,
+                            tracks: &plan.track_ids,
+                            source_sha256: None,
+                            saved_run_id: plan
+                                .completed
+                                .iter()
+                                .find(|source| source.track_id == track_id)
+                                .map(|source| source.run_id.as_str()),
+                        },
+                    )
+                    .await;
+                match result {
+                    Ok(run) => {
+                        plan.completed.retain(|source| source.track_id != track_id);
+                        plan.completed.push(CompletedMeetingTrack {
+                            track_id,
+                            run_id: run.id,
+                        });
+                    }
+                    Err(error) => {
+                        cancelled =
+                            matches!(error, crate::processing::ProcessingError::Cancelled(_));
+                        plan.failures.push(MeetingTrackFailure {
+                            track_id: Some(track_id),
+                            message: error.to_string(),
+                        });
                     }
                 }
                 plan.updated_at = now();
-                self.save(&previous, &plan).await?;
+                self.save(&checkpoint, &plan).await?;
+                checkpoint.clone_from(&plan);
                 if cancelled {
                     break;
                 }
             }
         }
-        let prior = plan.clone();
+        let publication = if plan.failures.is_empty() {
+            match self
+                .processing
+                .checkpoint_publication(
+                    id,
+                    CheckpointWorkflow::Meeting(&plan.id),
+                    &plan.track_ids,
+                    plan.completed
+                        .iter()
+                        .map(|source| (source.track_id.as_str(), source.run_id.as_str())),
+                )
+                .await
+            {
+                Ok(publication) => publication.and_then(|receipt| receipt.first_initialization),
+                Err(error) => {
+                    plan.failures.push(MeetingTrackFailure {
+                        track_id: None,
+                        message: error.to_string(),
+                    });
+                    None
+                }
+            }
+        } else {
+            None
+        };
         plan.status = if plan.failures.is_empty() {
             "completed"
         } else {
@@ -635,19 +740,19 @@ impl MeetingService {
         }
         .into();
         plan.updated_at = now();
-        self.save(&prior, &plan).await?;
+        self.save(&checkpoint, &plan).await?;
         if plan.status == "completed" {
             let plan = self.finish_analysis(plan).await?;
-            // The completed plan and all source runs are already durable. Readers and
-            // subsequent calls that observe that plan never trigger provider work.
-            drop(_lease);
-            if let Some(assistance) = &self.assistance {
+            // Resume can recover first initialization before the final plan checkpoint.
+            // Replaying an already completed plan does not schedule provider work.
+            drop(lease);
+            if let (Some(assistance), Some(candidate_id)) = (&self.assistance, publication) {
                 let service = assistance.service.clone();
                 let events = assistance.events.clone();
                 let completed = plan.clone();
                 let background = events.is_some();
                 let generate = async move {
-                    let ready = service.automatic_enabled().await;
+                    let ready = service.automatic_enabled(&completed, &candidate_id).await;
                     if matches!(ready, Ok(false)) {
                         return;
                     }
@@ -656,7 +761,7 @@ impl MeetingService {
                         let _ = events.send(AutomaticMeetingEvent::Started(id.clone()));
                     }
                     let result = match ready {
-                        Ok(true) => service.after_finalization(&completed).await,
+                        Ok(true) => service.after_finalization(&completed, &candidate_id).await,
                         Err(error) => Err(error),
                         Ok(false) => unreachable!(),
                     };

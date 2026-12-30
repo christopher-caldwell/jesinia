@@ -1,8 +1,11 @@
 //! Reading-only grouping of the saved transcript.
 use crate::Document;
-use parakeet_application::PlayAudioInput;
-use parakeet_domain::{AudioTrack, corrections::SpeakerOverride};
-use std::{collections::HashMap, rc::Rc};
+use jesinia_application::playback::{ReaderSpeaker, recording_interval};
+use jesinia_domain::AudioTrack;
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 const PAUSE_MS: i64 = 3_000;
 const PARAGRAPH_TARGET: usize = 400;
@@ -14,6 +17,7 @@ pub enum ReadingVoice {
     Unknown,
     Anonymous(String),
     Profile(String),
+    ImportedUnverified(String),
 }
 
 pub struct Paragraph {
@@ -33,26 +37,21 @@ impl Paragraph {
         self.source.map(|index| &doc.tracks[index])
     }
 
-    pub fn playback(&self, doc: &Document) -> Option<PlayAudioInput> {
-        let track = self.track(doc).filter(|track| track.available)?;
-        let start = doc.segments[self.first].start_ms?;
-        let end = doc.segments[self.last].end_ms?;
-        let offset = track.meeting_offset_ms()?;
-        let start_ms = start.checked_sub(offset)?;
-        let mut duration_ms = end.checked_sub(start)?.min(30_000);
-        if let Some(duration) = track.duration_ms {
-            duration_ms = duration_ms.min(duration.checked_sub(start_ms)?);
-        }
-        (start_ms >= 0 && duration_ms > 0).then(|| PlayAudioInput {
-            recording_id: doc.recording.id.clone(),
-            track_id: track.id.clone(),
-            start_ms,
-            duration_ms,
-        })
+    pub fn contains_segment(&self, row: usize) -> bool {
+        (self.first..=self.last).contains(&row)
     }
 }
 
 impl Document {
+    pub fn paragraph_at_segment(&self, row: usize) -> Option<usize> {
+        let index = self
+            .paragraphs
+            .partition_point(|paragraph| paragraph.first <= row);
+        index
+            .checked_sub(1)
+            .filter(|&index| self.paragraphs[index].contains_segment(row))
+    }
+
     pub fn matching_paragraphs(&self, query: &str) -> Rc<Vec<usize>> {
         let query = query.to_lowercase();
         Rc::new(
@@ -73,6 +72,17 @@ impl Document {
             .enumerate()
             .map(|(index, track)| (track.id.as_str(), index))
             .collect();
+        // Reconciliation emits an Unknown row even for plain transcription.
+        let sources_with_speakers: HashSet<_> = self
+            .segments
+            .iter()
+            .zip(&self.row_attributions)
+            .filter_map(|(segment, attribution)| {
+                let track = segment.track_id.as_deref()?;
+                let attribution = &self.attributions[(*attribution)?];
+                (!attribution.anonymous_speakers.is_empty()).then_some(track)
+            })
+            .collect();
         let mut paragraphs: Vec<Paragraph> = Vec::new();
         for (index, segment) in self.segments.iter().enumerate() {
             let source = segment
@@ -84,36 +94,38 @@ impl Document {
             let uncertain = segment.evidence["uncertain_speech"] == true
                 || attribution
                     .is_some_and(|a| a.overlapping_speech || a.possible_cross_source_duplicate);
-            let voice = match &self.row_corrections[index].speaker {
-                Some(SpeakerOverride::Profile(id)) => ReadingVoice::Profile(id.clone()),
-                Some(SpeakerOverride::Unknown) => ReadingVoice::Unknown,
-                None => match attribution {
-                    Some(a)
-                        if a.state == "anonymous_model_attribution"
-                            && !a.overlapping_speech
-                            && a.anonymous_speakers.len() == 1 =>
-                    {
+            let voice = match self.speaker_provenance(index) {
+                ReaderSpeaker::ManualProfile { profile_id } => {
+                    ReadingVoice::Profile(profile_id.into())
+                }
+                ReaderSpeaker::ManualUnknown => ReadingVoice::Unknown,
+                ReaderSpeaker::ImportedUnverified { label } => {
+                    ReadingVoice::ImportedUnverified(label.into())
+                }
+                ReaderSpeaker::AnonymousModel => match attribution {
+                    Some(a) if !a.overlapping_speech && a.anonymous_speakers.len() == 1 => {
                         ReadingVoice::Anonymous(a.anonymous_speakers[0].clone())
                     }
-                    Some(a) if a.state == "ambiguous" || !a.anonymous_speakers.is_empty() => {
-                        ReadingVoice::Unknown
-                    }
-                    _ => ReadingVoice::SourceOnly,
+                    _ => ReadingVoice::Unknown,
                 },
+                ReaderSpeaker::Unknown
+                    if segment
+                        .track_id
+                        .as_deref()
+                        .is_some_and(|track| sources_with_speakers.contains(track))
+                        || attribution.is_some_and(|a| a.state == "ambiguous") =>
+                {
+                    ReadingVoice::Unknown
+                }
+                ReaderSpeaker::Unknown => ReadingVoice::SourceOnly,
             };
             let text = self.text(index).trim();
             let chars = text.chars().count();
             let mut starts_block = true;
             if let Some(previous) = paragraphs.last_mut() {
-                let gap = self.segments[previous.last]
-                    .end_ms
-                    .zip(segment.start_ms)
-                    .zip(segment.end_ms)
-                    .and_then(|((previous_end, start), end)| {
-                        (start >= 0 && end > start)
-                            .then(|| start.checked_sub(previous_end))
-                            .flatten()
-                    });
+                let gap = recording_interval(&self.segments[previous.last])
+                    .zip(recording_interval(segment))
+                    .map(|((_, previous_end), (start, _))| start - previous_end);
                 let continues = source.is_some()
                     && source == previous.source
                     && voice == previous.voice

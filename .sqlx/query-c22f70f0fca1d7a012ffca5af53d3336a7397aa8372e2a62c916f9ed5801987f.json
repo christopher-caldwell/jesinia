@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH scoped AS (\n    SELECT CASE WHEN json_type(data, '$.text') = 'text'\n                THEN length(CAST(json_extract(data, '$.text') AS BLOB))\n           END AS bytes\n    FROM current_transcript_segments\n    WHERE recording_id = ?1\n    LIMIT ?2\n)\nSELECT count(*) AS \"observed_segments!: i64\",\n       count(bytes) AS \"text_segments!: i64\",\n       COALESCE(sum(bytes), 0) AS \"logical_bytes!: i64\"\nFROM scoped\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "observed_segments!: i64",
+        "ordinal": 0,
+        "type_info": "Integer"
+      },
+      {
+        "name": "text_segments!: i64",
+        "ordinal": 1,
+        "type_info": "Integer"
+      },
+      {
+        "name": "logical_bytes!: i64",
+        "ordinal": 2,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "c22f70f0fca1d7a012ffca5af53d3336a7397aa8372e2a62c916f9ed5801987f"
+}

@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use parakeet_application::{
+use jesinia_application::{
     CapabilityError,
     jobs::{ProcessingLease, ProcessingOwnership},
 };
@@ -22,6 +22,10 @@ impl FileProcessingOwnership {
         Ok(Self {
             directory: database.with_file_name(name),
         })
+    }
+
+    pub(crate) fn lease_directory(&self) -> &Path {
+        &self.directory
     }
 }
 struct FileLease(File);
@@ -66,11 +70,11 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn lease_holder_child() {
-        let Some(database) = std::env::var_os("PARAKEET_TEST_LEASE_DATABASE") else {
+        let Some(database) = std::env::var_os("JESINIA_TEST_LEASE_DATABASE") else {
             return;
         };
         let ownership = FileProcessingOwnership::for_database(Path::new(&database)).unwrap();
-        let id = std::env::var("PARAKEET_TEST_LEASE_ID").unwrap();
+        let id = std::env::var("JESINIA_TEST_LEASE_ID").unwrap();
         let _lease = ownership.try_acquire(&id).await.unwrap().unwrap();
         println!("LEASE_READY");
         use std::io::Write;
@@ -89,8 +93,8 @@ mod tests {
         let id = uuid::Uuid::new_v4().to_string();
         let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "jobs::tests::lease_holder_child", "--nocapture"])
-            .env("PARAKEET_TEST_LEASE_DATABASE", &database)
-            .env("PARAKEET_TEST_LEASE_ID", &id)
+            .env("JESINIA_TEST_LEASE_DATABASE", &database)
+            .env("JESINIA_TEST_LEASE_ID", &id)
             .stdout(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()

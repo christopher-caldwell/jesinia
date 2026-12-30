@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH version(v) AS (SELECT * FROM pragma_data_version)\nSELECT CAST(v AS INTEGER) AS \"version!: i64\" FROM version\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "version!: i64",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "fd349c1cbe89b2f95eb7a0ac5a6d4515275039114f9f82d11add9d9191830a21"
+}

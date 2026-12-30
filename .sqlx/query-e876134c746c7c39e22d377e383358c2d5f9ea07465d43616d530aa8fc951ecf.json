@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO owned_audio_removal_intents\n    (plan_id, recording_id, reviewed_digest, evidence, intended_at_ms)\nSELECT p.id, p.recording_id, p.digest, p.evidence, ?5\nFROM owned_audio_removal_plans p\nJOIN content_retention_policy c ON c.id = 1\nWHERE p.id = ?1 AND p.digest = ?2 AND p.cancelled_at_ms IS NULL\n    AND c.revision = ?3 AND c.evidence_revision = ?4\n    AND NOT EXISTS (\n        SELECT 1 FROM runs WHERE recording_id = p.recording_id AND status = 'running'\n    )\n    AND NOT EXISTS (\n        SELECT 1 FROM owned_audio_removal_intents i WHERE (i.recording_id = p.recording_id AND i.restored_at_ms IS NULL AND i.released_at_ms IS NULL) OR i.plan_id = p.id\n    )\n    AND NOT EXISTS (SELECT 1 FROM content_removal_intents i\n                    WHERE i.recording_id = p.recording_id AND i.state IN ('pending', 'prepared'))\nRETURNING plan_id\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "plan_id",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e876134c746c7c39e22d377e383358c2d5f9ea07465d43616d530aa8fc951ecf"
+}

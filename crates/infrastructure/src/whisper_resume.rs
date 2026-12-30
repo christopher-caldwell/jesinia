@@ -1,9 +1,7 @@
 //! Private, versioned checkpoints. Incompatible evidence causes a recorded full
 //! restart; it can never be transplanted into a different source or model.
-use parakeet_application::{
-    CapabilityError, processing::RunProcessingInput, processing_control::*,
-};
-use parakeet_domain::{AudioTrack, ProcessingRun, TranscriptSegment, stable_id};
+use jesinia_application::{CapabilityError, processing::RunProcessingInput, processing_control::*};
+use jesinia_domain::{AudioTrack, ProcessingRun, TranscriptSegment, stable_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -431,6 +429,51 @@ fn read_compatible(input: &ResumeInput<'_>, prior: &str) -> Result<Vec<Chunk>, C
     Ok(chunks)
 }
 
+/// Inspect the durable wrapper and attribution without materializing model
+/// output or asserting source/model compatibility for a future retry.
+pub(crate) fn inventory_checkpoint(
+    bytes: &[u8],
+    run: &jesinia_application::storage::content::processing_inventory::ProcessingArtifactRun,
+    folder: &str,
+    name: &str,
+) -> Result<bool, serde_json::Error> {
+    #[derive(Deserialize)]
+    struct Attribution<'a> {
+        run_id: &'a str,
+        runtime: &'a str,
+        chunk_index: usize,
+        #[serde(borrow)]
+        request: Request<'a>,
+        segments: &'a serde_json::value::RawValue,
+        raw: &'a serde_json::value::RawValue,
+    }
+    #[derive(Deserialize)]
+    struct Request<'a> {
+        model: &'a str,
+        recording_id: &'a str,
+        track_id: &'a str,
+    }
+    let envelope: Envelope = serde_json::from_slice(bytes)?;
+    let attribution: Attribution<'_> = serde_json::from_str(envelope.payload.get())?;
+    let expected_name = format!("chunk-{:04}.json", attribution.chunk_index);
+    let expected_folder = match run.model.as_deref() {
+        Some(crate::models::PARAKEET_ID) => "parakeet-chunks",
+        Some(id) if id.starts_with("whisper-") => "whisper-chunks",
+        _ => return Ok(false),
+    };
+    Ok(envelope.version == 2
+        && envelope.sha256 == hex::encode(Sha256::digest(envelope.payload.get().as_bytes()))
+        && run.id == attribution.run_id
+        && run.recording_id == attribution.request.recording_id
+        && run.track_id.as_deref() == Some(attribution.request.track_id)
+        && run.model.as_deref() == Some(attribution.request.model)
+        && attribution.runtime == runtime(attribution.request.model)
+        && expected_folder == folder
+        && expected_name == name
+        && attribution.segments.get().starts_with('[')
+        && attribution.raw.get().starts_with('['))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,7 +492,7 @@ mod tests {
             let track = AudioTrack {
                 id: "track".into(),
                 recording_id: "recording".into(),
-                kind: parakeet_domain::TrackKind::File,
+                kind: jesinia_domain::TrackKind::File,
                 path: path.to_str().unwrap().into(),
                 start_offset_ms: offset,
                 sample_rate: Some(16000),

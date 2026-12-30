@@ -3,7 +3,7 @@ import AppKit
 import ApplicationServices
 import Darwin
 
-private let pasteMarkerPrefix = "dev.caldwell.parakeet.paste."
+private let pasteMarkerPrefix = "dev.caldwell.jesinia.paste."
 private let restoredMarker = Data("restored".utf8)
 private struct ClipboardDatum: Codable { let type: String; let data: Data }
 private struct ClipboardJournal: Codable {
@@ -27,7 +27,7 @@ final class ClipboardTransaction {
         var original: [ClipboardDatum] = []; var size = 0
         for type in board.types ?? [] {
             if type.rawValue.hasPrefix(pasteMarkerPrefix) {
-                guard board.data(forType: type) == restoredMarker else { throw failure("An interrupted Parakeet clipboard transaction needs recovery first") }
+                guard board.data(forType: type) == restoredMarker else { throw failure("An interrupted Jesinia clipboard transaction needs recovery first") }
                 continue
             }
             guard original.count < 64, let data = board.data(forType: type) else { throw failure("Clipboard contains unsupported promised data; text retained") }
@@ -51,7 +51,7 @@ final class ClipboardTransaction {
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         let handle = try FileHandle(forWritingTo: file); handle.synchronizeFile(); handle.closeFile()
     }
-    private func ownsClipboard() -> Bool { (board.types ?? []).contains(marker) && journal.generations.contains(board.changeCount) }
+    fileprivate func ownsClipboard() -> Bool { (board.types ?? []).contains(marker) && journal.generations.contains(board.changeCount) }
     func begin(_ text: String) throws {
         // declareTypes is one generation change and registers the unique marker
         // even before its data is populated. A crash here remains recoverable.
@@ -98,26 +98,21 @@ final class ClipboardTransaction {
 }
 
 func clipboardLease() throws -> Int32 {
-    let path = NSTemporaryDirectory() + "dev.caldwell.parakeet-clipboard-\(getuid()).lock"
+    let path = NSTemporaryDirectory() + "dev.caldwell.jesinia-clipboard-\(getuid()).lock"
     let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
     guard fd >= 0 else { throw failure("Cannot open clipboard ownership lock") }
-    guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { close(fd); throw failure("Another Parakeet paste/recovery is active; text retained") }
+    guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { close(fd); throw failure("Another Jesinia paste/recovery is active; text retained") }
     return fd
 }
 func recoverClipboard(_ directory: URL) throws -> [String: Int] {
     let lease = try clipboardLease(); defer { flock(lease, LOCK_UN); close(lease) }
     return try ClipboardTransaction.recover(directory: directory, board: .general)
 }
-func clipboardInsert(element: AXUIElement, pid: pid_t, token: String, expiresAt: Double?, text: String, directory: URL) throws -> [String: Any] {
+func clipboardInsert(element: AXUIElement, pid: pid_t, token: String, expiresAt: Double?, text: String, replacement: TextReplacement?, directory: URL) throws -> [String: Any] {
     let lease = try clipboardLease(); defer { flock(lease, LOCK_UN); close(lease) }
-    _ = try ClipboardTransaction.recover(directory: directory, board: .general)
     try checkDelivery(expiresAt: expiresAt, pid: pid, token: token)
-    let initial = readFieldState(element)
-    guard let before = initial.value else {
-        throw failure("The focused field does not expose readable text. Copy the saved transcript and paste it manually.")
-    }
-    guard let range = initial.selection, range.location >= 0, range.length >= 0, range.location <= (before as NSString).length, range.length <= (before as NSString).length - range.location else { throw failure("Cannot verify the target selection for clipboard fallback; text retained") }
-    let expected = NSMutableString(string: before); expected.replaceCharacters(in: NSRange(location: range.location, length: range.length), with: text)
+    if replacement?.selection == nil { try checkPasteEditor(element) }
+    _ = try ClipboardTransaction.recover(directory: directory, board: .general)
     let transaction = try ClipboardTransaction(board: .general, directory: directory)
     var verified = false
     var operationError: Error?
@@ -125,28 +120,39 @@ func clipboardInsert(element: AXUIElement, pid: pid_t, token: String, expiresAt:
         try transaction.begin(text)
         guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true), let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false) else { throw failure("Cannot create paste events; text retained") }
         down.flags = .maskCommand; up.flags = .maskCommand
-        try checkPaste(expiresAt: expiresAt, token: token, value: before, selection: range, app: { try readTargetState(pid) }, field: { readFieldState(element) }, foreground: { isFrontmost(pid) }, now: continuous)
+        try checkFieldDelivery(expiresAt: expiresAt, token: token, app: { try readTargetState(pid) },
+                               checkField: {
+            if replacement?.selection == nil { try checkPasteEditor(element) }
+            if let replacement { try replacement.checkOriginal(readFieldState(element)) }
+        }, foreground: { isFrontmost(pid) }, now: continuous)
+        guard transaction.ownsClipboard() else { throw failure("Clipboard changed before paste; text retained") }
         down.postToPid(pid); up.postToPid(pid)
-        let deadline = Date().addingTimeInterval(1)
-        repeat {
-            if String(CFHash(try focused(pid))) != token { break }
-            if fieldText(element) == (expected as String) { verified = true; break }
-            usleep(20_000)
-        } while Date() < deadline
+        if let replacement {
+            let deadline = continuous() + 1
+            repeat {
+                // The event is already posted. Only read the original element,
+                // even if the editor has since changed which element has focus.
+                if replacement.isInserted(readFieldState(element)) { verified = true; break }
+                usleep(20_000)
+            } while continuous() < deadline
+        } else {
+            // Give the recipient time to fetch the clipboard before restoring it.
+            Thread.sleep(forTimeInterval: 1)
+        }
     } catch { operationError = error }
     let restoration: String
     do { restoration = try transaction.restore() }
     catch { throw failure("Paste may have occurred. Clipboard restoration failed; private recovery journal retained. Inspect the target and use Recover interrupted clipboard paste before retrying") }
     if let error = operationError { throw error }
-    guard verified else { throw failure("Paste could not be verified; text retained. Inspect the original app before retrying to avoid duplication") }
-    return ["inserted": true, "method": "clipboard", "verification": "value_readback", "clipboard_status": restoration]
+    return ["inserted": verified, "method": "clipboard",
+            "verification": verified ? "value_readback" : "paste_dispatched", "clipboard_status": restoration]
 }
 
 func clipboardSelfTest() throws -> [String: Any] {
     let board = NSPasteboard.withUniqueName(); defer { board.releaseGlobally() }
-    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("parakeet-clipboard-test-" + UUID().uuidString)
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("jesinia-clipboard-test-" + UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: directory) }
-    let custom = NSPasteboard.PasteboardType("dev.parakeet.test-binary")
+    let custom = NSPasteboard.PasteboardType("dev.jesinia.test-binary")
     board.declareTypes([.string, custom], owner: nil); board.setString("original fixture", forType: .string); board.setData(Data([1, 2, 3]), forType: custom)
     let transaction = try ClipboardTransaction(board: board, directory: directory); try transaction.begin("temporary"); _ = try transaction.restore()
     guard board.string(forType: .string) == "original fixture", board.data(forType: custom) == Data([1, 2, 3]) else { throw failure("Typed clipboard restoration failed") }

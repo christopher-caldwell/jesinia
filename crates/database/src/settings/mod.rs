@@ -1,7 +1,7 @@
 use super::*;
 use async_trait::async_trait;
-use parakeet_application::settings::{SettingsQueries, SettingsWrites};
-use parakeet_domain::gestures::Shortcut;
+use jesinia_application::settings::{SettingsQueries, SettingsWrites};
+use jesinia_domain::gestures::Shortcut;
 #[async_trait]
 impl SettingsQueries for SqliteStore {
     async fn prompts(&self) -> Result<Vec<PromptProfile>, PersistenceError> {
@@ -51,7 +51,7 @@ impl SettingsWrites for SqliteStore {
     }
 }
 #[async_trait]
-impl parakeet_application::settings::AudioPreferencesQueries for SqliteStore {
+impl jesinia_application::settings::AudioPreferencesQueries for SqliteStore {
     async fn audio_preferences(&self) -> Result<AudioPreferences, PersistenceError> {
         let row = sqlx::query_file!("src/settings/audio.sql")
             .fetch_optional(&self.pool)
@@ -62,7 +62,7 @@ impl parakeet_application::settings::AudioPreferencesQueries for SqliteStore {
     }
 }
 #[async_trait]
-impl parakeet_application::settings::AudioPreferencesWrites for SqliteStore {
+impl jesinia_application::settings::AudioPreferencesWrites for SqliteStore {
     async fn save_audio_preferences(&self, p: &AudioPreferences) -> Result<(), PersistenceError> {
         let data = encode(p)?;
         sqlx::query_file!("src/settings/save_audio.sql", data)
@@ -73,10 +73,10 @@ impl parakeet_application::settings::AudioPreferencesWrites for SqliteStore {
     }
 }
 #[async_trait]
-impl parakeet_application::dictation::DictationWrites for SqliteStore {
+impl jesinia_application::dictation::DictationWrites for SqliteStore {
     async fn save_dictation(
         &self,
-        r: &parakeet_application::dictation::DictationReceipt,
+        r: &jesinia_application::dictation::DictationReceipt,
     ) -> Result<(), PersistenceError> {
         let data = encode(r)?;
         sqlx::query_file!("src/settings/dictation.sql", r.id, r.recording_id, data)
@@ -88,10 +88,10 @@ impl parakeet_application::dictation::DictationWrites for SqliteStore {
 }
 
 #[async_trait]
-impl parakeet_application::dictation::DictationQueries for SqliteStore {
+impl jesinia_application::dictation::DictationQueries for SqliteStore {
     async fn dictations(
         &self,
-    ) -> Result<Vec<parakeet_application::dictation::DictationReceipt>, PersistenceError> {
+    ) -> Result<Vec<jesinia_application::dictation::DictationReceipt>, PersistenceError> {
         sqlx::query_file!("src/settings/dictations.sql")
             .fetch_all(&self.pool)
             .await
@@ -103,7 +103,7 @@ impl parakeet_application::dictation::DictationQueries for SqliteStore {
     async fn dictation(
         &self,
         id: &str,
-    ) -> Result<Option<parakeet_application::dictation::DictationReceipt>, PersistenceError> {
+    ) -> Result<Option<jesinia_application::dictation::DictationReceipt>, PersistenceError> {
         sqlx::query_file!("src/settings/show_dictation.sql", id)
             .fetch_optional(&self.pool)
             .await

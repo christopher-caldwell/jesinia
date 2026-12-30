@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT t.id, CASE WHEN json_extract(t.data, '$.id') IS t.id\n                  AND json_extract(t.data, '$.recording_id') IS t.recording_id\n                  AND (SELECT count(*) FROM json_each(t.data) WHERE key = 'path') = 1\n                  AND json_type(t.data, '$.path') = 'text'\n                  AND length(CAST(json_extract(t.data, '$.path') AS BLOB)) <= 4096\n                 THEN json_extract(t.data, '$.path') END AS \"path?: String\",\n       (json_extract(t.data, '$.path') IS '' AND json_type(t.data, '$.available') IS 'false'\n        AND json_extract(t.data, '$.id') IS t.id\n        AND json_extract(t.data, '$.recording_id') IS t.recording_id\n        AND (SELECT count(*) FROM json_each(t.data) WHERE key = 'path') = 1\n        AND EXISTS (\n           SELECT 1 FROM owned_audio_removal_intents i\n           JOIN owned_audio_recovery_entries e ON e.plan_id = i.plan_id AND e.track_id = t.id\n           WHERE i.recording_id = t.recording_id AND i.restored_at_ms IS NULL\n             AND i.settled_at_ms IS NOT NULL\n             AND json_extract(t.data, '$.provenance.intentional_removal_plan_id') = i.plan_id\n       )) AS \"cleared!: bool\"\nFROM tracks t WHERE t.id >= coalesce(?1, '') AND t.id IS NOT ?1\nORDER BY t.id LIMIT 256\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "path?: String",
+        "ordinal": 1,
+        "type_info": "Null"
+      },
+      {
+        "name": "cleared!: bool",
+        "ordinal": 2,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "cee52dbde42627a47fc9a360a7b30c7eea035ee17ebcc6ec24ec453c3004ad77"
+}

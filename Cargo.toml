@@ -4,17 +4,17 @@ members = ["crates/domain", "crates/application", "crates/database", "crates/inf
 exclude = ["vendor/gpui", "vendor/gpui-apple", "vendor/gpui-base", "vendor/taffy"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.0.3"
 edition = "2024"
 rust-version = "1.99"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
-parakeet-presentation = { path = "crates/presentation" }
-parakeet-domain = { path = "crates/domain" }
-parakeet-application = { path = "crates/application" }
-parakeet-database = { path = "crates/database" }
-parakeet-infrastructure = { path = "crates/infrastructure" }
+jesinia-presentation = { path = "crates/presentation" }
+jesinia-domain = { path = "crates/domain" }
+jesinia-application = { path = "crates/application" }
+jesinia-database = { path = "crates/database" }
+jesinia-infrastructure = { path = "crates/infrastructure" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

@@ -1,6 +1,6 @@
 use super::*;
 use crate::settings::*;
-use parakeet_domain::gestures::Shortcut;
+use jesinia_domain::gestures::Shortcut;
 use std::sync::{
     Mutex,
     atomic::{AtomicUsize, Ordering},

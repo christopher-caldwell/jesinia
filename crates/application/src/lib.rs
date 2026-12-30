@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use chrono::Utc;
-use parakeet_domain::*;
+use jesinia_domain::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc};
@@ -21,10 +21,12 @@ pub mod meeting;
 pub mod meeting_assistance;
 pub mod processing;
 pub mod processing_control;
+pub mod recording_work;
 pub mod reservation;
 pub mod settings;
 pub mod speakers;
 mod transcript_export;
+pub mod transcripts;
 pub use transcript_export::{ExportJsonlError, ExportXmlError};
 
 #[derive(Debug, thiserror::Error)]
@@ -67,7 +69,7 @@ operation_error!(ExportMarkdownError,sources{Read:ShowRecordingError=>"nested"},
 operation_error!(PlanImportError,sources{Invalid:ValidationError=>"invalid_input",Source:CapabilityError=>"source"},values{});
 operation_error!(DiscoverRecordingsError,sources{Source:CapabilityError=>"source"},values{});
 operation_error!(InspectMediaError,sources{Source:CapabilityError=>"source"},values{});
-operation_error!(MediaImportError,sources{Source:CapabilityError=>"source",Persistence:PersistenceError=>"persistence"},values{});
+operation_error!(MediaImportError,sources{Source:CapabilityError=>"source",Persistence:PersistenceError=>"persistence",Admission:recording_work::RecordingAdmissionError=>"recording_admission"},values{});
 operation_error!(ImportLegacyError,sources{Source:CapabilityError=>"source",Persistence:PersistenceError=>"persistence"},values{});
 #[derive(Debug, Clone)]
 pub struct ImportRecordingsInput {
@@ -91,9 +93,9 @@ pub struct RecordingDetail {
     pub segments: Vec<TranscriptSegment>,
     pub runs: Vec<ProcessingRun>,
     pub corrections: Vec<Correction>,
-    pub attributions: Vec<parakeet_domain::reconciliation::SegmentAttribution>,
+    pub attributions: Vec<jesinia_domain::reconciliation::SegmentAttribution>,
     #[serde(default)]
-    pub word_attributions: Vec<parakeet_domain::word_timing::WordAttribution>,
+    pub word_attributions: Vec<jesinia_domain::word_timing::WordAttribution>,
     pub unmapped_corrected_segments: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,14 +229,36 @@ pub trait LibraryQueries: Send + Sync {
     async fn list(&self, search: Option<&str>) -> Result<Vec<Recording>, PersistenceError>;
     async fn detail(&self, id: &str) -> Result<Option<RecordingDetail>, PersistenceError>;
 }
+/// A recording row with its membership in the current library search.
+pub struct RecordingListEntry {
+    pub recording: Recording,
+    pub matches_search: bool,
+}
+
+#[async_trait]
+pub trait RecordingListEntryQueries: Send + Sync {
+    async fn recording_list_entry(
+        &self,
+        id: &str,
+        search: Option<&str>,
+    ) -> Result<Option<RecordingListEntry>, PersistenceError>;
+}
+
 #[async_trait]
 pub trait LibraryWrites: Send + Sync {
     async fn import(&self, bundle: &ImportBundle) -> Result<bool, PersistenceError>;
+    async fn publish_capture(
+        &self,
+        bundle: &ImportBundle,
+        _lease: &dyn capture::CaptureLease,
+    ) -> Result<bool, PersistenceError> {
+        self.import(bundle).await
+    }
     async fn rename(&self, id: &str, title: &str) -> Result<bool, PersistenceError>;
 }
 /// Whether a diarization run speaks for its whole source. Bounded (start or
 /// duration limited) runs stay in history but must not replace full-source
-/// attribution, matching the transcript rule in `current_transcript_segments`.
+/// attribution, matching the legacy transcript publication coverage rule.
 /// Cluster-edit runs carry no request, so they inherit the coverage of the
 /// speech run they were derived from; an unresolvable chain is not full.
 pub(crate) fn covers_full_source(run: &ProcessingRun, runs: &[ProcessingRun]) -> bool {
@@ -333,6 +357,14 @@ impl LibraryService {
                 .as_str()
                 .unwrap_or("unknown")
                 .to_owned();
+            if let Some(transcription) =
+                run.configuration["attribution_transcription_run_id"].as_str()
+                && !d.segments.iter().any(|segment| {
+                    segment.run_id == transcription && segment.track_id.as_deref() == Some(&track)
+                })
+            {
+                continue;
+            }
             let full = covers_full_source(run, &d.runs);
             if latest
                 .get(&track)
@@ -348,8 +380,8 @@ impl LibraryService {
             .into_values()
             .flat_map(|(_, intervals)| intervals)
             .collect::<Vec<_>>();
-        d.attributions = parakeet_domain::reconciliation::reconcile(&d.segments, &intervals);
-        d.word_attributions = parakeet_domain::word_timing::reconcile_words(
+        d.attributions = jesinia_domain::reconciliation::reconcile(&d.segments, &intervals);
+        d.word_attributions = jesinia_domain::word_timing::reconcile_words(
             &d.segments,
             &intervals,
             &d.attributions,
@@ -378,10 +410,10 @@ impl LibraryService {
             d.recording.id
         );
         for segment in d.segments {
-            let correction = parakeet_domain::corrections::resolve(&segment.id, &d.corrections);
+            let correction = jesinia_domain::corrections::resolve(&segment.id, &d.corrections);
             let words = correction.text.as_deref().unwrap_or(&segment.text);
             let speaker = match correction.speaker.as_ref() {
-                Some(parakeet_domain::corrections::SpeakerOverride::Profile(id)) => id.as_str(),
+                Some(jesinia_domain::corrections::SpeakerOverride::Profile(id)) => id.as_str(),
                 _ => "Unknown",
             };
             let time = segment
@@ -398,7 +430,7 @@ impl LibraryService {
             .segments
             .iter()
             .map(|segment| {
-                parakeet_domain::corrections::resolve(&segment.id, &detail.corrections)
+                jesinia_domain::corrections::resolve(&segment.id, &detail.corrections)
                     .text
                     .unwrap_or_else(|| segment.text.clone())
             })
@@ -654,15 +686,26 @@ async fn inspect_import_source(
     source: &dyn RecordingSource,
     path: &Path,
 ) -> Result<Discovery, CapabilityError> {
-    if path.is_file() {
-        Ok(Discovery {
+    let mut discovery = if path.is_file() {
+        Discovery {
             root: path.display().to_string(),
             recordings: vec![source.import_file(path).await?],
             warnings: vec![],
-        })
+        }
     } else {
-        source.discover(path).await
-    }
+        source.discover(path).await?
+    };
+    discovery.recordings.retain(|bundle| {
+        if bundle.recording.source_key.starts_with("parakeet:capture:") {
+            discovery.warnings.push(format!(
+                "{}: import native sessions through capture recovery in their owning library",
+                bundle.recording.id
+            ));
+            return false;
+        }
+        true
+    });
+    Ok(discovery)
 }
 pub struct DiscoveryService {
     source: Arc<dyn RecordingSource>,
@@ -695,43 +738,86 @@ impl DiscoveryService {
 #[async_trait]
 pub trait MediaImport: Send + Sync {
     async fn inspect(&self, url: &str) -> Result<Value, CapabilityError>;
-    async fn download(&self, url: &str) -> Result<ImportBundle, CapabilityError>;
+    /// Resolve the exact recording before any producer I/O.
+    fn recording_id(&self, url: &str) -> Result<String, CapabilityError>;
+    async fn download(
+        &self,
+        url: &str,
+        expected_recording: &str,
+    ) -> Result<ImportBundle, CapabilityError>;
 }
 pub struct MediaService {
     media: Arc<dyn MediaImport>,
     writes: Arc<dyn LibraryWrites>,
-    queries: Arc<dyn LibraryQueries>,
+    queries: Arc<dyn RecordingListEntryQueries>,
+    admission: recording_work::RecordingWorkAdmission,
 }
 impl MediaService {
-    pub fn new(
+    pub fn new<Q: RecordingListEntryQueries + recording_work::RecordingWorkQueries + 'static>(
         media: Arc<dyn MediaImport>,
         writes: Arc<dyn LibraryWrites>,
-        queries: Arc<dyn LibraryQueries>,
+        queries: Arc<Q>,
+        ownership: Arc<dyn recording_work::RecordingWorkOwnership>,
     ) -> Self {
+        let admission = recording_work::RecordingWorkAdmission::new(ownership, queries.clone());
         Self {
             media,
             writes,
             queries,
+            admission,
         }
     }
     pub async fn inspect(&self, url: &str) -> Result<Value, InspectMediaError> {
         Ok(self.media.inspect(url).await?)
     }
     pub async fn import(&self, url: &str) -> Result<Recording, MediaImportError> {
-        let bundle = self.media.download(url).await?;
-        self.writes.import(&bundle).await?;
-        Ok(self
+        self.import_with_admission(url)
+            .await
+            .map(|(recording, _)| recording)
+    }
+
+    async fn import_with_admission(
+        &self,
+        url: &str,
+    ) -> Result<(Recording, Arc<dyn recording_work::RecordingWorkLease>), MediaImportError> {
+        let recording_id = self.media.recording_id(url)?;
+        let lease = self.admission.admit(&recording_id).await?;
+        let url = url.to_owned();
+        let media = self.media.clone();
+        let writes = self.writes.clone();
+        // The producer can write files before the import statement. Keep its
+        // admission and the dispatched write alive through disconnects.
+        let recording_id =
+            recording_work::finish_recording_work(lease.clone(), move |lease| async move {
+                let bundle = media.download(&url, &recording_id).await?;
+                if bundle.recording.id != recording_id {
+                    return Err(MediaImportError::Source(CapabilityError::message(
+                        "the media producer returned a different recording",
+                    )));
+                }
+                lease
+                    .verify()
+                    .await
+                    .map_err(recording_work::RecordingAdmissionError::from)?;
+                writes.import(&bundle).await?;
+                Ok(recording_id)
+            })
+            .await
+            .map_err(PersistenceError::new)??;
+        let recording = self
             .queries
-            .detail(&bundle.recording.id)
+            .recording_list_entry(&recording_id, None)
             .await?
             .ok_or_else(|| {
                 PersistenceError::new(std::io::Error::other("imported recording is missing"))
             })?
-            .recording)
+            .recording;
+        Ok((recording, lease))
     }
 }
 
 pub mod evaluation;
+pub mod playback;
 pub mod scoring;
 
 #[async_trait]
@@ -742,10 +828,43 @@ pub trait AudioPlayback: Send + Sync {
         start_ms: i64,
         duration_ms: i64,
     ) -> Result<(), CapabilityError>;
+    /// An audition adapter that dispatches blocking scratch work must retain the
+    /// lease independently until that work and its scratch have settled.
+    async fn play_voice_clip(
+        &self,
+        track: &AudioTrack,
+        start_ms: i64,
+        duration_ms: i64,
+        lease: Arc<dyn recording_work::RecordingWorkLease>,
+    ) -> Result<(), CapabilityError> {
+        let result = self.play(track, start_ms, duration_ms).await;
+        drop(lease);
+        result
+    }
+
     async fn play_from(&self, track: &AudioTrack, start_ms: i64) -> Result<(), CapabilityError>;
+
+    async fn playback_file(&self, track: &AudioTrack) -> Option<playback::PlaybackFile> {
+        track.available.then_some(playback::PlaybackFile {
+            identity: None,
+            duration_ms: track.duration_ms,
+        })
+    }
+
+    async fn play_conversation(
+        &self,
+        _plan: &playback::ConversationPlan,
+        _start_ms: i64,
+        _duration_ms: i64,
+        _progress: Option<tokio::sync::watch::Sender<playback::PlaybackProgress>>,
+    ) -> Result<(), CapabilityError> {
+        Err(CapabilityError::message(
+            "Conversation audio output is unavailable",
+        ))
+    }
 }
-operation_error!(PlayAudioError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence",Source:CapabilityError=>"source"},values{NotFound=>"not_found"});
-#[derive(Debug, Clone, Serialize, Deserialize)]
+operation_error!(PlayAudioError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence",Source:CapabilityError=>"source"},values{NotFound=>"not_found",Unavailable=>"source"});
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlayAudioInput {
     pub recording_id: String,
     pub track_id: String,
@@ -780,8 +899,21 @@ impl PlaybackService {
             .iter()
             .find(|t| t.id == track_id)
             .ok_or_else(|| PlayAudioError::NotFound(track_id.into()))?;
+        reject_intentionally_removed_audio(t)?;
         self.player.play(t, start_ms, duration_ms).await?;
         Ok(())
+    }
+
+    pub(crate) async fn play_voice_clip(
+        &self,
+        track: &AudioTrack,
+        start_ms: i64,
+        duration_ms: i64,
+        lease: Arc<dyn recording_work::RecordingWorkLease>,
+    ) -> Result<(), CapabilityError> {
+        self.player
+            .play_voice_clip(track, start_ms, duration_ms, lease)
+            .await
     }
 
     pub async fn play_from(
@@ -798,8 +930,12 @@ impl PlaybackService {
         let track = detail
             .tracks
             .iter()
-            .find(|track| track.id == track_id && track.available)
+            .find(|track| track.id == track_id)
             .ok_or_else(|| PlayAudioError::NotFound(track_id.into()))?;
+        reject_intentionally_removed_audio(track)?;
+        if !track.available {
+            return Err(PlayAudioError::NotFound(track_id.into()));
+        }
         if start_ms < 0
             || track
                 .duration_ms
@@ -812,6 +948,15 @@ impl PlaybackService {
         self.player.play_from(track, start_ms).await?;
         Ok(())
     }
+}
+
+fn reject_intentionally_removed_audio(track: &AudioTrack) -> Result<(), PlayAudioError> {
+    if track.intentional_removal_plan_id().is_some() {
+        return Err(PlayAudioError::Unavailable(
+            "audio was intentionally removed".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub mod capture;
@@ -914,7 +1059,7 @@ impl MediaTranscriptionService {
         &self,
         input: TranscribeMediaInput,
     ) -> Result<MediaTranscription, TranscribeMediaError> {
-        let recording = self.media.import(&input.url).await?;
+        let (recording, _lease) = self.media.import_with_admission(&input.url).await?;
         let result = self
             .processing
             .recording(processing::TranscribeRecordingInput {

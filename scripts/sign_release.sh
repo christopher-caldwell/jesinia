@@ -4,7 +4,7 @@ set -euo pipefail
 version=${1:?expected a release version}
 key=${2:-}
 public_key=$(python3 scripts/package_macos.py verify "$version")
-image="target/Parakeet-Local-$version-macos-arm64.dmg"
+image="target/Jesinia-$version-macos-arm64.dmg"
 work=$(mktemp -d "target/.release-sign.XXXXXX")
 signature="$work/release.minisig"
 key_dir=
@@ -29,7 +29,7 @@ if [[ -z "$key" ]]; then
     echo 'Configure the 1Password signing key or pass a key file as the second argument. See docs/releases.md.' >&2
     exit 1
   fi
-  key_dir=$(mktemp -d "${TMPDIR:-/tmp}/parakeet-release-key.XXXXXX")
+  key_dir=$(mktemp -d "${TMPDIR:-/tmp}/jesinia-release-key.XXXXXX")
   key="$key_dir/release.key"
   op --account "$account" document get "$item" --vault "$vault" --out-file "$key" >/dev/null
 fi

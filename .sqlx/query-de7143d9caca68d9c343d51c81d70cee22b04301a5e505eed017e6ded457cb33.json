@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (\n    SELECT 1 FROM content_removal_intents WHERE recording_id = ?1 AND state = 'prepared'\n) AS \"blocked!: bool\"\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "blocked!: bool",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "de7143d9caca68d9c343d51c81d70cee22b04301a5e505eed017e6ded457cb33"
+}

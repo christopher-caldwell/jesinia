@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM automatic_retention_jobs WHERE operation_id = ?1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "3d45e65c43850039d406934127abe528db81929137b122e0b003a9b3434bc8b0"
+}

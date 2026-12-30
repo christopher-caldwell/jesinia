@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE runs SET status = 'interrupted',\n    data = json_set(data, '$.status', 'interrupted', '$.completed_at', ?2,\n                    '$.error', 'Transcript candidate discarded',\n                    '$.configuration.cancellation_requested_at',\n                    coalesce(json_extract(data, '$.configuration.cancellation_requested_at'), ?2))\nWHERE status = 'running' AND id IN (\n    SELECT run_id FROM transcript_candidate_sources WHERE candidate_id = ?1\n)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "5c6b07387a7a73ae68224194e58f394e7d9f5158858ba3f5cc28f1251e1bc73e"
+}

@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT revision, correction_sequence,\n       current_ambiguous AS \"current_ambiguous!: bool\",\n       history_ambiguous AS \"history_ambiguous!: bool\",\n       EXISTS (SELECT 1 FROM transcript_members WHERE recording_id = ?1 AND slot = 'original') AS \"original_selected!: bool\",\n       EXISTS (SELECT 1 FROM transcript_members WHERE recording_id = ?1 AND slot = 'current') AS \"current_selected!: bool\",\n       EXISTS (SELECT 1 FROM transcript_member_segments WHERE recording_id = ?1 AND slot = 'original') AS \"original_has_segments!: bool\",\n       EXISTS (SELECT 1 FROM current_transcript_segments WHERE recording_id = ?1) AS \"current_has_segments!: bool\"\nFROM transcript_state WHERE recording_id = ?1\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "revision",
+        "ordinal": 0,
+        "type_info": "Integer"
+      },
+      {
+        "name": "correction_sequence",
+        "ordinal": 1,
+        "type_info": "Integer"
+      },
+      {
+        "name": "current_ambiguous!: bool",
+        "ordinal": 2,
+        "type_info": "Integer"
+      },
+      {
+        "name": "history_ambiguous!: bool",
+        "ordinal": 3,
+        "type_info": "Integer"
+      },
+      {
+        "name": "original_selected!: bool",
+        "ordinal": 4,
+        "type_info": "Null"
+      },
+      {
+        "name": "current_selected!: bool",
+        "ordinal": 5,
+        "type_info": "Null"
+      },
+      {
+        "name": "original_has_segments!: bool",
+        "ordinal": 6,
+        "type_info": "Null"
+      },
+      {
+        "name": "current_has_segments!: bool",
+        "ordinal": 7,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "7daf2965777de0d44ab122b81ec8be09dfaa3de2c64d498de91ae246973a6d90"
+}

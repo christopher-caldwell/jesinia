@@ -2,9 +2,8 @@ use gpui_updater_core::{Asset, Error, Release, UpdateSource, Version};
 use serde::Deserialize;
 use std::time::Duration;
 
-pub(super) const RELEASES: &str = "https://github.com/christopher-caldwell/parakeet_local/releases";
-const LATEST: &str =
-    "https://api.github.com/repos/christopher-caldwell/parakeet_local/releases/latest";
+pub(super) const RELEASES: &str = "https://github.com/christopher-caldwell/jesinia/releases";
+const LATEST: &str = "https://api.github.com/repos/christopher-caldwell/jesinia/releases/latest";
 
 pub(super) struct GitHubRelease;
 
@@ -18,7 +17,7 @@ impl UpdateSource for GitHubRelease {
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(15)))
             .tls_config(tls)
-            .user_agent(concat!("Parakeet-Local/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("Jesinia/", env!("CARGO_PKG_VERSION")))
             .build()
             .into();
         let metadata: Metadata = agent
@@ -28,8 +27,7 @@ impl UpdateSource for GitHubRelease {
             .call()
             .map_err(|error| match error {
                 ureq::Error::StatusCode(404) => Error::Http(
-                    "GitHub has no publicly available stable release for Parakeet Local yet."
-                        .into(),
+                    "GitHub has no publicly available stable release for Jesinia yet.".into(),
                 ),
                 _ => Error::Http(error.to_string()),
             })?
@@ -69,7 +67,7 @@ impl Metadata {
         }
         // The core's GitHub source matches substrings. Match names exactly so the
         // signature sidecar cannot be selected as the DMG if it appears first.
-        let name = format!("Parakeet-Local-{version}-macos-arm64.dmg");
+        let name = format!("Jesinia-{version}-macos-arm64.dmg");
         let url = format!("{RELEASES}/download/{}/{name}", self.tag_name);
         let signature_name = format!("{name}.minisig");
         let signature_url = format!("{url}.minisig");
@@ -99,7 +97,7 @@ mod tests {
     #[test]
     fn selects_the_exact_image_and_signature_even_when_the_signature_is_first() {
         let tag_name = "v0.1.8".to_owned();
-        let name = "Parakeet-Local-0.1.8-macos-arm64.dmg";
+        let name = "Jesinia-0.1.8-macos-arm64.dmg";
         let url = format!("{RELEASES}/download/{tag_name}/{name}");
         let dmg = || ReleaseAsset {
             name: name.into(),

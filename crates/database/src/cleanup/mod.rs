@@ -1,5 +1,5 @@
 use super::*;
-use parakeet_application::cleanup::*;
+use jesinia_application::cleanup::*;
 pub struct SqliteCleanupUnit {
     transaction: sqlx::Transaction<'static, sqlx::Sqlite>,
 }

@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS recording_id, json_extract(metadata, '$.meeting_finalization') AS \"plan!: String\"\nFROM recordings\nWHERE id >= COALESCE(?1, '') AND id IS NOT ?1\n  AND json_type(metadata, '$.meeting_finalization.background_dispatch') = 'true'\n  AND json_extract(metadata, '$.meeting_finalization.status') = 'pending'\n  AND json_extract(metadata, '$.meeting_finalization.attempts') = 0\n  AND json_extract(metadata, '$.meeting_finalization.dismissed_at') IS NULL\n  AND json_type(metadata, '$.meeting_finalization.completed') = 'array'\n  AND json_array_length(metadata, '$.meeting_finalization.completed') = 0\n  AND json_type(metadata, '$.meeting_finalization.failures') = 'array'\n  AND json_array_length(metadata, '$.meeting_finalization.failures') = 0\nORDER BY id\nLIMIT ?2\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "recording_id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "plan!: String",
+        "ordinal": 1,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "4c2551b7403b7bdbfe71116bfa15b1f851054c3182d9cc5cdfe0e0e8400eeb43"
+}

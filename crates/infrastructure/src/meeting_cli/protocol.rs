@@ -30,6 +30,36 @@ pub(super) fn required_flags(provider: MeetingProvider) -> &'static [&'static st
     }
 }
 
+pub(super) fn claude_command(command: &mut Command) {
+    command
+        .args([
+            "--print",
+            "--safe-mode",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--mcp-config",
+            r#"{"mcpServers":{}}"#,
+            "--disable-slash-commands",
+            "--no-session-persistence",
+            "--setting-sources",
+            "",
+            "--permission-mode",
+            "dontAsk",
+            "--max-turns",
+            "1",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--no-chrome",
+            "--settings",
+            r#"{"disableAllHooks":true,"autoMemoryEnabled":false,"enableArtifact":false}"#,
+        ])
+        .env("CLAUDE_CODE_DISABLE_FILE_MENTIONS", "1")
+        .env("CLAUDE_CODE_DISABLE_ARTIFACT", "1")
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+}
+
 pub(super) async fn configure(
     command: &mut Command,
     directory: &Path,
@@ -42,35 +72,12 @@ pub(super) async fn configure(
             let instruction = format!(
                 "{instruction}\nRespond with only a JSON object matching this schema. Do not wrap it in Markdown.\n{schema}"
             );
-            command
-                .args([
-                    "--print",
-                    "--safe-mode",
-                    "--tools",
-                    "",
-                    "--strict-mcp-config",
-                    "--mcp-config",
-                    r#"{"mcpServers":{}}"#,
-                    "--disable-slash-commands",
-                    "--no-session-persistence",
-                    "--setting-sources",
-                    "",
-                    "--permission-mode",
-                    "dontAsk",
-                    "--max-turns",
-                    "1",
-                    "--output-format",
-                    "stream-json",
-                    "--verbose",
-                    "--no-chrome",
-                    "--settings",
-                    r#"{"disableAllHooks":true,"autoMemoryEnabled":false,"enableArtifact":false}"#,
-                    "--system-prompt",
-                    &instruction,
-                ])
-                .env("CLAUDE_CODE_DISABLE_FILE_MENTIONS", "1")
-                .env("CLAUDE_CODE_DISABLE_ARTIFACT", "1")
-                .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+            claude_command(command);
+            // Claude uses the macOS account name for Keychain lookup.
+            if let Some(user) = env::var_os("USER") {
+                command.env("USER", user);
+            }
+            command.args(["--system-prompt", &instruction]);
             if !route.model.is_empty() {
                 command.args(["--model", &route.model]);
             }
@@ -168,15 +175,102 @@ pub(super) async fn configure(
     Ok(())
 }
 
-pub(super) fn answer(provider: MeetingProvider, bytes: &[u8]) -> Result<Value, CapabilityError> {
+// A failed Claude process can report the cause in an assistant envelope.
+// Inspect only the structured error code, never the message or stderr.
+pub(super) fn authentication_failed(output: &[u8]) -> bool {
+    output.split(|b| *b == b'\n').any(|line| {
+        serde_json::from_slice::<Value>(line).is_ok_and(|frame| {
+            frame["type"] == "assistant" && frame["error"] == "authentication_failed"
+        })
+    })
+}
+
+// Only static, reviewed labels may enter errors and diagnostics. A CLI can put
+// arbitrary user text even in a JSON discriminator.
+#[derive(Debug, serde::Serialize, thiserror::Error)]
+#[error("{reason} (event {position}, {event}, {item})")]
+pub(super) struct Rejection {
+    reason: &'static str,
+    position: usize,
+    event: &'static str,
+    item: &'static str,
+}
+
+fn label(value: &Value) -> &'static str {
+    const LABELS: &[&str] = &[
+        "thread.started",
+        "turn.started",
+        "turn.completed",
+        "turn.failed",
+        "item.started",
+        "item.updated",
+        "item.completed",
+        "error",
+        "warning",
+        "agent_message",
+        "reasoning",
+        "command_execution",
+        "file_change",
+        "mcp_tool_call",
+        "web_search",
+        "todo_list",
+        "plan",
+        "collab_tool_call",
+        "image_generation",
+        "context_compaction",
+        "system",
+        "init",
+        "ui_invalidate",
+        "assistant",
+        "result",
+        "success",
+        "rate_limit_event",
+        "user",
+        "tool_use",
+        "tool_result",
+    ];
+    match value.as_str() {
+        Some(name) => LABELS
+            .iter()
+            .copied()
+            .find(|known| *known == name)
+            .unwrap_or("unrecognized"),
+        None => "missing",
+    }
+}
+
+// Codex 0.167.2 emits this as an error item before the turn when the
+// default model supports Code Mode and we explicitly disable its host.
+const CODE_MODE_DISABLED: &str = "Code Mode is unavailable because code-mode host is disabled. Code mode will fail closed; enable `features.code_mode_host` and install `codex-code-mode-host`.";
+
+pub(super) fn answer(provider: MeetingProvider, bytes: &[u8]) -> Result<Value, Rejection> {
     let mut verified = false;
     let mut completed = false;
+    let mut turn_started = false;
     let mut result = None;
+    let mut position = 0;
     for line in bytes
         .split(|b| *b == b'\n')
         .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
     {
-        let frame: Value = serde_json::from_slice(line).map_err(|_| invalid_output())?;
+        position += 1;
+        let frame: Value = serde_json::from_slice(line).map_err(|_| Rejection {
+            reason: "The CLI returned malformed JSON.",
+            position,
+            event: "invalid",
+            item: "missing",
+        })?;
+        let reject = |reason| Rejection {
+            reason,
+            position,
+            event: label(&frame["type"]),
+            item: match provider {
+                MeetingProvider::Claude => label(&frame["subtype"]),
+                MeetingProvider::Codex => label(&frame["item"]["type"]),
+            },
+        };
+        let invalid_output =
+            || reject("Unexpected CLI event or invalid answer. Check the CLI version and model.");
         match provider {
             MeetingProvider::Claude => {
                 let kind = frame["type"].as_str().unwrap_or_default();
@@ -198,9 +292,13 @@ pub(super) fn answer(provider: MeetingProvider, bytes: &[u8]) -> Result<Value, C
                             })
                         })
                 {
-                    return Err(isolation_error());
+                    return Err(reject(
+                        "Claude Code reported a hook or tool event. Text-only mode is required.",
+                    ));
                 }
                 match (kind, subtype) {
+                    // Claude 2.1.358 emits a UI refresh before its tool inventory.
+                    ("system", "ui_invalidate") if !verified => {}
                     ("system", "init") if !verified => {
                         if !frame["tools"]
                             .as_array()
@@ -209,7 +307,9 @@ pub(super) fn answer(provider: MeetingProvider, bytes: &[u8]) -> Result<Value, C
                                 .as_array()
                                 .is_some_and(|servers| servers.is_empty())
                         {
-                            return Err(isolation_error());
+                            return Err(reject(
+                                "Claude Code did not confirm empty tool and MCP lists. Text-only mode is required.",
+                            ));
                         }
                         verified = true;
                     }
@@ -222,7 +322,7 @@ pub(super) fn answer(provider: MeetingProvider, bytes: &[u8]) -> Result<Value, C
                         result = Some(serde_json::from_str(text).map_err(|_| invalid_output())?);
                     }
                     ("result", _) => {
-                        return Err(CapabilityError::message(
+                        return Err(reject(
                             "Claude Code could not finish. Check CLI sign-in and model access, then try again.",
                         ));
                     }
@@ -231,10 +331,10 @@ pub(super) fn answer(provider: MeetingProvider, bytes: &[u8]) -> Result<Value, C
             }
             MeetingProvider::Codex => match frame["type"].as_str() {
                 Some("thread.started") if !verified => verified = true,
-                Some("turn.started") if verified && !completed => {}
-                Some("turn.completed") if verified && !completed => completed = true,
+                Some("turn.started") if verified && !turn_started => turn_started = true,
+                Some("turn.completed") if turn_started && !completed => completed = true,
                 Some("turn.failed" | "error") => {
-                    return Err(CapabilityError::message(
+                    return Err(reject(
                         "Codex could not finish. Check CLI sign-in and model access, then try again.",
                     ));
                 }
@@ -242,33 +342,72 @@ pub(super) fn answer(provider: MeetingProvider, bytes: &[u8]) -> Result<Value, C
                     if verified && !completed =>
                 {
                     match frame["item"]["type"].as_str() {
+                        Some("error")
+                            if !turn_started
+                                && frame["type"] == "item.completed"
+                                && frame["item"]["message"] == CODE_MODE_DISABLED => {}
+                        Some("error") => {
+                            return Err(reject(
+                                "Codex reported a CLI error. Check the model and CLI version.",
+                            ));
+                        }
+                        Some("agent_message" | "reasoning") if !turn_started => {
+                            return Err(invalid_output());
+                        }
                         Some("agent_message") if frame["type"] == "item.completed" => {
                             let text = frame["item"]["text"].as_str().ok_or_else(invalid_output)?;
                             result =
                                 Some(serde_json::from_str(text).map_err(|_| invalid_output())?);
                         }
                         Some("agent_message" | "reasoning") => {}
-                        _ => return Err(isolation_error()),
+                        _ => {
+                            return Err(reject(
+                                "Codex returned an unsupported item. Jesinia blocked the response because it could not verify text-only mode.",
+                            ));
+                        }
                     }
                 }
                 _ => return Err(invalid_output()),
             },
         }
     }
+    let incomplete = |reason| Rejection {
+        reason,
+        position,
+        event: "end",
+        item: "missing",
+    };
     if !verified || !completed {
-        return Err(invalid_output());
+        return Err(incomplete("The CLI stream ended before completion."));
     }
-    result.filter(Value::is_object).ok_or_else(invalid_output)
+    result
+        .filter(Value::is_object)
+        .ok_or_else(|| incomplete("The CLI did not return a JSON object."))
 }
 
-fn invalid_output() -> CapabilityError {
-    CapabilityError::message(
-        "The meeting CLI returned an invalid or incomplete result. Update the CLI or try another model.",
-    )
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn isolation_error() -> CapabilityError {
-    CapabilityError::message(
-        "The meeting CLI did not honor text-only isolation. Check the installed CLI and try again.",
-    )
+    #[test]
+    fn only_the_specific_disabled_host_notice_is_allowed_before_the_turn() {
+        let notice = serde_json::json!({"type":"item.completed","item":{"type":"error","message":CODE_MODE_DISABLED}});
+        let start = r#"{"type":"turn.started"}"#;
+        let stream = |events: &str| {
+            let output = format!(
+                r#"{{"type":"thread.started"}}
+{events}
+{{"type":"item.completed","item":{{"type":"agent_message","text":"{{}}"}}}}
+{{"type":"turn.completed"}}"#
+            );
+            answer(MeetingProvider::Codex, output.as_bytes())
+        };
+        assert_eq!(
+            stream(&format!("{notice}\n{start}")).unwrap(),
+            serde_json::json!({})
+        );
+        assert!(stream(&format!("{start}\n{notice}")).is_err());
+        assert!(stream(&format!("{notice}\n{start}").replace("fail closed", "fail open")).is_err());
+        assert!(stream(&notice.to_string()).is_err());
+    }
 }

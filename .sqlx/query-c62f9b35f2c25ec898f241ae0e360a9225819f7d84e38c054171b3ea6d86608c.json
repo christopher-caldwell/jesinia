@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE owned_audio_removal_intents SET settled_at_ms = max(?3, intended_at_ms)\nWHERE plan_id = ?1 AND reviewed_digest = ?2\n    AND restoring_at_ms IS NULL AND restored_at_ms IS NULL AND settled_at_ms IS NULL\n    AND NOT EXISTS (\n        SELECT 1 FROM owned_audio_recovery_entries\n        WHERE plan_id = ?1 AND state <> 'staged'\n    )\nRETURNING settled_at_ms AS \"settled_at_ms!: i64\"\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "settled_at_ms!: i64",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "c62f9b35f2c25ec898f241ae0e360a9225819f7d84e38c054171b3ea6d86608c"
+}

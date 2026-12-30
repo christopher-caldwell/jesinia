@@ -6,10 +6,10 @@ use crate::{
     priority::{ModelTurn, PriorityReservation},
 };
 use async_trait::async_trait;
-use parakeet_application::processing_control::*;
-use parakeet_application::speakers::REDIMNET2_B2;
-use parakeet_application::{processing::*, *};
-use parakeet_domain::*;
+use jesinia_application::processing_control::*;
+use jesinia_application::speakers::REDIMNET2_B2;
+use jesinia_application::{processing::*, *};
+use jesinia_domain::*;
 use parakeet_rs::{TimestampMode, Transcriber};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Instant};
@@ -145,6 +145,18 @@ impl SpeechProcessing for LocalSpeech {
         let engine = self.clone();
         let model = model.to_owned();
         tokio::task::spawn_blocking(move || {
+            // An empty library needs no model storage just to report readiness.
+            if !engine
+                .models
+                .root
+                .try_exists()
+                .map_err(CapabilityError::new)?
+            {
+                if let Ok(mut slot) = engine.cache.asr.lock() {
+                    slot.take_if(|cached| holds_model(&cached.key, &model));
+                }
+                return Ok(PreloadState::Unverified);
+            }
             let Some(_lease) = engine.models.try_acquire()? else {
                 return Ok(PreloadState::Busy);
             };
@@ -232,8 +244,8 @@ impl SpeechProcessing for LocalSpeech {
    if parakeet || req.model.starts_with("whisper-"){
     let chunk_ms=crate::whisper_resume::chunk_ms(&req.model);
     whisper_rs::install_logging_hooks();
-    let key=models.cache_identity(&req.model)?;
-    let identity=||models.cache_identity(&req.model);
+    let identity=||models.cache_identity_for_revision(&req.model,Some(&run.model_revision));
+    let key=identity()?;
     control.publish(ProcessingStage::VerifyingSource,0,Some(duration),0,None);
     turn.yield_to_dictation(identity)?;
     let source=crate::whisper_resume::identify_source(&track,&control)?;
@@ -439,29 +451,39 @@ impl VoiceEmbeddings for LocalSpeech {
                     false,
                 )
             } else {
-                let vectors = embed_windows(&mut turn, &samples, identity, &mut context, |cached, chunk, mask| {
-                    let Some(Cached {
-                        model: EmbeddingContext::Wespeaker(model),
-                        last_used,
-                        ..
-                    }) = cached.as_mut()
-                    else {
-                        return Err(CapabilityError::message("WeSpeaker context unavailable"));
-                    };
-                    let vector = model
-                        .embed_masked(chunk, mask, None)
-                        .map_err(CapabilityError::new)?
-                        .to_vec();
-                    *last_used = Instant::now();
-                    Ok(vector)
-                })?;
+                let vectors = embed_windows(
+                    &mut turn,
+                    &samples,
+                    identity,
+                    &mut context,
+                    |cached, chunk, mask| {
+                        let Some(Cached {
+                            model: EmbeddingContext::Wespeaker(model),
+                            last_used,
+                            ..
+                        }) = cached.as_mut()
+                        else {
+                            return Err(CapabilityError::message("WeSpeaker context unavailable"));
+                        };
+                        let vector = model
+                            .embed_masked(chunk, mask, None)
+                            .map_err(CapabilityError::new)?
+                            .to_vec();
+                        *last_used = Instant::now();
+                        Ok(vector)
+                    },
+                )?;
                 let mut vector = vec![0f32; 256];
                 for window in &vectors {
                     for (sum, value) in vector.iter_mut().zip(window) {
                         *sum += value;
                     }
                 }
-                let backend = if model_id == SPEAKRS_ID { "coreml" } else { "cpu" };
+                let backend = if model_id == SPEAKRS_ID {
+                    "coreml"
+                } else {
+                    "cpu"
+                };
                 (
                     "wespeaker-voxceleb-resnet34",
                     format!("{SPEAKRS_REV}:speakrs-0.7.0:masked-window-v1:{backend}"),
@@ -598,7 +620,7 @@ mod embedding_tests {
     #[test]
     fn dictation_goes_before_the_next_window_whenever_it_claims() {
         use crate::priority::select_reservation;
-        use parakeet_application::reservation::ReservationGuard;
+        use jesinia_application::reservation::ReservationGuard;
         use std::sync::Mutex;
         // Claimed while the model is prepared for window 1, or while window 0 is inferring.
         for during_preparation in [true, false] {

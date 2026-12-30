@@ -70,27 +70,45 @@ impl ProcessingRecoveryService {
     }
     pub async fn recover(&self) -> Result<ProcessingRecoveryReport, RecoverProcessingJobsError> {
         let mut report = ProcessingRecoveryReport::default();
-        for mut run in self.queries.pending_runs().await? {
-            if run.configuration["ownership_protocol"] != OWNERSHIP_PROTOCOL {
-                // Older processes cannot participate in this protocol. Time or
-                // PID guesses are insufficient evidence that they stopped.
-                report.unmanaged.push(run.id);
-                continue;
-            }
-            let Some(_lease) = self.ownership.try_acquire(&run.id).await? else {
-                report.active.push(run.id);
-                continue;
-            };
-            run.status = "interrupted".into();
-            run.completed_at = Some(now());
-            run.error = Some("Processing owner ended before terminal persistence; original audio retained. Retry creates a new run.".into());
-            run.configuration["recovery"] = json!({"reason":"owner_lock_available","recovered_at":run.completed_at,"protocol":OWNERSHIP_PROTOCOL});
-            if self.writes.interrupt(&run).await? {
-                report.interrupted.push(run.id);
-            } else {
-                report.already_settled.push(run.id);
+        for run in self.queries.pending_runs().await? {
+            let outcome = recover_run(&run, &*self.ownership, &*self.writes).await?;
+            match outcome {
+                RecoveryOutcome::Interrupted => report.interrupted.push(run.id),
+                RecoveryOutcome::Active => report.active.push(run.id),
+                RecoveryOutcome::Unmanaged => report.unmanaged.push(run.id),
+                RecoveryOutcome::AlreadySettled => report.already_settled.push(run.id),
             }
         }
         Ok(report)
     }
+}
+
+pub(crate) enum RecoveryOutcome {
+    Interrupted,
+    Active,
+    Unmanaged,
+    AlreadySettled,
+}
+
+pub(crate) async fn recover_run(
+    run: &ProcessingRun,
+    ownership: &dyn ProcessingOwnership,
+    writes: &dyn RecoveryWrites,
+) -> Result<RecoveryOutcome, RecoverProcessingJobsError> {
+    if run.configuration["ownership_protocol"] != OWNERSHIP_PROTOCOL {
+        return Ok(RecoveryOutcome::Unmanaged);
+    }
+    let Some(_lease) = ownership.try_acquire(&run.id).await? else {
+        return Ok(RecoveryOutcome::Active);
+    };
+    let mut run = run.clone();
+    run.status = "interrupted".into();
+    run.completed_at = Some(now());
+    run.error = Some("Processing owner ended before terminal persistence; original audio retained. Retry creates a new run.".into());
+    run.configuration["recovery"] = json!({"reason":"owner_lock_available","recovered_at":run.completed_at,"protocol":OWNERSHIP_PROTOCOL});
+    Ok(if writes.interrupt(&run).await? {
+        RecoveryOutcome::Interrupted
+    } else {
+        RecoveryOutcome::AlreadySettled
+    })
 }

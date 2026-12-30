@@ -1,5 +1,5 @@
 use super::*;
-use parakeet_domain::storage::*;
+use jesinia_domain::storage::*;
 use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RetentionPolicySnapshot {
@@ -335,3 +335,5 @@ fn usage(observation: StorageObservation) -> StorageUsage {
         measurement: "File sizes and allocated blocks; hard links counted once within the root. Shared APFS extents, compression and actual freed space are not measured. Preview is observational and does not authorize deletion.".into(),
     }
 }
+
+pub mod content;

@@ -1,36 +1,49 @@
 mod activity;
 mod analysis;
+mod capture_recovery;
 mod capture_view;
+mod conversation;
 mod dictation_view;
 mod display;
 mod job_control;
 mod library;
+mod lifecycle;
 mod local_models;
 mod meeting_assistance;
+mod meeting_processing;
+#[cfg(target_os = "macos")]
+mod native_lifecycle;
 #[cfg(target_os = "macos")]
 mod native_popup;
 #[cfg(feature = "performance")]
 mod performance;
 mod reader;
+mod recording_audio;
+mod retained_edits;
 mod settings_view;
 mod shell;
 mod speaker_view;
 mod startup;
 mod storage;
+mod transcript_review;
 mod ui;
 #[cfg(target_os = "macos")]
 mod updates;
+use capture_recovery::DictationCaptureEvent;
 use gpui::{div, prelude::*, px, rgb, size, *};
 use gpui_base::Button;
 use gpui_base::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_base::slider::{SliderEvent, SliderState};
-use parakeet_application::{capture::*, dictation::*, processing::*, settings::*, speakers::*, *};
-use parakeet_database::SqliteStore;
-use parakeet_domain::*;
-use parakeet_infrastructure::{
+use jesinia_application::meeting::{SavedMeeting, worker::MeetingProcessingWorker};
+use jesinia_application::{capture::*, dictation::*, processing::*, settings::*, speakers::*, *};
+use jesinia_database::SqliteStore;
+use jesinia_domain::*;
+use jesinia_infrastructure::native::{CaptureDiscoveryPriority, MeetingCaptureProgress};
+use jesinia_infrastructure::{
     artifacts::MacParakeetArtifacts, audio::LocalPlayback, executables::native_helper,
     models::ModelFiles, speech::LocalSpeech, transformation::AuthorizedCli,
 };
+use lifecycle::{AppEvent, Control, Desktop, QuitFlow};
 use settings_view::SettingsTab;
 use std::{
     future::Future,
@@ -60,31 +73,36 @@ enum SpeakerMode {
     Comparisons,
 }
 enum Update {
+    ConversationFinished(jesinia_application::playback::PlaybackProgress),
+    RecordingAudio(Box<recording_audio::Change>),
     Assistance(Box<meeting_assistance::Change>),
     Preferences(ModelSelection, Vec<ModelInfo>),
-    Clusters(parakeet_application::cluster_edits::ClusterReview),
+    Clusters(jesinia_application::cluster_edits::ClusterReview),
     CopyText(String),
-    LibrarySearch(u64, Vec<Recording>),
+    LibrarySearch(u64, Result<Vec<Recording>, ListRecordingsError>),
     TitleSaved(reader::Document),
     Imported(ImportReport, Option<String>),
-    Transcribed(Result<reader::Document, String>, Option<Vec<ModelInfo>>),
+    Transcribed(String, Result<bool, String>, Option<Vec<ModelInfo>>),
+    SourceProcessingSettled(String, anyhow::Result<()>),
     Detail(reader::Document),
+    OpenDetail(u64, Result<reader::Document, ShowRecordingError>),
     Profiles(Vec<SpeakerProfile>),
     PersonSaved(String, Vec<SpeakerProfile>),
     Examples(String, Vec<VoiceExampleSummary>),
     Candidates(String, Vec<EnrollmentCandidate>),
-    RefreshSelected,
+    SpeakerAssigned(u64, reader::Document),
     SegmentSaved(String),
     Models(Vec<ModelInfo>),
     DictationStopped(Result<(), String>),
+    LoginChanged(startup::LoginSnapshot, Result<(), String>),
     Dictations(Vec<DictationReceipt>),
     Message(String),
     Jobs(Vec<ProcessingRun>),
     StoragePreview(
         Result<
             (
-                Arc<parakeet_application::storage::RetentionPreview>,
-                Vec<parakeet_application::cleanup::CleanupReview>,
+                Arc<jesinia_application::storage::RetentionPreview>,
+                Vec<jesinia_application::cleanup::CleanupReview>,
             ),
             String,
         >,
@@ -92,15 +110,15 @@ enum Update {
     CleanupReviews(
         Result<
             (
-                Vec<parakeet_application::cleanup::CleanupReview>,
-                Option<parakeet_application::cleanup::CleanupReview>,
+                Vec<jesinia_application::cleanup::CleanupReview>,
+                Option<jesinia_application::cleanup::CleanupReview>,
             ),
             String,
         >,
     ),
-    StoragePolicySaved(Result<parakeet_application::storage::RetentionPolicySnapshot, String>),
+    StoragePolicySaved(Result<jesinia_application::storage::RetentionPolicySnapshot, String>),
     Recovered(
-        parakeet_application::jobs::ProcessingRecoveryReport,
+        jesinia_application::jobs::ProcessingRecoveryReport,
         Vec<ProcessingRun>,
     ),
     Suggestions(String, Vec<SpeakerSuggestion>),
@@ -109,43 +127,43 @@ enum Update {
     Devices(Result<serde_json::Value, String>),
     RecentMeetings(Result<Vec<Recording>, String>),
     AudioPreferencesSaved(Result<AudioPreferences, String>),
-    Captured(Result<reader::Document, String>, Option<String>),
+    Captured(Result<SavedMeeting, String>, u64),
+    MeetingReminderChanged(String),
     MeetingFinalized(Result<reader::Document, String>, Option<String>),
-    MeetingPlans(
-        Vec<(
-            Recording,
-            parakeet_application::meeting::MeetingFinalization,
-        )>,
-    ),
+    ResumeMeeting(String, Option<Vec<ModelInfo>>),
 }
 struct Workbench {
     #[cfg(feature = "performance")]
     performance: Option<performance::Recorder>,
     runtime: Arc<Runtime>,
     library: Arc<LibraryService>,
-    locations: Arc<parakeet_application::audio_locations::AudioLocationService>,
+    legacy_import: Arc<LegacyImportService>,
+    locations: Arc<jesinia_application::audio_locations::AudioLocationService>,
     relink_path: Entity<InputState>,
-    clusters: Arc<parakeet_application::cluster_edits::ClusterEditingService>,
-    cluster_review: Option<parakeet_application::cluster_edits::ClusterReview>,
+    clusters: Arc<jesinia_application::cluster_edits::ClusterEditingService>,
+    cluster_review: Option<jesinia_application::cluster_edits::ClusterReview>,
     selected_clusters: Vec<String>,
     split_at: Entity<InputState>,
     media: Arc<MediaTranscriptionService>,
     speakers: Arc<SpeakerService>,
     models: Arc<ModelService>,
     processing: Arc<ProcessingService>,
-    analysis: Arc<parakeet_application::analysis::MeetingAnalysisService>,
-    recovery: Arc<parakeet_application::jobs::ProcessingRecoveryService>,
+    analysis: Arc<jesinia_application::analysis::MeetingAnalysisService>,
+    recovery: Arc<jesinia_application::jobs::ProcessingRecoveryService>,
     pending_jobs: Vec<ProcessingRun>,
-    storage: Arc<parakeet_application::storage::StorageService>,
-    cleanup: Arc<parakeet_application::cleanup::CleanupService<SqliteStore, SqliteStore>>,
-    cleanup_reviews: Vec<parakeet_application::cleanup::CleanupReview>,
-    cleanup_selected: Option<parakeet_application::cleanup::CleanupReview>,
-    storage_preview: Option<Arc<parakeet_application::storage::RetentionPreview>>,
-    storage_policy: Option<parakeet_application::storage::RetentionPolicySnapshot>,
+    capture_recovery: capture_recovery::CaptureRecoveryView,
+    storage: Arc<jesinia_application::storage::StorageService>,
+    content_storage: storage::ContentStorage,
+    recording_audio: recording_audio::View,
+    cleanup: Arc<jesinia_application::cleanup::CleanupService<SqliteStore, SqliteStore>>,
+    cleanup_reviews: Vec<jesinia_application::cleanup::CleanupReview>,
+    cleanup_selected: Option<jesinia_application::cleanup::CleanupReview>,
+    storage_preview: Option<Arc<jesinia_application::storage::RetentionPreview>>,
+    storage_policy: Option<jesinia_application::storage::RetentionPolicySnapshot>,
     storage_days: Entity<InputState>,
     storage_busy: bool,
     storage_show_warnings: bool,
-    job_control: Arc<parakeet_application::processing_control::ProcessingControlService>,
+    job_control: Arc<jesinia_application::processing_control::ProcessingControlService>,
     job_monitor_running: bool,
     suggestions: Vec<SpeakerSuggestion>,
     suggestion_review: Option<SpeakerSuggestionReview>,
@@ -154,24 +172,33 @@ struct Workbench {
     match_examples: Entity<InputState>,
     settings: Arc<SettingsService>,
     playback: Arc<PlaybackService>,
+    conversation: conversation::View,
     capture: Arc<CaptureService>,
-    meeting: Arc<parakeet_application::meeting::MeetingService>,
+    meeting: Arc<jesinia_application::meeting::MeetingService>,
     assistance: meeting_assistance::MeetingAssistanceView,
-    meeting_plans: Vec<(
-        Recording,
-        parakeet_application::meeting::MeetingFinalization,
-    )>,
+    transcript_review: transcript_review::TranscriptReview,
+    meeting_work: meeting_processing::MeetingWork,
+    meeting_plans: Vec<(Recording, jesinia_application::meeting::MeetingFinalization)>,
     audio_inspection: Arc<AudioInspectionService>,
     audio_settings: Arc<AudioSettingsService>,
     dictation_listener: Arc<DictationListener>,
+    startup_root: PathBuf,
+    listener_preferences: jesinia_application::settings::ListenerStartupPreferences,
+    login_settings: Option<startup::LoginSettings>,
+    login_snapshot: Option<startup::LoginSnapshot>,
+    login_update_pending: bool,
     dictation_history: Arc<DictationHistoryService>,
     insertion_recovery: Arc<InsertionRecoveryService>,
     dictations: Vec<DictationReceipt>,
     dictation_search: Entity<InputState>,
     history_limit: usize,
     capture_stop: Option<Arc<AtomicBool>>,
+    meeting_progress: Option<MeetingCaptureProgress>,
     model_selection: Option<ModelSelection>,
+    expanded_models: std::collections::HashSet<String>,
     dictation_stop: Option<Arc<AtomicBool>>,
+    dictation_shutdown: Arc<AtomicBool>,
+    quit: QuitFlow,
     dictation_overlay: Option<WindowHandle<DictationOverlay>>,
     feedback: Feedback,
     dictation_state: Arc<Mutex<serde_json::Value>>,
@@ -210,7 +237,6 @@ struct Workbench {
     show_location_tools: bool,
     show_run_history: bool,
     show_timing_details: bool,
-    reader_actions_open: bool,
     records: Vec<Recording>,
     detail: Option<reader::Document>,
     profiles: Vec<SpeakerProfile>,
@@ -222,10 +248,14 @@ struct Workbench {
     prompts: Vec<PromptProfile>,
     selected_track: Option<String>,
     selected_profile: Option<String>,
+    /// Narrow Speakers shows the list or one person. Selection survives both.
+    speaker_list_only: bool,
     sidebar_collapsed: bool,
+    /// The usable width inside a group on the current page.
+    group_width: Pixels,
+    short_window: bool,
     library_list_only: bool,
     library_drawer_collapsed: bool,
-    group_width: Pixels,
     search: Entity<InputState>,
     title: Entity<InputState>,
     person_name: Entity<InputState>,
@@ -261,6 +291,7 @@ struct Workbench {
     render_count: u64,
     segment_page: usize,
     requested_recording: Option<String>,
+    navigation_generation: u64,
 }
 fn anonymous_label(s: &str) -> String {
     let leaf = s.rsplit(':').next().unwrap_or(s);
@@ -283,10 +314,16 @@ impl Update {
 fn field(input: &Entity<InputState>) -> Div {
     div()
         .min_w(px(100.))
+        .min_h(px(30.))
         .px_2()
-        .py_2()
+        .py_1()
+        .flex()
+        .flex_col()
+        .justify_center()
         .bg(rgb(SIDEBAR))
-        .rounded_md()
+        .border_1()
+        .border_color(rgb(BORDER))
+        .rounded(px(6.))
         .child(Input::new(input))
 }
 /// Opens a native menu below a picker and reports a different choice.
@@ -338,6 +375,13 @@ fn popup_menu<T: 'static>(
         picker.disabled(true)
     }
 }
+enum WorkKind {
+    Ordinary,
+    Playback,
+    Capture,
+    Dictation,
+}
+
 impl Workbench {
     fn task(
         &mut self,
@@ -345,7 +389,7 @@ impl Workbench {
         future: impl Future<Output = anyhow::Result<Update>> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.launch(label, Box::pin(future), false, cx);
+        self.launch(label, Box::pin(future), WorkKind::Ordinary, cx);
     }
     fn playback_task(
         &mut self,
@@ -355,10 +399,11 @@ impl Workbench {
     ) {
         self.stop_playback(cx);
         self.playback_label = label.to_owned();
-        self.launch(label, Box::pin(future), true, cx);
+        self.launch(label, Box::pin(future), WorkKind::Playback, cx);
     }
     fn stop_playback(&mut self, cx: &mut Context<Self>) {
         self.playing_source = None;
+        self.conversation.stop();
         if let Some(handle) = self.playback_abort.take() {
             handle.abort();
             self.playback_generation += 1;
@@ -370,7 +415,7 @@ impl Workbench {
         &mut self,
         label: &str,
         future: std::pin::Pin<Box<dyn Future<Output = anyhow::Result<Update>> + Send + 'static>>,
-        playback: bool,
+        kind: WorkKind,
         cx: &mut Context<Self>,
     ) {
         if self.update_installing {
@@ -382,6 +427,7 @@ impl Workbench {
         self.start_heartbeat(cx);
         cx.notify();
         let handle = self.runtime.spawn(future);
+        let playback = matches!(kind, WorkKind::Playback);
         let playback_generation = self.playback_generation;
         if playback {
             self.playback_abort = Some(handle.abort_handle());
@@ -395,11 +441,67 @@ impl Workbench {
                     if playback_generation != this.playback_generation { cx.notify(); return; }
                     this.playback_abort = None;
                     this.playing_source = None;
+                    this.conversation.stop();
+                }
+
+                // Join failures must also release the session slot and cancel an
+                // in-progress quit. A finished native helper alone proves no save.
+                match kind {
+                    WorkKind::Capture => {
+                        let stop_explanation = jesinia_presentation::capture_health::reported_stop(&this.meeting_health());
+                        this.capture_stop = None;
+                        this.meeting_progress = None;
+                        let failure = match &result {
+                            Ok(Ok(Update::Captured(Ok(_), _))) => None,
+                            Ok(Ok(Update::Captured(Err(error), _))) => Some(error.clone()),
+                            Ok(Err(error)) => Some(format!("{error:#}")),
+                            Err(error) => Some(format!("Recording task failed: {error}")),
+                            _ => unreachable!("capture task must return a recording outcome"),
+                        };
+                        let failure = failure.map(|failure| match stop_explanation {
+                            Some(reason) => format!("{reason} {failure}"),
+                            None => failure,
+                        });
+                        this.local_capture_activity_changed(failure.is_some(), cx);
+                        this.capture_setup.recording_error.clone_from(&failure);
+                        if let Some(failure) = failure {
+                            let failure = format!("No recording saved. {failure}");
+                            this.last_error = Some(failure.clone());
+                            this.quit.track_failure(failure);
+                        }
+                        this.finish_quit(cx);
+                    }
+                    WorkKind::Dictation => {
+                        this.dictation_stop = None;
+                        let failure = match &result {
+                            Ok(Ok(Update::DictationStopped(Ok(())))) => None,
+                            Ok(Ok(Update::DictationStopped(Err(error)))) => Some(error.clone()),
+                            Ok(Err(error)) => Some(format!("{error:#}")),
+                            Err(error) => Some(format!("Dictation task failed: {error}")),
+                            _ => unreachable!("dictation task must return a listener outcome"),
+                        };
+                        if let Ok(mut state) = this.dictation_state.lock() {
+                            *state = if failure.is_some() {
+                                serde_json::json!({"state":"listener_failed"})
+                            } else {
+                                serde_json::json!({"state":"disabled"})
+                            };
+                        }
+                        if let Some(failure) = failure {
+                            this.quit.track_failure(failure);
+                        }
+                        this.finish_quit(cx);
+                        this.refresh_dictation_overlay(cx);
+                        this.dictation_capture_listener_stopped(cx);
+                    }
+                    WorkKind::Ordinary | WorkKind::Playback => {}
                 }
 
                 match result {
                     Ok(Ok(update)) => {
                         match update {
+                            Update::ConversationFinished(progress) => this.conversation_finished(progress, cx),
+                            Update::RecordingAudio(change) => this.apply_recording_audio(*change, cx),
                             Update::Clusters(review) => {
                                 if this.requested_recording.as_deref()==Some(review.recording_id.as_str()) && this.selected_track.as_deref()==Some(review.track_id.as_str()) {
                                     let id=review.recording_id.clone();this.cluster_review=Some(review);this.selected_clusters.clear();
@@ -416,12 +518,21 @@ impl Workbench {
                             Update::CleanupReviews(result) => {this.storage_busy=false; match result {Ok((reviews,selected))=> {this.cleanup_reviews=reviews;this.cleanup_selected=selected;if let Some(r)=&this.cleanup_selected {this.status=format!("{} · {} files · no space reclaimed",storage::cleanup_state_label(r.state),r.files.len());if !r.errors.is_empty() {this.last_error=Some(r.errors.join("; "));}}else{this.status="No files qualified for this bounded review; no files moved".into();}},Err(error)=>{this.last_error=Some(error);this.status="Cleanup request failed; inspect saved reviews before retrying".into();}}cx.notify();return;},
                             Update::StoragePolicySaved(result) => {this.storage_busy=false;match result {Ok(policy)=>{this.storage_policy=Some(policy);this.storage_preview=None;this.status="Preview policy saved. No files were removed; refresh to inspect it.".into();},Err(error)=>{this.last_error=Some(error);this.status="Preview policy could not be saved; refresh before retrying".into();}}cx.notify();return;},
                             Update::Jobs(jobs) => {this.pending_jobs = jobs;this.load_meeting_plans(cx);},
-                            Update::MeetingPlans(plans) => this.meeting_plans = plans,
                             Update::MeetingFinalized(result, warning) => {
-                                this.load_meeting_plans(cx);
-                                match result {Ok(d)=>this.receive_detail(d),Err(e)=>{this.status=e.clone();this.last_error=Some(e);cx.notify();return;}}
-                                if let Some(warning)=warning {this.status=warning.clone();this.last_error=Some(warning);cx.notify();return;}
-                            },
+                                match result {
+                                    Ok(detail) => this.meeting_recording_changed(detail.recording.id.clone(), cx),
+                                    Err(error) => this.last_error = Some(error),
+                                }
+                                if let Some(warning) = warning { this.last_error = Some(warning); }
+                            }
+                            Update::MeetingReminderChanged(id) => {
+                                this.meeting_recording_changed(id, cx);
+                            }
+                            Update::ResumeMeeting(id, models) => {
+                                if let Some(models) = models { this.model_list = models; }
+                                this.resume_meeting(id, cx);
+                                return;
+                            }
                             Update::Recovered(report, jobs) => {
                                 this.pending_jobs = jobs;
                                 this.load_meeting_plans(cx);
@@ -440,16 +551,19 @@ impl Workbench {
                                     this.task("Reloading current transcript",async move {Ok(Update::detail(library.show(&id).await?))},cx);
                                 }
                             }
-                            Update::RefreshSelected | Update::SegmentSaved(_) => {
-                                if let Update::SegmentSaved(id) = update
-                                    && this.editing_segment.as_deref() == Some(id.as_str()) { this.editing_segment = None; }
+                            Update::SpeakerAssigned(navigation, detail) => {
+                                if this.navigation_generation == navigation {
+                                    let id = detail.recording.id.clone();
+                                    this.receive_detail(detail);
+                                    this.refresh_transcript_review(&id, cx);
+                                }
+                            }
+                            Update::SegmentSaved(segment) => {
+                                if this.editing_segment.as_deref() == Some(segment.as_str()) {
+                                    this.editing_segment = None;
+                                }
                                 if let Some(id) = this.requested_recording.clone() {
-                                    let library = this.library.clone();
-                                    this.task(
-                                        "Reloading saved corrections",
-                                        async move { Ok(Update::detail(library.show(&id).await?)) },
-                                        cx,
-                                    );
+                                    this.meeting_recording_changed(id, cx);
                                 }
                             }
                             Update::Devices(result) => {
@@ -466,6 +580,7 @@ impl Workbench {
                             }
                             Update::RecentMeetings(result) => {
                                 this.capture_setup.receive_recent_meetings(result);
+                                this.read_meeting_rows(cx);
                             }
                             Update::AudioPreferencesSaved(result) => {
                                 this.capture_setup.saving = false;
@@ -480,82 +595,80 @@ impl Workbench {
                                     }
                                 }
                             }
-                            Update::Captured(result, warning) => {
-                                this.capture_stop = None;
+                            Update::Captured(result, navigation) => {
                                 match result {
-                                    Ok(d) => {
-                                        this.editing_title=false;this.editing_segment=None;this.segment_page=0;this.paragraph_page=0;
-                                        this.recording_tab=library::RecordingTab::Transcript;
-                                        this.transcript_query.clear();
-                                        this.cluster_review=None;this.selected_clusters.clear();this.candidates.clear();
-                                        this.suggestions.clear();this.suggestion_review=None;
-                                        this.reader_list.reset(0);
-                                        this.library_filter=library::LibraryFilter::All;
-                                        let _=cx.update_window(this.main_window,|_,window,cx|{
-                                            this.reset_recording_inputs(&d.recording.id, window, cx);
-                                            this.search.update(cx,|input,cx|input.set_value("",window,cx));
-                                        });
-                                        this.requested_recording = Some(d.recording.id.clone());
-                                        this.selected_track = d
-                                            .tracks
-                                            .iter()
-                                            .find(|t| t.available)
-                                            .map(|t| t.id.clone());
-                                        if let Some(row) =
-                                            this.records.iter_mut().find(|r| r.id == d.recording.id)
-                                        {
-                                            *row = d.recording.clone();
-                                        }
-                                        this.receive_detail(d);
-                                        this.area = Area::Library;
-                                        this.library_list_only = false;
-                                        this.reload(cx);
-                                        if let Some(warning)=warning {this.status=warning.clone();this.last_error=Some(warning);cx.notify();return;}
-                                    }
-                                    Err(e) => {
-                                        this.capture_setup.recording_error = Some(e.clone());
-                                        this.status = e;
-                                        cx.notify();
-                                        return;
-                                    }
+                                    Ok(saved) => this.meeting_saved(saved, navigation, cx),
+                                    Err(error) => this.status = error,
                                 }
+                                cx.notify();
+                                return;
                             }
                             Update::Assistance(change) => { this.status = "Ready".into(); this.receive_assistance(*change, cx); cx.notify(); return; }
                             Update::CopyText(text) => {cx.write_to_clipboard(ClipboardItem::new_string(text));this.status="Transcript copied".into();cx.notify();return;},
-                            Update::LibrarySearch(generation,r) => {if generation==this.search_generation {this.records=r;}},
+                            Update::LibrarySearch(generation, result) => {
+                                if this.meeting_work.library_loading == Some(generation) {
+                                    this.meeting_work.library_loading = None;
+                                }
+                                if generation == this.search_generation {
+                                    match result {
+                                        Ok(rows) => this.records = rows,
+                                        Err(error) => this.last_error = Some(error.to_string()),
+                                    }
+                                }
+                                this.read_meeting_rows(cx);
+                            },
                             Update::TitleSaved(d) => {if let Some(row)=this.records.iter_mut().find(|r|r.id==d.recording.id){*row=d.recording.clone();}
                                 if this.requested_recording.as_deref()==Some(d.recording.id.as_str()){this.editing_title=false;this.receive_detail(d);}},
                             Update::Imported(report, previous) => {
                                 this.finish_audio_import(report, previous, cx);
                                 return;
                             },
-                            Update::Transcribed(result, models) => {
+                            Update::Transcribed(id, result, models) => {
                                 if let Some(models) = models { this.model_list = models; }
                                 match result {
-                                    Ok(detail) => {
-                                        let has_transcript = !detail.segments.is_empty();
+                                    Ok(has_transcript) => {
                                         if has_transcript && this.area == Area::Library
                                             && this.recording_tab == library::RecordingTab::Audio
-                                            && this.requested_recording.as_ref() == Some(&detail.recording.id)
+                                            && this.requested_recording.as_ref() == Some(&id)
                                         {
                                             this.recording_tab = library::RecordingTab::Transcript;
                                         }
-                                        this.receive_detail(detail);
-                                        this.status = if has_transcript { "Transcript ready" } else { "No speech was transcribed" }.into();
+                                        this.status = "Transcription finished".into();
                                     }
                                     Err(message) => {
                                         this.status = "Transcription couldn’t finish".into();
                                         this.last_error = Some(message);
                                     }
                                 }
+                                this.meeting_recording_changed(id, cx);
                                 cx.notify();
                                 return;
                             },
-                            Update::Detail(d) => this.receive_detail(d),
+                            Update::SourceProcessingSettled(id, result) => {
+                                this.meeting_recording_changed(id, cx);
+                                if let Err(error) = result {
+                                    this.show_task_error(&error);
+                                    cx.notify();
+                                    return;
+                                }
+                            }
+                            Update::Detail(d) => {
+                                this.receive_detail(d);
+                                this.wake_automatic_retention();
+                            },
+                            Update::OpenDetail(navigation, result) => {
+                                if this.navigation_generation == navigation {
+                                    match result {
+                                        Ok(detail) => this.receive_detail(detail),
+                                        Err(error) => this.last_error = Some(error.to_string()),
+                                    }
+                                }
+                            }
                             Update::PersonSaved(id, profiles) => {
                                 this.person_form = None;
                                 this.profiles = profiles;
                                 this.selected_profile = Some(id.clone());
+                                this.speaker_list_only = false;
                                 this.examples.clear();
                                 this.load_examples(id, cx);
                             }
@@ -579,15 +692,17 @@ impl Workbench {
                                 this.model_selection = Some(selection);
                                 this.model_list = models;
                             }
+                            Update::LoginChanged(snapshot, result) => {
+                                this.login_snapshot = Some(snapshot);
+                                this.login_update_pending = false;
+                                if let Err(message) = result {
+                                    this.status = message.clone();
+                                    this.last_error = Some(message);
+                                    cx.notify();
+                                    return;
+                                }
+                            }
                             Update::DictationStopped(result) => {
-                                this.dictation_stop = None;
-                                if let Ok(mut state) = this.dictation_state.lock() {
-                                    *state = serde_json::json!({"state":"disabled"});
-                                }
-                                if let Some(overlay) = this.dictation_overlay.take() {
-                                    let _ =
-                                        overlay.update(cx, |_, window, _| window.remove_window());
-                                }
                                 this.status = match result {
                                     Ok(()) => "Dictation disabled".into(),
                                     Err(message) => {
@@ -610,7 +725,7 @@ impl Workbench {
                         }
                         this.status = "Ready".into();
                     }
-                    Ok(Err(e)) => {if e.chain().any(|cause|matches!(cause.downcast_ref::<ProcessingError>(),Some(ProcessingError::Cancelled(_)))){this.status="Processing cancelled. Source audio and saved chunks are retained.".into();}else{this.status=format!("Failed: {e:#}");this.last_error=Some(this.status.clone());}},
+                    Ok(Err(error)) => this.show_task_error(&error),
                     Err(e) => {this.status=format!("Background task failed: {e}");this.last_error=Some(this.status.clone());},
                 };
                 cx.notify();
@@ -618,10 +733,29 @@ impl Workbench {
         })
         .detach();
     }
+    fn show_task_error(&mut self, error: &anyhow::Error) {
+        if error.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<ProcessingError>(),
+                Some(ProcessingError::Cancelled(_))
+            )
+        }) {
+            self.status =
+                "Processing cancelled. Source audio and saved chunks are retained.".into();
+        } else {
+            self.status = format!("Failed: {error:#}");
+            self.last_error = Some(self.status.clone());
+        }
+    }
+
     fn reload(&mut self, cx: &mut Context<Self>) {
+        if self.update_installing {
+            return;
+        }
         let lib = self.library.clone();
         self.search_generation += 1;
         let generation = self.search_generation;
+        self.meeting_work.library_loading = Some(generation);
         let search = self.search.read(cx).value().to_string();
         self.task(
             "Loading library",
@@ -633,7 +767,7 @@ impl Workbench {
                     } else {
                         Some(&search)
                     })
-                    .await?,
+                    .await,
                 ))
             },
             cx,
@@ -654,18 +788,32 @@ impl Workbench {
         }
     }
     fn open_recording(&mut self, id: String, cx: &mut Context<Self>) {
-        if matches!(self.confirm_action, Some(shell::ConfirmAction::TeachVoice(_))) {
+        self.stop_playback(cx);
+        self.conversation.reset_selection();
+        let seek = self.conversation.seek.clone();
+        let _ = cx.update_window(self.main_window, |_, window, cx| {
+            seek.update(cx, |seek, cx| seek.set_value(0., window, cx));
+        });
+        self.recording_audio.close();
+        self.navigation_generation += 1;
+        if matches!(
+            self.confirm_action,
+            Some(shell::ConfirmAction::TeachVoice(_))
+        ) {
             self.confirm_action = None;
         }
+        self.meeting_work.reader_dirty = false;
         self.area = Area::Library;
         self.library_list_only = false;
         self.detail = None;
         self.assistance.change_recording();
+        self.transcript_review.change_recording();
+        self.dismiss_transcript_overlay();
         self.reader_matches = Default::default();
         self.reader_list.reset(0);
         self.paragraph_matches = Default::default();
         self.paragraph_page = 0;
-        self.reset_paragraph_rows();
+        self.reset_paragraph_rows(true);
         self.cluster_review = None;
         self.selected_clusters.clear();
         self.suggestions.clear();
@@ -676,14 +824,20 @@ impl Workbench {
         self.editing_title = false;
         self.editing_segment = None;
         self.recording_tab = library::RecordingTab::Transcript;
-        self.reader_actions_open = false;
         self.transcript_query.clear();
         self.reset_reader_rows(true);
         self.requested_recording = Some(id.clone());
+        self.refresh_transcript_review(&id, cx);
         let lib = self.library.clone();
+        let navigation = self.navigation_generation;
         self.task(
             "Opening recording",
-            async move { Ok(Update::detail(lib.show(&id).await?)) },
+            async move {
+                Ok(Update::OpenDetail(
+                    navigation,
+                    lib.show(&id).await.map(reader::Document::new),
+                ))
+            },
             cx,
         );
     }
@@ -701,7 +855,12 @@ impl Workbench {
         let Some(d) = &self.detail else {
             return;
         };
-        let Some(track) = self.selected_track.clone() else {
+        let Some(track) = d
+            .tracks
+            .iter()
+            .find(|track| Some(&track.id) == self.selected_track.as_ref())
+            .cloned()
+        else {
             return;
         };
         let (a, b) = match self.range(cx) {
@@ -713,17 +872,22 @@ impl Workbench {
             }
         };
         let id = d.recording.id.clone();
-        let service = self.playback.clone();
+        let playback = self.playback.clone();
+        let speakers = self.speakers.clone();
         self.playback_task(
             "Playing source interval",
             async move {
-                service
-                    .play(PlayAudioInput {
-                        recording_id: id.to_string(),
-                        track_id: track.to_string(),
-                        start_ms: a,
-                        duration_ms: b - a,
-                    })
+                speakers
+                    .audition_enrollment_clip(
+                        PlayAudioInput {
+                            recording_id: id,
+                            track_id: track.id.clone(),
+                            start_ms: a,
+                            duration_ms: b - a,
+                        },
+                        track,
+                        &playback,
+                    )
                     .await?;
                 Ok(Update::Message("Playback completed".into()))
             },
@@ -756,8 +920,15 @@ impl Workbench {
         self.task(
             "Processing locally; navigation remains available",
             async move {
-                service.run(request).await?;
-                Ok(Update::detail(lib.show(&id).await?))
+                let result = service.run(request).await;
+                if diarize {
+                    result?;
+                    return Ok(Update::detail(lib.show(&id).await?));
+                }
+                Ok(Update::SourceProcessingSettled(
+                    id,
+                    result.map(|_| ()).map_err(Into::into),
+                ))
             },
             cx,
         );
@@ -795,29 +966,58 @@ impl Render for Workbench {
                 .text_color(rgb(TEXT))
                 .child("Installing update…");
         }
+        if self.quit.draining() {
+            return div()
+                .id("finishing-before-quit")
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(BACKGROUND))
+                .text_color(rgb(TEXT))
+                .child(if self.capture_stop.is_some() {
+                    "Finishing the recording before quitting…"
+                } else if self.dictation_stop.is_some() {
+                    "Finishing dictation before quitting. Release any held shortcut."
+                } else {
+                    "Finishing meeting processing before quitting…"
+                });
+        }
+        self.read_meeting_update(cx);
         let began = Instant::now();
         let width = window.viewport_size().width;
-        self.group_width = width - sidebar_width(width, self.sidebar_collapsed);
-        if !single_library_pane(width, self.sidebar_collapsed) {
-            self.group_width -= library_drawer_width(self.library_drawer_collapsed);
-        }
-        let compact = compact_nav(window.viewport_size().width);
-        let sidebar = self.sidebar(window.viewport_size().width, cx);
+        self.short_window = window.viewport_size().height < px(SHORT_BELOW);
+        let sidebar = self.sidebar(width, cx);
+        let maximum = match self.area {
+            Area::Settings(_) => Some(SETTINGS_WIDTH),
+            Area::Capture | Area::Dictation => Some(TASK_WIDTH),
+            Area::Speakers => Some(SPEAKERS_WIDTH),
+            Area::Jobs | Area::Library => None,
+        };
+        self.group_width = if self.area == Area::Library {
+            // The reader's pane: what the recording list leaves it.
+            let pane = width - sidebar_width(width, self.sidebar_collapsed);
+            if single_library_pane(width, self.sidebar_collapsed) {
+                pane
+            } else {
+                pane - library_drawer_width(self.library_drawer_collapsed)
+            }
+        } else {
+            group_width(width, self.sidebar_collapsed, maximum)
+        };
+        let gutter = gutter(width);
         let mut content = div()
             .id("area-content")
             .min_w_0()
-            .p(if compact { px(12.) } else { px(20.) })
+            .p(gutter)
             .flex()
             .flex_col()
             .gap_3();
-        if matches!(
-            self.area,
-            Area::Capture | Area::Dictation | Area::Speakers | Area::Jobs | Area::Settings(_)
-        ) {
-            content = content
-                .w_full()
-                .max_w(workspace_width() + px(40.))
-                .self_center();
+        if maximum.is_some() {
+            // The pane width is known. Avoid repeatedly measuring nested controls
+            // at their intrinsic widths before applying the page limit.
+            let page_width = content_width(width, self.sidebar_collapsed, maximum);
+            content = content.w(page_width + gutter * 2.).mx_auto();
         }
         if let Area::Settings(tab) = self.area {
             content = content.child(self.settings_header(tab, cx));
@@ -830,57 +1030,11 @@ impl Render for Workbench {
                 content = content.child(self.speakers_view(cx));
             }
             Area::Settings(SettingsTab::Storage) => {
+                self.content_storage.sync_fields(window, cx);
                 content = content.child(self.storage_view(cx));
             }
             Area::Jobs => {
-                let actions =
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(button("refresh-jobs", "Refresh").self_start().on_click(
-                            cx.listener(|this, _, _, cx| {
-                                let service = this.recovery.clone();
-                                this.task(
-                                    "Reading pending jobs",
-                                    async move { Ok(Update::Jobs(service.pending().await?)) },
-                                    cx,
-                                );
-                            }),
-                        ))
-                        .child(
-                            button("recover-jobs", "Check for interrupted work")
-                                .self_start()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let service = this.recovery.clone();
-                                    this.task(
-                                        "Checking for interrupted work",
-                                        async move {
-                                            let report = service.recover().await?;
-                                            Ok(Update::Recovered(report, service.pending().await?))
-                                        },
-                                        cx,
-                                    );
-                                })),
-                        );
-                content = content.child(page_title("Processing")).child(actions);
-                if !self.pending_jobs.is_empty() {
-                    content =
-                        content.child(caption(format!("{} in progress", self.pending_jobs.len())));
-                } else if self.meeting_plans.is_empty() {
-                    content = content.child(caption(
-                        "No work in progress. You can retry a transcript from its recording.",
-                    ));
-                }
-                if !self.meeting_plans.is_empty() {
-                    content = content.child(section_heading("Unfinished meeting transcripts"));
-                }
-                for (recording, plan) in &self.meeting_plans {
-                    content = content.child(self.meeting_card(recording, plan, true, cx));
-                }
-                for run in &self.pending_jobs {
-                    content = content.child(self.processing_job(run, cx));
-                }
+                content = content.child(self.processing_page(cx));
             }
             Area::Settings(SettingsTab::Models) => {
                 content = content.child(self.local_models(cx));
@@ -898,126 +1052,32 @@ impl Render for Workbench {
                 content = content.child(self.dictation_settings(cx));
             }
             Area::Settings(SettingsTab::Privacy) => {
-                content = content.child(self.meeting_assistance_settings(cx));
-                let mut profiles = settings_panel().child(caption("Your original words are saved. Check the instructions and provider before allowing a tool to send text off this Mac."));
-                for (index, p) in self.prompts.iter().enumerate() {
-                    let profile = p.clone();
-                    let revoke = p.clone();
-                    profiles = profiles.child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                button(
-                                    ("edit-prompt", index),
-                                    format!(
-                                        "Edit {} · {} · {}",
-                                        p.application_name,
-                                        display::label(&p.route),
-                                        if p.authorized && p.enabled {
-                                            "On"
-                                        } else if p.authorized {
-                                            "Off"
-                                        } else {
-                                            "Not authorized"
-                                        }
-                                    ),
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.profile_prompt.update(cx, |state, cx| {
-                                            state.set_value(profile.prompt.clone(), window, cx)
-                                        });
-                                        this.editing_prompt = true;
-                                        this.prompt_id = Some(profile.id.clone());
-                                        this.prompt_route = profile.route.clone();
-                                        for (entity, value) in [
-                                            (&this.profile_bundle, profile.bundle_id.clone()),
-                                            (&this.profile_name, profile.application_name.clone()),
-                                            (&this.profile_executable, profile.executable.clone()),
-                                            (
-                                                &this.profile_arguments,
-                                                serde_json::to_string(&profile.arguments)
-                                                    .unwrap_or_default(),
-                                            ),
-                                        ] {
-                                            entity
-                                                .update(cx, |s, cx| s.set_value(value, window, cx));
-                                        }
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(button(("revoke-prompt", index), "Revoke").on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    let mut p = revoke.clone();
-                                    p.authorized = false;
-                                    p.enabled = false;
-                                    let service = this.settings.clone();
-                                    this.task(
-                                        "Revoking AI route",
-                                        async move {
-                                            service.save_prompt(&p).await?;
-                                            Ok(Update::Settings(
-                                                service.shortcuts().await?,
-                                                service.prompts().await?,
-                                            ))
-                                        },
-                                        cx,
-                                    );
-                                }),
-                            )),
-                    );
-                }
-                profiles =
-                    profiles.child(button("new-prompt", "Set up an app").self_start().on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.profile_prompt
-                                .update(cx, |state, cx| state.set_value("", window, cx));
-                            this.editing_prompt = true;
-                            this.prompt_id = None;
-                            this.prompt_route = "remote".into();
-                            for entity in [
-                                &this.profile_bundle,
-                                &this.profile_name,
-                                &this.profile_executable,
-                            ] {
-                                entity.update(cx, |s, cx| s.set_value("", window, cx));
-                            }
-                            this.profile_arguments
-                                .update(cx, |s, cx| s.set_value("[]", window, cx));
-                            cx.notify();
-                        }),
-                    ));
-                content = content.child(settings_group("Writing assistance", "Transcription and speaker detection run on this Mac. Choose how to rewrite dictation for each app.", profiles));
-                if self.editing_prompt {
-                    let editor = settings_panel().child("Application bundle identifier").child(field(&self.profile_bundle))
-                .child("Application name").child(field(&self.profile_name))
-                .child("Your transformation prompt").child(div().p_2().bg(rgb(SIDEBAR)).child(Textarea::new(&self.profile_prompt)))
-                .child("AI CLI executable (absolute path)").child(field(&self.profile_executable))
-                .child("CLI arguments (JSON array, no shell expansion)").child(field(&self.profile_arguments))
-                .child(button("prompt-route",format!("Route: {} · click to change",self.prompt_route)).self_start().on_click(cx.listener(|this,_,_,cx|{this.prompt_route=if this.prompt_route=="remote"{"local"}else{"remote"}.into();cx.notify();})))
-                .child("Declare local only if you have verified that the CLI runs inference on this device. A remote route may send your transcript to its provider.")
-                .child(div().flex().flex_wrap().gap_2()
-                    .child(button("save-prompt-draft","Save disabled draft").on_click(cx.listener(|this,_,_,cx|this.save_prompt(false,cx))))
-                    .child(button("authorize-prompt","Authorize this route & save").on_click(cx.listener(|this,_,_,cx|this.save_prompt(true,cx))))
-                    .child(quiet("close-prompt","Close").on_click(cx.listener(|this,_,_,cx|{this.editing_prompt=false;cx.notify();}))));
-                    content = content.child(settings_group(
-                        "App settings",
-                        "Review how this app should handle your dictation.",
-                        editor,
-                    ));
-                }
+                content = content.child(self.privacy_settings(cx));
             }
         }
         if self.area != Area::Library {
             content = div()
-                .id("area-scroll")
+                .id(if self.area == Area::Settings(SettingsTab::Models) {
+                    "models-scroll"
+                } else {
+                    "area-scroll"
+                })
                 .flex_1()
                 .min_h_0()
                 .min_w_0()
                 .overflow_y_scroll()
+                .when(
+                    self.area == Area::Settings(SettingsTab::Storage),
+                    |scroll| {
+                        scroll
+                            .debug_selector(|| "content-storage-scroll".into())
+                            .track_scroll(&self.content_storage.scroll)
+                            .restrict_scroll_to_axis()
+                    },
+                )
+                .when(self.area == Area::Settings(SettingsTab::Models), |scroll| {
+                    scroll.restrict_scroll_to_axis()
+                })
                 .child(content);
         }
         self.render_count += 1;
@@ -1027,23 +1087,26 @@ impl Render for Workbench {
         div()
             .id("workbench-root")
             .role(Role::Application)
-            .aria_label("Parakeet Local")
+            .aria_label("Jesinia")
             .track_focus(&self.focus)
             .on_action(cx.listener(|_, _: &NextFocus, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &PreviousFocus, window, cx| window.focus_prev(cx)))
             .on_action(cx.listener(|this, _: &SearchLibrary, window, cx| {
                 this.focus_library_search(window, cx);
-                cx.notify();
             }))
             .on_action(cx.listener(|this, _: &SaveSegmentText, _, cx| this.save_segment_text(cx)))
             .on_action(cx.listener(|this, _: &FindText, window, cx| {
                 if this.area == Area::Dictation {
                     this.dictation_search.focus_handle(cx).focus(window, cx);
                 } else if this.area == Area::Library
-                    && this.detail.as_ref().is_some_and(|detail| !detail.segments.is_empty())
+                    && this
+                        .detail
+                        .as_ref()
+                        .is_some_and(|detail| !detail.segments.is_empty())
                     && (!single_library_pane(window.viewport_size().width, this.sidebar_collapsed)
                         || !this.library_list_only)
                 {
+                    this.dismiss_transcript_overlay();
                     this.recording_tab = library::RecordingTab::Transcript;
                     this.transcript_find.focus_handle(cx).focus(window, cx);
                 } else {
@@ -1067,6 +1130,12 @@ impl Render for Workbench {
                 cx.listener(|this, _: &ShowSpeakers, _, cx| this.navigate(Area::Speakers, cx)),
             )
             .on_action(cx.listener(|this, _: &DismissPanels, window, cx| {
+                if this.close_recording_audio(window, cx)
+                    || this.close_retained_review(window, cx)
+                    || this.cancel_transcript_confirmation(window, cx)
+                {
+                    return;
+                }
                 if this.recording_shortcut.is_some() {
                     this.recording_shortcut = None;
                     this.held_modifier = None;
@@ -1083,6 +1152,9 @@ impl Render for Workbench {
                     this.refresh_reader_matches();
                     this.transcript_find
                         .update(cx, |input, cx| input.set_value("", window, cx));
+                    this.transcript_review.current_focus.focus(window, cx);
+                    cx.notify();
+                    return;
                 }
                 this.editing_title = false;
                 this.editing_segment = None;
@@ -1091,7 +1163,6 @@ impl Render for Workbench {
                 this.show_import_path = false;
                 cx.notify();
             }))
-            .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
                 if this.recording_shortcut.is_some()
                     && this.area == Area::Settings(SettingsTab::Dictation)
@@ -1147,7 +1218,11 @@ impl Render for Workbench {
                     .when(self.last_error.is_some(), |view| {
                         view.child(self.error_banner(cx))
                     })
-                    .child(content)
+                    .child(if self.recording_audio.is_open() {
+                        self.recording_audio_panel(cx).into_any_element()
+                    } else {
+                        content.into_any_element()
+                    })
                     .child(self.status_bar(cx)),
             )
     }
@@ -1162,7 +1237,7 @@ fn input(window: &mut Window, cx: &mut App, value: &str, placeholder: &str) -> E
 }
 
 actions!(
-    parakeet_local,
+    jesinia,
     [
         NextFocus,
         PreviousFocus,
@@ -1204,7 +1279,7 @@ impl Feedback {
         }
         match name {
             "starting" | "listening" | "transcribing" | "busy" => true,
-            "retained_after_failure" => self.since.is_some_and(|start| {
+            "retained_after_failure" | "insertion_unverified" => self.since.is_some_and(|start| {
                 now.saturating_duration_since(start) < Duration::from_secs(10)
             }),
             "inserted" | "cancelled" | "failed" => self
@@ -1215,9 +1290,7 @@ impl Feedback {
     }
 }
 fn dictation_error(message: &str) -> String {
-    let detail = message
-        .trim_start_matches("capability operation failed: ")
-        .trim();
+    let detail = display::capability_detail(message);
     // Older receipts store the native helper's full JSON error response.
     serde_json::from_str::<serde_json::Value>(detail)
         .ok()
@@ -1237,6 +1310,7 @@ impl Render for DictationOverlay {
             "transcribing" => ("Transcribing locally", 0xdfbc72),
             "busy" => ("Still working, not recording", 0xdfbc72),
             "inserted" => ("Text inserted", 0x7ed6ad),
+            "insertion_unverified" => ("Paste shortcut sent", ACCENT),
             "cancelled" => ("Cancelled", 0xa3b2bf),
             "failed" => ("Dictation failed — open Dictation", 0xef9a91),
             "retained_after_failure" if self.retained.is_some() => ("Transcript saved", 0xdfbc72),
@@ -1280,11 +1354,15 @@ impl Render for DictationOverlay {
             )
     }
 }
-struct UiDictationObserver(Arc<Mutex<serde_json::Value>>, BusyNotice);
+struct UiDictationObserver {
+    state: Arc<Mutex<serde_json::Value>>,
+    busy: BusyNotice,
+    events: tokio::sync::mpsc::UnboundedSender<AppEvent>,
+}
 impl DictationObserver for UiDictationObserver {
     fn event(&self, event: serde_json::Value) {
         let name = event["state"].as_str();
-        if let Ok(mut busy) = self.1.lock() {
+        if let Ok(mut busy) = self.busy.lock() {
             match name {
                 Some("busy") => *busy = Some(Instant::now()),
                 // A new recording, or a cancellation, supersedes the notice.
@@ -1293,9 +1371,24 @@ impl DictationObserver for UiDictationObserver {
             }
         }
         if name != Some("busy")
-            && let Ok(mut state) = self.0.lock()
+            && let Ok(mut state) = self.state.lock()
         {
+            let settled_cancel = name == Some("cancelled")
+                && !event["receipt"].is_null()
+                && state["receipt"].is_null();
+            let changed = state["state"] != event["state"] || settled_cancel;
+            let transition = match name {
+                Some("starting") => Some(DictationCaptureEvent::Started),
+                _ if !event["receipt"].is_null() => Some(DictationCaptureEvent::Saved),
+                Some("failed") => Some(DictationCaptureEvent::Failed),
+                _ => None,
+            };
             *state = event;
+            if changed {
+                let _ = self
+                    .events
+                    .send(AppEvent::DictationActivityChanged(transition));
+            }
         }
     }
 }
@@ -1339,6 +1432,9 @@ impl Workbench {
     }
     fn persist_shortcuts(&mut self, bindings: Vec<gestures::Shortcut>, cx: &mut Context<Self>) {
         let service = self.settings.clone();
+        if !self.set_listener_request(false, cx) {
+            return;
+        }
         if let Some(stop) = &self.dictation_stop {
             stop.store(true, Ordering::SeqCst);
         }
@@ -1355,49 +1451,55 @@ impl Workbench {
         );
     }
     fn start_capture(&mut self, cx: &mut Context<Self>) {
-        if self.capture_stop.is_some() {
-            self.status = "A capture session is already active".into();
-            cx.notify();
+        if !self.can_start_meeting() {
             return;
         }
-        let mut request = match parakeet_presentation::saved_meeting(
-            &self.audio_preferences,
-            &self.devices,
-            format!("Meeting {}", now()),
-            7200,
-        ) {
-            Ok(request) => request,
-            Err(error) => {
-                self.status = error.to_string();
-                cx.notify();
-                return;
-            }
-        };
-        request.capture.app_fallback_title = true;
+        if let Some(previous) = self.capture_setup.recording_error.take()
+            && self.last_error.as_deref().is_some_and(|error| {
+                error == previous
+                    || error.strip_prefix("No recording saved. ") == Some(previous.as_str())
+            })
+        {
+            self.last_error = None;
+        }
+        self.capture_setup.saved_warning = None;
         let stop = Arc::new(AtomicBool::new(false));
         self.capture_stop = Some(stop.clone());
+        self.local_capture_activity_changed(false, cx);
+        self.meeting_progress = None;
         let meeting = self.meeting.clone();
-        let lib = self.library.clone();
-        self.task(
+        let inspection = self.audio_inspection.clone();
+        let preferences = self.audio_preferences.clone();
+        let navigation = self.navigation_generation;
+        self.launch(
             "Recording — waiting for first buffers",
-            async move {
-                let (id, warning) = match meeting.record(request, stop).await {
-                    Ok(report) => (Some(report.recording_id), None),
-                    Err(error) => (
-                        error.retained_recording_id().map(str::to_owned),
-                        Some(error.to_string()),
-                    ),
-                };
-                let result = match id {
-                    Some(id) => lib
-                        .show(&id)
+            Box::pin(async move {
+                let result = async {
+                    let devices = if preferences.meeting_audio_sources.includes_microphone() {
+                        inspection
+                            .devices()
+                            .await
+                            .map_err(|error| error.to_string())?
+                    } else {
+                        serde_json::Value::Null
+                    };
+                    let mut request = jesinia_presentation::saved_meeting(
+                        &preferences,
+                        &devices,
+                        format!("Meeting {}", now()),
+                        CaptureDuration::UserStopped,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    request.capture.app_fallback_title = true;
+                    meeting
+                        .capture_and_save(request, stop)
                         .await
-                        .map(reader::Document::new)
-                        .map_err(|e| e.to_string()),
-                    None => Err(warning.clone().unwrap_or_else(|| "Recording failed".into())),
-                };
-                Ok(Update::Captured(result, warning))
-            },
+                        .map_err(|error| error.to_string())
+                }
+                .await;
+                Ok(Update::Captured(result, navigation))
+            }),
+            WorkKind::Capture,
             cx,
         );
     }
@@ -1423,7 +1525,10 @@ impl Workbench {
                 let name = overlay_state(state["state"].as_str().unwrap_or("waiting"), busy, now);
                 let retained = state["receipt"]["raw"]
                     .as_str()
-                    .filter(|s| name == "retained_after_failure" && !s.is_empty())
+                    .filter(|s| {
+                        matches!(name, "retained_after_failure" | "insertion_unverified")
+                            && !s.is_empty()
+                    })
                     .map(str::to_owned);
                 (name.to_owned(), retained)
             })
@@ -1460,7 +1565,7 @@ impl Workbench {
                 ..Default::default()
             },
             move |window, cx| {
-                window.set_window_title("Parakeet dictation status");
+                window.set_window_title("Jesinia dictation status");
                 cx.new(|_| DictationOverlay { name, retained })
             },
         ) {
@@ -1472,34 +1577,72 @@ impl Workbench {
         }
     }
     fn start_dictation(&mut self, cx: &mut Context<Self>) {
-        if self.dictation_stop.is_some() {
+        self.start_listener(false, cx);
+    }
+
+    fn restore_dictation(&mut self, cx: &mut Context<Self>) {
+        if self.listener_preferences.should_restore() {
+            if !self.can_enable_dictation() && self.dictation_stop.is_none() {
+                self.listener_start_failed(
+                    "Configure an enabled hold shortcut before restoring dictation",
+                    cx,
+                );
+            } else {
+                self.start_listener(true, cx);
+            }
+        }
+    }
+
+    fn listener_start_failed(&mut self, message: &str, cx: &mut Context<Self>) {
+        self.status = message.into();
+        self.last_error = Some(self.status.clone());
+        if let Ok(mut state) = self.dictation_state.lock() {
+            *state = serde_json::json!({"state":"listener_failed"});
+        }
+        cx.notify();
+    }
+
+    fn start_listener(&mut self, silent: bool, cx: &mut Context<Self>) {
+        if !self.can_enable_dictation() {
             return;
         }
         let Some(uid) = self.audio_preferences.microphone_uid.clone() else {
-            self.status = "Choose a microphone in Settings → Recording".into();
-            cx.notify();
+            self.listener_start_failed("Choose a microphone in Settings → Recording", cx);
             return;
         };
+        if !silent && !self.set_listener_request(true, cx) {
+            return;
+        }
+        let models = ModelFiles::new(self.startup_root.join("models"));
         self.last_error = None;
         let listener = self.dictation_listener.clone();
         let stop = Arc::new(AtomicBool::new(false));
         self.dictation_stop = Some(stop.clone());
+        self.dictation_shutdown.store(false, Ordering::SeqCst);
+        let shutdown = self.dictation_shutdown.clone();
         if let Ok(mut state) = self.dictation_state.lock() {
-            *state = serde_json::json!({"state":"waiting"});
+            *state = serde_json::json!({"state":"listener_starting"});
         }
         self.feedback = Feedback::default();
         if let Ok(mut pressed) = self.dictation_busy.lock() {
             *pressed = None;
         }
-        self.task(
+        self.launch(
             "Listening for configured hold shortcuts",
-            async move {
-                let result = listener
-                    .run(uid, stop)
-                    .await
-                    .map_err(|error| format!("Dictation stopped. {error}"));
+            Box::pin(async move {
+                let result = if silent {
+                    match models.check_dictation_installation() {
+                        Ok(()) => listener.restore_until_shutdown(uid, stop, &shutdown).await
+                            .map_err(|error| format!("Could not restore dictation. {error}")),
+                        Err(error) => Err(format!("Could not restore dictation. Check the installed dictation model in Settings. {error}")),
+                    }
+                } else {
+                    listener.run_until_shutdown(uid, stop, &shutdown).await
+                        .map_err(|error| format!("Dictation stopped. {error}"))
+                };
                 Ok(Update::DictationStopped(result))
-            },
+            }),
+            WorkKind::Dictation,
             cx,
         );
     }
@@ -1509,10 +1652,10 @@ impl Workbench {
 fn engine_reservation(
     root: &std::path::Path,
 ) -> Result<
-    std::sync::Arc<dyn parakeet_infrastructure::priority::PriorityReservation>,
-    parakeet_infrastructure::priority::ReservationSettingsError,
+    std::sync::Arc<dyn jesinia_infrastructure::priority::PriorityReservation>,
+    jesinia_infrastructure::priority::ReservationSettingsError,
 > {
-    use parakeet_infrastructure::priority::{ADAPTER_SETTING, FAULTS_SETTING, select_reservation};
+    use jesinia_infrastructure::priority::{ADAPTER_SETTING, FAULTS_SETTING, select_reservation};
     let setting =
         |name: &str| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
     select_reservation(
@@ -1524,9 +1667,9 @@ fn engine_reservation(
 }
 #[cfg(not(feature = "performance"))]
 fn performance_setting() -> anyhow::Result<()> {
-    if std::env::var_os("PARAKEET_PERFORMANCE_DIR").is_some() {
+    if std::env::var_os("JESINIA_PERFORMANCE_DIR").is_some() {
         anyhow::bail!(
-            "PARAKEET_PERFORMANCE_DIR: performance recording requires a build with --features performance"
+            "JESINIA_PERFORMANCE_DIR: performance recording requires a build with --features performance"
         );
     }
     Ok(())
@@ -1534,7 +1677,32 @@ fn performance_setting() -> anyhow::Result<()> {
 #[cfg(feature = "performance")]
 use performance::setting as performance_setting;
 fn main() -> anyhow::Result<()> {
-    let root = startup::data_root()?;
+    let bundle = startup::app_bundle();
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute());
+    let support = home
+        .as_ref()
+        .map(|home| home.join("Library/Application Support"));
+    let login_settings = bundle.as_ref().and(support.as_ref()).map(|support| {
+        startup::LoginSettings::new(
+            support.join("Jesinia Startup/login.json"),
+            Arc::new(jesinia_infrastructure::native::MainAppLoginItem),
+        )
+    });
+    let mut arguments = std::env::args_os().skip(1).peekable();
+    anyhow::ensure!(
+        bundle.is_none() || login_settings.is_some() || arguments.peek().is_some(),
+        "The bundled launch cannot locate startup preferences without an absolute home directory"
+    );
+    let startup::LaunchRoot { root, unattended } = startup::resolve_root(
+        arguments,
+        std::env::var_os("JESINIA_DATA_ROOT"),
+        support
+            .unwrap_or_else(|| "Library/Application Support".into())
+            .join("Jesinia"),
+        login_settings.as_ref(),
+    )?;
     // Every setting is checked, and all refusals named, before anything is created.
     let (reservation, performance) = match (engine_reservation(&root), performance_setting()) {
         (Ok(reservation), Ok(performance)) => (reservation, performance),
@@ -1555,50 +1723,125 @@ fn main() -> anyhow::Result<()> {
             .enable_all()
             .build()?,
     );
-    let database = root.join("parakeet.db");
-    if let Some(bundle) = startup::app_bundle() {
-        let schema = runtime.block_on(parakeet_database::library_schema(&database));
-        if !matches!(schema, Ok(parakeet_database::LibrarySchema::Ready)) {
-            startup::show_setup(root, bundle, runtime, schema.map_err(Into::into));
+    let _instance = if root.is_dir() {
+        let Some(instance) = jesinia_infrastructure::native::claim_desktop(&root)? else {
+            return Ok(());
+        };
+        Some(instance)
+    } else {
+        None
+    };
+    let database = root.join("jesinia.db");
+    if let Some(bundle) = bundle {
+        let schema = runtime.block_on(jesinia_database::library_schema(&database));
+        if startup::maybe_show_setup(
+            &root,
+            bundle,
+            runtime.clone(),
+            schema.map_err(Into::into),
+            unattended,
+        )? {
             return Ok(());
         }
     }
     #[cfg(feature = "performance")]
     let performance = performance.map(performance::Recorder::start).transpose()?;
-    #[cfg(not(feature = "performance"))]
-    let () = performance;
-    let pool = runtime.block_on(parakeet_database::open_existing(&database))?;
+    let bridge = native_helper("jesinia-bridge", "JESINIA_NATIVE_BRIDGE");
+    let (events, launch) = prepare_desktop(
+        root.clone(),
+        runtime,
+        reservation,
+        performance,
+        bridge.into(),
+        login_settings,
+        unattended,
+    )?;
+    #[cfg(target_os = "macos")]
+    native_lifecycle::install(events)?;
+    #[cfg(not(target_os = "macos"))]
+    drop(events);
+    gpui_platform::application()
+        .with_quit_mode(QuitMode::Explicit)
+        .with_assets(ui::Icons)
+        .with_restart_arguments(startup::restart_arguments(&root))
+        .run(move |cx| launch(cx, true));
+    Ok(())
+}
+
+struct DesktopCapture {
+    bridge: PathBuf,
+    #[cfg(test)]
+    speech: Option<Arc<dyn SpeechProcessing>>,
+}
+
+impl From<PathBuf> for DesktopCapture {
+    fn from(bridge: PathBuf) -> Self {
+        Self {
+            bridge,
+            #[cfg(test)]
+            speech: None,
+        }
+    }
+}
+
+fn prepare_desktop(
+    root: PathBuf,
+    runtime: Arc<Runtime>,
+    reservation: Arc<dyn jesinia_infrastructure::priority::PriorityReservation>,
+    #[cfg(feature = "performance")] performance: Option<performance::Recorder>,
+    #[cfg(not(feature = "performance"))] _performance: (),
+    adapters: DesktopCapture,
+    login_settings: Option<startup::LoginSettings>,
+    unattended: bool,
+) -> anyhow::Result<(
+    tokio::sync::mpsc::UnboundedSender<AppEvent>,
+    impl FnOnce(&mut App, bool),
+)> {
+    let database = root.join("jesinia.db");
+    let pool = runtime.block_on(jesinia_database::open_existing(&database))?;
     let store = Arc::new(SqliteStore::new(pool));
-    let storage = Arc::new(parakeet_application::storage::StorageService::new(
+    let storage = Arc::new(jesinia_application::storage::StorageService::new(
         store.clone(),
         store.clone(),
-        Arc::new(parakeet_infrastructure::storage::LocalStorageInspection {
+        Arc::new(jesinia_infrastructure::storage::LocalStorageInspection {
             root: root.clone(),
-            database: root.join("parakeet.db"),
+            database: root.join("jesinia.db"),
         }),
     ));
+    let recording_audio = recording_audio::service(&store, &root, &database);
+    let content_services = storage::ContentServices::new(
+        &store,
+        &root,
+        &database,
+        recording_audio.clone(),
+        &adapters.bridge,
+        &runtime,
+    );
     let source = Arc::new(MacParakeetArtifacts);
     let models = Arc::new(ModelFiles::new(root.join("models")));
     let engine = Arc::new(LocalSpeech::new(
         models.clone(),
-        native_helper("parakeet-model-runtime", "PARAKEET_MODEL_RUNTIME"),
+        native_helper("jesinia-model-runtime", "JESINIA_MODEL_RUNTIME"),
         reservation.clone(),
     ));
-    let guarded_audio = Arc::new(parakeet_infrastructure::cleanup::GuardedAudioWrites {
-        gate: parakeet_infrastructure::cleanup::StorageGate::for_database(
-            &root.join("parakeet.db"),
-        )?,
+    let guarded_audio = Arc::new(jesinia_infrastructure::cleanup::GuardedAudioWrites {
+        gate: jesinia_infrastructure::cleanup::StorageGate::for_database(&root.join("jesinia.db"))?,
         library: store.clone(),
         locations: store.clone(),
     });
-    let cleanup = Arc::new(parakeet_application::cleanup::CleanupService::new(
+    let cleanup = Arc::new(jesinia_application::cleanup::CleanupService::new(
         store.clone(),
         store.clone(),
-        Arc::new(parakeet_infrastructure::cleanup::LocalCleanupFiles::new(
+        Arc::new(jesinia_infrastructure::cleanup::LocalCleanupFiles::new(
             root.clone(),
-            root.join("parakeet.db"),
+            root.join("jesinia.db"),
             models.clone(),
         )?),
+    ));
+    let legacy_import = Arc::new(LegacyImportService::new(
+        Arc::new(jesinia_database::MacParakeetCatalog),
+        source.clone(),
+        guarded_audio.clone(),
     ));
     let library = Arc::new(LibraryService::new(
         store.clone(),
@@ -1606,17 +1849,20 @@ fn main() -> anyhow::Result<()> {
         source,
     ));
     let locations = Arc::new(
-        parakeet_application::audio_locations::AudioLocationService::new(
+        jesinia_application::audio_locations::AudioLocationService::new(
             store.clone(),
             guarded_audio.clone(),
-            Arc::new(parakeet_infrastructure::audio::LocalAudioIdentity),
+            Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
         ),
     );
     let job_control = Arc::new(
-        parakeet_application::processing_control::ProcessingControlService::new(
+        jesinia_application::processing_control::ProcessingControlService::new(
             store.clone(),
             store.clone(),
         ),
+    );
+    let recording_work = Arc::new(
+        jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(&database),
     );
     let speakers = Arc::new(SpeakerService::new(
         store.clone(),
@@ -1624,29 +1870,34 @@ fn main() -> anyhow::Result<()> {
         store.clone(),
         engine.clone(),
         models.clone(),
+        store.clone(),
+        recording_work.clone(),
     ));
     let ownership = Arc::new(
-        parakeet_infrastructure::jobs::FileProcessingOwnership::for_database(
-            &root.join("parakeet.db"),
+        jesinia_infrastructure::jobs::FileProcessingOwnership::for_database(
+            &root.join("jesinia.db"),
         )?,
     );
+    let speech: Arc<dyn SpeechProcessing> = engine;
+    #[cfg(test)]
+    let speech = adapters.speech.unwrap_or(speech);
     let processing = Arc::new(ProcessingService::new(
         store.clone(),
         store.clone(),
         models.clone(),
-        engine,
+        speech,
         store.clone(),
         ownership.clone(),
         store.clone(),
     ));
     let clusters = Arc::new(
-        parakeet_application::cluster_edits::ClusterEditingService::new(
+        jesinia_application::cluster_edits::ClusterEditingService::new(
             store.clone(),
             store.clone(),
             ownership.clone(),
         ),
     );
-    let recovery = Arc::new(parakeet_application::jobs::ProcessingRecoveryService::new(
+    let recovery = Arc::new(jesinia_application::jobs::ProcessingRecoveryService::new(
         store.clone(),
         store.clone(),
         ownership.clone(),
@@ -1658,48 +1909,87 @@ fn main() -> anyhow::Result<()> {
     ));
     let playback = Arc::new(PlaybackService::new(
         store.clone(),
-        Arc::new(LocalPlayback {
-            root: root.join("playback"),
-            native_player: native_helper("parakeet-bridge", "PARAKEET_NATIVE_BRIDGE"),
-        }),
+        Arc::new(LocalPlayback::new(
+            root.join("playback"),
+            adapters.bridge.clone(),
+        )),
     ));
-    let native = Arc::new(parakeet_infrastructure::native::NativeBridge::new(
-        native_helper("parakeet-bridge", "PARAKEET_NATIVE_BRIDGE"),
-        root.clone(),
-    ));
+    let (events, requests) = tokio::sync::mpsc::unbounded_channel();
+    let capture_events = events.clone();
+    let capture_discovery_priority = Arc::new(CaptureDiscoveryPriority::default());
+    let native = Arc::new(
+        jesinia_infrastructure::native::NativeBridge::new(adapters.bridge, root.clone())
+            .with_discovery_priority(capture_discovery_priority.clone())
+            .with_meeting_progress(move |token, progress| {
+                let _ = capture_events.send(AppEvent::MeetingProgress(token.clone(), progress));
+            }),
+    );
     let insertion_recovery = Arc::new(InsertionRecoveryService::new(native.clone()));
-    let startup_status = match runtime.block_on(insertion_recovery.recover()) {
-        Ok(report) if report.restored > 0 => format!(
-            "Recovered {} interrupted clipboard paste(s)",
-            report.restored
+    let (listener_preferences, preference_error) = match startup::listener_preferences(&root) {
+        Ok(preferences) => (preferences, None),
+        Err(error) => (
+            Default::default(),
+            Some(format!(
+                "Could not read listener startup preferences. {error}"
+            )),
         ),
-        Ok(_) => "Ready".into(),
-        Err(e) => format!("Clipboard recovery needs attention: {e}"),
     };
+    let mut startup_status = if unattended {
+        "Ready".into()
+    } else {
+        match runtime.block_on(insertion_recovery.recover()) {
+            Ok(report) if report.restored > 0 => format!(
+                "Recovered {} interrupted clipboard paste(s)",
+                report.restored
+            ),
+            Ok(_) => "Ready".into(),
+            Err(e) => format!("Clipboard recovery needs attention: {e}"),
+        }
+    };
+    if let Some(error) = preference_error {
+        startup_status = error;
+    }
     let audio_inspection = Arc::new(AudioInspectionService::new(native.clone()));
     let capture = Arc::new(CaptureService::new(native.clone(), guarded_audio.clone()));
-    let analysis = Arc::new(parakeet_application::analysis::MeetingAnalysisService::new(
+    let capture_recovery = Arc::new(CaptureRecoveryService::new(
+        native.clone(),
+        store.clone(),
+        store.clone(),
+        guarded_audio.clone(),
+    ));
+    let analysis = Arc::new(jesinia_application::analysis::MeetingAnalysisService::new(
         store.clone(),
         store.clone(),
         processing.clone(),
         speakers.clone(),
         models.clone(),
-        Arc::new(parakeet_infrastructure::audio::LocalAudioIdentity),
+        Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
         ownership.clone(),
     ));
+    #[cfg(not(test))]
+    let generation = Arc::new(jesinia_infrastructure::meeting_cli::InstalledMeetingCli::new(&root));
+    #[cfg(test)]
+    let generation = Arc::new(lifecycle::desktop_tests::OfflineAssistance(root.clone()));
     let assistance = Arc::new(
-        parakeet_application::meeting_assistance::MeetingAssistanceService::new(
+        jesinia_application::meeting_assistance::MeetingAssistanceService::new(
             library.clone(),
             store.clone(),
             store.clone(),
             store.clone(),
-            Arc::new(parakeet_infrastructure::meeting_cli::InstalledMeetingCli::default()),
+            generation,
+            recording_work.clone(),
         ),
     );
     let assistance_preferences = runtime.block_on(assistance.preferences())?;
+    let transcript_decisions = Arc::new(
+        jesinia_application::transcripts::TranscriptDecisionService::new(
+            store.clone(),
+            store.clone(),
+        ),
+    );
     let (assistance_events, mut assistance_updates) = tokio::sync::mpsc::unbounded_channel();
     let meeting = Arc::new(
-        parakeet_application::meeting::MeetingService::new(
+        jesinia_application::meeting::MeetingService::new(
             capture.clone(),
             store.clone(),
             store.clone(),
@@ -1715,8 +2005,19 @@ fn main() -> anyhow::Result<()> {
     let shortcuts = runtime.block_on(settings.shortcuts())?;
     let dictation_state = Arc::new(Mutex::new(serde_json::json!({"state":"idle"})));
     let dictation_busy = BusyNotice::default();
+    // Dictation shares the file lease, but owns a separate status snapshot.
+    let dictation_capture = Arc::new(CaptureService::new(
+        Arc::new(
+            jesinia_infrastructure::native::NativeBridge::new(
+                native.executable.clone(),
+                root.clone(),
+            )
+            .with_discovery_priority(capture_discovery_priority.clone()),
+        ),
+        guarded_audio.clone(),
+    ));
     let dictation = Arc::new(DictationService::new(
-        capture.clone(),
+        dictation_capture,
         processing.clone(),
         settings.clone(),
         native.clone(),
@@ -1735,31 +2036,39 @@ fn main() -> anyhow::Result<()> {
             native,
             settings.clone(),
             dictation,
-            Arc::new(UiDictationObserver(
-                dictation_state.clone(),
-                dictation_busy.clone(),
-            )),
+            Arc::new(UiDictationObserver {
+                state: dictation_state.clone(),
+                busy: dictation_busy.clone(),
+                events: events.clone(),
+            }),
         )
         .following_residency_owner(),
     );
     let media = Arc::new(MediaTranscriptionService::new(
         Arc::new(MediaService::new(
-            Arc::new(parakeet_infrastructure::media::YouTubeMedia {
-                executable: parakeet_infrastructure::executables::youtube_downloader(),
+            Arc::new(jesinia_infrastructure::media::YouTubeMedia {
+                executable: jesinia_infrastructure::executables::youtube_downloader(),
                 root: root.join("media"),
             }),
             guarded_audio.clone(),
             store.clone(),
+            recording_work,
         )),
         processing.clone(),
     ));
     let models = Arc::new(ModelService::new(models));
     let records = runtime.block_on(library.list(None))?;
     let profiles = runtime.block_on(speakers.profiles())?;
-    gpui_platform::application()
-        .with_assets(ui::Icons)
-        .with_restart_arguments(startup::restart_arguments(&root))
-        .run(move |cx: &mut App| {
+    let login_snapshot = login_settings
+        .as_ref()
+        .map(startup::LoginSettings::snapshot);
+    let (meeting_worker, meeting_events) = {
+        let _entered = runtime.enter();
+        MeetingProcessingWorker::start(meeting.clone(), store.clone())
+    };
+    let launch = {
+        let events = events.clone();
+        move |cx: &mut App, native_status: bool| {
             let mut items = vec![
                 MenuItem::action("Settings…", ShowSettings),
                 MenuItem::action("Toggle Sidebar", ToggleSidebar),
@@ -1770,9 +2079,9 @@ fn main() -> anyhow::Result<()> {
                 items.push(MenuItem::action("Check for Updates…", CheckForUpdates));
                 items.push(MenuItem::separator());
             }
-            items.push(MenuItem::action("Quit Parakeet Local", Quit));
+            items.push(MenuItem::action("Quit Jesinia", Quit));
             cx.set_menus([Menu {
-                name: "Parakeet Local".into(),
+                name: "Jesinia".into(),
                 disabled: false,
                 items,
             }]);
@@ -1801,6 +2110,7 @@ fn main() -> anyhow::Result<()> {
                 KeyBinding::new("cmd-q", Quit, None),
             ]);
             let bounds = Bounds::centered(None, size(px(1240.), px(850.)), cx);
+            let closing = events.clone();
             let main_window = cx
                 .open_window(
                     WindowOptions {
@@ -1811,14 +2121,12 @@ fn main() -> anyhow::Result<()> {
                     move |window, cx| {
                         let development = cfg!(debug_assertions)
                             && std::env::current_exe().is_ok_and(|path| {
-                                path.ends_with(
-                                    "Parakeet Local Dev.app/Contents/MacOS/ParakeetLocal",
-                                )
+                                path.ends_with("Jesinia Dev.app/Contents/MacOS/JesiniaDesktop")
                             });
                         window.set_window_title(if development {
-                            "Parakeet Local Dev"
+                            "Jesinia Dev"
                         } else {
-                            "Parakeet Local"
+                            "Jesinia"
                         });
                         let search = input(window, cx, "", "Search library");
                         let dictation_search =
@@ -1864,11 +2172,14 @@ fn main() -> anyhow::Result<()> {
                             window,
                             cx,
                         );
-                        let view = cx.new(|_| Workbench {
+                        let content_storage =
+                            storage::ContentStorage::new(content_services, window, cx);
+                        let view = cx.new(|cx| Workbench {
                             #[cfg(feature = "performance")]
                             performance,
                             runtime,
                             library,
+                            legacy_import,
                             locations,
                             relink_path,
                             clusters,
@@ -1882,7 +2193,19 @@ fn main() -> anyhow::Result<()> {
                             analysis,
                             recovery,
                             pending_jobs: vec![],
+                            capture_recovery: capture_recovery::CaptureRecoveryView::new(
+                                capture_recovery,
+                                capture_discovery_priority,
+                            ),
                             storage,
+                            content_storage,
+                            recording_audio: recording_audio::View::new(
+                                recording_audio,
+                                store.clone(),
+                                &root,
+                                &database,
+                                cx,
+                            ),
                             cleanup,
                             cleanup_reviews: Vec::new(),
                             cleanup_selected: None,
@@ -1900,21 +2223,39 @@ fn main() -> anyhow::Result<()> {
                             match_examples,
                             settings,
                             playback,
+                            conversation: conversation::View::new(cx),
                             capture,
                             meeting,
+                            meeting_work: meeting_processing::MeetingWork::new(
+                                store,
+                                meeting_worker,
+                            ),
                             assistance,
+                            transcript_review: transcript_review::TranscriptReview::new(
+                                transcript_decisions,
+                                cx,
+                            ),
                             meeting_plans: vec![],
                             audio_inspection,
                             audio_settings,
                             dictation_listener,
+                            startup_root: root,
+                            listener_preferences,
+                            login_settings,
+                            login_snapshot,
+                            login_update_pending: false,
                             dictation_history,
                             insertion_recovery,
                             dictations: vec![],
                             dictation_search,
                             history_limit: 10,
                             capture_stop: None,
+                            meeting_progress: None,
                             model_selection: None,
+                            expanded_models: Default::default(),
                             dictation_stop: None,
+                            dictation_shutdown: Arc::new(AtomicBool::new(false)),
+                            quit: QuitFlow::default(),
                             dictation_overlay: None,
                             feedback: Feedback::default(),
                             dictation_state,
@@ -1928,8 +2269,7 @@ fn main() -> anyhow::Result<()> {
                             heartbeat_max_ms: 0.,
                             heartbeat_running: false,
                             heartbeat_ticks: 0,
-                            metrics_path: std::env::var_os("PARAKEET_UI_METRICS")
-                                .map(PathBuf::from),
+                            metrics_path: std::env::var_os("JESINIA_UI_METRICS").map(PathBuf::from),
                             area: Area::Library,
                             speaker_mode: SpeakerMode::Profiles,
                             library_filter: library::LibraryFilter::All,
@@ -1938,9 +2278,10 @@ fn main() -> anyhow::Result<()> {
                             editing_segment: None,
                             transcript_find,
                             transcript_query: String::new(),
-                            reader_list: ListState::new(0, ListAlignment::Top, px(300.))
-                                .measure_all(),
-                            transcript_mode: reader::TranscriptMode::Reading,
+                            // Find resets the list on every edit. Measure visible rows and
+                            // overscan only, keeping variable heights for wrapped segments.
+                            reader_list: ListState::new(0, ListAlignment::Top, px(300.)),
+                            transcript_mode: reader::TranscriptMode::Segments,
                             paragraph_list: ListState::new(0, ListAlignment::Top, px(300.)),
                             paragraph_matches: Default::default(),
                             paragraph_page: 0,
@@ -1955,7 +2296,6 @@ fn main() -> anyhow::Result<()> {
                             show_location_tools: false,
                             show_run_history: false,
                             show_timing_details: false,
-                            reader_actions_open: false,
                             records,
                             detail: None,
                             profiles,
@@ -1967,10 +2307,13 @@ fn main() -> anyhow::Result<()> {
                             prompts: vec![],
                             selected_track: None,
                             selected_profile: None,
-                            sidebar_collapsed: shell::saved_sidebar_state(),
-                            library_list_only: true,
-                            library_drawer_collapsed: library::saved_drawer_state(),
+                            speaker_list_only: true,
+                            sidebar_collapsed: native_status && shell::saved_sidebar_state(),
                             group_width: px(0.),
+                            short_window: false,
+                            library_list_only: true,
+                            library_drawer_collapsed: native_status
+                                && library::saved_drawer_state(),
                             search,
                             title,
                             person_name,
@@ -2006,17 +2349,21 @@ fn main() -> anyhow::Result<()> {
                             render_count: 0,
                             segment_page: 0,
                             requested_recording: None,
+                            navigation_generation: 0,
                         });
                         #[cfg(target_os = "macos")]
                         updates::register(view.downgrade(), window.window_handle(), cx);
-                        let closing = view.downgrade();
-                        window.on_window_should_close(cx, move |_, cx| {
-                            closing
-                                .update(cx, |workbench, _| !workbench.update_installing)
-                                .unwrap_or(true)
+                        window.on_window_should_close(cx, move |_, _| {
+                            #[cfg(target_os = "macos")]
+                            let _ = closing.send(AppEvent::Hide);
+                            #[cfg(not(target_os = "macos"))]
+                            let _ = closing.send(AppEvent::Control(Control::Quit));
+                            false
                         });
                         view.update(cx, |this, cx| {
                             this.start_heartbeat(cx);
+                            this.drain_meeting_events(meeting_events, cx);
+                            this.refresh_capture_recovery(cx);
                             cx.spawn(async move |view, cx| {
                                 while let Some(event) = assistance_updates.recv().await {
                                     if view
@@ -2034,6 +2381,9 @@ fn main() -> anyhow::Result<()> {
                             #[cfg(feature = "performance")]
                             this.start_performance_observer(window, cx);
                             this.subscribe_search(cx);
+                            this.subscribe_conversation(cx);
+                            this.subscribe_content_fields(cx);
+                            this.subscribe_assistance_model(cx);
                             this.refresh_models(cx);
                             cx.subscribe(&this.playback_position, |this, _, event, cx| {
                                 if matches!(event, SliderEvent::Release(_))
@@ -2042,7 +2392,7 @@ fn main() -> anyhow::Result<()> {
                                         Some(&track.id) == this.playing_source.as_ref()
                                     })
                                 {
-                                    this.play_recording(cx);
+                                    this.play_selected_source(cx);
                                 }
                                 cx.notify();
                             })
@@ -2054,69 +2404,47 @@ fn main() -> anyhow::Result<()> {
                         });
                         let quitting = view.downgrade();
                         cx.on_app_quit(move |cx| {
-                            let state = quitting
-                                .update(cx, |this, _| {
-                                    #[cfg(feature = "performance")]
-                                    if let Some(recorder) = this.performance.take() {
-                                        recorder.finish();
-                                    }
-                                    if let Some(handle) = this.playback_abort.take() {
-                                        handle.abort();
-                                    }
-                                    let active = this.capture_stop.is_some();
-                                    if let Some(stop) = &this.capture_stop {
-                                        stop.store(true, Ordering::SeqCst);
-                                    }
-                                    if let Some(stop) = &this.dictation_stop {
-                                        stop.store(true, Ordering::SeqCst);
-                                    }
-                                    (active, this.runtime.clone(), this.capture.clone())
-                                })
-                                .ok();
-                            async move {
-                                if let Some((true, runtime, capture)) = state {
-                                    let _ = runtime
-                                        .spawn(async move {
-                                            let began = Instant::now();
-                                            while began.elapsed()
-                                                < std::time::Duration::from_secs(12)
-                                            {
-                                                if capture.status()["event"] == "completed"
-                                                    || capture.status()["event"] == "failed"
-                                                {
-                                                    break;
-                                                }
-                                                tokio::time::sleep(
-                                                    std::time::Duration::from_millis(100),
-                                                )
-                                                .await;
-                                            }
-                                        })
-                                        .await;
+                            let _ = quitting.update(cx, |this, _| {
+                                #[cfg(feature = "performance")]
+                                if let Some(recorder) = this.performance.take() {
+                                    recorder.finish();
                                 }
-                            }
+                                if let Some(handle) = this.playback_abort.take() {
+                                    handle.abort();
+                                }
+                            });
+                            std::future::ready(())
                         })
                         .detach();
                         cx.new(|cx| gpui_base::Root::new(view, window, cx))
                     },
                 )
-                .expect("open Parakeet Local window");
-            let main_id = AnyWindowHandle::from(main_window).window_id();
-            cx.on_window_closed(move |cx, id| {
-                if id == main_id {
-                    cx.quit();
-                }
-            })
-            .detach();
+                .expect("open Jesinia window");
+            let view = main_window
+                .read_with(cx, |root, _| {
+                    root.view().clone().downcast::<Workbench>().ok()
+                })
+                .expect("read Jesinia window")
+                .expect("read Jesinia workbench");
+            Desktop::register(
+                view,
+                main_window.into(),
+                events.clone(),
+                requests,
+                native_status,
+                cx,
+            );
+            let _ = events.send(AppEvent::RestoreDictation);
             cx.activate(true);
-        });
-    Ok(())
+        }
+    };
+    Ok((events, launch))
 }
 
 impl Workbench {
     fn using_redimnet(&self) -> bool {
         self.model_list.iter().any(|model| {
-            model.id == parakeet_application::speakers::REDIMNET2_B2
+            model.id == jesinia_application::speakers::REDIMNET2_B2
                 && model.verified
                 && model.detail["selected_for_embeddings"] == true
         })
@@ -2133,19 +2461,26 @@ impl Workbench {
                 .disabled(self.busy())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     let threshold = if for_selected_source
-                        && this.detail.as_ref().zip(this.selected_track.as_ref()).is_some_and(
-                            |(detail, id)| detail.tracks.iter().any(|track| {
-                                &track.id == id && matches!(track.kind, TrackKind::File | TrackKind::System)
-                            }),
-                        )
-                    {
+                        && this
+                            .detail
+                            .as_ref()
+                            .zip(this.selected_track.as_ref())
+                            .is_some_and(|(detail, id)| {
+                                detail.tracks.iter().any(|track| {
+                                    &track.id == id
+                                        && matches!(track.kind, TrackKind::File | TrackKind::System)
+                                })
+                            }) {
                         "0.525"
                     } else {
                         "0.55"
                     };
-                    this.match_score.update(cx, |field, cx| field.set_value(threshold, window, cx));
-                    this.match_margin.update(cx, |field, cx| field.set_value("0.05", window, cx));
-                    this.match_examples.update(cx, |field, cx| field.set_value("2", window, cx));
+                    this.match_score
+                        .update(cx, |field, cx| field.set_value(threshold, window, cx));
+                    this.match_margin
+                        .update(cx, |field, cx| field.set_value("0.05", window, cx));
+                    this.match_examples
+                        .update(cx, |field, cx| field.set_value("2", window, cx));
                     cx.notify();
                 }))
         })
@@ -2176,7 +2511,7 @@ impl Workbench {
             self.match_examples.read(cx).value().parse::<usize>(),
         ) {
             (Ok(minimum_score), Ok(minimum_margin), Ok(minimum_examples)) => {
-                parakeet_domain::recognition::MatchPolicy {
+                jesinia_domain::recognition::MatchPolicy {
                     minimum_score,
                     minimum_margin,
                     minimum_examples,
@@ -2231,33 +2566,41 @@ impl Workbench {
         );
     }
     fn suggestion_panel(&self, cx: &mut Context<Self>) -> Div {
-        let mut panel=div().flex().flex_col().gap_2().mt_4()
-            .child(div().text_xl().child("Identity comparisons"))
-            .child("Comparisons are predictions. Listen before confirming a transcript identity. Confirmation never adds a voice reference.");
-        for person in &self.profiles {
-            let id = person.id.clone();
+        let mut panel=div().flex().flex_col().gap_3()
+            .child(section_heading("Identity comparisons"))
+            .child(supporting("Comparisons are predictions. Listen before confirming a transcript identity. Confirmation never adds a voice reference."));
+        if !self.profiles.is_empty() {
+            let people = div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(self.profiles.iter().map(|person| {
+                    let id = person.id.clone();
+                    choice(
+                        format!("comparison-person-{}", person.id),
+                        person.name.clone(),
+                        self.selected_profile.as_ref() == Some(&person.id),
+                    )
+                    .accessibility_label(format!("Replacement identity: {}", person.name))
+                    .border_color(rgb(BORDER))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected_profile = Some(id.clone());
+                        cx.notify();
+                    }))
+                }));
             panel = panel.child(
-                button(
-                    format!("comparison-person-{}", person.id),
-                    format!(
-                        "{}Replacement identity: {}",
-                        if self.selected_profile.as_ref() == Some(&person.id) {
-                            "✓ "
-                        } else {
-                            ""
-                        },
-                        person.name
-                    ),
-                )
-                .self_start()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected_profile = Some(id.clone());
-                    cx.notify();
-                })),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(label("Replacement identity"))
+                    .child(people),
             );
         }
         let Some(detail) = &self.detail else {
-            return panel.child("Open a recording in Library to compare or review its voices.");
+            return panel.child(supporting(
+                "Open a recording in Library to compare or review its voices.",
+            ));
         };
         let recording_id = detail.recording.id.clone();
         panel = panel
@@ -2270,16 +2613,9 @@ impl Workbench {
                     .map(|t| library::track_name(&t.kind).to_owned())
                     .unwrap_or_else(|| "none".into())
             ))
-            .child("Start and end in seconds from the beginning of this source")
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(field(&self.start))
-                    .child(field(&self.end)),
-            )
-            .child("Choose how closely a voice must match and how many examples to use.")
+            .child(supporting(
+                "Start and end in seconds from the beginning of this source",
+            ))
             .child(
                 div()
                     .flex()
@@ -2289,25 +2625,53 @@ impl Workbench {
                         div()
                             .flex()
                             .flex_col()
-                            .child("Similarity")
+                            .gap_1()
+                            .child(label("Start (s)"))
+                            .child(field(&self.start)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(label("End (s)"))
+                            .child(field(&self.end)),
+                    ),
+            )
+            .child(supporting(
+                "Choose how closely a voice must match and how many examples to use.",
+            ))
+            .children(self.voice_pilot_settings(true, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(label("Similarity"))
                             .child(field(&self.match_score)),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .child("Separation")
+                            .gap_1()
+                            .child(label("Separation"))
                             .child(field(&self.match_margin)),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .child("Reference count")
+                            .gap_1()
+                            .child(label("Reference count"))
                             .child(field(&self.match_examples)),
                     ),
             )
-            .children(self.voice_pilot_settings(true, cx))
             .child(
                 button("compare-voice", "Compare clip")
                     .self_start()
@@ -2390,12 +2754,20 @@ impl Workbench {
             "No clear match".to_owned()
         };
         panel = panel.child(section_heading(heading));
+        let independent = suggestion.decision.reference_scoring
+            == jesinia_domain::recognition::ReferenceScoring::StrongestIndependent;
         if self.show_status_details {
+            let references = suggestion.policy.minimum_examples;
             panel = panel.child(caption(format!(
-                "Minimum similarity {:.3} · Minimum separation {:.3} · Minimum examples {}",
+                "Minimum similarity {:.3} · Minimum separation {:.3} · Minimum {} {}",
                 suggestion.policy.minimum_score,
                 suggestion.policy.minimum_margin,
-                suggestion.policy.minimum_examples
+                if independent { "meetings" } else { "examples" },
+                if independent {
+                    references.max(2)
+                } else {
+                    references
+                },
             )));
         }
         for candidate in &suggestion.decision.candidates {
@@ -2405,12 +2777,24 @@ impl Workbench {
                 .find(|p| p.id == candidate.profile_id)
                 .map(|p| p.name.as_str())
                 .unwrap_or("Deleted profile");
-            let examples = if candidate.examples == 1 {
+            let noun = if candidate.examples == 1 {
                 "example"
             } else {
                 "examples"
             };
-            let mut description = format!("{name} · {} verified {examples}", candidate.examples);
+            let mut description = if independent {
+                format!(
+                    "{name} · Verified clips from {} {}",
+                    candidate.examples,
+                    if candidate.examples == 1 {
+                        "meeting"
+                    } else {
+                        "meetings"
+                    },
+                )
+            } else {
+                format!("{name} · {} verified {noun}", candidate.examples)
+            };
             if self.show_status_details {
                 description.push_str(&format!(
                     " · Similarity {:.3} (not a probability)",
@@ -2519,7 +2903,7 @@ impl Workbench {
             return;
         };
         let service = self.clusters.clone();
-        let input = parakeet_application::cluster_edits::InspectClustersInput {
+        let input = jesinia_application::cluster_edits::InspectClustersInput {
             recording_id: detail.recording.id.clone(),
             track_id: track,
             run_id: None,
@@ -2532,7 +2916,7 @@ impl Workbench {
     }
     fn edit_clusters(
         &mut self,
-        edit: parakeet_application::cluster_edits::ClusterEdit,
+        edit: jesinia_application::cluster_edits::ClusterEdit,
         cx: &mut Context<Self>,
     ) {
         if self.busy() {
@@ -2549,7 +2933,7 @@ impl Workbench {
             cx.notify();
             return;
         }
-        let input = parakeet_application::cluster_edits::EditClustersInput {
+        let input = jesinia_application::cluster_edits::EditClustersInput {
             recording_id: review.recording_id.clone(),
             run_id: review.run_id.clone(),
             edit,
@@ -2562,7 +2946,7 @@ impl Workbench {
                 let run = service.edit(input).await?;
                 Ok(Update::Clusters(
                     service
-                        .inspect(parakeet_application::cluster_edits::InspectClustersInput {
+                        .inspect(jesinia_application::cluster_edits::InspectClustersInput {
                             recording_id: run.recording_id,
                             track_id: track,
                             run_id: Some(run.id),
@@ -2574,9 +2958,9 @@ impl Workbench {
         );
     }
     fn cluster_panel(&self, cx: &mut Context<Self>) -> Div {
-        use parakeet_application::cluster_edits::ClusterEdit;
-        let mut panel=div().flex().flex_col().gap_2().mt_4().child(div().text_xl().child("Anonymous speaker clusters"))
-            .child("Split or merge voices within one source. This creates a derived result and does not enroll or name a person.")
+        use jesinia_application::cluster_edits::ClusterEdit;
+        let mut panel=div().flex().flex_col().gap_3().child(section_heading("Anonymous speaker clusters"))
+            .child(supporting("Split or merge voices within one source. This creates a derived result and does not enroll or name a person."))
             .child(button("inspect-clusters","Inspect latest clusters for selected source").self_start().on_click(cx.listener(|this,_,_,cx|this.inspect_clusters(cx))));
         let Some(review) = self
             .cluster_review
@@ -2690,7 +3074,7 @@ impl Workbench {
         let (Some(detail), Some(track)) = (&self.detail, self.selected_track.clone()) else {
             return;
         };
-        let input = parakeet_application::audio_locations::FingerprintAudioInput {
+        let input = jesinia_application::audio_locations::FingerprintAudioInput {
             recording_id: detail.recording.id.clone(),
             track_id: track,
         };
@@ -2709,7 +3093,7 @@ impl Workbench {
         let (Some(detail), Some(track)) = (&self.detail, self.selected_track.clone()) else {
             return;
         };
-        let input = parakeet_application::audio_locations::RelinkAudioInput {
+        let input = jesinia_application::audio_locations::RelinkAudioInput {
             recording_id: detail.recording.id.clone(),
             track_id: track,
             path: PathBuf::from(self.relink_path.read(cx).value().to_string()),
@@ -2765,9 +3149,11 @@ mod tests {
             assert!(feedback.visible(name, now));
             assert!(feedback.visible(name, now + Duration::from_secs(30)));
         }
-        assert!(feedback.visible("retained_after_failure", now));
-        assert!(feedback.visible("retained_after_failure", now + Duration::from_secs(9)));
-        assert!(!feedback.visible("retained_after_failure", now + Duration::from_secs(10)));
+        for name in ["retained_after_failure", "insertion_unverified"] {
+            assert!(feedback.visible(name, now));
+            assert!(feedback.visible(name, now + Duration::from_secs(9)));
+            assert!(!feedback.visible(name, now + Duration::from_secs(10)));
+        }
         for name in ["inserted", "cancelled", "failed"] {
             assert!(feedback.visible(name, now));
             assert!(!feedback.visible(name, now + Duration::from_secs(2)));
@@ -2779,7 +3165,12 @@ mod tests {
     fn busy_notice_outlasts_a_result_that_arrives_before_the_next_refresh() {
         let state = Arc::new(Mutex::new(serde_json::json!({"state":"transcribing"})));
         let busy = BusyNotice::default();
-        let observer = UiDictationObserver(state.clone(), busy.clone());
+        let (events, mut notifications) = tokio::sync::mpsc::unbounded_channel();
+        let observer = UiDictationObserver {
+            state: state.clone(),
+            busy: busy.clone(),
+            events,
+        };
         let shown = |after| {
             let latest = state.lock().unwrap()["state"].as_str().unwrap().to_owned();
             let pressed = *busy.lock().unwrap();
@@ -2790,6 +3181,12 @@ mod tests {
         }
         assert_eq!(shown(Duration::ZERO), "busy");
         assert_eq!(shown(BUSY_NOTICE), "inserted");
+        assert!(matches!(
+            notifications.try_recv(),
+            Ok(super::AppEvent::DictationActivityChanged(_))
+        ));
+        observer.event(serde_json::json!({"state":"inserted","receipt":{"raw":"private fixture"}}));
+        assert!(notifications.try_recv().is_err());
         observer.event(serde_json::json!({"state":"busy"}));
         observer.event(serde_json::json!({"state":"starting"}));
         assert_eq!(shown(Duration::ZERO), "starting");

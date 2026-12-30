@@ -1,12 +1,12 @@
 #!/bin/sh
 set -eu
 mkdir -p target/native
-parakeet_output="target/native/.parakeet-model-runtime-build-$$"
-trap 'rm -f "$parakeet_output"' EXIT HUP INT TERM
+jesinia_output="target/native/.jesinia-model-runtime-build-$$"
+trap 'rm -f "$jesinia_output"' EXIT HUP INT TERM
 set --
 if [ -n "${MACOSX_DEPLOYMENT_TARGET:-}" ]; then
   set -- -target "$(uname -m)-apple-macosx$MACOSX_DEPLOYMENT_TARGET"
 fi
-swiftc "$@" -module-cache-path target/native/module-cache -parse-as-library -D Diarizer -O native/fluidaudio/*.swift native/model-runtime.swift -framework CoreML -framework Accelerate -o "$parakeet_output"
+swiftc "$@" -module-cache-path target/native/module-cache -parse-as-library -D Diarizer -O native/fluidaudio/*.swift native/model-runtime.swift -framework CoreML -framework Accelerate -o "$jesinia_output"
 
-mv -f "$parakeet_output" target/native/parakeet-model-runtime
+mv -f "$jesinia_output" target/native/jesinia-model-runtime

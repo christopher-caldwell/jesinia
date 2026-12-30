@@ -111,7 +111,7 @@ impl EvaluationService {
                             let prediction: Vec<SpeakerInterval> =
                                 serde_json::from_value(run.result["intervals"].clone())
                                     .map_err(CapabilityError::new)?;
-                            let score = parakeet_domain::evaluation::score_diarization(
+                            let score = jesinia_domain::evaluation::score_diarization(
                                 &truth,
                                 &prediction,
                                 suite.collar_ms,
@@ -134,17 +134,17 @@ impl EvaluationService {
                                         .join(" ")
                                 })
                                 .unwrap_or_default();
-                            let normalized_reference = parakeet_domain::evaluation::normalize_wer(
+                            let normalized_reference = jesinia_domain::evaluation::normalize_wer(
                                 reference,
                                 &suite.word_normalization,
                             )
                             .map_err(CapabilityError::new)?;
-                            let normalized_prediction = parakeet_domain::evaluation::normalize_wer(
+                            let normalized_prediction = jesinia_domain::evaluation::normalize_wer(
                                 &text,
                                 &suite.word_normalization,
                             )
                             .map_err(CapabilityError::new)?;
-                            row["wer"] = json!(parakeet_domain::evaluation::word_error_rate(
+                            row["wer"] = json!(jesinia_domain::evaluation::word_error_rate(
                                 &normalized_reference,
                                 &normalized_prediction
                             ));

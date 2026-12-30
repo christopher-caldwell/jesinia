@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO transcript_members(recording_id, slot, kind, source_id)\nSELECT recording_id, 'current', kind, source_id\nFROM transcript_members WHERE recording_id = ?1 AND slot = 'original'\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "9e3799c1c82c0609ba0a6c1b16156e14300fa9f9be3919193c0c09c225e01499"
+}

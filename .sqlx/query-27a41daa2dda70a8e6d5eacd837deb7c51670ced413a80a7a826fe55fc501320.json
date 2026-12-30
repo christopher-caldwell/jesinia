@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH scoped AS NOT MATERIALIZED (\n    SELECT json_extract(data, '$.kind') AS kind,\n        json_extract(data, '$.provenance.ownership') AS ownership,\n        json_array_length(data, '$.provenance.locator_history') > 0 AS has_history,\n        json_type(data, '$.available') = 'true' AS available,\n        json_type(data, '$.path') = 'text' AND json_extract(data, '$.path') <> '' AS has_path,\n        json_extract(data, '$.path') = '' AND json_type(data, '$.available') = 'false'\n            AND EXISTS (\n                SELECT 1 FROM owned_audio_removal_intents i\n                WHERE i.plan_id = json_extract(t.data, '$.provenance.intentional_removal_plan_id')\n                    AND i.recording_id = t.recording_id AND i.settled_at_ms IS NOT NULL\n            ) AS removed\n    FROM tracks t WHERE t.recording_id = ?1 LIMIT ?2\n)\nSELECT json_object(\n    'tracks', count(*),\n    'saved_locators', count(*) FILTER (WHERE has_path),\n    'available_locators', count(*) FILTER (WHERE has_path AND available),\n    'external_locators', count(*) FILTER (WHERE has_path AND ownership = 'external_read_only'),\n    'unknown_ownership_locators', count(*) FILTER (\n        WHERE has_path AND coalesce(ownership, '') NOT IN ('external_read_only', 'application_owned')\n    ),\n    'removed_locators', count(*) FILTER (WHERE removed),\n    'playback_tracks', count(*) FILTER (WHERE kind = 'playback'),\n    'locator_history_tracks', count(*) FILTER (WHERE has_history)\n) AS \"inventory!: String\"\nFROM scoped\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "inventory!: String",
+        "ordinal": 0,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "27a41daa2dda70a8e6d5eacd837deb7c51670ced413a80a7a826fe55fc501320"
+}

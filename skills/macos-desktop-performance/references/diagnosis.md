@@ -4,7 +4,7 @@
 
 Use Darwin physical footprint for the primary memory series. Record RSS separately. Sample the same process identity at each interval. When using raw libproc CPU ticks, apply the Mach timebase once before dividing deltas by monotonic elapsed time. Some tools already report nanoseconds. Count child processes consistently and never add a model worker to only one side of an idle comparison.
 
-A debug test binary in a large Cargo directory can yield a misleading baseline. In Parakeet, the same binary and fixture used about 119 MB there and 22 MB in a small directory. CoreText font registration enumerated neighboring entries. Verify identical executable bytes and change only the location to test this. Neither result represents a rendered release.
+A debug test binary in a large Cargo directory can yield a misleading baseline. In Jesinia, the same binary and fixture used about 119 MB there and 22 MB in a small directory. CoreText font registration enumerated neighboring entries. Verify identical executable bytes and change only the location to test this. Neither result represents a rendered release.
 
 ## Separate peak from retention
 
@@ -12,7 +12,7 @@ Keep the window and selection constant at every checkpoint. Try switching screen
 
 For the isolated app PID, use `vmmap -summary "$pid"` at matched checkpoints. Compare allocated bytes and counts, dirty and swapped pages, empty allocator regions and IOSurface. These categories overlap. A rise in dirty pages without proportional live growth suggests allocator reuse or fragmentation. It cannot identify all retained objects. Continued live growth after warmup merits a separate allocation trace. Keep intrusive diagnostics out of the clean timing run.
 
-Parakeet's reader needs decoded evidence, corrected text and a lowercase Find index while open. Check for serialized rows held alongside decoded data, repeated copies and temporary sorting of large payloads. Inspect the actual SQLite plan on a disposable fixture. Preserve timed and untimed order, tie breaks, corrections and search behavior. A lower peak with overlapping final footprints is a peak improvement only.
+Jesinia's reader needs decoded evidence, corrected text and a lowercase Find index while open. Check for serialized rows held alongside decoded data, repeated copies and temporary sorting of large payloads. Inspect the actual SQLite plan on a disposable fixture. Preserve timed and untimed order, tie breaks, corrections and search behavior. A lower peak with overlapping final footprints is a peak improvement only.
 
 ## Locate slow frames
 

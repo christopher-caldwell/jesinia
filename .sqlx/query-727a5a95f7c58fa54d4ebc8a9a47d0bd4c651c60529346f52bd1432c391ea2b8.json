@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id, recording_id, json_extract(data, '$.path') AS \"path!: String\"\nFROM tracks\nWHERE NOT EXISTS (\n    SELECT 1 FROM owned_audio_removal_intents i\n    WHERE i.recording_id = tracks.recording_id AND i.restored_at_ms IS NULL\n        AND i.settled_at_ms IS NOT NULL\n        AND json_extract(tracks.data, '$.provenance.intentional_removal_plan_id') = i.plan_id\n)\nORDER BY id\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "recording_id",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "path!: String",
+        "ordinal": 2,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "727a5a95f7c58fa54d4ebc8a9a47d0bd4c651c60529346f52bd1432c391ea2b8"
+}

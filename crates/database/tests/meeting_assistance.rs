@@ -1,8 +1,8 @@
 use async_trait::async_trait;
-use parakeet_application::{meeting_assistance::*, speakers::SpeakerWrites, *};
-use parakeet_database::{SqliteStore, create_empty, migrate, open_existing};
-use parakeet_domain::{meeting_assistance::*, *};
-use parakeet_infrastructure::artifacts::MacParakeetArtifacts;
+use jesinia_application::{meeting_assistance::*, speakers::SpeakerWrites, *};
+use jesinia_database::{SqliteStore, create_empty, migrate, open_existing};
+use jesinia_domain::{meeting_assistance::*, *};
+use jesinia_infrastructure::artifacts::MacParakeetArtifacts;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
@@ -18,8 +18,8 @@ struct Generator {
 }
 #[async_trait]
 impl MeetingTextGeneration for Generator {
-    async fn check(&self, _: MeetingProvider) -> Result<(), CapabilityError> {
-        Ok(())
+    async fn check(&self, _: MeetingProvider) -> Result<Vec<String>, CapabilityError> {
+        Ok(vec![])
     }
     async fn generate(
         &self,
@@ -76,6 +76,9 @@ impl Fixture {
             store.clone(),
             store.clone(),
             provider.clone(),
+            Arc::new(
+                jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(&path),
+            ),
         ));
         store.import(&ImportBundle {
             recording: Recording {

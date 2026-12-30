@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO transcript_state(recording_id) VALUES (?1)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "0e555f18be732a98e6cf70148b5c60b422bf276188d2bdcbc467db5adffbc999"
+}

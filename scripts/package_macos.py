@@ -14,13 +14,13 @@ import subprocess
 import tempfile
 
 
-NAME = "Parakeet Local"
-BUNDLE_ID = "dev.caldwell.parakeet-local"
+NAME = "Jesinia"
+BUNDLE_ID = "io.github.christopher-caldwell.Jesinia"
 MINIMUM_OS = "14.0"
 TARGET = Path("target")
-EXECUTABLES = ("ParakeetLocal", "parakeet", "parakeet-bridge", "parakeet-model-runtime")
+EXECUTABLES = ("JesiniaDesktop", "jesinia", "jesinia-bridge", "jesinia-model-runtime")
 LICENSES = {
-    "LICENSE": "Parakeet-Local.txt",
+    "LICENSE": "Jesinia.txt",
     "native/fluidaudio/LICENSE": "FluidAudio.txt",
     "vendor/gpui/LICENSE-APACHE": "GPUI.txt",
     "vendor/gpui-apple/LICENSE-APACHE": "GPUI-Apple.txt",
@@ -40,14 +40,14 @@ def run(*args, **kwargs):
 def release_version():
     metadata = json.loads(output("scripts/cargo", "metadata", "--locked", "--no-deps",
                                  "--format-version", "1"))
-    version = next(p["version"] for p in metadata["packages"] if p["name"] == "parakeet-desktop")
+    version = next(p["version"] for p in metadata["packages"] if p["name"] == "jesinia-desktop")
     if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version):
         raise SystemExit("Release versions must be MAJOR.MINOR.PATCH")
     return version
 
 
 def image_path(version):
-    return TARGET / f"Parakeet-Local-{version}-macos-arm64.dmg"
+    return TARGET / f"Jesinia-{version}-macos-arm64.dmg"
 
 
 def sha256(path):
@@ -95,12 +95,15 @@ def package(key_path):
         run("ditto", TARGET / app.name, app)
         contents = app / "Contents"
         info = plistlib.loads((contents / "Info.plist").read_bytes())
-        expected = {"CFBundleIdentifier": BUNDLE_ID, "CFBundleExecutable": EXECUTABLES[0],
+        expected = {"CFBundleName": NAME, "CFBundleDisplayName": NAME, "CFBundleIconFile": "Jesinia.icns",
+                    "CFBundleIdentifier": BUNDLE_ID, "CFBundleExecutable": EXECUTABLES[0],
                     "CFBundleShortVersionString": version, "CFBundleVersion": version,
                     "LSMinimumSystemVersion": MINIMUM_OS}
         if any(info.get(field) != value for field, value in expected.items()):
             raise SystemExit("The staged app metadata does not match the release")
         resources = contents / "Resources"
+        if not (resources / "Jesinia.icns").is_file():
+            raise SystemExit("Missing Jesinia app icon")
         (resources / "release.pub").write_text(key + "\n")
         licenses = resources / "Licenses"
         licenses.mkdir()

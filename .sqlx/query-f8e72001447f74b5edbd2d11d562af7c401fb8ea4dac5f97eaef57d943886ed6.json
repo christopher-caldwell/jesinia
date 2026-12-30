@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT NOT EXISTS (\n    SELECT 1 FROM transcript_members m\n    WHERE m.recording_id = ?1 AND NOT EXISTS (\n        SELECT 1 FROM transcript_members peer\n        WHERE peer.recording_id = m.recording_id\n          AND peer.slot = CASE m.slot WHEN 'original' THEN 'current' ELSE 'original' END\n          AND peer.kind = m.kind AND peer.source_id = m.source_id\n    )\n) AS \"same!: bool\"\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "same!: bool",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f8e72001447f74b5edbd2d11d562af7c401fb8ea4dac5f97eaef57d943886ed6"
+}

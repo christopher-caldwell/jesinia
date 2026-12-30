@@ -1,6 +1,6 @@
 use super::*;
 use async_trait::async_trait;
-use parakeet_application::speakers::{
+use jesinia_application::speakers::{
     SpeakerQueries, SpeakerSuggestion, SpeakerWrites, SuggestionResolution,
 };
 #[async_trait]
@@ -162,12 +162,8 @@ impl SpeakerWrites for SqliteStore {
             > 0)
     }
     async fn enroll(&self, e: &VoiceExample) -> Result<(), PersistenceError> {
-        let data = encode(e)?;
-        sqlx::query_file!("src/speakers/enroll.sql", e.id, e.profile_id, data)
-            .execute(&self.pool)
-            .await
-            .map_err(PersistenceError::new)?;
-        Ok(())
+        let mut db = self.pool.acquire().await.map_err(PersistenceError::new)?;
+        insert_example(&mut db, e).await
     }
     async fn remove_example(&self, id: &str) -> Result<bool, PersistenceError> {
         Ok(sqlx::query_file!("src/speakers/remove_example.sql", id)
@@ -216,4 +212,74 @@ impl SqliteStore {
             })
             .collect()
     }
+}
+
+#[async_trait]
+impl jesinia_application::speakers::RecordingEnrollmentStore for SqliteStore {
+    async fn enrollment_track(
+        &self,
+        recording_id: &str,
+        track_id: &str,
+    ) -> Result<Option<AudioTrack>, PersistenceError> {
+        let mut db = self.pool.acquire().await.map_err(PersistenceError::new)?;
+        enrollment_track(&mut db, recording_id, track_id).await
+    }
+
+    async fn save_recording_example(
+        &self,
+        example: &VoiceExample,
+        expected_track: &AudioTrack,
+    ) -> Result<bool, PersistenceError> {
+        if expected_track.id != example.track_id
+            || expected_track.recording_id != example.recording_id
+        {
+            return Ok(false);
+        }
+        // Hold the writer only for the exact locator comparison and insert.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(PersistenceError::new)?;
+        if enrollment_track(&mut tx, &example.recording_id, &example.track_id)
+            .await?
+            .as_ref()
+            != Some(expected_track)
+        {
+            return Ok(false);
+        }
+        insert_example(&mut tx, example).await?;
+        tx.commit().await.map_err(PersistenceError::new)?;
+        Ok(true)
+    }
+}
+
+async fn enrollment_track(
+    db: &mut sqlx::SqliteConnection,
+    recording_id: &str,
+    track_id: &str,
+) -> Result<Option<AudioTrack>, PersistenceError> {
+    sqlx::query_file_scalar!("src/speakers/enrollment_track.sql", recording_id, track_id)
+        .fetch_optional(db)
+        .await
+        .map_err(PersistenceError::new)?
+        .map(|data| decode(&data))
+        .transpose()
+}
+
+async fn insert_example(
+    db: &mut sqlx::SqliteConnection,
+    example: &VoiceExample,
+) -> Result<(), PersistenceError> {
+    let data = encode(example)?;
+    sqlx::query_file!(
+        "src/speakers/enroll.sql",
+        example.id,
+        example.profile_id,
+        data
+    )
+    .execute(db)
+    .await
+    .map_err(PersistenceError::new)?;
+    Ok(())
 }

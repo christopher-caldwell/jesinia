@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COALESCE(\n    (SELECT plan_id FROM owned_audio_removal_intents\n     WHERE recording_id = ?1 AND restored_at_ms IS NULL AND released_at_ms IS NULL),\n    (SELECT plan_id FROM owned_audio_removal_intents\n     WHERE recording_id = ?1 AND restored_at_ms IS NULL AND settled_at_ms IS NOT NULL\n     LIMIT 1)\n) AS \"plan_id?: String\"\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "plan_id?: String",
+        "ordinal": 0,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "c442fd621c8a856d91f57892a3c7bee68f286a4bdb64e8eb8d1e2b661c0cc253"
+}

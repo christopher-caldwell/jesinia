@@ -4,8 +4,8 @@ Labels refer to speakers within one public recording, not real-world names.
 No embeddings or audio are printed or published. This is not cross-meeting accuracy evidence.
 """
 import json,pathlib,subprocess,os
-root=pathlib.Path('.local/app');db=pathlib.Path(os.environ.get('RECOGNITION_DB','.local/recognition.db'));out=pathlib.Path(os.environ.get('RECOGNITION_OUT','.local/recognition'));out.mkdir(exist_ok=True)
-base=['target/debug/parakeet','--data-root',str(root),'--database',str(db)]
+root=pathlib.Path('.local/jesinia');db=pathlib.Path(os.environ.get('RECOGNITION_DB','.local/recognition.db'));out=pathlib.Path(os.environ.get('RECOGNITION_OUT','.local/recognition'));out.mkdir(exist_ok=True)
+base=['target/debug/jesinia','--data-root',str(root),'--database',str(db)]
 def run(*args):
  p=subprocess.run([*base,*args],capture_output=True);v=json.loads(p.stdout)
  if p.returncode:raise RuntimeError(v.get('error'))

@@ -1,0 +1,44 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT i.operation_id AS \"operation_id!: String\", i.review_id AS \"review_id!: String\", i.review_revision AS \"review_revision!: i64\",\n       i.state AS \"state!: String\", t.started_at_ms AS \"started_at_ms?: i64\"\nFROM content_removal_intents i\nJOIN content_removal_reviews r ON r.id = i.review_id\nLEFT JOIN transcript_deletions t ON t.operation_id = i.operation_id\nWHERE i.recording_id = ?1 AND r.scope = ?2 AND i.state IN ('pending', 'prepared')\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "operation_id!: String",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "review_id!: String",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "review_revision!: i64",
+        "ordinal": 2,
+        "type_info": "Integer"
+      },
+      {
+        "name": "state!: String",
+        "ordinal": 3,
+        "type_info": "Text"
+      },
+      {
+        "name": "started_at_ms?: i64",
+        "ordinal": 4,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "504e13e566d2f021a3e169c9219ae9fdb85b7e16cfcb20b67c3edf47dc6ddfdf"
+}

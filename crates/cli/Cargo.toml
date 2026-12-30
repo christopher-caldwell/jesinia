@@ -1,26 +1,31 @@
 [package]
-name = "parakeet-cli"
+name = "jesinia-cli"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-parakeet-presentation.workspace = true
-parakeet-domain.workspace = true
-parakeet-application.workspace = true
-parakeet-database.workspace = true
-parakeet-infrastructure.workspace = true
+jesinia-presentation.workspace = true
+jesinia-domain.workspace = true
+jesinia-application.workspace = true
+jesinia-database.workspace = true
+jesinia-infrastructure.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+uuid.workspace = true
 tokio.workspace = true
 chrono.workspace = true
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
+base64 = "0.22"
+hmac = "0.12"
+sha2 = "0.10"
 
 [[bin]]
-name = "parakeet"
+name = "jesinia"
 path = "src/main.rs"
 
 [dev-dependencies]
+async-trait.workspace = true
 tempfile = "3"

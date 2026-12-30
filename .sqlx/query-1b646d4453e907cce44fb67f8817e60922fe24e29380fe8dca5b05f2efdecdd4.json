@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO transcript_members(recording_id, slot, kind, source_id)\nSELECT s.recording_id, slots.slot, 'import', s.id\nFROM segments s\nCROSS JOIN (SELECT 'original' AS slot UNION ALL SELECT 'current') slots\nWHERE s.recording_id = ?1 AND s.run_id = 'import:' || ?1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "1b646d4453e907cce44fb67f8817e60922fe24e29380fe8dca5b05f2efdecdd4"
+}

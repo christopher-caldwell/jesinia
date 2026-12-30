@@ -20,10 +20,10 @@ use github::{GitHubRelease, RELEASES};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const KEY_PATH: &str = "Contents/Resources/release.pub";
 const EXECUTABLES: [&str; 4] = [
-    "ParakeetLocal",
-    "parakeet",
-    "parakeet-bridge",
-    "parakeet-model-runtime",
+    "JesiniaDesktop",
+    "jesinia",
+    "jesinia-bridge",
+    "jesinia-model-runtime",
 ];
 
 pub(super) fn available() -> bool {
@@ -39,7 +39,7 @@ pub(super) fn register(view: WeakEntity<Workbench>, window: AnyWindowHandle, cx:
 }
 
 fn check(workbench: &mut Workbench, window: AnyWindowHandle, cx: &mut Context<Workbench>) {
-    if workbench.update_checking {
+    if workbench.update_checking || workbench.quit.in_progress() {
         return;
     }
     workbench.update_checking = true;
@@ -48,6 +48,9 @@ fn check(workbench: &mut Workbench, window: AnyWindowHandle, cx: &mut Context<Wo
         let result = check_and_install(window, &view, &runtime, cx).await;
         let _ = view.update(cx, |workbench, cx| {
             workbench.update_checking = false;
+            if result.is_err() && workbench.update_installing {
+                workbench.restore_meeting_worker(cx);
+            }
             workbench.update_installing = false;
             if workbench.status == "Downloading update…" {
                 workbench.status = "Ready".into();
@@ -71,7 +74,7 @@ fn check(workbench: &mut Workbench, window: AnyWindowHandle, cx: &mut Context<Wo
                 if let Ok(answer) = window.update(cx, |_, window, cx| {
                     window.prompt(
                         PromptLevel::Critical,
-                        "Couldn’t update Parakeet Local",
+                        "Couldn’t update Jesinia",
                         Some(&detail),
                         &actions,
                         cx,
@@ -94,8 +97,7 @@ async fn check_and_install(
 ) -> Result<Option<PathBuf>> {
     let (bundle, key, staging, engine, release) = runtime
         .spawn_blocking(|| -> Result<_> {
-            let bundle =
-                startup::app_bundle().context("Open an installed copy of Parakeet Local")?;
+            let bundle = startup::app_bundle().context("Open an installed copy of Jesinia")?;
             let key = fs::read_to_string(bundle.join(KEY_PATH))?.trim().to_owned();
             let staging = tempfile::tempdir()?;
             let config = engine_config(&key, &bundle, &staging)?;
@@ -112,7 +114,7 @@ async fn check_and_install(
             .update(cx, |_, window, cx| {
                 window.prompt(
                     PromptLevel::Info,
-                    "Parakeet Local is up to date",
+                    "Jesinia is up to date",
                     Some(&format!("You’re running {VERSION}.")),
                     &["OK"],
                     cx,
@@ -134,7 +136,7 @@ async fn check_and_install(
     let answer = window.update(cx, |_, window, cx| {
         window.prompt(
             PromptLevel::Info,
-            &format!("Parakeet Local {} is available", release.version),
+            &format!("Jesinia {} is available", release.version),
             Some(&detail),
             &[
                 PromptButton::cancel("Later"),
@@ -160,12 +162,15 @@ async fn check_and_install(
             Ok((engine, artifact, staging))
         })
         .await??;
-    view.update(cx, |workbench, cx| -> Result<()> {
+    let settled = view.update(cx, |workbench, cx| -> Result<_> {
         idle(workbench)?;
         workbench.update_installing = true;
         cx.notify();
-        Ok(())
+        Ok(workbench.meeting_work.drain_for_restart())
     })??;
+    settled
+        .await
+        .context("Waiting for meeting processing to settle")?;
 
     runtime
         .spawn_blocking(move || {
@@ -178,7 +183,9 @@ async fn check_and_install(
 
 fn idle(workbench: &Workbench) -> Result<()> {
     ensure!(
-        workbench.pending == 0
+        !workbench.quit.in_progress()
+            && workbench.pending == 0
+            && workbench.meeting_work.active.is_none()
             && workbench.capture_stop.is_none()
             && workbench.dictation_stop.is_none(),
         "Finish active work, stop playback and turn off hold dictation before installing the update."
@@ -234,14 +241,12 @@ fn verify_app(mount: &Path, key: &str) -> Result<()> {
         }
     }
     ensure!(
-        apps.len() == 1
-            && apps[0].file_name() == "Parakeet Local.app"
-            && apps[0].file_type()?.is_dir(),
-        "The disk image must contain exactly one Parakeet Local app bundle"
+        apps.len() == 1 && apps[0].file_name() == "Jesinia.app" && apps[0].file_type()?.is_dir(),
+        "The disk image must contain exactly one Jesinia app bundle"
     );
     let app = apps[0].path();
     ensure!(
-        bundle_property(&app, "CFBundleIdentifier")? == "dev.caldwell.parakeet-local",
+        bundle_property(&app, "CFBundleIdentifier")? == "io.github.christopher-caldwell.Jesinia",
         "The disk image contains the wrong app bundle identifier"
     );
     ensure!(
@@ -276,10 +281,10 @@ fn install(
     let executable = File::open(bundle.join("Contents/MacOS").join(EXECUTABLES[0]))?;
     executable
         .try_lock()
-        .context("Another copy of Parakeet Local is installing an update")?;
+        .context("Another copy of Jesinia is installing an update")?;
     ensure!(
         bundle_property(bundle, "CFBundleShortVersionString")? == VERSION,
-        "This copy of Parakeet Local was already replaced. Reopen the app before updating."
+        "This copy of Jesinia was already replaced. Reopen the app before updating."
     );
     let name = bundle
         .file_name()
@@ -296,7 +301,7 @@ fn install(
     engine
         .install(artifact)?
         .restart_path
-        .context("Reopen Parakeet Local to finish updating")
+        .context("Reopen Jesinia to finish updating")
 }
 
 fn bundle_property(bundle: &Path, key: &str) -> Result<String> {
@@ -329,12 +334,12 @@ mod tests {
     #[ignore = "requires a packaged app and a locally signed newer DMG fixture"]
     fn verifies_and_installs_a_signed_dmg() -> Result<()> {
         let work = tempfile::tempdir()?;
-        let bundle = work.path().join("Parakeet Local.app");
-        let installed = std::env::var_os("PARAKEET_TEST_INSTALLED_APP").context("test app path")?;
+        let bundle = work.path().join("Jesinia.app");
+        let installed = std::env::var_os("JESINIA_TEST_INSTALLED_APP").context("test app path")?;
         command(Command::new("/usr/bin/ditto").arg(installed).arg(&bundle))?;
         let image =
-            PathBuf::from(std::env::var_os("PARAKEET_TEST_UPDATE_DMG").context("test DMG path")?);
-        let version = Version::parse(&std::env::var("PARAKEET_TEST_UPDATE_VERSION")?)?;
+            PathBuf::from(std::env::var_os("JESINIA_TEST_UPDATE_DMG").context("test DMG path")?);
+        let version = Version::parse(&std::env::var("JESINIA_TEST_UPDATE_VERSION")?)?;
         let signature = fs::read_to_string(image.with_extension("dmg.minisig"))?;
         let key = fs::read_to_string(bundle.join(KEY_PATH))?;
         let staging = tempfile::tempdir()?;
@@ -364,7 +369,7 @@ mod tests {
         let release = Release::new(version.clone(), asset).with_minisign_signature(signature);
         let artifact = engine.download(&release, |_, _| {})?;
         verify_payload(&artifact, key.trim(), &staging)?;
-        let parked = bundle.with_file_name(".Parakeet Local.app.old");
+        let parked = bundle.with_file_name(".Jesinia.app.old");
         fs::create_dir(&parked)?;
         assert!(install(&engine, &artifact, &bundle).is_err());
         assert!(parked.is_dir());

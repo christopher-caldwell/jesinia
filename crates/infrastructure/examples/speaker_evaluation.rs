@@ -1,7 +1,7 @@
 //! Extract public benchmark embeddings through the production local adapter.
-use parakeet_application::processing::{EmbeddingRequest, VoiceEmbeddings};
-use parakeet_domain::{AudioTrack, TrackKind};
-use parakeet_infrastructure::{
+use jesinia_application::processing::{EmbeddingRequest, VoiceEmbeddings};
+use jesinia_domain::{AudioTrack, TrackKind};
+use jesinia_infrastructure::{
     models::ModelFiles, priority::select_reservation, speech::LocalSpeech,
 };
 use serde::Deserialize;

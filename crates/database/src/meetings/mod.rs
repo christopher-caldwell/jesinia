@@ -1,6 +1,33 @@
 use super::*;
 use async_trait::async_trait;
-use parakeet_application::meeting::{MeetingFinalization, MeetingFinalizationWrites};
+use jesinia_application::meeting::{
+    MeetingFinalization, MeetingFinalizationWrites,
+    worker::{MEETING_DISCOVERY_PAGE_SIZE, MeetingDiscoveryCandidate, MeetingDiscoveryQueries},
+};
+
+#[async_trait]
+impl MeetingDiscoveryQueries for SqliteStore {
+    async fn unstarted_page(
+        &self,
+        after: Option<&str>,
+    ) -> Result<Vec<MeetingDiscoveryCandidate>, PersistenceError> {
+        let limit = MEETING_DISCOVERY_PAGE_SIZE as i64;
+        let rows = sqlx::query_file!("src/meetings/unstarted_page.sql", after, limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(PersistenceError::new)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| MeetingDiscoveryCandidate {
+                recording_id: row.recording_id,
+                plan: serde_json::from_str(&row.plan).map_err(|error| {
+                    ValidationError(format!("invalid saved finalization: {error}"))
+                }),
+            })
+            .collect())
+    }
+}
+
 #[async_trait]
 impl MeetingFinalizationWrites for SqliteStore {
     async fn replace_finalization(

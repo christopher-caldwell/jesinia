@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT format_version, payload, digest FROM content_removal_review_evidence WHERE review_id = ?1\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "format_version",
+        "ordinal": 0,
+        "type_info": "Integer"
+      },
+      {
+        "name": "payload",
+        "ordinal": 1,
+        "type_info": "Blob"
+      },
+      {
+        "name": "digest",
+        "ordinal": 2,
+        "type_info": "Blob"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "8cf715b3096eede201541426aab708fe30d68c1a874625ef3d8b6f98b59cf4a8"
+}

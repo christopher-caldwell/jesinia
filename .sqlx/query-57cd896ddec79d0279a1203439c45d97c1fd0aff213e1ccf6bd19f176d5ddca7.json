@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO content_protection (recording_id, keep_indefinitely)\nSELECT id, ?2\nFROM recordings\nWHERE id = ?1\nON CONFLICT (recording_id) DO UPDATE SET keep_indefinitely = excluded.keep_indefinitely\nRETURNING recording_id, keep_indefinitely AS \"keep_indefinitely!: bool\"\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "recording_id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "keep_indefinitely!: bool",
+        "ordinal": 1,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "57cd896ddec79d0279a1203439c45d97c1fd0aff213e1ccf6bd19f176d5ddca7"
+}

@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH RECURSIVE ids(position, recording_id) AS (\n    SELECT 0, json_extract(?1, '$[0]') WHERE json_array_length(?1) > 0\n    UNION ALL\n    SELECT position + 1, json_extract(?1, '$[' || (position + 1) || ']')\n    FROM ids\n    WHERE position + 1 < json_array_length(?1)\n)\nSELECT\n    ids.position AS \"position!: i64\",\n    CASE\n        WHEN exclusions.state = 'removed' THEN 'removed'\n        WHEN recordings.id IS NOT NULL THEN 'imported'\n        ELSE exclusions.state\n    END AS \"state!: String\"\nFROM ids\nLEFT JOIN capture_recovery_exclusions AS exclusions ON exclusions.recording_id = ids.recording_id\nLEFT JOIN recordings ON recordings.id = ids.recording_id\nWHERE exclusions.recording_id IS NOT NULL OR recordings.id IS NOT NULL\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "position!: i64",
+        "ordinal": 0,
+        "type_info": "Integer"
+      },
+      {
+        "name": "state!: String",
+        "ordinal": 1,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "483fdee732ab7f6b6edd89a58c686966cb2577f903fd0360fb0228ba6bad0f6f"
+}

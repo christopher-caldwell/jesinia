@@ -1,12 +1,18 @@
 //! Real SQLite/filesystem/ownership adapters with deterministic inference, not model accuracy tests.
+#[path = "fixtures/discard_preview.rs"]
+mod discard_preview;
+use discard_preview::discard_preview;
+
 use async_trait::async_trait;
-use parakeet_application::{
+use jesinia_application::{
     analysis::*, audio_locations::*, capture::*, meeting::*, processing::*, processing_control::*,
     speakers::*, *,
 };
-use parakeet_database::*;
-use parakeet_domain::{recognition::MatchPolicy, *};
-use parakeet_infrastructure::{audio::LocalAudioIdentity, jobs::FileProcessingOwnership};
+use jesinia_database::*;
+use jesinia_domain::{recognition::MatchPolicy, *};
+use jesinia_infrastructure::{
+    audio::LocalAudioIdentity, jobs::FileProcessingOwnership, native::NativeBridge,
+};
 use serde_json::json;
 use std::{
     path::Path,
@@ -79,6 +85,10 @@ struct Engine {
     residencies: Mutex<Vec<DictationResidency>>,
     warmed: Mutex<Vec<String>>,
     delay: AtomicBool,
+    stall_next: AtomicBool,
+    alternate_speaker: AtomicBool,
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 #[async_trait]
 impl SpeechProcessing for Engine {
@@ -110,6 +120,10 @@ impl SpeechProcessing for Engine {
             .lock()
             .unwrap()
             .push((track.id.clone(), request.model.clone()));
+        if self.stall_next.swap(false, Ordering::SeqCst) {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
         if self.delay.load(Ordering::SeqCst) {
             tokio::time::sleep(std::time::Duration::from_millis(120)).await;
         }
@@ -142,7 +156,12 @@ impl SpeechProcessing for Engine {
                 vec![SpeakerInterval {
                     start_ms: offset,
                     end_ms: offset + 8000,
-                    speaker: "anonymous-0".into(),
+                    speaker: if self.alternate_speaker.load(Ordering::SeqCst) {
+                        "anonymous-preview"
+                    } else {
+                        "anonymous-0"
+                    }
+                    .into(),
                     track_id: Some(track.id.clone()),
                 }]
             } else {
@@ -263,6 +282,8 @@ impl Fixture {
             store.clone(),
             engine.clone(),
             models.clone(),
+            store.clone(),
+            Arc::new(jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(&db)),
         ));
         let analysis = Arc::new(MeetingAnalysisService::new(
             store.clone(),
@@ -284,6 +305,11 @@ impl Fixture {
             bundle,
         }
     }
+    async fn import_without_transcript(&self) {
+        let mut bundle = self.bundle.clone();
+        bundle.segments.clear();
+        self.store.import(&bundle).await.unwrap();
+    }
     fn input(&self) -> AnalyzeMeetingInput {
         AnalyzeMeetingInput {
             recording_id: "r".into(),
@@ -292,12 +318,14 @@ impl Fixture {
         }
     }
     fn meeting(&self) -> MeetingService {
-        let capture = Arc::new(CaptureService::new(
+        self.meeting_with_capture(Arc::new(CaptureService::new(
             Arc::new(Capture {
                 bundle: self.bundle.clone(),
             }),
             self.store.clone(),
-        ));
+        )))
+    }
+    fn meeting_with_capture(&self, capture: Arc<CaptureService>) -> MeetingService {
         MeetingService::new(
             capture,
             self.store.clone(),
@@ -308,10 +336,291 @@ impl Fixture {
         )
         .with_analysis(self.analysis.clone())
     }
+
+    fn native_capture(&self) -> Arc<CaptureService> {
+        use jesinia_infrastructure::cleanup::{GuardedAudioWrites, StorageGate};
+        use std::os::unix::fs::PermissionsExt;
+
+        let bridge = self.tmp.path().join("fixture-bridge");
+        std::fs::write(
+            &bridge,
+            include_str!("../../../scripts/fixtures/meeting-capture.sh"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bridge, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Arc::new(CaptureService::new(
+            Arc::new(NativeBridge::new(bridge, self.tmp.path().to_owned())),
+            Arc::new(GuardedAudioWrites {
+                gate: StorageGate::for_database(&self.tmp.path().join("db")).unwrap(),
+                library: self.store.clone(),
+                locations: self.store.clone(),
+            }),
+        ))
+    }
+}
+
+fn native_meeting_input(microphone: bool, analysis: bool) -> RecordMeetingInput {
+    RecordMeetingInput {
+        capture: CaptureRecordingInput {
+            microphone_uid: microphone.then(|| "fixture-mic".into()),
+            system_audio: true,
+            title: "Fixture".into(),
+            duration: jesinia_application::capture::CaptureDuration::Timed { maximum_seconds: 1 },
+            app_fallback_title: false,
+            final_transcription: None,
+            release: None,
+        },
+        transcribe_after_stop: true,
+        analyze_speakers: analysis,
+    }
+}
+
+#[tokio::test]
+async fn capture_and_save_returns_durable_evidence_before_inference() {
+    use std::{fs::File, time::Duration};
+    use tokio::time::timeout;
+
+    let f = Fixture::new(false, false).await;
+    f.choose_meeting_model(Some("asr-meet"));
+    f.engine.stall_next.store(true, Ordering::SeqCst);
+    let service = Arc::new(f.meeting_with_capture(f.native_capture()));
+    let saved = timeout(
+        Duration::from_secs(10),
+        service.capture_and_save(
+            native_meeting_input(false, true),
+            Arc::new(AtomicBool::new(true)),
+        ),
+    )
+    .await
+    .expect("save must return without releasing inference")
+    .unwrap();
+    assert!(saved.pending_work);
+    assert_eq!(
+        saved.stop_reason,
+        Some(jesinia_application::capture::CaptureStopReason::UserStop)
+    );
+    assert!(saved.warnings.is_empty());
+    assert!(f.engine.calls.lock().unwrap().is_empty());
+
+    let read_pool = open_existing(&f.tmp.path().join("db")).await.unwrap();
+    let synchronous: i64 = sqlx::query_scalar("PRAGMA synchronous")
+        .fetch_one(&read_pool)
+        .await
+        .unwrap();
+    assert!(synchronous >= 2, "capture commits require SQLite FULL sync");
+    let reader = SqliteStore::new(read_pool);
+    let detail = reader.detail(&saved.recording_id).await.unwrap().unwrap();
+    assert_eq!(
+        detail.recording.metadata["capture"]["stop_reason"],
+        "user_stop"
+    );
+    assert!(detail.runs.is_empty());
+    assert_eq!(detail.recording.title(), "Fixture");
+    assert_eq!(detail.tracks.len(), 1);
+    let track = &detail.tracks[0];
+    assert_eq!(track.kind, TrackKind::System);
+    let bytes = std::fs::read(&track.path).unwrap();
+    assert_eq!((&bytes[..4], bytes.len()), (b"RIFF".as_slice(), 256044));
+    assert_eq!(track.duration_ms, Some(8000));
+    let pending = service.pending().await.unwrap();
+    let [plan] = pending.as_slice() else {
+        panic!("expected exactly one saved plan");
+    };
+    assert_eq!(
+        detail.recording.metadata["meeting_finalization"],
+        json!(plan)
+    );
+    assert_eq!(plan.recording_id, saved.recording_id);
+    assert_eq!(plan.status, "pending");
+    assert_eq!(plan.attempts, 0);
+    assert_eq!(plan.track_ids.as_slice(), std::slice::from_ref(&track.id));
+    assert_eq!(
+        (plan.model.as_str(), plan.model_revision.as_str()),
+        ("asr-meet", "1")
+    );
+    let recipe = plan.speaker_analysis.as_ref().unwrap();
+    assert_eq!(recipe.asr.id, plan.model);
+    assert_eq!(recipe.asr.revision, plan.model_revision);
+    assert_eq!(
+        (
+            recipe.diarization.id.as_str(),
+            recipe.diarization.revision.as_str()
+        ),
+        ("diari", "1")
+    );
+
+    f.choose_meeting_model(Some("asr-later"));
+    let worker = tokio::spawn({
+        let service = service.clone();
+        let id = saved.recording_id.clone();
+        async move {
+            service
+                .finalize(FinalizeMeetingInput { id, model: None })
+                .await
+        }
+    });
+    timeout(Duration::from_secs(10), f.engine.started.notified())
+        .await
+        .expect("pinned inference did not start");
+    assert!(!worker.is_finished());
+    assert!(
+        f.engine
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, m)| m == "asr-meet")
+    );
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .open(f.tmp.path().join("capture.lock"))
+        .unwrap();
+    lock.try_lock()
+        .expect("capture lease must be free during inference");
+    drop(lock);
+    let running = reader.detail(&saved.recording_id).await.unwrap().unwrap();
+    let checkpoint: MeetingFinalization =
+        serde_json::from_value(running.recording.metadata["meeting_finalization"].clone()).unwrap();
+    assert_eq!(checkpoint.id, plan.id);
+    assert_eq!(checkpoint.model_revision, plan.model_revision);
+    assert_eq!(checkpoint.speaker_analysis, plan.speaker_analysis);
+    assert_eq!(running.runs[0].status, "running");
+    assert_eq!(running.runs[0].model, plan.model);
+    assert_eq!(running.runs[0].model_revision, plan.model_revision);
+    assert_eq!(std::fs::read(&running.tracks[0].path).unwrap(), bytes);
+    f.engine.release.notify_one();
+    let completed = timeout(Duration::from_secs(10), worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(completed.status, "completed");
+    assert_eq!(completed.id, plan.id);
+    assert_eq!(
+        f.models_used(),
+        [used("asr-meet", true), used("diari", true)]
+    );
+}
+
+#[tokio::test]
+async fn failed_capture_import_leaves_recoverable_audio_without_publishing_a_recording() {
+    let f = Fixture::new(false, false).await;
+    let pool = open_existing(&f.tmp.path().join("db")).await.unwrap();
+    sqlx::query("CREATE TRIGGER reject_track BEFORE INSERT ON tracks BEGIN SELECT RAISE(ABORT, 'injected track import failure'); END")
+        .execute(&pool).await.unwrap();
+    let capture = f.native_capture();
+    let service = f.meeting_with_capture(capture.clone());
+    let error = service
+        .capture_and_save(
+            native_meeting_input(false, true),
+            Arc::new(AtomicBool::new(true)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), "persistence");
+    assert!(error.to_string().contains("injected track import failure"));
+    let reader = SqliteStore::new(pool.clone());
+    assert!(reader.list(None).await.unwrap().is_empty());
+    assert!(service.pending().await.unwrap().is_empty());
+    assert!(f.engine.calls.lock().unwrap().is_empty());
+
+    let directory = std::fs::read_dir(f.tmp.path().join("captures"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(
+        std::fs::metadata(directory.join("system-raw.caf"))
+            .unwrap()
+            .len(),
+        256044
+    );
+    let session: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(directory.join("session.json")).unwrap()).unwrap();
+    sqlx::query("DROP TRIGGER reject_track")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let recovery = CaptureRecoveryService::new(
+        Arc::new(NativeBridge::new("unused".into(), f.tmp.path().into())),
+        Arc::new(reader.clone()),
+        Arc::new(reader.clone()),
+        Arc::new(reader.clone()),
+    );
+    let RecoveredCapture::Imported { bundle: recovered } =
+        recovery.recover_directory(&directory).await.unwrap()
+    else {
+        panic!("expected the rolled-back capture to be imported");
+    };
+    let plan = service.pending().await.unwrap().pop().unwrap();
+    assert_eq!(plan.id, session["final_transcription"]["id"]);
+    assert_eq!(plan.recording_id, recovered.recording.id);
+    assert_eq!(
+        plan.speaker_analysis.map(|recipe| json!(recipe)).unwrap(),
+        session["final_transcription"]["speaker_analysis"]
+    );
+    assert_eq!(recovered.recording.metadata["state"], "recovered_partial");
+    assert!(
+        recovered
+            .tracks
+            .iter()
+            .any(|track| track.kind == TrackKind::System && track.available)
+    );
+    assert!(reader.detail(&plan.recording_id).await.unwrap().is_some());
+    assert!(f.engine.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn synchronous_record_retains_partial_capture_and_reports_the_missing_source() {
+    let f = Fixture::new(false, false).await;
+    let service = f.meeting_with_capture(f.native_capture());
+    let error = service
+        .record(
+            native_meeting_input(true, false),
+            Arc::new(AtomicBool::new(true)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), "incomplete");
+    let id = error.retained_recording_id().unwrap();
+    let detail = f.store.detail(id).await.unwrap().unwrap();
+    assert_eq!(
+        detail.recording.metadata["state"],
+        "partial_needs_inspection"
+    );
+    let microphone = detail
+        .tracks
+        .iter()
+        .find(|t| t.kind == TrackKind::Microphone)
+        .unwrap();
+    assert!(!microphone.available);
+    assert_eq!(microphone.start_offset_ms, None);
+    let system = detail
+        .tracks
+        .iter()
+        .find(|t| t.kind == TrackKind::System)
+        .unwrap();
+    assert!(system.available);
+    let plan = service.pending().await.unwrap().pop().unwrap();
+    assert_eq!(plan.recording_id, id);
+    assert_eq!(plan.track_ids.len(), 2);
+    assert!(plan.track_ids.contains(&microphone.id));
+    assert_eq!(
+        plan.failures[0].track_id.as_deref(),
+        Some(microphone.id.as_str())
+    );
+    assert_eq!(plan.completed[0].track_id, system.id);
+    assert_eq!(
+        *f.engine.calls.lock().unwrap(),
+        [(system.id.clone(), "asr".into())]
+    );
 }
 #[tokio::test]
 async fn anonymous_analysis_preserves_evidence_and_is_idempotent() {
-    let f = Fixture::new(true, true).await;
+    let f = Fixture::new(true, false).await;
+    f.import_without_transcript().await;
     let done = f.analysis.analyze(f.input()).await.unwrap();
     assert_eq!(done.status, "completed");
     assert_eq!(done.candidates.len(), 2);
@@ -342,7 +651,8 @@ async fn anonymous_analysis_preserves_evidence_and_is_idempotent() {
 }
 #[tokio::test]
 async fn only_the_runs_of_an_analysis_give_way_to_dictation() {
-    let f = Fixture::new(false, true).await;
+    let f = Fixture::new(false, false).await;
+    f.import_without_transcript().await;
     f.analysis.analyze(f.input()).await.unwrap();
     let standalone = RunProcessingInput {
         recording_id: "r".into(),
@@ -392,9 +702,31 @@ async fn partial_source_resume_keeps_coherent_publication_and_no_duplicate_compl
             .count(),
         1
     );
+    let detail = f.store.detail("r").await.unwrap().unwrap();
+    assert_eq!(detail.segments, f.bundle.segments);
+    use jesinia_application::transcripts::{CandidateState, TranscriptCandidateQueries};
+    let candidate = f.store.transcript_candidate("r").await.unwrap().unwrap();
+    assert_eq!(candidate.state, CandidateState::Ready);
     assert_eq!(
-        f.store.detail("r").await.unwrap().unwrap().segments.len(),
-        2
+        retried.configuration["transcript_candidate"]["candidate_id"],
+        candidate.id
+    );
+    assert_eq!(retried.configuration["retry_of_run_id"], failed_run.id);
+    assert!(
+        f.store
+            .list(Some("Synthetic words"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let library = LibraryService::new(
+        f.store.clone(),
+        f.store.clone(),
+        Arc::new(jesinia_infrastructure::artifacts::MacParakeetArtifacts),
+    );
+    assert_eq!(
+        library.export_text("r").await.unwrap().trim(),
+        "Imported baseline"
     );
     // A stale writer cannot replace a newer checkpoint.
     assert!(
@@ -455,7 +787,8 @@ async fn explicit_matching_stays_unknown_and_never_enrolls_predictions() {
 }
 #[tokio::test]
 async fn new_analysis_archives_receipt_and_keeps_corrections_and_original_runs() {
-    let f = Fixture::new(false, true).await;
+    let f = Fixture::new(false, false).await;
+    f.import_without_transcript().await;
     let first = f.analysis.analyze(f.input()).await.unwrap();
     let d = f.store.detail("r").await.unwrap().unwrap();
     let segment = &d.segments[0];
@@ -532,6 +865,9 @@ async fn workflow_lease_survives_caller_abort_and_excludes_other_controller() {
     }
     panic!("owned workflow did not settle");
 }
+struct FixtureCaptureLease;
+impl CaptureLease for FixtureCaptureLease {}
+
 struct Capture {
     bundle: ImportBundle,
 }
@@ -546,17 +882,11 @@ impl AudioCapture for Capture {
     async fn permissions(&self) -> Result<serde_json::Value, CapabilityError> {
         Ok(json!({}))
     }
-    async fn recoverable(&self) -> Result<serde_json::Value, CapabilityError> {
-        Ok(json!([]))
-    }
-    async fn recover(&self, _: &Path) -> Result<ImportBundle, CapabilityError> {
-        Ok(self.bundle.clone())
-    }
     async fn record(
         &self,
         request: &CaptureRecordingInput,
         _: Arc<AtomicBool>,
-    ) -> Result<ImportBundle, CapabilityError> {
+    ) -> Result<jesinia_application::capture::CapturedAudio, CapabilityError> {
         assert!(
             request
                 .final_transcription
@@ -565,7 +895,10 @@ impl AudioCapture for Capture {
                 .speaker_analysis
                 .is_some()
         );
-        Ok(self.bundle.clone())
+        Ok(jesinia_application::capture::CapturedAudio {
+            bundle: self.bundle.clone(),
+            lease: Box::new(FixtureCaptureLease),
+        })
     }
 }
 #[tokio::test]
@@ -580,7 +913,9 @@ async fn after_stop_intent_preflights_and_completes_shared_workflow() {
                     microphone_uid: None,
                     system_audio: true,
                     title: "Synthetic meeting".into(),
-                    maximum_seconds: 1,
+                    duration: jesinia_application::capture::CaptureDuration::Timed {
+                        maximum_seconds: 1,
+                    },
                     app_fallback_title: false,
                     final_transcription: None,
                     release: None,
@@ -629,7 +964,9 @@ async fn after_stop_analysis_failure_can_resume_through_finalization() {
                     microphone_uid: None,
                     system_audio: true,
                     title: "Synthetic meeting".into(),
-                    maximum_seconds: 1,
+                    duration: jesinia_application::capture::CaptureDuration::Timed {
+                        maximum_seconds: 1,
+                    },
                     app_fallback_title: false,
                     final_transcription: None,
                     release: None,
@@ -713,7 +1050,7 @@ async fn explicit_matching_can_suggest_fixture_identity_without_creating_more_ex
 }
 #[tokio::test]
 async fn wrong_model_role_refuses_capture_and_pending_analysis_protects_processing_files() {
-    use parakeet_application::storage::StorageQueries;
+    use jesinia_application::storage::StorageQueries;
     let f = Fixture::new(false, false).await;
     f.models.wrong.store(true, Ordering::SeqCst);
     assert!(
@@ -724,7 +1061,9 @@ async fn wrong_model_role_refuses_capture_and_pending_analysis_protects_processi
                         microphone_uid: None,
                         system_audio: true,
                         title: "Synthetic meeting".into(),
-                        maximum_seconds: 1,
+                        duration: jesinia_application::capture::CaptureDuration::Timed {
+                            maximum_seconds: 1
+                        },
                         app_fallback_title: false,
                         final_transcription: None,
                         release: None,
@@ -749,7 +1088,9 @@ async fn wrong_model_role_refuses_capture_and_pending_analysis_protects_processi
                         microphone_uid: None,
                         system_audio: true,
                         title: "Synthetic meeting".into(),
-                        maximum_seconds: 1,
+                        duration: jesinia_application::capture::CaptureDuration::Timed {
+                            maximum_seconds: 1
+                        },
                         app_fallback_title: false,
                         final_transcription: None,
                         release: None,
@@ -789,7 +1130,7 @@ async fn wrong_model_role_refuses_capture_and_pending_analysis_protects_processi
 }
 #[tokio::test]
 async fn cancellation_settles_analysis_as_interrupted_and_resume_reuses_prior_work() {
-    use parakeet_application::processing_control::RunControlWrites;
+    use jesinia_application::processing_control::RunControlWrites;
     let f = Fixture::new(false, true).await;
     f.engine.delay.store(true, Ordering::SeqCst);
     let analysis = f.analysis.clone();
@@ -814,35 +1155,85 @@ async fn cancellation_settles_analysis_as_interrupted_and_resume_reuses_prior_wo
     );
 }
 #[tokio::test]
-async fn abandoned_source_requires_owned_recovery_before_analysis_resume() {
-    use parakeet_application::jobs::{OWNERSHIP_PROTOCOL, ProcessingRecoveryService};
-    let f = Fixture::new(false, true).await;
+async fn abandoned_source_is_recovered_on_resume_only_after_its_lease_ends() {
+    use jesinia_application::{
+        jobs::{ProcessingOwnership, ProcessingQueries},
+        transcripts::{CandidateRunOwner, TranscriptCandidateWrites},
+    };
+    let f = Fixture::new(true, false).await;
+    f.import_without_transcript().await;
     *f.engine.fail.lock().unwrap() = Some("system:asr".into());
     let Err(AnalyzeMeetingError::Incomplete(plan)) = f.analysis.analyze(f.input()).await else {
         panic!("expected failure")
     };
     let detail = f.store.detail("r").await.unwrap().unwrap();
-    let mut abandoned = detail.runs[0].clone();
+    let prior = detail
+        .runs
+        .iter()
+        .find(|run| run.status == "failed")
+        .unwrap();
+    let owner: CandidateRunOwner =
+        serde_json::from_value(prior.configuration["transcript_candidate"].clone()).unwrap();
+    let mut abandoned = prior.clone();
     abandoned.id = new_id();
     abandoned.status = "running".into();
     abandoned.completed_at = None;
     abandoned.error = None;
-    abandoned.configuration["ownership_protocol"] = json!(OWNERSHIP_PROTOCOL);
-    f.store.start(&abandoned).await.unwrap();
+    abandoned.configuration["transcript_candidate"] = json!(null);
+    let lease = f
+        .ownership
+        .try_acquire(&abandoned.id)
+        .await
+        .unwrap()
+        .unwrap();
+    f.store
+        .start_candidate_run(&owner, &abandoned, Some(&prior.id))
+        .await
+        .unwrap();
     *f.engine.fail.lock().unwrap() = None;
     let calls = f.engine.calls.lock().unwrap().len();
     assert!(matches!(
         f.analysis.analyze(f.input()).await,
         Err(AnalyzeMeetingError::Incomplete(_))
     ));
-    assert_eq!(f.engine.calls.lock().unwrap().len(), calls);
-    let recovery =
-        ProcessingRecoveryService::new(f.store.clone(), f.store.clone(), f.ownership.clone());
     assert_eq!(
-        recovery.recover().await.unwrap().interrupted,
-        vec![abandoned.id]
+        f.store.run(&abandoned.id).await.unwrap().unwrap().status,
+        "running"
     );
-    assert_eq!(f.analysis.analyze(f.input()).await.unwrap().id, plan.id);
+    assert_eq!(f.engine.calls.lock().unwrap().len(), calls);
+
+    drop(lease); // Process died before terminal persistence.
+    let resumed = f.analysis.analyze(f.input()).await.unwrap();
+    assert_eq!(resumed.id, plan.id);
+    assert_eq!(
+        resumed.sources[0].transcription,
+        plan.sources[0].transcription
+    );
+    let recovered = f.store.run(&abandoned.id).await.unwrap().unwrap();
+    assert_eq!(recovered.status, "interrupted");
+    assert_eq!(
+        recovered.configuration["recovery"]["reason"],
+        "owner_lock_available"
+    );
+    let retried = f
+        .store
+        .run(resumed.sources[1].transcription.as_deref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retried.configuration["retry_of_run_id"], abandoned.id);
+    assert_eq!(
+        retried.configuration["transcript_candidate"],
+        recovered.configuration["transcript_candidate"]
+    );
+    let detail = f.store.detail("r").await.unwrap().unwrap();
+    assert_eq!(detail.segments.len(), 2);
+    assert!(
+        detail
+            .segments
+            .iter()
+            .any(|segment| segment.run_id == retried.id)
+    );
 }
 
 impl Fixture {
@@ -888,7 +1279,8 @@ async fn meeting_paths_use_the_meeting_model_and_a_saved_plan_stays_pinned() {
 
 #[tokio::test]
 async fn analysis_and_explicit_retranscription_follow_the_meeting_choice() {
-    let f = Fixture::new(false, true).await;
+    let f = Fixture::new(false, false).await;
+    f.import_without_transcript().await;
     f.choose_meeting_model(Some("asr-meet"));
     let analysis = f.analysis.analyze(f.input()).await.unwrap();
     assert_eq!(analysis.asr.id, "asr-meet");
@@ -905,6 +1297,45 @@ async fn analysis_and_explicit_retranscription_follow_the_meeting_choice() {
         .await
         .unwrap();
     assert_eq!(f.models_used().last(), Some(&used("asr", true)));
+}
+
+#[tokio::test]
+async fn youtube_uses_meeting_weights_without_enabling_meeting_assistance() {
+    use jesinia_application::{
+        processing::{ProcessingError, TranscribeRecordingError},
+        transcripts::TranscriptCandidateQueries,
+    };
+
+    let mut f = Fixture::new(false, false).await;
+    f.bundle.recording.source_kind = "youtube".into();
+    f.store.import(&f.bundle).await.unwrap();
+    assert!(!jesinia_application::meeting_assistance::is_meeting(
+        &f.bundle.recording
+    ));
+    for (choice, model, expected) in [
+        (Some("asr-meet"), "selected-asr", "asr-meet"),
+        (None, "selected-asr", "asr"),
+        (Some("asr-meet"), "asr-later", "asr-later"),
+    ] {
+        f.choose_meeting_model(choice);
+        let input = TranscribeRecordingInput {
+            id: "r".into(),
+            model: model.into(),
+        };
+        f.processing.recording(input.clone()).await.unwrap();
+        assert_eq!(f.models_used().last(), Some(&used(expected, true)));
+        let candidate = f.store.transcript_candidate("r").await.unwrap().unwrap();
+        assert_eq!(candidate.model, expected);
+        let calls = f.models_used();
+        assert!(matches!(
+            f.processing.recording(input).await,
+            Err(TranscribeRecordingError::Processing(
+                ProcessingError::Conflict(_)
+            ))
+        ));
+        assert_eq!(f.models_used(), calls);
+        assert!(discard_preview(&f.store, "r", &candidate.id).await);
+    }
 }
 
 #[tokio::test]
@@ -956,4 +1387,586 @@ async fn only_always_ready_warms_and_a_local_save_applies_at_once() {
     }
     assert_eq!(f.engine.warmed.lock().unwrap().len(), 1);
     owner.abort();
+}
+
+#[tokio::test]
+async fn staged_analysis_runs_embeddings_without_changing_current_attribution_or_corrections() {
+    use jesinia_application::transcripts::{CandidateState, TranscriptCandidateQueries};
+    let f = Fixture::new(false, false).await;
+    f.import_without_transcript().await;
+    let first = f.analysis.analyze(f.input()).await.unwrap();
+    let library = LibraryService::new(
+        f.store.clone(),
+        f.store.clone(),
+        Arc::new(jesinia_infrastructure::artifacts::MacParakeetArtifacts),
+    );
+    let published = library.show("r").await.unwrap();
+    assert_eq!(published.attributions.len(), 1);
+    assert!(
+        json!(published.attributions)
+            .to_string()
+            .contains("anonymous-0")
+    );
+    f.store
+        .correct(
+            &Correction {
+                id: "manual-text".into(),
+                segment_id: published.segments[0].id.clone(),
+                profile_id: None,
+                replacement_text: Some("Manual Current text".into()),
+                action: "text".into(),
+                created_at: now(),
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    let before = library.show("r").await.unwrap();
+    f.choose_meeting_model(Some("asr-meet"));
+    f.engine.alternate_speaker.store(true, Ordering::SeqCst);
+    let mut input = f.input();
+    input.new_run = true;
+    input.matching_policy = Some(MatchPolicy {
+        minimum_score: 0.9,
+        minimum_margin: 0.1,
+        minimum_examples: 2,
+    });
+    let preview = f.analysis.analyze(input).await.unwrap();
+    assert_ne!(
+        preview.sources[0].transcription,
+        first.sources[0].transcription
+    );
+    assert_eq!(preview.suggestions.len(), 1);
+    assert_eq!(f.engine.yielding_embeddings.load(Ordering::SeqCst), 1);
+    let candidate = f.store.transcript_candidate("r").await.unwrap().unwrap();
+    assert_eq!(candidate.state, CandidateState::Ready);
+    let after = library.show("r").await.unwrap();
+    let diary = after
+        .runs
+        .iter()
+        .find(|run| Some(&run.id) == preview.sources[0].diarization.as_ref())
+        .unwrap();
+    assert_eq!(diary.result["intervals"][0]["speaker"], "anonymous-preview");
+    assert_eq!(
+        diary.configuration["attribution_transcription_run_id"],
+        json!(preview.sources[0].transcription)
+    );
+    assert_eq!(before.segments, after.segments);
+    assert_eq!(json!(before.attributions), json!(after.attributions));
+    assert_eq!(json!(before.corrections), json!(after.corrections));
+    assert_eq!(
+        library.export_text("r").await.unwrap().trim(),
+        "Manual Current text"
+    );
+}
+
+struct LostAsrCheckpoint {
+    store: Arc<SqliteStore>,
+    completed_count: usize,
+}
+
+#[async_trait]
+impl MeetingAnalysisWrites for LostAsrCheckpoint {
+    async fn replace_analysis(
+        &self,
+        prior: Option<&MeetingAnalysis>,
+        next: &MeetingAnalysis,
+    ) -> Result<bool, PersistenceError> {
+        let count = |plan: &MeetingAnalysis| {
+            plan.sources
+                .iter()
+                .filter(|source| source.transcription.is_some())
+                .count()
+        };
+        if prior.is_some_and(|prior| count(prior) < self.completed_count)
+            && count(next) == self.completed_count
+        {
+            return Err(PersistenceError::new(std::io::Error::other(
+                "injected lost ASR plan checkpoint",
+            )));
+        }
+        self.store.replace_analysis(prior, next).await
+    }
+}
+
+#[tokio::test]
+async fn analysis_reopens_missing_checkpoints_before_and_after_candidate_consumption() {
+    use jesinia_application::transcripts::{
+        TranscriptCandidateQueries, TranscriptSelectionQueries,
+    };
+    for committed in [1, 2] {
+        let f = Fixture::new(true, false).await;
+        f.import_without_transcript().await;
+        let crash = MeetingAnalysisService::new(
+            f.store.clone(),
+            Arc::new(LostAsrCheckpoint {
+                store: f.store.clone(),
+                completed_count: committed,
+            }),
+            f.processing.clone(),
+            Arc::new(SpeakerService::new(
+                f.store.clone(),
+                f.store.clone(),
+                f.store.clone(),
+                f.engine.clone(),
+                f.models.clone(),
+                f.store.clone(),
+                Arc::new(
+                    jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
+                        &f.tmp.path().join("db"),
+                    ),
+                ),
+            )),
+            f.models.clone(),
+            Arc::new(LocalAudioIdentity),
+            f.ownership.clone(),
+        );
+        assert!(crash.analyze(f.input()).await.is_err());
+        drop(crash);
+
+        let reopened = Arc::new(SqliteStore::new(
+            open_existing(&f.tmp.path().join("db")).await.unwrap(),
+        ));
+        let detail = reopened.detail("r").await.unwrap().unwrap();
+        let plan = f.analysis.show("r").await.unwrap().unwrap();
+        assert_eq!(
+            plan.sources
+                .iter()
+                .filter(|source| source.transcription.is_some())
+                .count(),
+            committed - 1
+        );
+        assert_eq!(detail.runs.len(), committed);
+        let candidate_id = detail.runs[0].configuration["transcript_candidate"]["candidate_id"]
+            .as_str()
+            .unwrap();
+        assert!(detail.runs.iter().all(|run| {
+            run.configuration["meeting_analysis_id"] == plan.id
+                && run.configuration["transcript_candidate"]["candidate_id"] == candidate_id
+        }));
+        if committed == 1 {
+            let staged = reopened.transcript_candidate("r").await.unwrap().unwrap();
+            assert_eq!(staged.id, candidate_id);
+            assert!(detail.segments.is_empty());
+            assert!(
+                reopened
+                    .current_candidate_publication("r", candidate_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        } else {
+            assert!(reopened.transcript_candidate("r").await.unwrap().is_none());
+            assert_eq!(detail.segments.len(), 2);
+            assert!(
+                reopened
+                    .current_candidate_publication("r", candidate_id)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        let resume = MeetingAnalysisService::new(
+            reopened.clone(),
+            reopened.clone(),
+            f.processing.clone(),
+            Arc::new(SpeakerService::new(
+                reopened.clone(),
+                reopened.clone(),
+                reopened.clone(),
+                f.engine.clone(),
+                f.models.clone(),
+                reopened.clone(),
+                Arc::new(
+                    jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
+                        &f.tmp.path().join("db"),
+                    ),
+                ),
+            )),
+            f.models.clone(),
+            Arc::new(LocalAudioIdentity),
+            f.ownership.clone(),
+        );
+        let done = resume.analyze(f.input()).await.unwrap();
+        assert_eq!(done.id, plan.id);
+        assert_eq!(
+            done.sources[0].transcription.as_deref(),
+            Some(detail.runs[0].id.as_str())
+        );
+        assert_eq!(f.engine.calls.lock().unwrap().len(), 4);
+        let current = reopened.detail("r").await.unwrap().unwrap().segments;
+        assert_eq!(current.len(), 2);
+        assert_eq!(
+            reopened
+                .original_transcript("r")
+                .await
+                .unwrap()
+                .unwrap()
+                .segments
+                .unwrap(),
+            current
+        );
+        assert!(reopened.transcript_candidate("r").await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn analysis_recovers_accepted_sources_after_restore_and_refuses_discard_after_reopen() {
+    use jesinia_application::transcripts::*;
+
+    for decision in [CandidateDecision::Accept, CandidateDecision::Discard] {
+        let f = Fixture::new(true, true).await;
+        let crash = MeetingAnalysisService::new(
+            f.store.clone(),
+            Arc::new(LostAsrCheckpoint {
+                store: f.store.clone(),
+                completed_count: 2,
+            }),
+            f.processing.clone(),
+            Arc::new(SpeakerService::new(
+                f.store.clone(),
+                f.store.clone(),
+                f.store.clone(),
+                f.engine.clone(),
+                f.models.clone(),
+                f.store.clone(),
+                Arc::new(
+                    jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
+                        &f.tmp.path().join("db"),
+                    ),
+                ),
+            )),
+            f.models.clone(),
+            Arc::new(LocalAudioIdentity),
+            f.ownership.clone(),
+        );
+        assert!(crash.analyze(f.input()).await.is_err());
+        drop(crash);
+
+        let decisions = TranscriptDecisionService::new(f.store.clone(), f.store.clone());
+        let inspection = decisions.inspect("r").await.unwrap();
+        let request = DecideCandidateInput {
+            recording_id: "r".into(),
+            candidate_id: inspection.preview.unwrap().candidate.id,
+            expected_revision: inspection.selection.revision,
+            decision,
+        };
+        let receipt = decisions.decide_candidate(request.clone()).await.unwrap();
+        let pending = f.analysis.show("r").await.unwrap().unwrap();
+        assert_eq!(receipt.analysis_id.as_deref(), Some(pending.id.as_str()));
+        assert_eq!(receipt.run_ids.len(), 2);
+        assert_eq!(
+            pending
+                .sources
+                .iter()
+                .filter(|source| source.transcription.is_none())
+                .count(),
+            1
+        );
+        if decision == CandidateDecision::Accept {
+            assert!(
+                decisions
+                    .restore_original(RestoreOriginalInput {
+                        recording_id: "r".into(),
+                        expected_revision: receipt.resulting_revision,
+                    })
+                    .await
+                    .unwrap()
+                    .changed
+            );
+        }
+        assert_eq!(decisions.decide_candidate(request).await.unwrap(), receipt);
+        let reopened = Arc::new(SqliteStore::new(
+            open_existing(&f.tmp.path().join("db")).await.unwrap(),
+        ));
+        let resume = MeetingAnalysisService::new(
+            reopened.clone(),
+            reopened.clone(),
+            Arc::new(ProcessingService::new(
+                reopened.clone(),
+                reopened.clone(),
+                f.models.clone(),
+                f.engine.clone(),
+                reopened.clone(),
+                f.ownership.clone(),
+                reopened.clone(),
+            )),
+            Arc::new(SpeakerService::new(
+                reopened.clone(),
+                reopened.clone(),
+                reopened.clone(),
+                f.engine.clone(),
+                f.models.clone(),
+                reopened.clone(),
+                Arc::new(
+                    jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
+                        &f.tmp.path().join("db"),
+                    ),
+                ),
+            )),
+            f.models.clone(),
+            Arc::new(LocalAudioIdentity),
+            f.ownership.clone(),
+        );
+        for _ in 0..2 {
+            let result = resume.analyze(f.input()).await;
+            if decision == CandidateDecision::Accept {
+                let done = result.unwrap();
+                assert_eq!(done.id, pending.id);
+                assert_eq!(done.status, "completed");
+                assert!(done.sources.iter().all(|source| {
+                    source.diarization.is_some()
+                        && receipt
+                            .run_ids
+                            .contains(source.transcription.as_ref().unwrap())
+                }));
+            } else {
+                assert!(
+                    matches!(result, Err(AnalyzeMeetingError::Processing(ProcessingError::Conflict(message))) if message.contains("explicitly discarded"))
+                );
+            }
+        }
+        {
+            let calls = f.engine.calls.lock().unwrap();
+            assert_eq!(calls.iter().filter(|(_, model)| model == "asr").count(), 2);
+            assert_eq!(
+                calls.iter().filter(|(_, model)| model == "diari").count(),
+                if decision == CandidateDecision::Accept {
+                    2
+                } else {
+                    0
+                }
+            );
+        }
+        let detail = reopened.detail("r").await.unwrap().unwrap();
+        assert_eq!(detail.segments, f.bundle.segments);
+        assert_eq!(detail.recording.title(), "My title");
+        assert!(reopened.transcript_candidate("r").await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn notes_follow_effective_current_after_staging_decisions_attribution_and_restore() {
+    use jesinia_application::{meeting_assistance::*, transcripts::*};
+    use jesinia_domain::meeting_assistance::*;
+    use serde_json::Value;
+
+    #[derive(Default)]
+    struct Provider(Mutex<Vec<Value>>);
+    #[async_trait]
+    impl MeetingTextGeneration for Provider {
+        async fn check(&self, _: MeetingProvider) -> Result<Vec<String>, CapabilityError> {
+            Ok(vec![])
+        }
+        async fn generate(
+            &self,
+            _: &MeetingRoute,
+            _: &str,
+            data: &Value,
+            _: &Value,
+        ) -> Result<Value, CapabilityError> {
+            self.0.lock().unwrap().push(data.clone());
+            Ok(json!({"summary":"Fixture notes","decisions":[],"action_items":[],"notes":[]}))
+        }
+    }
+
+    let f = Fixture::new(false, false).await;
+    f.import_without_transcript().await;
+    let initial = f.analysis.analyze(f.input()).await.unwrap();
+    let library = Arc::new(LibraryService::new(
+        f.store.clone(),
+        f.store.clone(),
+        Arc::new(jesinia_infrastructure::artifacts::MacParakeetArtifacts),
+    ));
+    let provider = Arc::new(Provider::default());
+    let assistance = MeetingAssistanceService::new(
+        library.clone(),
+        f.store.clone(),
+        f.store.clone(),
+        f.store.clone(),
+        provider.clone(),
+        Arc::new(
+            jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
+                &f.tmp.path().join("db"),
+            ),
+        ),
+    );
+    let notes = || {
+        assistance.generate_notes(GenerateMeetingNotesInput {
+            recording_id: "r".into(),
+            template_id: None,
+        })
+    };
+    assert!(matches!(
+        notes().await,
+        Err(MeetingGenerationError::Disabled(_))
+    ));
+    assistance
+        .save_preferences(MeetingAssistancePreferences {
+            authorized: true,
+            automatic_notes: true,
+            automatic_titles: true,
+            route: Some(MeetingRoute {
+                provider: MeetingProvider::Codex,
+                model: String::new(),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let original = library.show("r").await.unwrap().segments[0].clone();
+    f.store
+        .create_profile(&SpeakerProfile {
+            id: "fixture-profile".into(),
+            name: "Confirmed Fixture Speaker".into(),
+            created_at: now(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        f.store
+            .correct(
+                &Correction {
+                    id: "original-correction".into(),
+                    segment_id: original.id.clone(),
+                    profile_id: Some("fixture-profile".into()),
+                    replacement_text: Some("Corrected original text".into()),
+                    action: "assign".into(),
+                    created_at: now(),
+                },
+                0
+            )
+            .await
+            .unwrap()
+    );
+    let original_notes = notes().await.unwrap();
+    assert!(!original_notes.stale);
+
+    let decisions = TranscriptDecisionService::new(f.store.clone(), f.store.clone());
+    let mut rerun = f.input();
+    rerun.new_run = true;
+    f.choose_meeting_model(Some("asr-meet"));
+    let mut accepted_plan = None;
+    for decision in [CandidateDecision::Discard, CandidateDecision::Accept] {
+        let staged = f.analysis.analyze(rerun.clone()).await.unwrap();
+        assert_ne!(
+            staged.sources[0].transcription,
+            initial.sources[0].transcription
+        );
+        assert!(!assistance.history("r").await.unwrap().revisions[0].stale);
+        let inspection = decisions.inspect("r").await.unwrap();
+        let request = DecideCandidateInput {
+            recording_id: "r".into(),
+            candidate_id: inspection.preview.unwrap().candidate.id,
+            expected_revision: inspection.selection.revision,
+            decision,
+        };
+        let receipt = decisions.decide_candidate(request.clone()).await.unwrap();
+        assert_eq!(decisions.decide_candidate(request).await.unwrap(), receipt);
+        let history = assistance.history("r").await.unwrap();
+        assert_eq!(
+            history.revisions[0].stale,
+            decision == CandidateDecision::Accept
+        );
+        assert!(history.automatic.is_empty());
+        assert_eq!(provider.0.lock().unwrap().len(), 1);
+        if decision == CandidateDecision::Accept {
+            accepted_plan = Some(staged);
+        }
+    }
+
+    let accepted = library.show("r").await.unwrap();
+    let accepted_plan = accepted_plan.unwrap();
+    assert_eq!(
+        Some(&accepted.segments[0].run_id),
+        accepted_plan.sources[0].transcription.as_ref()
+    );
+    assert_eq!(
+        accepted.attributions[0].state,
+        "anonymous_model_attribution"
+    );
+    let new_notes = notes().await.unwrap();
+    assert!(!new_notes.stale);
+    assert!(
+        f.store
+            .correct(
+                &Correction {
+                    id: "accepted-speaker".into(),
+                    segment_id: accepted.segments[0].id.clone(),
+                    profile_id: None,
+                    replacement_text: None,
+                    action: "unknown".into(),
+                    created_at: now(),
+                },
+                0
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        assistance
+            .history("r")
+            .await
+            .unwrap()
+            .revisions
+            .iter()
+            .all(|revision| revision.stale)
+    );
+    let revision = decisions.inspect("r").await.unwrap().selection.revision;
+    assert!(
+        decisions
+            .restore_original(RestoreOriginalInput {
+                recording_id: "r".into(),
+                expected_revision: revision,
+            })
+            .await
+            .unwrap()
+            .changed
+    );
+    assert_eq!(
+        f.analysis.analyze(f.input()).await.unwrap().id,
+        accepted_plan.id
+    );
+    let restored = library.show("r").await.unwrap();
+    assert_eq!(restored.segments, [original]);
+    assert_eq!(restored.recording.title(), "My title");
+    assert_eq!(restored.corrections.len(), 2);
+    assert_eq!(
+        restored.corrections[0].profile_id.as_deref(),
+        Some("fixture-profile")
+    );
+    let history = assistance.history("r").await.unwrap();
+    assert!(history.automatic.is_empty());
+    assert!(
+        history
+            .revisions
+            .iter()
+            .find(|r| r.saved.id == new_notes.saved.id)
+            .unwrap()
+            .stale
+    );
+    assert!(
+        !history
+            .revisions
+            .iter()
+            .find(|r| r.saved.id == original_notes.saved.id)
+            .unwrap()
+            .stale
+    );
+    let requests = provider.0.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0]["transcript"][0]["text"],
+        "Corrected original text"
+    );
+    assert_eq!(
+        requests[0]["transcript"][0]["speaker"],
+        "Confirmed Fixture Speaker"
+    );
+    assert_eq!(requests[1]["transcript"][0]["text"], "Synthetic words");
+    assert_eq!(
+        requests[1]["transcript"][0]["speaker"],
+        "Unidentified speaker 1"
+    );
 }

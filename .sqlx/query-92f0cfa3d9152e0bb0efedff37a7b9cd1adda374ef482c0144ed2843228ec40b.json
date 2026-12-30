@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE transcript_deletions SET completed_at_ms = ?2\nWHERE operation_id = ?1 AND completed_at_ms IS NULL\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "92f0cfa3d9152e0bb0efedff37a7b9cd1adda374ef482c0144ed2843228ec40b"
+}

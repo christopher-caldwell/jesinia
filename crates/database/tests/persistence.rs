@@ -1,11 +1,24 @@
-use parakeet_application::{
-    LibraryQueries, LibraryWrites,
+use jesinia_application::{
+    LibraryQueries, LibraryWrites, RecordingListEntryQueries,
     processing::RunWrites,
     speakers::{SpeakerQueries, SpeakerWrites},
+    transcripts::*,
 };
-use parakeet_database::*;
-use parakeet_domain::*;
+#[path = "fixtures/discard_preview.rs"]
+mod discard_preview;
+use discard_preview::discard_preview;
+
+use jesinia_database::*;
+use jesinia_domain::*;
 use serde_json::json;
+#[path = "fixtures/candidate_processing.rs"]
+mod candidate_processing;
+#[path = "fixtures/meeting_worker.rs"]
+mod meeting_worker;
+
+struct FixtureCaptureLease;
+impl jesinia_application::capture::CaptureLease for FixtureCaptureLease {}
+
 async fn database() -> (tempfile::TempDir, SqliteStore) {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().join("test.db");
@@ -85,7 +98,7 @@ async fn bad_import_rolls_back_and_concurrent_import_is_atomic() {
     assert_ne!(a.unwrap(), c.unwrap());
 }
 #[tokio::test]
-async fn completed_run_replaces_view_without_destroying_imported_evidence_or_corrections() {
+async fn unmarked_completion_retains_evidence_without_replacing_import_or_corrections() {
     let (_tmp, s) = database().await;
     s.import(&bundle()).await.unwrap();
     s.create_profile(&SpeakerProfile {
@@ -133,7 +146,8 @@ async fn completed_run_replaces_view_without_destroying_imported_evidence_or_cor
     s.finish(&run, &[segment]).await.unwrap();
     let d = s.detail("r").await.unwrap().unwrap();
     assert_eq!(d.segments.len(), 1);
-    assert_eq!(d.segments[0].id, "new");
+    assert_eq!(d.segments[0].id, "segment");
+    assert_eq!(s.segment("new").await.unwrap().unwrap().run_id, "run");
     assert_eq!(d.corrections.len(), 1);
     assert_eq!(
         s.segment("segment").await.unwrap().unwrap().text,
@@ -208,30 +222,30 @@ async fn concurrent_corrections_compare_and_append() {
 
 struct FixtureModels;
 #[async_trait::async_trait]
-impl parakeet_application::LocalModels for FixtureModels {
+impl jesinia_application::LocalModels for FixtureModels {
     async fn selection(
         &self,
-    ) -> Result<parakeet_application::ModelSelection, parakeet_application::CapabilityError> {
+    ) -> Result<jesinia_application::ModelSelection, jesinia_application::CapabilityError> {
         Ok(Default::default())
     }
     async fn list(
         &self,
-    ) -> Result<Vec<parakeet_application::ModelInfo>, parakeet_application::CapabilityError> {
+    ) -> Result<Vec<jesinia_application::ModelInfo>, jesinia_application::CapabilityError> {
         Ok(vec![])
     }
     async fn install(
         &self,
         _: &str,
-    ) -> Result<parakeet_application::ModelInfo, parakeet_application::CapabilityError> {
-        Err(parakeet_application::CapabilityError::message(
+    ) -> Result<jesinia_application::ModelInfo, jesinia_application::CapabilityError> {
+        Err(jesinia_application::CapabilityError::message(
             "test does not install",
         ))
     }
     async fn verify(
         &self,
         id: &str,
-    ) -> Result<parakeet_application::ModelInfo, parakeet_application::CapabilityError> {
-        Ok(parakeet_application::ModelInfo {
+    ) -> Result<jesinia_application::ModelInfo, jesinia_application::CapabilityError> {
+        Ok(jesinia_application::ModelInfo {
             experimental_word_timestamps: false,
             id: id.into(),
             category: "asr".into(),
@@ -244,27 +258,27 @@ impl parakeet_application::LocalModels for FixtureModels {
             detail: json!({}),
         })
     }
-    async fn select(&self, _: &str) -> Result<(), parakeet_application::CapabilityError> {
+    async fn select(&self, _: &str) -> Result<(), jesinia_application::CapabilityError> {
         Ok(())
     }
-    async fn select_embedding(&self, _: &str) -> Result<(), parakeet_application::CapabilityError> {
+    async fn select_embedding(&self, _: &str) -> Result<(), jesinia_application::CapabilityError> {
         Ok(())
     }
-    async fn remove(&self, _: &str) -> Result<(), parakeet_application::CapabilityError> {
+    async fn remove(&self, _: &str) -> Result<(), jesinia_application::CapabilityError> {
         Ok(())
     }
 }
 struct FixtureEngine;
 #[async_trait::async_trait]
-impl parakeet_application::processing::VoiceEmbeddings for FixtureEngine {
+impl jesinia_application::processing::VoiceEmbeddings for FixtureEngine {
     async fn embed(
         &self,
-        _: &parakeet_application::processing::EmbeddingRequest,
+        _: &jesinia_application::processing::EmbeddingRequest,
     ) -> Result<
-        parakeet_application::processing::EmbeddingOutput,
-        parakeet_application::CapabilityError,
+        jesinia_application::processing::EmbeddingOutput,
+        jesinia_application::CapabilityError,
     > {
-        Ok(parakeet_application::processing::EmbeddingOutput {
+        Ok(jesinia_application::processing::EmbeddingOutput {
             model: "test".into(),
             revision: "1".into(),
             vector: vec![1., 0.],
@@ -272,12 +286,13 @@ impl parakeet_application::processing::VoiceEmbeddings for FixtureEngine {
         })
     }
 }
+
 #[tokio::test]
 async fn teaching_from_a_current_assigned_turn_requires_exact_reviewed_audio() {
-    use parakeet_application::speakers::*;
+    use jesinia_application::speakers::*;
     use std::sync::Arc;
 
-    let (_tmp, store) = database().await;
+    let (tmp, store) = database().await;
     let mut fixture = bundle();
     fixture.tracks[0].available = true;
     fixture.segments[0].track_id = Some("track".into());
@@ -291,12 +306,21 @@ async fn teaching_from_a_current_assigned_turn_requires_exact_reviewed_audio() {
         store.clone(),
         Arc::new(FixtureEngine),
         Arc::new(FixtureModels),
+        store.clone(),
+        Arc::new(
+            jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
+                &tmp.path().join("test.db"),
+            ),
+        ),
     );
     let person = service.create("Public fixture").await.unwrap();
     let mut detail = store.detail("r").await.unwrap().unwrap();
     let segment = &detail.segments[0];
     let clip = detail.reviewed_voice_clip(segment).unwrap();
-    assert_eq!((clip.start_ms, clip.duration_ms), (1200, 4400));
+    assert_eq!(
+        (clip.interval.start_ms, clip.interval.duration_ms),
+        (1200, 4400)
+    );
     detail.attributions = reconciliation::reconcile(&detail.segments, &[]);
     detail.attributions[0].overlapping_speech = true;
     assert!(detail.reviewed_voice_clip(segment).is_err());
@@ -333,7 +357,7 @@ async fn teaching_from_a_current_assigned_turn_requires_exact_reviewed_audio() {
     ));
     input.confirmed = true;
     let mut changed = input.clone();
-    changed.clip.start_ms += 1;
+    changed.clip.interval.start_ms += 1;
     assert!(matches!(
         service.teach_turn(changed).await,
         Err(TeachSpeakerTurnError::Conflict(_))
@@ -355,17 +379,17 @@ async fn teaching_from_a_current_assigned_turn_requires_exact_reviewed_audio() {
 }
 
 #[async_trait::async_trait]
-impl parakeet_application::processing::SpeechProcessing for FixtureEngine {
+impl jesinia_application::processing::SpeechProcessing for FixtureEngine {
     async fn process(
         &self,
-        _: &parakeet_application::processing::RunProcessingInput,
+        _: &jesinia_application::processing::RunProcessingInput,
         _: &AudioTrack,
         _: &ProcessingRun,
-    ) -> Result<parakeet_application::processing::EngineOutput, parakeet_application::CapabilityError>
+    ) -> Result<jesinia_application::processing::EngineOutput, jesinia_application::CapabilityError>
     {
         let mut segment = bundle().segments.remove(0);
         segment.recording_id = "wrong-recording".into();
-        Ok(parakeet_application::processing::EngineOutput {
+        Ok(jesinia_application::processing::EngineOutput {
             segments: vec![segment],
             intervals: vec![],
             raw: json!({"mock":true}),
@@ -375,7 +399,7 @@ impl parakeet_application::processing::SpeechProcessing for FixtureEngine {
 }
 #[tokio::test]
 async fn invalid_model_output_settles_failed_without_publishing_segments() {
-    use parakeet_application::processing::*;
+    use jesinia_application::processing::*;
     use std::sync::Arc;
     let (_tmp, store) = database().await;
     let mut b = bundle();
@@ -389,7 +413,7 @@ async fn invalid_model_output_settles_failed_without_publishing_segments() {
         Arc::new(FixtureEngine),
         store.clone(),
         std::sync::Arc::new(
-            parakeet_infrastructure::jobs::FileProcessingOwnership::for_database(
+            jesinia_infrastructure::jobs::FileProcessingOwnership::for_database(
                 &_tmp.path().join("test.db"),
             )
             .unwrap(),
@@ -430,10 +454,10 @@ async fn invalid_model_output_settles_failed_without_publishing_segments() {
 }
 #[tokio::test]
 async fn suggestion_resolution_is_durable_atomic_and_never_enrolls_predictions() {
-    use parakeet_application::speakers::*;
-    use parakeet_domain::recognition::MatchPolicy;
+    use jesinia_application::speakers::*;
+    use jesinia_domain::recognition::MatchPolicy;
     use std::sync::Arc;
-    let (_tmp, store) = database().await;
+    let (tmp, store) = database().await;
     let mut b = bundle();
     b.segments[0].track_id = Some("track".into());
     b.segments[0].start_ms = Some(3000);
@@ -472,6 +496,12 @@ async fn suggestion_resolution_is_durable_atomic_and_never_enrolls_predictions()
         store.clone(),
         Arc::new(FixtureEngine),
         Arc::new(FixtureModels),
+        store.clone(),
+        Arc::new(
+            jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
+                &tmp.path().join("test.db"),
+            ),
+        ),
     );
     let s = service
         .suggest(SuggestSpeakerInput {
@@ -602,7 +632,7 @@ async fn suggestion_resolution_is_durable_atomic_and_never_enrolls_predictions()
 
 #[tokio::test]
 async fn cluster_edits_and_repeated_undo_preserve_original_runs() {
-    use parakeet_application::cluster_edits::*;
+    use jesinia_application::cluster_edits::*;
     use std::sync::Arc;
     let (_tmp, store) = database().await;
     store.import(&bundle()).await.unwrap();
@@ -642,7 +672,7 @@ async fn cluster_edits_and_repeated_undo_preserve_original_runs() {
         store.clone(),
         store.clone(),
         Arc::new(
-            parakeet_infrastructure::jobs::FileProcessingOwnership::for_database(
+            jesinia_infrastructure::jobs::FileProcessingOwnership::for_database(
                 &_tmp.path().join("test.db"),
             )
             .unwrap(),
@@ -731,87 +761,77 @@ async fn cluster_edits_and_repeated_undo_preserve_original_runs() {
 }
 
 #[derive(Default)]
-struct FixtureCapture(Vec<String>);
+struct FixtureCapture(Vec<String>, bool);
 #[async_trait::async_trait]
-impl parakeet_application::capture::AudioCapture for FixtureCapture {
+impl jesinia_application::capture::AudioCapture for FixtureCapture {
     fn current_status(&self) -> serde_json::Value {
         json!({"mock":true})
     }
-    async fn devices(&self) -> Result<serde_json::Value, parakeet_application::CapabilityError> {
+    async fn devices(&self) -> Result<serde_json::Value, jesinia_application::CapabilityError> {
         Ok(json!({"mock":true}))
     }
-    async fn permissions(
-        &self,
-    ) -> Result<serde_json::Value, parakeet_application::CapabilityError> {
+    async fn permissions(&self) -> Result<serde_json::Value, jesinia_application::CapabilityError> {
         Ok(json!({"mock":true}))
     }
     async fn record(
         &self,
-        _: &parakeet_application::capture::CaptureRecordingInput,
+        _: &jesinia_application::capture::CaptureRecordingInput,
         _: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<ImportBundle, parakeet_application::CapabilityError> {
+    ) -> Result<jesinia_application::capture::CapturedAudio, jesinia_application::CapabilityError>
+    {
         let mut b = bundle();
         b.tracks[0].available = true;
+        if self.1 {
+            b.segments.clear();
+        }
         b.warnings = self.0.clone();
-        Ok(b)
-    }
-    async fn recoverable(
-        &self,
-    ) -> Result<serde_json::Value, parakeet_application::CapabilityError> {
-        Ok(json!([]))
-    }
-    async fn recover(
-        &self,
-        _: &std::path::Path,
-    ) -> Result<ImportBundle, parakeet_application::CapabilityError> {
-        Err(parakeet_application::CapabilityError::message(
-            "no test recovery",
-        ))
+        Ok(jesinia_application::capture::CapturedAudio {
+            bundle: b,
+            lease: Box::new(FixtureCaptureLease),
+        })
     }
 }
 #[derive(Default)]
 struct InsertionSpy(std::sync::atomic::AtomicUsize);
 #[async_trait::async_trait]
-impl parakeet_application::dictation::TextInsertion for InsertionSpy {
+impl jesinia_application::dictation::TextInsertion for InsertionSpy {
     async fn insert(
         &self,
-        _: &parakeet_domain::gestures::InsertionTarget,
+        _: &jesinia_domain::gestures::InsertionTarget,
         _: &str,
         _: f64,
-    ) -> Result<
-        parakeet_application::dictation::InsertionReport,
-        parakeet_application::CapabilityError,
-    > {
+    ) -> Result<jesinia_application::dictation::InsertionReport, jesinia_application::CapabilityError>
+    {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(parakeet_application::dictation::InsertionReport {
+        Ok(jesinia_application::dictation::InsertionReport {
             method: "fixture".into(),
-            verification: "fixture".into(),
+            verification: "value_readback".into(),
             clipboard_status: None,
         })
     }
 }
 #[async_trait::async_trait]
-impl parakeet_application::settings::TextTransformation for InsertionSpy {
+impl jesinia_application::settings::TextTransformation for InsertionSpy {
     async fn transform(
         &self,
         _: &PromptProfile,
         _: &str,
-    ) -> Result<String, parakeet_application::CapabilityError> {
+    ) -> Result<String, jesinia_application::CapabilityError> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok("should not be reached".into())
     }
 }
 struct UncertainEngine;
 #[async_trait::async_trait]
-impl parakeet_application::processing::SpeechProcessing for UncertainEngine {
+impl jesinia_application::processing::SpeechProcessing for UncertainEngine {
     async fn process(
         &self,
-        _: &parakeet_application::processing::RunProcessingInput,
+        _: &jesinia_application::processing::RunProcessingInput,
         _: &AudioTrack,
         _: &ProcessingRun,
-    ) -> Result<parakeet_application::processing::EngineOutput, parakeet_application::CapabilityError>
+    ) -> Result<jesinia_application::processing::EngineOutput, jesinia_application::CapabilityError>
     {
-        Ok(parakeet_application::processing::EngineOutput {
+        Ok(jesinia_application::processing::EngineOutput {
             segments: vec![],
             intervals: vec![],
             raw: json!([{"text":"Potentially fabricated speech","evidence":{"uncertain_speech":true}}]),
@@ -822,14 +842,15 @@ impl parakeet_application::processing::SpeechProcessing for UncertainEngine {
 async fn dictate_fixture(
     cancel: bool,
     warnings: Vec<String>,
-    engine: std::sync::Arc<dyn parakeet_application::processing::SpeechProcessing>,
+    fresh: bool,
+    engine: std::sync::Arc<dyn jesinia_application::processing::SpeechProcessing>,
 ) -> (
     tempfile::TempDir,
     SqliteStore,
-    parakeet_application::dictation::DictationReceipt,
+    jesinia_application::dictation::DictationReceipt,
     usize,
 ) {
-    use parakeet_application::{capture::CaptureService, dictation::*, settings::*};
+    use jesinia_application::{capture::CaptureService, dictation::*, settings::*};
     use std::sync::Arc;
     let (tmp, store) = database().await;
     let store = Arc::new(store);
@@ -855,7 +876,7 @@ async fn dictate_fixture(
         .await
         .unwrap();
     let capture = Arc::new(CaptureService::new(
-        Arc::new(FixtureCapture(warnings)),
+        Arc::new(FixtureCapture(warnings, fresh)),
         store.clone(),
     ));
     let processing = controlled_service(&tmp, store.clone(), engine, store.clone(), store.clone());
@@ -876,7 +897,7 @@ async fn dictate_fixture(
         .dictate(
             DictateSpeechInput {
                 microphone_uid: "fixture-device".into(),
-                target: parakeet_domain::gestures::InsertionTarget {
+                target: jesinia_domain::gestures::InsertionTarget {
                     bundle_id: "com.example.fixture".into(),
                     process_id: 1,
                     element_token: "fixture".into(),
@@ -891,9 +912,9 @@ async fn dictate_fixture(
 }
 #[tokio::test]
 async fn cancelled_dictation_never_runs_models_ai_or_insertion() {
-    use parakeet_application::dictation::DictationQueries;
+    use jesinia_application::dictation::DictationQueries;
     let (_tmp, store, receipt, calls) =
-        dictate_fixture(true, vec![], std::sync::Arc::new(UncertainEngine)).await;
+        dictate_fixture(true, vec![], true, std::sync::Arc::new(UncertainEngine)).await;
     assert_eq!(calls, 0);
     assert_eq!(receipt.status, "cancelled");
     assert!(store.detail("r").await.unwrap().unwrap().runs.is_empty());
@@ -904,9 +925,9 @@ async fn cancelled_dictation_never_runs_models_ai_or_insertion() {
 }
 #[tokio::test]
 async fn uncertain_dictation_retains_text_without_ai_or_automatic_insertion() {
-    use parakeet_application::dictation::DictationQueries;
+    use jesinia_application::dictation::DictationQueries;
     let (_tmp, store, receipt, calls) =
-        dictate_fixture(false, vec![], std::sync::Arc::new(UncertainEngine)).await;
+        dictate_fixture(false, vec![], true, std::sync::Arc::new(UncertainEngine)).await;
     assert_eq!(calls, 0);
     assert_eq!(receipt.status, "retained_after_failure");
     assert_eq!(receipt.raw, "Potentially fabricated speech");
@@ -919,7 +940,7 @@ async fn uncertain_dictation_retains_text_without_ai_or_automatic_insertion() {
 
 #[tokio::test]
 async fn refused_or_unreleased_delivery_retains_text() {
-    use parakeet_application::{capture::*, dictation::*, settings::*, *};
+    use jesinia_application::{capture::*, dictation::*, settings::*, *};
     use std::sync::{Arc, Mutex};
     // Stands in for the helper, which makes every refusal and words its own reason.
     #[derive(Default)]
@@ -928,7 +949,7 @@ async fn refused_or_unreleased_delivery_retains_text() {
     impl TextInsertion for Refusing {
         async fn insert(
             &self,
-            _: &parakeet_domain::gestures::InsertionTarget,
+            _: &jesinia_domain::gestures::InsertionTarget,
             _: &str,
             expires_at: f64,
         ) -> Result<InsertionReport, CapabilityError> {
@@ -950,7 +971,7 @@ async fn refused_or_unreleased_delivery_retains_text() {
         let helper = Arc::new(Refusing::default());
         let service = DictationService::new(
             Arc::new(CaptureService::new(
-                Arc::new(FixtureCapture(vec![])),
+                Arc::new(FixtureCapture(vec![], true)),
                 s.clone(),
             )),
             controlled_service(
@@ -971,7 +992,7 @@ async fn refused_or_unreleased_delivery_retains_text() {
         }
         let input = DictateSpeechInput {
             microphone_uid: "fixture-device".into(),
-            target: parakeet_domain::gestures::InsertionTarget {
+            target: jesinia_domain::gestures::InsertionTarget {
                 bundle_id: "com.example.fixture".into(),
                 process_id: 1,
                 element_token: "fixture".into(),
@@ -989,30 +1010,30 @@ async fn refused_or_unreleased_delivery_retains_text() {
 
 struct FailingEngine;
 #[async_trait::async_trait]
-impl parakeet_application::processing::SpeechProcessing for FailingEngine {
+impl jesinia_application::processing::SpeechProcessing for FailingEngine {
     async fn process(
         &self,
-        _: &parakeet_application::processing::RunProcessingInput,
+        _: &jesinia_application::processing::RunProcessingInput,
         _: &AudioTrack,
         _: &ProcessingRun,
-    ) -> Result<parakeet_application::processing::EngineOutput, parakeet_application::CapabilityError>
+    ) -> Result<jesinia_application::processing::EngineOutput, jesinia_application::CapabilityError>
     {
-        Err(parakeet_application::CapabilityError::message(
+        Err(jesinia_application::CapabilityError::message(
             "synthetic recognition failure",
         ))
     }
 }
 struct SilentEngine;
 #[async_trait::async_trait]
-impl parakeet_application::processing::SpeechProcessing for SilentEngine {
+impl jesinia_application::processing::SpeechProcessing for SilentEngine {
     async fn process(
         &self,
-        _: &parakeet_application::processing::RunProcessingInput,
+        _: &jesinia_application::processing::RunProcessingInput,
         _: &AudioTrack,
         _: &ProcessingRun,
-    ) -> Result<parakeet_application::processing::EngineOutput, parakeet_application::CapabilityError>
+    ) -> Result<jesinia_application::processing::EngineOutput, jesinia_application::CapabilityError>
     {
-        Ok(parakeet_application::processing::EngineOutput {
+        Ok(jesinia_application::processing::EngineOutput {
             segments: vec![],
             intervals: vec![],
             raw: json!([]),
@@ -1022,11 +1043,11 @@ impl parakeet_application::processing::SpeechProcessing for SilentEngine {
 }
 #[tokio::test]
 async fn incomplete_capture_keeps_text_without_ai_or_insertion() {
-    use parakeet_application::{dictation::DictationQueries, processing::SpeechProcessing};
+    use jesinia_application::{dictation::DictationQueries, processing::SpeechProcessing};
     use std::sync::Arc;
     // The same text reaches AI and insertion when the capture is clean.
     let (_tmp, _, receipt, calls) =
-        dictate_fixture(false, vec![], Arc::new(ReviewGoodEngine)).await;
+        dictate_fixture(false, vec![], true, Arc::new(ReviewGoodEngine)).await;
     assert_eq!((receipt.status.as_str(), calls), ("inserted", 2));
     let cases: [(Arc<dyn SpeechProcessing>, &str, &str); 3] = [
         (
@@ -1039,7 +1060,7 @@ async fn incomplete_capture_keeps_text_without_ai_or_insertion() {
     ];
     for (engine, raw, detail) in cases {
         let (_tmp, store, receipt, calls) =
-            dictate_fixture(false, vec!["synthetic gap".into()], engine).await;
+            dictate_fixture(false, vec!["synthetic gap".into()], true, engine).await;
         assert_eq!(calls, 0, "automatic delivery with outcome {detail}");
         let saved = store.dictation(&receipt.id).await.unwrap().unwrap();
         assert_eq!(saved.status, "retained_after_failure");
@@ -1054,8 +1075,8 @@ async fn incomplete_capture_keeps_text_without_ai_or_insertion() {
 
 #[tokio::test]
 async fn cut_capture_settles_and_the_next_hold_inserts_once() {
-    use parakeet_application::{capture::*, dictation::*, settings::*, *};
-    use parakeet_domain::gestures::{InsertionTarget, Shortcut};
+    use jesinia_application::{capture::*, dictation::*, settings::*, *};
+    use jesinia_domain::gestures::{InsertionTarget, Shortcut};
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -1077,21 +1098,21 @@ async fn cut_capture_settles_and_the_next_hold_inserts_once() {
         async fn permissions(&self) -> Result<serde_json::Value, CapabilityError> {
             Ok(json!({}))
         }
-        async fn recoverable(&self) -> Result<serde_json::Value, CapabilityError> {
-            Ok(json!([]))
-        }
-        async fn recover(&self, _: &std::path::Path) -> Result<ImportBundle, CapabilityError> {
-            Err(CapabilityError::message("unused"))
-        }
         async fn record(
             &self,
             request: &CaptureRecordingInput,
             stop: Arc<AtomicBool>,
-        ) -> Result<ImportBundle, CapabilityError> {
+        ) -> Result<jesinia_application::capture::CapturedAudio, CapabilityError> {
             let mut b = bundle();
             b.tracks[0].available = true;
+            let capture = self.calls.fetch_add(1, Ordering::SeqCst);
+            b.recording.id = format!("dictation-{capture}");
+            b.recording.source_key = format!("fixture:dictation-{capture}");
+            b.tracks[0].id = format!("mic-{capture}");
+            b.tracks[0].recording_id.clone_from(&b.recording.id);
+            b.segments.clear();
             // The first capture ends on its own while the key is held.
-            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            if capture == 0 {
                 b.warnings.push("synthetic cut".into());
             } else {
                 while !stop.load(Ordering::SeqCst) {
@@ -1100,7 +1121,10 @@ async fn cut_capture_settles_and_the_next_hold_inserts_once() {
                 *self.released_at.lock().unwrap() =
                     request.release.as_ref().and_then(|at| at.get().copied());
             }
-            Ok(b)
+            Ok(jesinia_application::capture::CapturedAudio {
+                bundle: b,
+                lease: Box::new(FixtureCaptureLease),
+            })
         }
     }
     struct Gated {
@@ -1108,13 +1132,13 @@ async fn cut_capture_settles_and_the_next_hold_inserts_once() {
         gate: Arc<Semaphore>,
     }
     #[async_trait::async_trait]
-    impl parakeet_application::processing::SpeechProcessing for Gated {
+    impl jesinia_application::processing::SpeechProcessing for Gated {
         async fn process(
             &self,
-            input: &parakeet_application::processing::RunProcessingInput,
+            input: &jesinia_application::processing::RunProcessingInput,
             track: &AudioTrack,
             run: &ProcessingRun,
-        ) -> Result<parakeet_application::processing::EngineOutput, CapabilityError> {
+        ) -> Result<jesinia_application::processing::EngineOutput, CapabilityError> {
             self.entered.add_permits(1);
             self.gate.acquire().await.unwrap().forget();
             ReviewGoodEngine.process(input, track, run).await
@@ -1168,7 +1192,7 @@ async fn cut_capture_settles_and_the_next_hold_inserts_once() {
             self.0.lock().unwrap().push(expires_at);
             Ok(InsertionReport {
                 method: "fixture".into(),
-                verification: "fixture".into(),
+                verification: "value_readback".into(),
                 clipboard_status: None,
             })
         }
@@ -1263,13 +1287,13 @@ async fn cut_capture_settles_and_the_next_hold_inserts_once() {
 
 #[tokio::test]
 async fn job_recovery_preserves_active_legacy_and_prior_evidence() {
-    use parakeet_application::jobs::*;
+    use jesinia_application::jobs::*;
     use std::sync::Arc;
     let (tmp, store) = database().await;
     store.import(&bundle()).await.unwrap();
     let store = Arc::new(store);
     let ownership = Arc::new(
-        parakeet_infrastructure::jobs::FileProcessingOwnership::for_database(
+        jesinia_infrastructure::jobs::FileProcessingOwnership::for_database(
             &tmp.path().join("test.db"),
         )
         .unwrap(),
@@ -1331,7 +1355,7 @@ async fn job_recovery_preserves_active_legacy_and_prior_evidence() {
 
 #[tokio::test]
 async fn retry_links_new_run_and_refuses_live_completed_or_changed_model() {
-    use parakeet_application::{jobs::*, processing::*};
+    use jesinia_application::{jobs::*, processing::*};
     use std::sync::Arc;
     let (tmp, store) = database().await;
     let mut b = bundle();
@@ -1339,7 +1363,7 @@ async fn retry_links_new_run_and_refuses_live_completed_or_changed_model() {
     store.import(&b).await.unwrap();
     let store = Arc::new(store);
     let ownership = Arc::new(
-        parakeet_infrastructure::jobs::FileProcessingOwnership::for_database(
+        jesinia_infrastructure::jobs::FileProcessingOwnership::for_database(
             &tmp.path().join("test.db"),
         )
         .unwrap(),
@@ -1362,7 +1386,10 @@ async fn retry_links_new_run_and_refuses_live_completed_or_changed_model() {
         status: "running".into(),
         started_at: "now".into(),
         completed_at: None,
-        configuration: json!({"request":{"recording_id":"r","track_id":"track","model":"selected-asr","start_ms":0,"duration_ms":5000}}),
+        configuration: json!({
+            "request":{"recording_id":"r","track_id":"track","model":"selected-asr","start_ms":0,"duration_ms":5000},
+            "publication_group": "opaque legacy metadata",
+        }),
         result: json!({}),
         error: None,
     };
@@ -1380,6 +1407,15 @@ async fn retry_links_new_run_and_refuses_live_completed_or_changed_model() {
     assert_eq!(retried.status, "completed");
     assert_eq!(retried.configuration["retry_of_run_id"], prior.id);
     assert_eq!(retried.model, "fixture");
+    assert!(retried.configuration["publication_group"].is_null());
+    assert_eq!(
+        ProcessingQueries::run(&*store, &prior.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .configuration["publication_group"],
+        prior.configuration["publication_group"]
+    );
     assert_eq!(
         ProcessingQueries::run(&*store, &prior.id)
             .await
@@ -1409,8 +1445,8 @@ async fn retry_links_new_run_and_refuses_live_completed_or_changed_model() {
 
 #[tokio::test]
 async fn audio_relink_verifies_content_is_dry_run_safe_and_preserves_evidence() {
-    use parakeet_application::audio_locations::*;
-    use parakeet_infrastructure::audio::LocalAudioIdentity;
+    use jesinia_application::audio_locations::*;
+    use jesinia_infrastructure::audio::LocalAudioIdentity;
     use std::sync::Arc;
     let (tmp, store) = database().await;
     let original = tmp.path().join("original.wav");
@@ -1500,7 +1536,7 @@ async fn audio_relink_verifies_content_is_dry_run_safe_and_preserves_evidence() 
 
 #[tokio::test]
 async fn missing_unfingerprinted_audio_cannot_be_replaced_by_a_guess() {
-    use parakeet_application::audio_locations::*;
+    use jesinia_application::audio_locations::*;
     use std::sync::Arc;
     let (tmp, store) = database().await;
     store.import(&bundle()).await.unwrap();
@@ -1508,7 +1544,7 @@ async fn missing_unfingerprinted_audio_cannot_be_replaced_by_a_guess() {
     let service = AudioLocationService::new(
         store.clone(),
         store.clone(),
-        Arc::new(parakeet_infrastructure::audio::LocalAudioIdentity),
+        Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
     );
     let replacement = tmp.path().join("unrelated.wav");
     std::fs::write(&replacement, b"unrelated").unwrap();
@@ -1536,28 +1572,28 @@ struct MeetingEngine {
     text: Option<&'static str>,
 }
 #[async_trait::async_trait]
-impl parakeet_application::processing::SpeechProcessing for MeetingEngine {
+impl jesinia_application::processing::SpeechProcessing for MeetingEngine {
     async fn process(
         &self,
-        _: &parakeet_application::processing::RunProcessingInput,
+        _: &jesinia_application::processing::RunProcessingInput,
         track: &AudioTrack,
         run: &ProcessingRun,
-    ) -> Result<parakeet_application::processing::EngineOutput, parakeet_application::CapabilityError>
+    ) -> Result<jesinia_application::processing::EngineOutput, jesinia_application::CapabilityError>
     {
         self.calls.lock().unwrap().push(track.id.clone());
         let mut failure = self.fail_once.lock().unwrap();
         if failure.as_deref() == Some(track.id.as_str()) {
             *failure = None;
-            return Err(parakeet_application::CapabilityError::message(
+            return Err(jesinia_application::CapabilityError::message(
                 "injected source failure",
             ));
         }
-        Ok(parakeet_application::processing::EngineOutput {
+        Ok(jesinia_application::processing::EngineOutput {
             segments: self
                 .text
                 .into_iter()
                 .map(|text| TranscriptSegment {
-                    id: parakeet_application::new_id(),
+                    id: jesinia_application::new_id(),
                     recording_id: track.recording_id.clone(),
                     run_id: run.id.clone(),
                     track_id: Some(track.id.clone()),
@@ -1579,17 +1615,17 @@ fn meeting_service(
     tmp: &tempfile::TempDir,
     store: std::sync::Arc<SqliteStore>,
     engine: std::sync::Arc<MeetingEngine>,
-    writes: std::sync::Arc<dyn parakeet_application::meeting::MeetingFinalizationWrites>,
-) -> parakeet_application::meeting::MeetingService {
+    writes: std::sync::Arc<dyn jesinia_application::meeting::MeetingFinalizationWrites>,
+) -> jesinia_application::meeting::MeetingService {
     use std::sync::Arc;
     let ownership = Arc::new(
-        parakeet_infrastructure::jobs::FileProcessingOwnership::for_database(
+        jesinia_infrastructure::jobs::FileProcessingOwnership::for_database(
             &tmp.path().join("test.db"),
         )
         .unwrap(),
     );
     let models = Arc::new(FixtureModels);
-    let processing = Arc::new(parakeet_application::processing::ProcessingService::new(
+    let processing = Arc::new(jesinia_application::processing::ProcessingService::new(
         store.clone(),
         store.clone(),
         models.clone(),
@@ -1598,8 +1634,8 @@ fn meeting_service(
         ownership.clone(),
         store.clone(),
     ));
-    parakeet_application::meeting::MeetingService::new(
-        Arc::new(parakeet_application::capture::CaptureService::new(
+    jesinia_application::meeting::MeetingService::new(
+        Arc::new(jesinia_application::capture::CaptureService::new(
             Arc::new(FixtureCapture::default()),
             store.clone(),
         )),
@@ -1619,12 +1655,14 @@ async fn meeting_capture_saves_a_durable_plan_and_finalization_is_idempotent() {
     let service = meeting_service(&tmp, store.clone(), engine.clone(), store.clone());
     let report = service
         .record(
-            parakeet_application::meeting::RecordMeetingInput {
-                capture: parakeet_application::capture::CaptureRecordingInput {
+            jesinia_application::meeting::RecordMeetingInput {
+                capture: jesinia_application::capture::CaptureRecordingInput {
                     microphone_uid: None,
                     system_audio: true,
                     title: "Fixture capture".into(),
-                    maximum_seconds: 1,
+                    duration: jesinia_application::capture::CaptureDuration::Timed {
+                        maximum_seconds: 1,
+                    },
                     app_fallback_title: false,
                     final_transcription: None,
                     release: None,
@@ -1642,7 +1680,7 @@ async fn meeting_capture_saves_a_durable_plan_and_finalization_is_idempotent() {
     assert!(service.pending().await.unwrap().is_empty());
     assert_eq!(
         service
-            .finalize(parakeet_application::meeting::FinalizeMeetingInput {
+            .finalize(jesinia_application::meeting::FinalizeMeetingInput {
                 id: ("r").to_string(),
                 model: None
             })
@@ -1658,14 +1696,14 @@ async fn meeting_capture_saves_a_durable_plan_and_finalization_is_idempotent() {
     assert_eq!(d.runs[0].configuration["meeting_finalization_id"], first.id);
     assert!(
         service
-            .finalize(parakeet_application::meeting::FinalizeMeetingInput {
+            .finalize(jesinia_application::meeting::FinalizeMeetingInput {
                 id: ("r").to_string(),
                 model: Some(str::to_owned("different-model"))
             })
             .await
             .is_err()
     );
-    use parakeet_application::settings::{AudioPreferencesQueries, AudioPreferencesWrites};
+    use jesinia_application::settings::{AudioPreferencesQueries, AudioPreferencesWrites};
 
     let earlier: AudioPreferences = serde_json::from_value(json!({
         "microphone_uid": "selected-input",
@@ -1716,7 +1754,7 @@ async fn meeting_partial_failure_resumes_only_failed_sources_and_keeps_title() {
     *engine.fail_once.lock().unwrap() = Some("second".into());
     let service = meeting_service(&tmp, store.clone(), engine.clone(), store.clone());
     let error = service
-        .finalize(parakeet_application::meeting::FinalizeMeetingInput {
+        .finalize(jesinia_application::meeting::FinalizeMeetingInput {
             id: ("r").to_string(),
             model: None,
         })
@@ -1745,7 +1783,7 @@ async fn meeting_partial_failure_resumes_only_failed_sources_and_keeps_title() {
     service.set_dismissed("r", true).await.unwrap();
     store.rename("r", "User title survives").await.unwrap();
     let done = service
-        .finalize(parakeet_application::meeting::FinalizeMeetingInput {
+        .finalize(jesinia_application::meeting::FinalizeMeetingInput {
             id: ("r").to_string(),
             model: None,
         })
@@ -1781,19 +1819,19 @@ struct LostMeetingCheckpoint {
     writes: std::sync::atomic::AtomicUsize,
 }
 #[async_trait::async_trait]
-impl parakeet_application::meeting::MeetingFinalizationWrites for LostMeetingCheckpoint {
+impl jesinia_application::meeting::MeetingFinalizationWrites for LostMeetingCheckpoint {
     async fn replace_finalization(
         &self,
         id: &str,
-        expected: Option<&parakeet_application::meeting::MeetingFinalization>,
-        next: &parakeet_application::meeting::MeetingFinalization,
-    ) -> Result<bool, parakeet_application::PersistenceError> {
+        expected: Option<&jesinia_application::meeting::MeetingFinalization>,
+        next: &jesinia_application::meeting::MeetingFinalization,
+    ) -> Result<bool, jesinia_application::PersistenceError> {
         if self
             .writes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             == 2
         {
-            return Err(parakeet_application::PersistenceError::new(
+            return Err(jesinia_application::PersistenceError::new(
                 std::io::Error::other("injected checkpoint interruption"),
             ));
         }
@@ -1802,7 +1840,7 @@ impl parakeet_application::meeting::MeetingFinalizationWrites for LostMeetingChe
 }
 #[tokio::test]
 async fn meeting_checkpoint_loss_reuses_durable_run_and_refuses_an_active_owner() {
-    use parakeet_application::{jobs::ProcessingOwnership, meeting::MeetingFinalizationWrites};
+    use jesinia_application::{jobs::ProcessingOwnership, meeting::MeetingFinalizationWrites};
     use std::sync::Arc;
     let (tmp, store) = database().await;
     let mut b = bundle();
@@ -1817,7 +1855,7 @@ async fn meeting_checkpoint_loss_reuses_durable_run_and_refuses_an_active_owner(
     let service = meeting_service(&tmp, store.clone(), engine.clone(), writes);
     assert!(
         service
-            .finalize(parakeet_application::meeting::FinalizeMeetingInput {
+            .finalize(jesinia_application::meeting::FinalizeMeetingInput {
                 id: ("r").to_string(),
                 model: None
             })
@@ -1827,23 +1865,23 @@ async fn meeting_checkpoint_loss_reuses_durable_run_and_refuses_an_active_owner(
     let plan = service.pending().await.unwrap().remove(0);
     assert_eq!(plan.status, "running");
     assert!(plan.completed.is_empty());
-    let ownership = parakeet_infrastructure::jobs::FileProcessingOwnership::for_database(
+    let ownership = jesinia_infrastructure::jobs::FileProcessingOwnership::for_database(
         &tmp.path().join("test.db"),
     )
     .unwrap();
     let lease = ownership.try_acquire(&plan.id).await.unwrap().unwrap();
     assert!(matches!(
         service
-            .finalize(parakeet_application::meeting::FinalizeMeetingInput {
+            .finalize(jesinia_application::meeting::FinalizeMeetingInput {
                 id: ("r").to_string(),
                 model: None
             })
             .await,
-        Err(parakeet_application::meeting::FinalizeMeetingError::Conflict(_))
+        Err(jesinia_application::meeting::FinalizeMeetingError::Conflict(_))
     ));
     drop(lease);
     let done = service
-        .finalize(parakeet_application::meeting::FinalizeMeetingInput {
+        .finalize(jesinia_application::meeting::FinalizeMeetingInput {
             id: ("r").to_string(),
             model: None,
         })
@@ -1861,12 +1899,12 @@ async fn meeting_checkpoint_loss_reuses_durable_run_and_refuses_an_active_owner(
     );
     assert!(matches!(
         service
-            .finalize(parakeet_application::meeting::FinalizeMeetingInput {
+            .finalize(jesinia_application::meeting::FinalizeMeetingInput {
                 id: ("r").to_string(),
                 model: None
             })
             .await,
-        Err(parakeet_application::meeting::FinalizeMeetingError::Conflict(_))
+        Err(jesinia_application::meeting::FinalizeMeetingError::Conflict(_))
     ));
     assert!(
         !store
@@ -1890,7 +1928,7 @@ async fn meeting_missing_source_is_failure_even_when_playback_exists() {
     let engine = Arc::new(MeetingEngine::default());
     let service = meeting_service(&tmp, store.clone(), engine.clone(), store.clone());
     let error = service
-        .finalize(parakeet_application::meeting::FinalizeMeetingInput {
+        .finalize(jesinia_application::meeting::FinalizeMeetingInput {
             id: ("r").to_string(),
             model: None,
         })
@@ -1904,43 +1942,40 @@ async fn meeting_missing_source_is_failure_even_when_playback_exists() {
 
 struct MeetingRevisionRace(std::sync::atomic::AtomicUsize);
 #[async_trait::async_trait]
-impl parakeet_application::LocalModels for MeetingRevisionRace {
+impl jesinia_application::LocalModels for MeetingRevisionRace {
     async fn selection(
         &self,
-    ) -> Result<parakeet_application::ModelSelection, parakeet_application::CapabilityError> {
+    ) -> Result<jesinia_application::ModelSelection, jesinia_application::CapabilityError> {
         FixtureModels.selection().await
     }
     async fn list(
         &self,
-    ) -> Result<Vec<parakeet_application::ModelInfo>, parakeet_application::CapabilityError> {
+    ) -> Result<Vec<jesinia_application::ModelInfo>, jesinia_application::CapabilityError> {
         FixtureModels.list().await
     }
     async fn install(
         &self,
         id: &str,
-    ) -> Result<parakeet_application::ModelInfo, parakeet_application::CapabilityError> {
+    ) -> Result<jesinia_application::ModelInfo, jesinia_application::CapabilityError> {
         FixtureModels.install(id).await
     }
     async fn verify(
         &self,
         id: &str,
-    ) -> Result<parakeet_application::ModelInfo, parakeet_application::CapabilityError> {
+    ) -> Result<jesinia_application::ModelInfo, jesinia_application::CapabilityError> {
         let mut m = FixtureModels.verify(id).await?;
         if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2 {
             m.revision = "changed-between-preflight-and-start".into();
         }
         Ok(m)
     }
-    async fn select(&self, id: &str) -> Result<(), parakeet_application::CapabilityError> {
+    async fn select(&self, id: &str) -> Result<(), jesinia_application::CapabilityError> {
         FixtureModels.select(id).await
     }
-    async fn select_embedding(
-        &self,
-        id: &str,
-    ) -> Result<(), parakeet_application::CapabilityError> {
+    async fn select_embedding(&self, id: &str) -> Result<(), jesinia_application::CapabilityError> {
         FixtureModels.select_embedding(id).await
     }
-    async fn remove(&self, id: &str) -> Result<(), parakeet_application::CapabilityError> {
+    async fn remove(&self, id: &str) -> Result<(), jesinia_application::CapabilityError> {
         FixtureModels.remove(id).await
     }
 }
@@ -1954,13 +1989,13 @@ async fn meeting_revision_change_between_preflight_and_run_is_refused() {
     let store = Arc::new(store);
     let engine = Arc::new(MeetingEngine::default());
     let ownership = Arc::new(
-        parakeet_infrastructure::jobs::FileProcessingOwnership::for_database(
+        jesinia_infrastructure::jobs::FileProcessingOwnership::for_database(
             &tmp.path().join("test.db"),
         )
         .unwrap(),
     );
     let models = Arc::new(MeetingRevisionRace(std::sync::atomic::AtomicUsize::new(0)));
-    let processing = Arc::new(parakeet_application::processing::ProcessingService::new(
+    let processing = Arc::new(jesinia_application::processing::ProcessingService::new(
         store.clone(),
         store.clone(),
         models.clone(),
@@ -1969,8 +2004,8 @@ async fn meeting_revision_change_between_preflight_and_run_is_refused() {
         ownership.clone(),
         store.clone(),
     ));
-    let service = parakeet_application::meeting::MeetingService::new(
-        Arc::new(parakeet_application::capture::CaptureService::new(
+    let service = jesinia_application::meeting::MeetingService::new(
+        Arc::new(jesinia_application::capture::CaptureService::new(
             Arc::new(FixtureCapture::default()),
             store.clone(),
         )),
@@ -1981,7 +2016,7 @@ async fn meeting_revision_change_between_preflight_and_run_is_refused() {
         ownership,
     );
     let error = service
-        .finalize(parakeet_application::meeting::FinalizeMeetingInput {
+        .finalize(jesinia_application::meeting::FinalizeMeetingInput {
             id: ("r").to_string(),
             model: None,
         })
@@ -2002,27 +2037,27 @@ struct GatedControlEngine {
     active: std::sync::atomic::AtomicBool,
 }
 #[async_trait::async_trait]
-impl parakeet_application::processing::SpeechProcessing for GatedControlEngine {
+impl jesinia_application::processing::SpeechProcessing for GatedControlEngine {
     async fn process(
         &self,
-        _: &parakeet_application::processing::RunProcessingInput,
+        _: &jesinia_application::processing::RunProcessingInput,
         _: &AudioTrack,
         _: &ProcessingRun,
-    ) -> Result<parakeet_application::processing::EngineOutput, parakeet_application::CapabilityError>
+    ) -> Result<jesinia_application::processing::EngineOutput, jesinia_application::CapabilityError>
     {
         unreachable!("controlled test path")
     }
     async fn process_controlled(
         &self,
-        _: &parakeet_application::processing::RunProcessingInput,
+        _: &jesinia_application::processing::RunProcessingInput,
         track: &AudioTrack,
         run: &ProcessingRun,
-        control: parakeet_application::processing_control::ProcessingControl,
-    ) -> Result<parakeet_application::processing::EngineOutput, parakeet_application::CapabilityError>
+        control: jesinia_application::processing_control::ProcessingControl,
+    ) -> Result<jesinia_application::processing::EngineOutput, jesinia_application::CapabilityError>
     {
         self.active.store(true, std::sync::atomic::Ordering::SeqCst);
         control.publish(
-            parakeet_application::processing_control::ProcessingStage::Transcribing,
+            jesinia_application::processing_control::ProcessingStage::Transcribing,
             5000,
             Some(10000),
             1,
@@ -2032,7 +2067,7 @@ impl parakeet_application::processing::SpeechProcessing for GatedControlEngine {
         self.release.notified().await;
         self.active
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        Ok(parakeet_application::processing::EngineOutput {
+        Ok(jesinia_application::processing::EngineOutput {
             segments: vec![TranscriptSegment {
                 id: format!("{}:new", run.id),
                 recording_id: run.recording_id.clone(),
@@ -2054,18 +2089,18 @@ impl parakeet_application::processing::SpeechProcessing for GatedControlEngine {
 fn controlled_service(
     tmp: &tempfile::TempDir,
     store: std::sync::Arc<SqliteStore>,
-    engine: std::sync::Arc<dyn parakeet_application::processing::SpeechProcessing>,
-    writes: std::sync::Arc<dyn parakeet_application::processing::RunWrites>,
-    control: std::sync::Arc<dyn parakeet_application::processing_control::RunControlWrites>,
-) -> std::sync::Arc<parakeet_application::processing::ProcessingService> {
-    std::sync::Arc::new(parakeet_application::processing::ProcessingService::new(
+    engine: std::sync::Arc<dyn jesinia_application::processing::SpeechProcessing>,
+    candidates: std::sync::Arc<dyn TranscriptCandidateWrites>,
+    control: std::sync::Arc<dyn jesinia_application::processing_control::RunControlWrites>,
+) -> std::sync::Arc<jesinia_application::processing::ProcessingService> {
+    std::sync::Arc::new(jesinia_application::processing::ProcessingService::new(
         store.clone(),
-        writes,
+        store.clone(),
         std::sync::Arc::new(FixtureModels),
         engine,
-        store,
+        candidates,
         std::sync::Arc::new(
-            parakeet_infrastructure::jobs::FileProcessingOwnership::for_database(
+            jesinia_infrastructure::jobs::FileProcessingOwnership::for_database(
                 &tmp.path().join("test.db"),
             )
             .unwrap(),
@@ -2075,11 +2110,11 @@ fn controlled_service(
 }
 fn reservation(
     tmp: &tempfile::TempDir,
-) -> std::sync::Arc<dyn parakeet_infrastructure::priority::PriorityReservation> {
-    parakeet_infrastructure::priority::select_reservation(None, None, false, tmp.path()).unwrap()
+) -> std::sync::Arc<dyn jesinia_infrastructure::priority::PriorityReservation> {
+    jesinia_infrastructure::priority::select_reservation(None, None, false, tmp.path()).unwrap()
 }
-fn controlled_request() -> parakeet_application::processing::RunProcessingInput {
-    parakeet_application::processing::RunProcessingInput {
+fn controlled_request() -> jesinia_application::processing::RunProcessingInput {
+    jesinia_application::processing::RunProcessingInput {
         recording_id: "r".into(),
         track_id: "track".into(),
         model: "fixture".into(),
@@ -2089,7 +2124,7 @@ fn controlled_request() -> parakeet_application::processing::RunProcessingInput 
     }
 }
 async fn wait_settled(store: &SqliteStore, id: &str) -> ProcessingRun {
-    use parakeet_application::jobs::ProcessingQueries;
+    use jesinia_application::jobs::ProcessingQueries;
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let r = store.run(id).await.unwrap().unwrap();
@@ -2104,7 +2139,7 @@ async fn wait_settled(store: &SqliteStore, id: &str) -> ProcessingRun {
 }
 #[tokio::test]
 async fn cancelling_and_dropping_waiter_keeps_worker_owned_until_exit() {
-    use parakeet_application::{jobs::*, processing_control::*};
+    use jesinia_application::{jobs::*, processing_control::*};
     use std::sync::{Arc, atomic::Ordering};
     let (tmp, store) = database().await;
     let mut b = bundle();
@@ -2129,7 +2164,7 @@ async fn cancelling_and_dropping_waiter_keeps_worker_owned_until_exit() {
     waiter.abort();
     let _ = waiter.await;
     let ownership = Arc::new(
-        parakeet_infrastructure::jobs::FileProcessingOwnership::for_database(
+        jesinia_infrastructure::jobs::FileProcessingOwnership::for_database(
             &tmp.path().join("test.db"),
         )
         .unwrap(),
@@ -2154,25 +2189,51 @@ async fn cancelling_and_dropping_waiter_keeps_worker_owned_until_exit() {
 }
 struct TerminalCancellationRace(std::sync::Arc<SqliteStore>);
 #[async_trait::async_trait]
-impl parakeet_application::processing::RunWrites for TerminalCancellationRace {
-    async fn start(&self, r: &ProcessingRun) -> Result<(), parakeet_application::PersistenceError> {
-        self.0.start(r).await
-    }
-    async fn finish(
+impl TranscriptCandidateWrites for TerminalCancellationRace {
+    async fn create_transcript_candidate(
         &self,
-        r: &ProcessingRun,
-        s: &[TranscriptSegment],
-    ) -> Result<(), parakeet_application::PersistenceError> {
-        use parakeet_application::processing_control::RunControlWrites;
-        if r.status == "completed" {
-            assert!(self.0.request_cancellation(&r.id, "terminal-race").await?);
+        input: &CreateTranscriptCandidate,
+    ) -> Result<TranscriptCandidate, TranscriptCandidateError> {
+        self.0.create_transcript_candidate(input).await
+    }
+
+    async fn create_and_start_candidate_run(
+        &self,
+        input: &CreateTranscriptCandidate,
+        run: &ProcessingRun,
+    ) -> Result<(CandidateRunOwner, ProcessingRun), TranscriptCandidateError> {
+        self.0.create_and_start_candidate_run(input, run).await
+    }
+
+    async fn start_candidate_run(
+        &self,
+        owner: &CandidateRunOwner,
+        run: &ProcessingRun,
+        retry: Option<&str>,
+    ) -> Result<ProcessingRun, TranscriptCandidateError> {
+        self.0.start_candidate_run(owner, run, retry).await
+    }
+
+    async fn finish_candidate_run(
+        &self,
+        owner: &CandidateRunOwner,
+        run: &ProcessingRun,
+        segments: &[TranscriptSegment],
+    ) -> Result<CandidateSettlement, TranscriptCandidateError> {
+        use jesinia_application::processing_control::RunControlWrites;
+        if run.status == "completed" {
+            assert!(
+                self.0
+                    .request_cancellation(&run.id, "terminal-race")
+                    .await?
+            );
         }
-        self.0.finish(r, s).await
+        self.0.finish_candidate_run(owner, run, segments).await
     }
 }
 #[tokio::test]
 async fn cancellation_wins_atomic_completion_race_without_publishing_output() {
-    use parakeet_application::jobs::ProcessingQueries;
+    use jesinia_application::jobs::ProcessingQueries;
     use std::sync::Arc;
     let (tmp, store) = database().await;
     let mut b = bundle();
@@ -2188,7 +2249,9 @@ async fn cancellation_wins_atomic_completion_race_without_publishing_output() {
     );
     assert!(matches!(
         service.run(controlled_request()).await,
-        Err(parakeet_application::processing::ProcessingError::Cancelled(_))
+        Err(jesinia_application::processing::ProcessingError::Cancelled(
+            _
+        ))
     ));
     let d = store.detail("r").await.unwrap().unwrap();
     assert_eq!(d.runs[0].status, "interrupted");
@@ -2201,8 +2264,8 @@ async fn cancellation_wins_atomic_completion_race_without_publishing_output() {
 }
 #[tokio::test]
 async fn progress_is_monotonic_and_old_runs_refuse_cancellation() {
-    use parakeet_application::jobs::ProcessingQueries;
-    use parakeet_application::processing_control::*;
+    use jesinia_application::jobs::ProcessingQueries;
+    use jesinia_application::processing_control::*;
     use std::sync::Arc;
     let (_tmp, store) = database().await;
     store.import(&bundle()).await.unwrap();
@@ -2259,14 +2322,14 @@ struct BrokenProgress {
     failed: tokio::sync::Notify,
 }
 #[async_trait::async_trait]
-impl parakeet_application::processing_control::RunControlWrites for BrokenProgress {
+impl jesinia_application::processing_control::RunControlWrites for BrokenProgress {
     async fn save_progress(
         &self,
         _: &str,
-        _: &parakeet_application::processing_control::RunProgress,
-    ) -> Result<bool, parakeet_application::PersistenceError> {
+        _: &jesinia_application::processing_control::RunProgress,
+    ) -> Result<bool, jesinia_application::PersistenceError> {
         self.failed.notify_one();
-        Err(parakeet_application::PersistenceError::new(
+        Err(jesinia_application::PersistenceError::new(
             std::io::Error::other("injected progress storage failure"),
         ))
     }
@@ -2274,13 +2337,13 @@ impl parakeet_application::processing_control::RunControlWrites for BrokenProgre
         &self,
         id: &str,
         at: &str,
-    ) -> Result<bool, parakeet_application::PersistenceError> {
+    ) -> Result<bool, jesinia_application::PersistenceError> {
         self.store.request_cancellation(id, at).await
     }
 }
 #[tokio::test]
 async fn progress_write_failure_drains_worker_before_releasing_ownership() {
-    use parakeet_application::jobs::*;
+    use jesinia_application::jobs::*;
     use std::sync::{Arc, atomic::Ordering};
     let (tmp, store) = database().await;
     let mut b = bundle();
@@ -2306,7 +2369,7 @@ async fn progress_write_failure_drains_worker_before_releasing_ownership() {
     let id = store.pending_runs().await.unwrap()[0].id.clone();
     assert!(!task.is_finished());
     assert!(engine.active.load(Ordering::SeqCst));
-    let ownership = parakeet_infrastructure::jobs::FileProcessingOwnership::for_database(
+    let ownership = jesinia_infrastructure::jobs::FileProcessingOwnership::for_database(
         &tmp.path().join("test.db"),
     )
     .unwrap();
@@ -2314,7 +2377,7 @@ async fn progress_write_failure_drains_worker_before_releasing_ownership() {
     engine.release.notify_one();
     assert!(matches!(
         task.await.unwrap(),
-        Err(parakeet_application::processing::ProcessingError::Persistence(_))
+        Err(jesinia_application::processing::ProcessingError::Persistence(_))
     ));
     let run = store.run(&id).await.unwrap().unwrap();
     assert_eq!(run.status, "interrupted");
@@ -2324,7 +2387,7 @@ async fn progress_write_failure_drains_worker_before_releasing_ownership() {
 
 #[tokio::test]
 async fn cancellation_stops_remaining_sources_in_both_recording_workflows() {
-    use parakeet_application::{
+    use jesinia_application::{
         capture::CaptureService, jobs::ProcessingQueries, meeting::MeetingService,
         processing::TranscribeRecordingInput, processing_control::ProcessingControlService,
     };
@@ -2357,7 +2420,7 @@ async fn cancellation_stops_remaining_sources_in_both_recording_workflows() {
             Arc::new(FixtureModels),
             processing.clone(),
             Arc::new(
-                parakeet_infrastructure::jobs::FileProcessingOwnership::for_database(
+                jesinia_infrastructure::jobs::FileProcessingOwnership::for_database(
                     &tmp.path().join("test.db"),
                 )
                 .unwrap(),
@@ -2367,7 +2430,7 @@ async fn cancellation_stops_remaining_sources_in_both_recording_workflows() {
             if meeting {
                 assert!(
                     service
-                        .finalize(parakeet_application::meeting::FinalizeMeetingInput {
+                        .finalize(jesinia_application::meeting::FinalizeMeetingInput {
                             id: ("r").to_string(),
                             model: None
                         })
@@ -2419,12 +2482,12 @@ async fn cancellation_stops_remaining_sources_in_both_recording_workflows() {
 
 #[tokio::test]
 async fn storage_policy_defaults_is_versioned_and_read_only_preview_does_not_initialize_models() {
-    use parakeet_application::storage::*;
-    use parakeet_domain::storage::RetentionPolicy;
+    use jesinia_application::storage::*;
+    use jesinia_domain::storage::RetentionPolicy;
     use std::sync::Arc;
     let (tmp, store) = database().await;
     let store = Arc::new(store);
-    let inspection = Arc::new(parakeet_infrastructure::storage::LocalStorageInspection {
+    let inspection = Arc::new(jesinia_infrastructure::storage::LocalStorageInspection {
         root: tmp.path().into(),
         database: tmp.path().join("test.db"),
     });
@@ -2445,7 +2508,7 @@ async fn storage_policy_defaults_is_versioned_and_read_only_preview_does_not_ini
         completed_scratch_after_days: Some(30),
     };
     let saved = service
-        .save_policy(parakeet_application::storage::SaveRetentionPolicyInput {
+        .save_policy(jesinia_application::storage::SaveRetentionPolicyInput {
             policy: p,
             expected_revision: 0,
         })
@@ -2453,13 +2516,13 @@ async fn storage_policy_defaults_is_versioned_and_read_only_preview_does_not_ini
         .unwrap();
     assert_eq!(saved.revision, 1);
     let (a, b) = tokio::join!(
-        service.save_policy(parakeet_application::storage::SaveRetentionPolicyInput {
+        service.save_policy(jesinia_application::storage::SaveRetentionPolicyInput {
             policy: RetentionPolicy {
                 completed_scratch_after_days: Some(7)
             },
             expected_revision: 1
         }),
-        service.save_policy(parakeet_application::storage::SaveRetentionPolicyInput {
+        service.save_policy(jesinia_application::storage::SaveRetentionPolicyInput {
             policy: RetentionPolicy {
                 completed_scratch_after_days: Some(90)
             },
@@ -2470,7 +2533,7 @@ async fn storage_policy_defaults_is_versioned_and_read_only_preview_does_not_ini
     assert_eq!(service.policy().await.unwrap().revision, 2);
     assert!(matches!(
         service
-            .save_policy(parakeet_application::storage::SaveRetentionPolicyInput {
+            .save_policy(jesinia_application::storage::SaveRetentionPolicyInput {
                 policy: RetentionPolicy::default(),
                 expected_revision: 1
             })
@@ -2479,7 +2542,7 @@ async fn storage_policy_defaults_is_versioned_and_read_only_preview_does_not_ini
     ));
     assert!(
         service
-            .save_policy(parakeet_application::storage::SaveRetentionPolicyInput {
+            .save_policy(jesinia_application::storage::SaveRetentionPolicyInput {
                 policy: RetentionPolicy {
                     completed_scratch_after_days: Some(0)
                 },
@@ -2501,8 +2564,8 @@ async fn storage_policy_defaults_is_versioned_and_read_only_preview_does_not_ini
 
 #[tokio::test]
 async fn storage_preview_only_admits_old_owned_completed_scratch_without_losing_evidence() {
-    use parakeet_application::storage::*;
-    use parakeet_domain::storage::{RetentionPolicy, StorageProtection};
+    use jesinia_application::storage::*;
+    use jesinia_domain::storage::{RetentionPolicy, StorageProtection};
     use std::sync::Arc;
     let (tmp, store) = database().await;
     let audio = tmp.path().join("original.wav");
@@ -2563,7 +2626,7 @@ async fn storage_preview_only_admits_old_owned_completed_scratch_without_losing_
             }
             .into();
             run.completed_at = Some(match name {
-                "recent" => parakeet_application::now(),
+                "recent" => jesinia_application::now(),
                 "unresolved" => "not a timestamp".into(),
                 _ => "2020-01-02T00:00:00Z".into(),
             });
@@ -2647,7 +2710,7 @@ async fn storage_preview_only_admits_old_owned_completed_scratch_without_losing_
     let service = StorageService::new(
         store.clone(),
         store.clone(),
-        Arc::new(parakeet_infrastructure::storage::LocalStorageInspection {
+        Arc::new(jesinia_infrastructure::storage::LocalStorageInspection {
             root: tmp.path().into(),
             database: tmp.path().join("test.db"),
         }),
@@ -2713,7 +2776,7 @@ async fn storage_preview_only_admits_old_owned_completed_scratch_without_losing_
 
 #[tokio::test]
 async fn storage_accounting_separates_database_override_and_referenced_external_audio() {
-    use parakeet_application::storage::StorageService;
+    use jesinia_application::storage::StorageService;
     use std::sync::Arc;
     let (tmp, store) = database().await;
     let root = tmp.path().join("owned");
@@ -2729,7 +2792,7 @@ async fn storage_accounting_separates_database_override_and_referenced_external_
     let service = StorageService::new(
         store.clone(),
         store,
-        Arc::new(parakeet_infrastructure::storage::LocalStorageInspection {
+        Arc::new(jesinia_infrastructure::storage::LocalStorageInspection {
             root: root.clone(),
             database: tmp.path().join("test.db"),
         }),
@@ -2748,12 +2811,35 @@ async fn storage_accounting_separates_database_override_and_referenced_external_
     assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
 }
 
-#[tokio::test]
-async fn regression_excerpt_must_not_hide_existing_complete_transcript() {
-    let (_tmp, s) = database().await;
-    s.import(&bundle()).await.unwrap();
-    let mut run = ProcessingRun {
-        id: "full".into(),
+async fn start_fixture_asr(
+    store: &SqliteStore,
+    run: &ProcessingRun,
+    tracks: &[&str],
+    revision: i64,
+) -> (CandidateRunOwner, ProcessingRun) {
+    store
+        .create_and_start_candidate_run(
+            &CreateTranscriptCandidate {
+                recording_id: run.recording_id.clone(),
+                expected_revision: revision,
+                track_ids: tracks.iter().map(|track| (*track).into()).collect(),
+                model: run.model.clone(),
+                model_revision: run.model_revision.clone(),
+            },
+            run,
+        )
+        .await
+        .unwrap()
+}
+
+fn fixture_asr_run(
+    id: &str,
+    track: &str,
+    start_ms: i64,
+    duration_ms: Option<i64>,
+) -> ProcessingRun {
+    ProcessingRun {
+        id: id.into(),
         recording_id: "r".into(),
         kind: "transcription".into(),
         model: "fixture".into(),
@@ -2761,13 +2847,45 @@ async fn regression_excerpt_must_not_hide_existing_complete_transcript() {
         status: "running".into(),
         started_at: "2020-01-01T00:00:00Z".into(),
         completed_at: None,
-        configuration: json!({"track":{"id":"track"},"request":{"start_ms":0,"duration_ms":null}}),
+        configuration: json!({
+            "track": {"id":track},
+            "request": {"recording_id":"r","track_id":track,"model":"fixture","start_ms":start_ms,"duration_ms":duration_ms},
+            "ownership_protocol": jesinia_application::jobs::OWNERSHIP_PROTOCOL,
+            "control_protocol": jesinia_application::processing_control::CONTROL_PROTOCOL,
+        }),
         result: json!({}),
         error: None,
-    };
-    s.start(&run).await.unwrap();
+    }
+}
+
+async fn finish_fixture_asr(
+    store: &SqliteStore,
+    owner: &CandidateRunOwner,
+    mut run: ProcessingRun,
+    segments: &[TranscriptSegment],
+) -> CandidateSettlement {
     run.status = "completed".into();
     run.completed_at = Some("2020-01-01T00:00:01Z".into());
+    store
+        .finish_candidate_run(owner, &run, segments)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn regression_excerpt_must_not_hide_existing_complete_transcript() {
+    let (_tmp, s) = database().await;
+    let mut b = bundle();
+    b.segments.clear();
+    b.tracks[0].available = true;
+    s.import(&b).await.unwrap();
+    let (owner, run) = start_fixture_asr(
+        &s,
+        &fixture_asr_run("full", "track", 0, None),
+        &["track"],
+        0,
+    )
+    .await;
     let mut first = bundle().segments.remove(0);
     first.id = "full-first".into();
     first.run_id = "full".into();
@@ -2779,23 +2897,27 @@ async fn regression_excerpt_must_not_hide_existing_complete_transcript() {
     last.start_ms = Some(9000);
     last.end_ms = Some(10000);
     last.ordinal = 1;
-    s.finish(&run, &[first.clone(), last.clone()])
-        .await
-        .unwrap();
+    assert_eq!(
+        finish_fixture_asr(&s, &owner, run, &[first.clone(), last]).await,
+        CandidateSettlement::Initialized { revision: 1 }
+    );
     assert_eq!(s.detail("r").await.unwrap().unwrap().segments.len(), 2);
-    run.id = "excerpt".into();
-    run.status = "running".into();
-    run.completed_at = None;
-    run.configuration["request"] = json!({"start_ms":5000,"duration_ms":1000});
-    s.start(&run).await.unwrap();
-    run.status = "completed".into();
-    run.completed_at = Some("2020-01-01T00:00:02Z".into());
+    let (owner, run) = start_fixture_asr(
+        &s,
+        &fixture_asr_run("excerpt", "track", 5000, Some(1000)),
+        &["track"],
+        1,
+    )
+    .await;
     let mut excerpt = first;
     excerpt.id = "excerpt-only".into();
     excerpt.run_id = "excerpt".into();
     excerpt.start_ms = Some(5000);
     excerpt.end_ms = Some(6000);
-    s.finish(&run, &[excerpt]).await.unwrap();
+    assert_eq!(
+        finish_fixture_asr(&s, &owner, run, &[excerpt]).await,
+        CandidateSettlement::Staged(CandidateState::Ineligible)
+    );
     let visible = s.detail("r").await.unwrap().unwrap().segments;
     assert!(
         s.segment("full-last").await.unwrap().is_some(),
@@ -2810,34 +2932,35 @@ async fn regression_excerpt_must_not_hide_existing_complete_transcript() {
 
 struct NoRecordingSource;
 #[async_trait::async_trait]
-impl parakeet_application::RecordingSource for NoRecordingSource {
+impl jesinia_application::RecordingSource for NoRecordingSource {
     async fn discover(
         &self,
         _: &std::path::Path,
-    ) -> Result<parakeet_application::Discovery, parakeet_application::CapabilityError> {
-        Err(parakeet_application::CapabilityError::message("unused"))
+    ) -> Result<jesinia_application::Discovery, jesinia_application::CapabilityError> {
+        Err(jesinia_application::CapabilityError::message("unused"))
     }
     async fn import_file(
         &self,
         _: &std::path::Path,
-    ) -> Result<ImportBundle, parakeet_application::CapabilityError> {
-        Err(parakeet_application::CapabilityError::message("unused"))
+    ) -> Result<ImportBundle, jesinia_application::CapabilityError> {
+        Err(jesinia_application::CapabilityError::message("unused"))
     }
     async fn inspect_tracks(
         &self,
         _: &[AudioTrack],
-    ) -> Result<Vec<serde_json::Value>, parakeet_application::CapabilityError> {
-        Err(parakeet_application::CapabilityError::message("unused"))
+    ) -> Result<Vec<serde_json::Value>, jesinia_application::CapabilityError> {
+        Err(jesinia_application::CapabilityError::message("unused"))
     }
 }
 
 #[tokio::test]
 async fn regression_bounded_diarization_must_not_replace_full_attribution() {
-    use parakeet_application::{LibraryService, cluster_edits::*, speakers::SpeakerService};
+    use jesinia_application::{LibraryService, cluster_edits::*, speakers::SpeakerService};
     use std::sync::Arc;
     let (tmp, store) = database().await;
     let mut b = bundle();
     b.tracks[0].available = true;
+    b.segments.clear();
     store.import(&b).await.unwrap();
     let run = |id: &str, kind: &str, request: serde_json::Value| ProcessingRun {
         id: id.into(),
@@ -2853,9 +2976,13 @@ async fn regression_bounded_diarization_must_not_replace_full_attribution() {
         error: None,
     };
     let full_request = json!({"start_ms":0,"duration_ms":null});
-    let mut transcript = run("transcript", "transcription", full_request.clone());
-    store.start(&transcript).await.unwrap();
-    transcript.status = "completed".into();
+    let (owner, transcript) = start_fixture_asr(
+        &store,
+        &fixture_asr_run("transcript", "track", 0, None),
+        &["track"],
+        0,
+    )
+    .await;
     let mut early = bundle().segments.remove(0);
     early.id = "early".into();
     early.run_id = "transcript".into();
@@ -2867,7 +2994,10 @@ async fn regression_bounded_diarization_must_not_replace_full_attribution() {
     late.ordinal = 1;
     late.start_ms = Some(11000);
     late.end_ms = Some(12000);
-    store.finish(&transcript, &[early, late]).await.unwrap();
+    assert_eq!(
+        finish_fixture_asr(&store, &owner, transcript, &[early, late]).await,
+        CandidateSettlement::Initialized { revision: 1 }
+    );
     let interval = |start_ms, end_ms, speaker: &str| SpeakerInterval {
         start_ms,
         end_ms,
@@ -2910,6 +3040,12 @@ async fn regression_bounded_diarization_must_not_replace_full_attribution() {
         store.clone(),
         Arc::new(FixtureEngine),
         Arc::new(FixtureModels),
+        store.clone(),
+        Arc::new(
+            jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
+                &tmp.path().join("test.db"),
+            ),
+        ),
     );
     let candidates = speakers.candidates("r").await.unwrap();
     assert!(!candidates.is_empty());
@@ -2922,7 +3058,7 @@ async fn regression_bounded_diarization_must_not_replace_full_attribution() {
         store.clone(),
         store.clone(),
         Arc::new(
-            parakeet_infrastructure::jobs::FileProcessingOwnership::for_database(
+            jesinia_infrastructure::jobs::FileProcessingOwnership::for_database(
                 &tmp.path().join("test.db"),
             )
             .unwrap(),
@@ -2989,11 +3125,14 @@ async fn regression_bounded_diarization_must_not_replace_full_attribution() {
 
 #[tokio::test]
 async fn regression_scoped_transcript_read_matches_view_across_recordings() {
-    // library/segments.sql repeats the current_transcript_segments selection with
-    // the recording predicate moved inside it. Other recordings' runs must not leak
-    // into the per-track latest-run choice, the import fallback or the
-    // publication-group peer check.
-    async fn complete(s: &SqliteStore, recording: &str, configuration: serde_json::Value) {
+    // Both the scoped reader and the compatibility view must respect the
+    // recording boundary used by the legacy publication bridge.
+    async fn complete(
+        s: &SqliteStore,
+        pool: &sqlx::SqlitePool,
+        recording: &str,
+        configuration: serde_json::Value,
+    ) {
         let mut run = ProcessingRun {
             id: format!("{recording}-run"),
             recording_id: recording.into(),
@@ -3015,8 +3154,30 @@ async fn regression_scoped_transcript_read_matches_view_across_recordings() {
         segment.recording_id = recording.into();
         segment.run_id = run.id.clone();
         s.finish(&run, &[segment]).await.unwrap();
+        sqlx::query("INSERT INTO sync_legacy_transcript VALUES (?1, 0)")
+            .bind(recording)
+            .execute(pool)
+            .await
+            .unwrap();
     }
-    let (tmp, s) = database().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("test.db");
+    create_empty(&path).await.unwrap();
+    let pool = open_existing(&path).await.unwrap();
+    sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            sqlx::migrate!("./migrations")
+                .iter()
+                .filter(|migration| migration.version <= 11)
+                .cloned()
+                .collect(),
+        ),
+        ..sqlx::migrate::Migrator::DEFAULT
+    }
+    .run(&pool)
+    .await
+    .unwrap();
+    let s = SqliteStore::new(pool.clone());
     for id in ["a", "b", "c", "d", "e"] {
         let mut b = bundle();
         b.recording.id = id.into();
@@ -3032,23 +3193,25 @@ async fn regression_scoped_transcript_read_matches_view_across_recordings() {
         s.import(&b).await.unwrap();
     }
     // a and b: full-source runs with no track id; b's run is newer than a's.
-    complete(&s, "a", json!({})).await;
-    complete(&s, "b", json!({})).await;
+    complete(&s, &pool, "a", json!({})).await;
+    complete(&s, &pool, "b", json!({})).await;
     // c: imported evidence only.
     // d: a coordinated batch whose second source completed only under recording e.
     complete(
         &s,
+        &pool,
         "d",
         json!({"track":{"id":"d-1"},"publication_group":{"id":"g","track_ids":["d-1","d-2"]}}),
     )
     .await;
     complete(
         &s,
+        &pool,
         "e",
         json!({"track":{"id":"d-2"},"publication_group":{"id":"g","track_ids":["d-2"]}}),
     )
     .await;
-    let pool = open_existing(&tmp.path().join("test.db")).await.unwrap();
+    migrate(&path).await.unwrap();
     for (id, expected) in [
         ("a", "a-new"),
         ("b", "b-new"),
@@ -3101,24 +3264,47 @@ async fn regression_library_search_must_find_corrected_current_text() {
         1,
         "current corrected transcript is invisible to library search"
     );
+    for term in [
+        "ZEBRA-CORRECTED-TOKEN",
+        "ORIGINAL TITLE",
+        "Original evidence",
+        "absent",
+    ] {
+        let scoped = s
+            .recording_list_entry("r", Some(term))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            scoped.matches_search,
+            !s.list(Some(term)).await.unwrap().is_empty(),
+            "{term}"
+        );
+    }
+    assert!(
+        s.recording_list_entry("missing", None)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 struct ReviewGoodEngine;
 #[async_trait::async_trait]
-impl parakeet_application::processing::SpeechProcessing for ReviewGoodEngine {
+impl jesinia_application::processing::SpeechProcessing for ReviewGoodEngine {
     async fn process(
         &self,
-        _: &parakeet_application::processing::RunProcessingInput,
+        _: &jesinia_application::processing::RunProcessingInput,
         track: &AudioTrack,
         run: &ProcessingRun,
-    ) -> Result<parakeet_application::processing::EngineOutput, parakeet_application::CapabilityError>
+    ) -> Result<jesinia_application::processing::EngineOutput, jesinia_application::CapabilityError>
     {
         let mut segment = bundle().segments.remove(0);
         segment.id = format!("{}-segment", run.id);
         segment.recording_id = run.recording_id.clone();
         segment.run_id = run.id.clone();
         segment.track_id = Some(track.id.clone());
-        Ok(parakeet_application::processing::EngineOutput {
+        Ok(jesinia_application::processing::EngineOutput {
             segments: vec![segment],
             intervals: vec![],
             raw: json!([{"text":"synthetic fixture"}]),
@@ -3147,7 +3333,7 @@ async fn regression_full_transcription_must_report_missing_authoritative_source(
         s.clone(),
     );
     let result = service
-        .recording(parakeet_application::processing::TranscribeRecordingInput {
+        .recording(jesinia_application::processing::TranscribeRecordingInput {
             id: "r".into(),
             model: "fixture".into(),
         })
@@ -3160,8 +3346,8 @@ async fn regression_full_transcription_must_report_missing_authoritative_source(
 
 #[tokio::test]
 async fn regression_shortcut_stream_failure_must_cancel_active_capture() {
-    use parakeet_application::{capture::*, dictation::*, settings::*, *};
-    use parakeet_domain::gestures::{InsertionTarget, Shortcut};
+    use jesinia_application::{capture::*, dictation::*, settings::*, *};
+    use jesinia_domain::gestures::{InsertionTarget, Shortcut};
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -3181,17 +3367,11 @@ async fn regression_shortcut_stream_failure_must_cancel_active_capture() {
         async fn permissions(&self) -> Result<serde_json::Value, CapabilityError> {
             Ok(json!({}))
         }
-        async fn recoverable(&self) -> Result<serde_json::Value, CapabilityError> {
-            Ok(json!([]))
-        }
-        async fn recover(&self, _: &std::path::Path) -> Result<ImportBundle, CapabilityError> {
-            Err(CapabilityError::message("unused review capability"))
-        }
         async fn record(
             &self,
             _: &CaptureRecordingInput,
             stop: Arc<AtomicBool>,
-        ) -> Result<ImportBundle, CapabilityError> {
+        ) -> Result<jesinia_application::capture::CapturedAudio, CapabilityError> {
             *self.stop.lock().unwrap() = Some(stop.clone());
             self.started.notify_one();
             while !stop.load(Ordering::SeqCst) {
@@ -3344,7 +3524,7 @@ async fn regression_shortcut_stream_failure_must_cancel_active_capture() {
 
 #[tokio::test]
 async fn source_catalog_reads_foreign_legacy_and_live_wal_without_changing_source() {
-    use parakeet_application::LegacyCatalog;
+    use jesinia_application::LegacyCatalog;
     use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
     for text_uuid in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
@@ -3382,7 +3562,7 @@ async fn source_catalog_reads_foreign_legacy_and_live_wal_without_changing_sourc
         let before_db = std::fs::read(&path).unwrap();
         let wal = path.with_file_name("source.db-wal");
         let before_wal = std::fs::read(&wal).unwrap();
-        let rows = parakeet_database::MacParakeetCatalog
+        let rows = jesinia_database::MacParakeetCatalog
             .read(&path)
             .await
             .unwrap();
@@ -3399,7 +3579,7 @@ async fn source_catalog_reads_foreign_legacy_and_live_wal_without_changing_sourc
             0
         );
         assert!(
-            parakeet_database::open_existing(&path).await.is_err(),
+            jesinia_database::open_existing(&path).await.is_err(),
             "destination ownership guard remains strict"
         );
         pool.close().await;
@@ -3419,7 +3599,7 @@ async fn source_catalog_reads_foreign_legacy_and_live_wal_without_changing_sourc
         .await
         .unwrap();
     assert!(
-        parakeet_database::MacParakeetCatalog
+        jesinia_database::MacParakeetCatalog
             .read(&path)
             .await
             .unwrap_err()
@@ -3433,44 +3613,56 @@ async fn coordinated_transcription_publishes_all_sources_together_and_search_ign
     let (_tmp, s) = database().await;
     let mut b = bundle();
     b.tracks[0].available = true;
+    let mut second = b.tracks[0].clone();
+    second.id = "second".into();
+    second.kind = TrackKind::Microphone;
+    b.tracks.push(second);
+    let mut segment = b.segments.remove(0);
     s.import(&b).await.unwrap();
-    let mut run = ProcessingRun {
-        id: "batch-a".into(),
-        recording_id: "r".into(),
-        kind: "transcription".into(),
-        model: "fixture".into(),
-        model_revision: "v1".into(),
-        status: "running".into(),
-        started_at: "now".into(),
-        completed_at: None,
-        configuration: json!({"track":{"id":"track"},"request":{"start_ms":0},"publication_group":{"id":"batch","track_ids":["track","second"]}}),
-        result: json!({}),
-        error: None,
-    };
-    let mut segment = b.segments[0].clone();
+    let (owner, first) = start_fixture_asr(
+        &s,
+        &fixture_asr_run("batch-a", "track", 0, None),
+        &["track", "second"],
+        0,
+    )
+    .await;
     segment.id = "new-a".into();
-    segment.run_id = run.id.clone();
+    segment.run_id = first.id.clone();
+    segment.track_id = Some("track".into());
     segment.text = "new batch token".into();
-    s.start(&run).await.unwrap();
-    run.status = "completed".into();
-    run.completed_at = Some("now".into());
-    s.finish(&run, &[segment.clone()]).await.unwrap();
     assert_eq!(
-        s.detail("r").await.unwrap().unwrap().segments[0].id,
-        "segment",
-        "unfinished group must keep baseline"
+        finish_fixture_asr(&s, &owner, first, &[segment.clone()]).await,
+        CandidateSettlement::Staged(CandidateState::Staging)
     );
+    assert!(s.detail("r").await.unwrap().unwrap().segments.is_empty());
     assert!(s.list(Some("new batch token")).await.unwrap().is_empty());
-    run.id = "batch-b".into();
-    run.status = "running".into();
-    run.configuration["track"]["id"] = json!("second");
-    s.start(&run).await.unwrap();
+    assert!(
+        !s.recording_list_entry("r", Some("new batch token"))
+            .await
+            .unwrap()
+            .unwrap()
+            .matches_search
+    );
+    let second_owner = CandidateRunOwner {
+        candidate_id: owner.candidate_id,
+        track_id: "second".into(),
+    };
+    let second = s
+        .start_candidate_run(
+            &second_owner,
+            &fixture_asr_run("batch-b", "second", 0, None),
+            None,
+        )
+        .await
+        .unwrap();
     segment.id = "new-b".into();
-    segment.run_id = run.id.clone();
-    run.status = "completed".into();
-    s.finish(&run, &[segment]).await.unwrap();
+    segment.run_id = second.id.clone();
+    segment.track_id = Some("second".into());
+    assert_eq!(
+        finish_fixture_asr(&s, &second_owner, second, &[segment]).await,
+        CandidateSettlement::Initialized { revision: 1 }
+    );
     assert_eq!(s.detail("r").await.unwrap().unwrap().segments.len(), 2);
-    assert!(s.list(Some("Original evidence")).await.unwrap().is_empty());
     // Correction snapshots and Undo agree with the Domain resolver's current text.
     s.correct(
         &Correction {
@@ -3506,16 +3698,32 @@ async fn coordinated_transcription_publishes_all_sources_together_and_search_ign
             .is_empty()
     );
     assert_eq!(s.list(Some("new batch token")).await.unwrap().len(), 1);
+    for term in [
+        "Original evidence",
+        "changed unique text",
+        "new batch token",
+    ] {
+        let scoped = s
+            .recording_list_entry("r", Some(term))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            scoped.matches_search,
+            !s.list(Some(term)).await.unwrap().is_empty(),
+            "{term}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn meeting_assistance_waits_for_local_success_and_does_not_hold_finalize() {
-    use parakeet_application::{
+    use jesinia_application::{
         meeting::{AutomaticMeetingEvent, FinalizeMeetingInput},
         meeting_assistance::*,
         *,
     };
-    use parakeet_domain::meeting_assistance::*;
+    use jesinia_domain::meeting_assistance::*;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -3530,8 +3738,8 @@ async fn meeting_assistance_waits_for_local_success_and_does_not_hold_finalize()
     }
     #[async_trait::async_trait]
     impl MeetingTextGeneration for Remote {
-        async fn check(&self, _: MeetingProvider) -> Result<(), CapabilityError> {
-            Ok(())
+        async fn check(&self, _: MeetingProvider) -> Result<Vec<String>, CapabilityError> {
+            Ok(vec![])
         }
         async fn generate(
             &self,
@@ -3569,12 +3777,13 @@ async fn meeting_assistance_waits_for_local_success_and_does_not_hold_finalize()
     });
     let mut source = bundle();
     source.tracks[0].available = true;
+    source.segments.clear();
     store.import(&source).await.unwrap();
     let provider = Arc::new(Remote::default());
     let library = Arc::new(LibraryService::new(
         store.clone(),
         store.clone(),
-        Arc::new(parakeet_infrastructure::artifacts::MacParakeetArtifacts),
+        Arc::new(jesinia_infrastructure::artifacts::MacParakeetArtifacts),
     ));
     let service = Arc::new(MeetingAssistanceService::new(
         library,
@@ -3582,6 +3791,11 @@ async fn meeting_assistance_waits_for_local_success_and_does_not_hold_finalize()
         store.clone(),
         store.clone(),
         provider.clone(),
+        Arc::new(
+            jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
+                &tmp.path().join("test.db"),
+            ),
+        ),
     ));
     service
         .save_preferences(MeetingAssistancePreferences {
@@ -3652,4 +3866,36 @@ async fn meeting_assistance_waits_for_local_success_and_does_not_hold_finalize()
     assert_eq!(generated.saved.notes.summary, "Prepared the release.");
     assert_eq!(meeting.finalize(request).await.unwrap(), report);
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn detail_orders_tied_and_untimed_segments_after_streaming() {
+    let (_tmp, store) = database().await;
+    let mut fixture = bundle();
+    let template = fixture.segments.pop().unwrap();
+    for (id, start_ms, ordinal) in [
+        ("untimed", None, 0),
+        ("later", Some(200), 0),
+        ("b", Some(100), 2),
+        ("a", Some(100), 2),
+        ("first", Some(100), 1),
+    ] {
+        fixture.segments.push(TranscriptSegment {
+            id: id.into(),
+            start_ms,
+            end_ms: start_ms.map(|ms| ms + 10),
+            ordinal,
+            ..template.clone()
+        });
+    }
+    store.import(&fixture).await.unwrap();
+    let detail = store.detail("r").await.unwrap().unwrap();
+    assert_eq!(
+        detail
+            .segments
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "a", "b", "later", "untimed"]
+    );
 }

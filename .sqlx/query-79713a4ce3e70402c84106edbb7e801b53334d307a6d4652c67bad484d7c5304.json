@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH page AS MATERIALIZED (\n    SELECT id, CASE WHEN length(CAST(data AS BLOB)) <= 524288\n                         AND json_type(data, '$.files') = 'array'\n                         AND json_array_length(data, '$.files') BETWEEN 1 AND 128\n                    THEN data END AS bounded\n    FROM cleanup_reviews\n    WHERE id >= coalesce(?2, '') AND id IS NOT ?2\n    ORDER BY id LIMIT ?3\n), matches AS MATERIALIZED (\n    SELECT p.id, json_group_array(f.key) AS ordinals\n    FROM page p CROSS JOIN json_each(p.bounded, '$.files') f\n    CROSS JOIN runs r ON r.id = CASE WHEN f.type = 'object' THEN json_extract(f.value, '$.run_id') END\n    WHERE r.recording_id = ?1 AND f.type = 'object'\n    GROUP BY p.id\n)\nSELECT p.id AS \"id!: String\", p.bounded IS NULL AS \"unresolved!: bool\",\n       CASE WHEN m.ordinals IS NOT NULL THEN p.bounded END AS \"review?: String\",\n       m.ordinals AS \"ordinals?: String\"\nFROM page p LEFT JOIN matches m ON m.id = p.id\nORDER BY p.id\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!: String",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "unresolved!: bool",
+        "ordinal": 1,
+        "type_info": "Integer"
+      },
+      {
+        "name": "review?: String",
+        "ordinal": 2,
+        "type_info": "Null"
+      },
+      {
+        "name": "ordinals?: String",
+        "ordinal": 3,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      true,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "79713a4ce3e70402c84106edbb7e801b53334d307a6d4652c67bad484d7c5304"
+}

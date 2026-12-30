@@ -52,6 +52,9 @@ impl Workbench {
                 return;
             }
         };
+        let Some(source) = d.tracks.iter().find(|source| source.id == track).cloned() else {
+            return;
+        };
         let service = self.speakers.clone();
         let profile_id = profile.clone();
         let input = EnrollSpeakerInput {
@@ -65,7 +68,7 @@ impl Workbench {
         self.task(
             "Extracting local verified embedding",
             async move {
-                service.enroll(input).await?;
+                service.enroll_reviewed(input, source).await?;
                 let examples = service.examples(Some(&profile_id)).await?;
                 Ok(Update::Examples(profile_id, examples))
             },
@@ -74,84 +77,104 @@ impl Workbench {
     }
 
     fn verified_examples(&self, cx: &mut Context<Self>) -> Div {
-        let mut content = div().flex().flex_col().gap_2();
-        for (index, example) in self.examples.iter().enumerate() {
-            let e = example.clone();
-            let remove = example.id.clone();
-            let profile = example.profile_id.clone();
-            let rebuild = example.id.clone();
-            let rebuild_profile = profile.clone();
-            let may_rebuild = self.using_redimnet()
-                && example.model != parakeet_application::speakers::REDIMNET2_B2;
-            content = content.child(
+        let rows =
+            self.examples.iter().enumerate().map(|(index, example)| {
+                let e = example.clone();
+                let remove = example.id.clone();
+                let profile = example.profile_id.clone();
+                let rebuild = example.id.clone();
+                let rebuild_profile = profile.clone();
+                let may_rebuild = self.using_redimnet()
+                    && example.model != jesinia_application::speakers::REDIMNET2_B2;
                 div()
                     .flex()
                     .items_center()
                     .flex_wrap()
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
-                    .pt_3()
+                    .justify_between()
+                    .py_2()
                     .gap_2()
-                    .child(format!(
-                        "{} · {} · {:.1}–{:.1}s",
-                        model_name(&example.model),
-                        display::label(&example.capture_domain),
-                        example.start_ms as f64 / 1000.,
-                        example.end_ms as f64 / 1000.
-                    ))
                     .child(
-                        button(("example-play", index), "Play")
-                            .self_start()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let player = this.playback.clone();
-                                let e = e.clone();
-                                this.playback_task(
-                                    "Playing verified reference",
-                                    async move {
-                                        player
-                                            .play(PlayAudioInput {
-                                                recording_id: e.recording_id.to_string(),
-                                                track_id: e.track_id.to_string(),
-                                                start_ms: e.start_ms,
-                                                duration_ms: e.end_ms - e.start_ms,
-                                            })
-                                            .await?;
-                                        Ok(Update::Message("Reference playback completed".into()))
-                                    },
-                                    cx,
-                                );
-                            })),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(180.))
+                            .child(label(format!(
+                                "{:.1}–{:.1}s",
+                                example.start_ms as f64 / 1000.,
+                                example.end_ms as f64 / 1000.
+                            )))
+                            .child(supporting(format!(
+                                "{} · {}",
+                                model_name(&example.model),
+                                display::label(&example.capture_domain)
+                            ))),
                     )
-                    .when(may_rebuild, |actions| {
-                        actions.child(
-                            button(("example-rebuild", index), "Use with ReDimNet2")
-                                .disabled(self.busy())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let service = this.speakers.clone();
-                                    let id = rebuild.clone();
-                                    let profile = rebuild_profile.clone();
-                                    this.task("Rebuilding verified voice example", async move {
-                                        service.rebuild_example(&id).await?;
-                                        Ok(Update::Examples(profile.clone(), service.examples(Some(&profile)).await?))
-                                    }, cx);
-                                })),
-                        )
-                    })
                     .child(
-                        button(("example-remove", index), "Remove…")
-                            .self_start()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.confirm_action = Some(shell::ConfirmAction::RemoveExample {
-                                    id: remove.clone(),
-                                    profile: profile.clone(),
-                                });
-                                cx.notify();
-                            })),
-                    ),
-            );
-        }
-
-        content
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                button(("example-play", index), "Play").on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        let player = this.playback.clone();
+                                        let e = e.clone();
+                                        this.playback_task(
+                                            "Playing verified reference",
+                                            async move {
+                                                player
+                                                    .play(PlayAudioInput {
+                                                        recording_id: e.recording_id.to_string(),
+                                                        track_id: e.track_id.to_string(),
+                                                        start_ms: e.start_ms,
+                                                        duration_ms: e.end_ms - e.start_ms,
+                                                    })
+                                                    .await?;
+                                                Ok(Update::Message(
+                                                    "Reference playback completed".into(),
+                                                ))
+                                            },
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                            .when(may_rebuild, |actions| {
+                                actions.child(
+                                    button(("example-rebuild", index), "Use with ReDimNet2")
+                                        .disabled(self.busy())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let service = this.speakers.clone();
+                                            let id = rebuild.clone();
+                                            let profile = rebuild_profile.clone();
+                                            this.task(
+                                                "Rebuilding verified voice example",
+                                                async move {
+                                                    service.rebuild_example(&id).await?;
+                                                    Ok(Update::Examples(
+                                                        profile.clone(),
+                                                        service.examples(Some(&profile)).await?,
+                                                    ))
+                                                },
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .child(quiet(("example-remove", index), "Remove…").on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.confirm_action =
+                                        Some(shell::ConfirmAction::RemoveExample {
+                                            id: remove.clone(),
+                                            profile: profile.clone(),
+                                        });
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+            });
+        hairlines(div(), rows)
     }
     fn edit_person(&mut self, form: PersonForm, window: &mut Window, cx: &mut Context<Self>) {
         let name = match &form {
@@ -227,7 +250,7 @@ impl Workbench {
                         cx.notify();
                     }))
             }));
-        let mut view = div()
+        let view = div()
             .flex()
             .flex_col()
             .gap_3()
@@ -238,13 +261,84 @@ impl Workbench {
             SpeakerMode::Comparisons => return view.child(self.suggestion_panel(cx)),
             SpeakerMode::Profiles => {}
         }
-        let mut people = content_surface().flex().flex_col().p_4().gap_3();
+        let person = self
+            .profiles
+            .iter()
+            .find(|p| Some(&p.id) == self.selected_profile.as_ref());
+        // The list and detail sit side by side only when both have room.
+        let columns = self.group_width >= px(560.);
+        let detail_only = !columns && person.is_some() && !self.speaker_list_only;
+        if detail_only {
+            let Some(person) = person else { return view };
+            return view
+                .child(
+                    quiet("back-to-people", "‹ All people")
+                        .self_start()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.speaker_list_only = true;
+                            this.person_form = None;
+                            cx.notify();
+                        })),
+                )
+                .child(self.person_detail(person, cx));
+        }
+        let list = self.people_list(cx);
+        if !columns {
+            return view.child(list);
+        }
+        let detail = match person {
+            Some(person) => self.person_detail(person, cx),
+            None => div().py_2().child(supporting(if self.profiles.is_empty() {
+                "Voice examples appear here after you add a person."
+            } else {
+                "Select a person to review or add voice examples."
+            })),
+        };
+        view.child(
+            div()
+                .flex()
+                .items_start()
+                .gap_6()
+                .child(list.w(px(240.)).flex_shrink_0())
+                .child(detail.flex_1().min_w_0()),
+        )
+    }
+
+    fn person_form_view(&self, form: &PersonForm, cx: &mut Context<Self>) -> Div {
+        let title = match form {
+            PersonForm::Add => "Create person",
+            PersonForm::Rename(_) => "Save name",
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(field(&self.person_name))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        primary("save-person", title)
+                            .on_click(cx.listener(|this, _, _, cx| this.save_person(cx))),
+                    )
+                    .child(quiet("cancel-person", "Cancel").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.person_form = None;
+                            cx.notify();
+                        },
+                    ))),
+            )
+    }
+
+    fn people_list(&self, cx: &mut Context<Self>) -> Div {
         let title = if self.profiles.is_empty() {
             "Add your first speaker"
         } else {
             "People"
         };
-        let mut actions = div().flex().items_center().gap_2().child(
+        let mut actions = div().flex().items_center().gap_1().child(
             quiet("refresh-people", "Refresh")
                 .on_click(cx.listener(|this, _, _, cx| this.refresh_profiles(cx))),
         );
@@ -255,120 +349,94 @@ impl Workbench {
                 },
             )));
         }
-        people = people.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .child(section_heading(title))
-                .child(actions),
-        );
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(section_header(title, actions));
+        if let Some(form @ PersonForm::Add) = &self.person_form {
+            list = list.child(self.person_form_view(form, cx));
+        }
         if self.profiles.is_empty() {
-            people = people.child(caption(
+            return list.child(supporting(
                 "Give a speaker a name to label transcripts. You can add voice examples later.",
             ));
-        } else {
-            people = people.child(div().flex().flex_wrap().gap_2().children(
-                self.profiles.iter().map(|p| {
-                    let id = p.id.clone();
-                    choice(
-                        id.clone(),
-                        p.name.clone(),
-                        self.selected_profile.as_ref() == Some(&id),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.person_form = None;
-                        this.selected_profile = Some(id.clone());
-                        this.examples.clear();
-                        this.load_examples(id.clone(), cx);
-                        cx.notify();
-                    }))
-                }),
-            ));
         }
-        if let Some(form) = &self.person_form {
-            let label = match form {
-                PersonForm::Add => "Create person",
-                PersonForm::Rename(_) => "Save name",
-            };
-            people = people.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(field(&self.person_name).flex_1())
-                    .child(
-                        primary("save-person", label)
-                            .on_click(cx.listener(|this, _, _, cx| this.save_person(cx))),
-                    )
-                    .child(quiet("cancel-person", "Cancel").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.person_form = None;
-                            cx.notify();
-                        },
-                    ))),
-            );
-        }
-        view = view.child(people);
-        let Some(person) = self
-            .profiles
-            .iter()
-            .find(|p| Some(&p.id) == self.selected_profile.as_ref())
-        else {
-            if !self.profiles.is_empty() {
-                view = view.child(caption("Select a person to review or add voice examples."));
-            }
-            return view;
-        };
-        let rename = person.id.clone();
-        let delete = person.id.clone();
-        let mut profile = content_surface().p_4().flex().flex_col().gap_3().child(
+        list.child(
             div()
                 .flex()
-                .items_center()
-                .gap_2()
-                .child(section_heading(person.name.clone()).flex_1())
-                .child(quiet("rename-person", "Rename").on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        this.edit_person(PersonForm::Rename(rename.clone()), window, cx);
-                    },
-                )))
-                .child(
-                    quiet("delete-person", "Delete…")
-                        .text_color(rgb(DANGER))
+                .flex_col()
+                .gap_1()
+                .children(self.profiles.iter().map(|p| {
+                    let id = p.id.clone();
+                    choice(id.clone(), "", self.selected_profile.as_ref() == Some(&id))
+                        .accessibility_label(p.name.clone())
+                        .w_full()
+                        .justify_start()
+                        .child(div().min_w_0().truncate().child(p.name.clone()))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.confirm_action =
-                                Some(shell::ConfirmAction::DeleteProfile(delete.clone()));
+                            this.person_form = None;
+                            this.selected_profile = Some(id.clone());
+                            this.speaker_list_only = false;
+                            this.examples.clear();
+                            this.load_examples(id.clone(), cx);
                             cx.notify();
-                        })),
-                ),
-        );
+                        }))
+                })),
+        )
+    }
+
+    fn person_detail(&self, person: &SpeakerProfile, cx: &mut Context<Self>) -> Div {
+        let rename = person.id.clone();
+        let delete = person.id.clone();
+        let actions = div()
+            .flex()
+            .gap_1()
+            .child(quiet("rename-person", "Rename").on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.edit_person(PersonForm::Rename(rename.clone()), window, cx);
+                },
+            )))
+            .child(
+                quiet("delete-person", "Delete…")
+                    .text_color(rgb(DANGER))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.confirm_action =
+                            Some(shell::ConfirmAction::DeleteProfile(delete.clone()));
+                        cx.notify();
+                    })),
+            );
+        let mut profile = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(section_header(person.name.clone(), actions));
+        if let Some(form @ PersonForm::Rename(_)) = &self.person_form {
+            profile = profile.child(self.person_form_view(form, cx));
+        }
         profile = profile
-            .child(caption(match self.examples.len() {
+            .child(supporting(match self.examples.len() {
                 0 => "No verified voice examples yet.".to_owned(),
                 1 => "1 verified voice example".to_owned(),
                 n => format!("{n} verified voice examples"),
             }))
             .child(self.verified_examples(cx));
-        view.child(profile).child(self.voice_clip(&person.name, cx))
+        div()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .child(profile)
+            .child(self.voice_clip(&person.name, cx))
     }
 
     fn voice_clip(&self, name: &str, cx: &mut Context<Self>) -> Div {
-        let mut card = content_surface().flex().flex_col().p_4().gap_3().child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(section_heading("Add a voice example"))
-                .child(
-                    quiet("open-example-library", "Choose recording")
-                        .on_click(cx.listener(|this, _, _, cx| this.navigate(Area::Library, cx))),
-                ),
-        );
+        let mut card = settings_panel().child(section_header(
+            "Add a voice example",
+            quiet("open-example-library", "Choose recording")
+                .on_click(cx.listener(|this, _, _, cx| this.navigate(Area::Library, cx))),
+        ));
         let Some(detail) = &self.detail else {
-            return card.child(caption(
+            return card.child(supporting(
                 "Open a recording in the library, then return here to choose a clip.",
             ));
         };
@@ -377,7 +445,7 @@ impl Workbench {
             .iter()
             .find(|t| Some(&t.id) == self.selected_track.as_ref() && t.available)
         else {
-            return card.child(caption(
+            return card.child(supporting(
                 "Choose a recording with an available audio source.",
             ));
         };
@@ -386,7 +454,8 @@ impl Workbench {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(display::title(&detail.recording))
+                .flex_wrap()
+                .child(label(display::title(&detail.recording)).min_w_0())
                 .child(pill(library::track_name(&track.kind), MUTED)),
         );
         if !self.candidates.is_empty() {
@@ -434,7 +503,7 @@ impl Workbench {
                         .on_click(cx.listener(|this, _, _, cx| this.play(cx))),
                 ),
         )
-        .child(caption(format!(
+        .child(supporting(format!(
             "Listen first. Only save a clip if you hear {} speaking alone.",
             name
         )))

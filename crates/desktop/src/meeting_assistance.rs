@@ -1,10 +1,10 @@
 use super::*;
-use parakeet_application::meeting::AutomaticMeetingEvent;
-use parakeet_application::meeting_assistance::{
+use jesinia_application::meeting::AutomaticMeetingEvent;
+use jesinia_application::meeting_assistance::{
     GenerateMeetingNotesInput, MeetingAssistanceHistory, MeetingAssistanceService,
     MeetingProviderStatus, MeetingTitleResult, can_generate_title,
 };
-use parakeet_domain::meeting_assistance::{
+use jesinia_domain::meeting_assistance::{
     MeetingAssistancePreferences, MeetingProvider, MeetingRoute, NotesTemplate,
 };
 use std::collections::BTreeSet;
@@ -14,10 +14,15 @@ pub(super) struct MeetingAssistanceView {
     saved: MeetingAssistancePreferences,
     provider: MeetingProvider,
     model: Entity<InputState>,
+    other_model: String,
+    /// Shows the model input after the person picks Custom or types in it.
+    custom_model: bool,
     providers: Vec<MeetingProviderStatus>,
     settings_busy: bool,
-    settings_message: Option<String>,
+    settings_error: Option<String>,
+    connection: Option<(MeetingRoute, Connection)>,
     history: Option<(String, MeetingAssistanceHistory)>,
+    reader_generation: u64,
     reader_message: Option<(String, String)>,
     generating: Option<String>,
     automatic: BTreeSet<String>,
@@ -30,12 +35,79 @@ pub(super) struct MeetingAssistanceView {
     template_text: Entity<TextareaState>,
 }
 
+#[derive(Debug, PartialEq)]
+enum Connection {
+    Testing,
+    Ready,
+    Failed(String),
+}
+
+fn route_label(route: &MeetingRoute) -> String {
+    format!("{} · {}", route.provider, route.model_label())
+}
+
+/// A saved alias the CLI did not list still needs the input.
+fn shows_custom_model(chosen: bool, model: &str, discovered: &[String]) -> bool {
+    chosen || (!model.is_empty() && !discovered.iter().any(|item| item == model))
+}
+
+#[derive(Clone)]
+enum ModelPick {
+    Default,
+    Discovered(String),
+    Custom,
+}
+
+fn connection_status<'a>(
+    check: Option<&'a (MeetingRoute, Connection)>,
+    route: &MeetingRoute,
+    cli: Option<&'a MeetingProviderStatus>,
+) -> (&'static str, u32, &'a str) {
+    let result = check
+        .filter(|(tested, _)| tested == route)
+        .map(|(_, status)| status);
+    match result {
+        Some(Connection::Testing) => ("Testing…", ACCENT, "Sending sample text only."),
+        Some(Connection::Failed(error)) => (
+            "Connection failed",
+            DANGER,
+            display::capability_detail(error),
+        ),
+        _ if route.validate().is_err() => (
+            "Invalid model",
+            DANGER,
+            "Enter a model name or leave it blank for the CLI default.",
+        ),
+        _ => match cli {
+            Some(cli) if !cli.compatible => (
+                "CLI unavailable",
+                DANGER,
+                display::capability_detail(&cli.detail),
+            ),
+            _ if result == Some(&Connection::Ready) => {
+                ("✓ Ready", SUCCESS, "Connection test passed.")
+            }
+            Some(_) => (
+                "Not tested",
+                MUTED,
+                "Test the connection to verify sign-in and model access.",
+            ),
+            None => (
+                "Not tested",
+                MUTED,
+                "CLI availability has not been confirmed.",
+            ),
+        },
+    }
+}
+
 pub(super) enum Change {
     Settings(Result<(MeetingAssistancePreferences, Vec<MeetingProviderStatus>), String>),
     Saved(Result<MeetingAssistancePreferences, String>),
     Connection(Result<(), String>),
     Reader {
         recording_id: String,
+        generation: u64,
         result: Result<
             (
                 MeetingAssistanceHistory,
@@ -52,7 +124,7 @@ pub(super) enum Change {
     TemplateSaved(Result<NotesTemplate, String>),
     Title {
         recording_id: String,
-        result: Result<(MeetingTitleResult, Box<reader::Document>), String>,
+        result: Result<MeetingTitleResult, String>,
     },
 }
 
@@ -85,10 +157,14 @@ impl MeetingAssistanceView {
             saved,
             provider,
             model,
+            other_model: String::new(),
+            custom_model: false,
             providers: vec![],
             settings_busy: false,
-            settings_message: None,
+            settings_error: None,
+            connection: None,
             history: None,
+            reader_generation: 0,
             reader_message: None,
             generating: None,
             automatic: BTreeSet::new(),
@@ -109,7 +185,24 @@ impl MeetingAssistanceView {
         }
     }
 
+    fn select_model(&mut self, model: String, window: &mut Window, cx: &mut Context<Workbench>) {
+        self.custom_model = false;
+        self.model
+            .update(cx, |input, cx| input.set_value(model, window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn invalidate_notes_read(&mut self) {
+        self.reader_generation += 1;
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn notes_for_test(&self) -> Option<&MeetingAssistanceHistory> {
+        self.history.as_ref().map(|(_, history)| history)
+    }
+
     pub fn change_recording(&mut self) {
+        self.invalidate_notes_read();
         self.history = None;
         self.reader_message = None;
         self.revision = None;
@@ -118,6 +211,17 @@ impl MeetingAssistanceView {
 }
 
 impl Workbench {
+    pub(super) fn subscribe_assistance_model(&mut self, cx: &mut Context<Self>) {
+        cx.subscribe(&self.assistance.model, |this, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                // Only typing emits a change. Keep the input open while editing.
+                this.assistance.custom_model = true;
+                cx.notify();
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn refresh_assistance_settings(&mut self, cx: &mut Context<Self>) {
         let service = self.assistance.service.clone();
         self.task(
@@ -141,7 +245,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.assistance.settings_busy = true;
-        self.assistance.settings_message = None;
+        self.assistance.settings_error = None;
         let service = self.assistance.service.clone();
         self.task(
             "Saving meeting assistance settings",
@@ -159,6 +263,106 @@ impl Workbench {
 
     pub(super) fn meeting_assistance_settings(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.assistance;
+        let destination = state
+            .saved
+            .route
+            .as_ref()
+            .filter(|_| state.saved.authorized);
+        let sharing = if destination.is_some() {
+            status_tag("Sharing on", ACCENT)
+        } else {
+            status_tag("Sharing off", MUTED)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(section_header("Meeting titles & notes", sharing))
+            .child(supporting(
+                "When sharing is on, the saved CLI can send corrected meeting transcripts to its provider for titles and notes.",
+            ))
+            .when_some(state.settings_error.clone(), |view, error| {
+                view.child(inline_error(
+                    "Couldn’t update meeting assistance",
+                    format!("Your saved destination is unchanged. {error}"),
+                ))
+            })
+            .child(self.saved_meeting_destination(destination, cx))
+            .child(self.meeting_destination_editor(cx))
+    }
+
+    /// What applies now. Automatic actions belong to this destination.
+    fn saved_meeting_destination(
+        &self,
+        destination: Option<&MeetingRoute>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let state = &self.assistance;
+        let stack = stacked(self.group_width);
+        let value = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(label(match destination {
+                Some(route) => route_label(route),
+                None => "No meeting transcripts are sent".into(),
+            }))
+            .when(state.saved.authorized, |view| {
+                view.child(
+                    button("meeting-disable-sharing", "Turn off sharing")
+                        .disabled(state.settings_busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let mut next = this.assistance.saved.clone();
+                            next.authorized = false;
+                            next.automatic_titles = false;
+                            next.automatic_notes = false;
+                            this.save_assistance(next, cx);
+                        })),
+                )
+            });
+        let mut rows = vec![setting_row("Saved destination", None, value, stack)];
+        if state.saved.authorized {
+            let titles = state.saved.automatic_titles;
+            let notes = state.saved.automatic_notes;
+            let toggle = |id: &'static str, name: &str, on: bool| {
+                choice(id, if on { "On" } else { "Off" }, on)
+                    .accessibility_label(format!("{name}, {}", if on { "on" } else { "off" }))
+                    .border_color(rgb(BORDER))
+                    .disabled(state.settings_busy)
+            };
+            rows.push(setting_row(
+                "Automatic titles",
+                Some("After all planned sources and requested speaker analysis finish.".into()),
+                toggle("meeting-auto-title", "Automatic titles", titles).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        let mut next = this.assistance.saved.clone();
+                        next.automatic_titles = !next.automatic_titles;
+                        this.save_assistance(next, cx);
+                    },
+                )),
+                stack,
+            ));
+            rows.push(setting_row(
+                "Automatic notes",
+                None,
+                toggle("meeting-auto-notes", "Automatic notes", notes).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        let mut next = this.assistance.saved.clone();
+                        next.automatic_notes = !next.automatic_notes;
+                        this.save_assistance(next, cx);
+                    },
+                )),
+                stack,
+            ));
+        }
+        group(rows)
+    }
+
+    /// The pending choice. Changing or testing it never grants consent.
+    fn meeting_destination_editor(&self, cx: &mut Context<Self>) -> Div {
+        let state = &self.assistance;
+        let stack = stacked(self.group_width);
         let draft = state.route(cx);
         let valid_draft = draft.validate().is_ok();
         let current_route = state.saved.authorized && state.saved.route.as_ref() == Some(&draft);
@@ -166,56 +370,110 @@ impl Workbench {
             .providers
             .iter()
             .find(|item| item.provider == state.provider);
-        let current = match (state.saved.authorized, state.saved.route.as_ref()) {
-            (true, Some(route)) => {
-                format!(
-                    "Sharing is on with {} · {}",
-                    route.provider,
-                    route.model_label()
-                )
-            }
-            _ => "Sharing is off".into(),
+        let models = cli
+            .map(|status| status.models.as_slice())
+            .unwrap_or_default();
+        let custom = shows_custom_model(state.custom_model, &draft.model, models);
+
+        let provider = popup_menu(
+            picker("meeting-provider", "Provider", state.provider.label())
+                .disabled(state.settings_busy),
+            cx,
+            |this, _| {
+                let items = MeetingProvider::ALL
+                    .into_iter()
+                    .map(|provider| (provider, provider.label().to_string()))
+                    .collect();
+                let selected = MeetingProvider::ALL
+                    .into_iter()
+                    .position(|provider| provider == this.assistance.provider);
+                (items, selected)
+            },
+            |this, provider, window, cx| {
+                let state = &mut this.assistance;
+                if state.provider != provider {
+                    let previous = state.route(cx).model;
+                    let next = std::mem::replace(&mut state.other_model, previous);
+                    state.provider = provider;
+                    state.select_model(next, window, cx);
+                }
+            },
+        );
+        let model_value = if custom {
+            "Custom".to_owned()
+        } else if draft.model.is_empty() {
+            "CLI default".to_owned()
+        } else {
+            draft.model.clone()
         };
-        let mut controls = settings_panel()
-            .child(caption(current))
+        let model = popup_menu(
+            picker("meeting-model-picker", "Model", model_value).disabled(state.settings_busy),
+            cx,
+            |this, cx| {
+                let state = &this.assistance;
+                let current = state.route(cx).model;
+                let discovered = state
+                    .providers
+                    .iter()
+                    .find(|item| item.provider == state.provider)
+                    .map(|status| status.models.clone())
+                    .unwrap_or_default();
+                let mut items = vec![(ModelPick::Default, "CLI default".to_owned())];
+                items.extend(
+                    discovered
+                        .iter()
+                        .map(|model| (ModelPick::Discovered(model.clone()), model.clone())),
+                );
+                items.push((ModelPick::Custom, "Custom…".to_owned()));
+                let selected = if shows_custom_model(state.custom_model, &current, &discovered) {
+                    Some(items.len() - 1)
+                } else if current.is_empty() {
+                    Some(0)
+                } else {
+                    discovered
+                        .iter()
+                        .position(|model| *model == current)
+                        .map(|position| position + 1)
+                };
+                (items, selected)
+            },
+            |this, pick, window, cx| match pick {
+                ModelPick::Default => this.assistance.select_model(String::new(), window, cx),
+                ModelPick::Discovered(model) => this.assistance.select_model(model, window, cx),
+                ModelPick::Custom => {
+                    this.assistance.custom_model = true;
+                    this.assistance.model.focus_handle(cx).focus(window, cx);
+                    cx.notify();
+                }
+            },
+        );
+
+        let (status, color, detail) = connection_status(state.connection.as_ref(), &draft, cli);
+        let testing = matches!(state.connection, Some((_, Connection::Testing)));
+        let test = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(status_tag(status, color))
             .child(
-                div().flex().flex_wrap().gap_2().children(
-                    MeetingProvider::ALL
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, provider)| {
-                            choice(
-                                ("meeting-cli", index),
-                                provider.label(),
-                                state.provider == provider,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.assistance.provider = provider;
-                                    this.assistance.settings_message = None;
-                                    cx.notify();
-                                },
-                            ))
-                        }),
-                ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(section_heading("Model"))
-                    .child(field(&state.model)),
-            )
-            .when_some(cli, |view, cli| view.child(caption(cli.detail.clone())));
-        let mut buttons = div().flex().flex_wrap().gap_2().child(
-            button("meeting-test-connection", "Test connection")
+                button(
+                    "meeting-test-connection",
+                    if testing {
+                        "Testing…"
+                    } else if color == DANGER {
+                        "Retry"
+                    } else {
+                        "Test"
+                    },
+                )
+                .accessibility_label("Test connection")
                 .disabled(!valid_draft || state.settings_busy)
                 .on_click(cx.listener(|this, _, _, cx| {
                     let route = this.assistance.route(cx);
                     let service = this.assistance.service.clone();
                     this.assistance.settings_busy = true;
-                    this.assistance.settings_message = None;
+                    this.assistance.connection = Some((route.clone(), Connection::Testing));
                     this.task(
                         "Sending a synthetic connection test",
                         async move {
@@ -229,100 +487,78 @@ impl Workbench {
                         cx,
                     );
                 })),
+            );
+
+        let mut rows = vec![
+            setting_row("Provider", None, provider, stack),
+            setting_row("Model", None, model, stack),
+        ];
+        if custom {
+            rows.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .py_2()
+                    .child(label("Model name or alias"))
+                    .child(field(&state.model))
+                    .child(supporting("Leave blank to use the CLI default.")),
+            );
+        }
+        rows.push(
+            div()
+                .flex()
+                .flex_col()
+                .pb_2()
+                .child(setting_row(
+                    format!("Connection for {}", draft.provider.label()),
+                    Some("Testing sends sample text only.".into()),
+                    test,
+                    stack,
+                ))
+                .when(color == DANGER, |view| {
+                    view.child(supporting(detail.to_owned()).text_color(rgb(DANGER)))
+                }),
         );
         if !current_route {
-            buttons = buttons.child(
-                primary("meeting-allow-sharing", "Allow sharing & save")
-                    .disabled(
-                        !valid_draft
-                            || state.settings_busy
-                            || cli.is_some_and(|cli| !cli.compatible),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.save_assistance(
-                            MeetingAssistancePreferences {
-                                authorized: true,
-                                route: Some(this.assistance.route(cx)),
-                                automatic_titles: false,
-                                automatic_notes: false,
-                                revision: this.assistance.saved.revision,
-                            },
-                            cx,
-                        );
-                    })),
+            let pending = if state.saved.authorized {
+                status_tag("Unsaved changes", WARNING)
+            } else {
+                status_tag("Not saved", MUTED)
+            };
+            rows.push(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .py_2()
+                    .min_h(px(44.))
+                    .child(pending)
+                    .child(
+                        primary("meeting-allow-sharing", "Allow sharing & save")
+                            .disabled(
+                                !valid_draft
+                                    || state.settings_busy
+                                    || cli.is_some_and(|cli| !cli.compatible),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_assistance(
+                                    MeetingAssistancePreferences {
+                                        authorized: true,
+                                        route: Some(this.assistance.route(cx)),
+                                        automatic_titles: false,
+                                        automatic_notes: false,
+                                        revision: this.assistance.saved.revision,
+                                    },
+                                    cx,
+                                );
+                            })),
+                    ),
             );
         }
-        if state.saved.authorized {
-            buttons = buttons.child(
-                quiet("meeting-disable-sharing", "Turn off sharing")
-                    .disabled(state.settings_busy)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let mut next = this.assistance.saved.clone();
-                        next.authorized = false;
-                        next.automatic_titles = false;
-                        next.automatic_notes = false;
-                        this.save_assistance(next, cx);
-                    })),
-            );
-        }
-        controls = controls.child(buttons).child(caption("The connection test sends sample text to the chosen provider. Sign in to the installed CLI in Terminal first."));
-        if state.saved.authorized {
-            let titles = state.saved.automatic_titles;
-            let notes = state.saved.automatic_notes;
-            controls = controls
-                .child(section_heading("After meeting finalization"))
-                .child(caption(
-                    "Runs once when all planned sources and any requested speaker analysis finish.",
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            choice(
-                                "meeting-auto-title",
-                                if titles {
-                                    "Automatic titles · On"
-                                } else {
-                                    "Automatic titles · Off"
-                                },
-                                titles,
-                            )
-                            .disabled(state.settings_busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let mut next = this.assistance.saved.clone();
-                                next.automatic_titles = !next.automatic_titles;
-                                this.save_assistance(next, cx);
-                            })),
-                        )
-                        .child(
-                            choice(
-                                "meeting-auto-notes",
-                                if notes {
-                                    "Automatic notes · On"
-                                } else {
-                                    "Automatic notes · Off"
-                                },
-                                notes,
-                            )
-                            .disabled(state.settings_busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let mut next = this.assistance.saved.clone();
-                                next.automatic_notes = !next.automatic_notes;
-                                this.save_assistance(next, cx);
-                            })),
-                        ),
-                );
-        }
-        controls = controls.when_some(state.settings_message.clone(), |view, message| {
-            view.child(caption(message))
-        });
-        settings_group(
-            "Meeting assistance",
-            "Allow the chosen CLI to send corrected meeting transcripts to its provider. Set up titles and notes separately from dictation.",
-            controls,
-        )
+        group(rows)
     }
 
     pub(super) fn receive_automatic_assistance(
@@ -336,17 +572,14 @@ impl Workbench {
             }
             AutomaticMeetingEvent::Finished(id) => {
                 self.assistance.automatic.remove(&id);
-                self.reload(cx);
-                if self.requested_recording.as_deref() == Some(&id) {
-                    if self.recording_tab == library::RecordingTab::Notes {
-                        self.refresh_meeting_notes(id.clone(), cx);
+                if !self.quit.draining() {
+                    self.meeting_recording_changed(id.clone(), cx);
+                    if self.area == Area::Library
+                        && self.requested_recording.as_deref() == Some(&id)
+                        && self.recording_tab == library::RecordingTab::Notes
+                    {
+                        self.refresh_meeting_notes(id, cx);
                     }
-                    let library = self.library.clone();
-                    self.task(
-                        "Refreshing the meeting",
-                        async move { Ok(Update::detail(library.show(&id).await?)) },
-                        cx,
-                    );
                 }
             }
         }
@@ -354,6 +587,8 @@ impl Workbench {
     }
 
     pub(super) fn refresh_meeting_notes(&mut self, id: String, cx: &mut Context<Self>) {
+        self.assistance.invalidate_notes_read();
+        let generation = self.assistance.reader_generation;
         let service = self.assistance.service.clone();
         self.task(
             "Reading saved meeting notes",
@@ -369,6 +604,7 @@ impl Workbench {
                 .map_err(|e| e.to_string());
                 Ok(Update::Assistance(Box::new(Change::Reader {
                     recording_id: id,
+                    generation,
                     result,
                 })))
             },
@@ -415,20 +651,14 @@ impl Workbench {
 
     fn generate_meeting_title(&mut self, recording_id: String, cx: &mut Context<Self>) {
         let service = self.assistance.service.clone();
-        let library = self.library.clone();
         self.assistance.generating = Some(recording_id.clone());
         self.task(
             "Generating meeting title",
             async move {
-                let result = async {
-                    let outcome = service.generate_title(&recording_id).await?;
-                    Ok::<_, anyhow::Error>((
-                        outcome,
-                        Box::new(reader::Document::new(library.show(&recording_id).await?)),
-                    ))
-                }
-                .await
-                .map_err(|e| e.to_string());
+                let result = service
+                    .generate_title(&recording_id)
+                    .await
+                    .map_err(|error| error.to_string());
                 Ok(Update::Assistance(Box::new(Change::Title {
                     recording_id,
                     result,
@@ -598,7 +828,7 @@ impl Workbench {
                     .reader_message
                     .as_ref()
                     .filter(|(recording_id, _)| recording_id == id),
-                |view, (_, message)| view.child(caption(message.clone())),
+                |view, (_, message)| view.child(supporting(message.clone())),
             )
             .child(
                 div()
@@ -725,22 +955,33 @@ impl Workbench {
                 .flex()
                 .flex_col()
                 .gap_2()
+                .max_w(px(PROSE_WIDTH))
                 .child(section_heading("Saved versions"))
                 .child(revisions),
         )
         .child(
-            settings_panel()
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .max_w(px(PROSE_WIDTH))
+                .gap_2()
+                .pt_3()
+                .border_t_1()
+                .border_color(rgb(BORDER))
                 .child(caption(format!(
-                    "{} · {}{}",
-                    note.route.provider,
-                    note.route.model_label(),
+                    "{}{}",
+                    route_label(&note.route),
                     note.template
                         .as_ref()
                         .map(|t| format!(" · {}", t.name))
                         .unwrap_or_default()
                 )))
                 .when(revision.stale, |view| {
-                    view.child(pill("Transcript changed", WARNING).self_start())
+                    view.child(
+                        status_tag("Transcript changed", WARNING)
+                            .debug_selector(|| "stale-meeting-notes".into()),
+                    )
                 })
                 .child(
                     div()
@@ -760,9 +1001,9 @@ impl Workbench {
                             }),
                         )),
                 )
-                .child(section_heading("Summary"))
-                .child(note.notes.summary.clone())
-                .child(section_heading("Decisions"))
+                .child(section_heading("Summary").pt_3())
+                .child(body(note.notes.summary.clone()))
+                .child(section_heading("Decisions").pt_3())
                 .when(note.notes.decisions.is_empty(), |view| {
                     view.child(caption("No decisions recorded."))
                 })
@@ -770,9 +1011,9 @@ impl Workbench {
                     note.notes
                         .decisions
                         .iter()
-                        .map(|decision| div().child(format!("• {decision}"))),
+                        .map(|decision| body(format!("• {decision}"))),
                 )
-                .child(section_heading("Action items"))
+                .child(section_heading("Action items").pt_3())
                 .when(note.notes.action_items.is_empty(), |view| {
                     view.child(caption("No action items recorded."))
                 })
@@ -787,15 +1028,16 @@ impl Workbench {
                         .as_ref()
                         .map(|due| format!(" · Due {due}"))
                         .unwrap_or_default();
-                    div().child(format!("• {}{owner}{due}", item.task))
+                    body(format!("• {}{owner}{due}", item.task))
                 }))
                 .children(note.notes.notes.iter().map(|section| {
                     div()
                         .flex()
                         .flex_col()
                         .gap_1()
+                        .pt_3()
                         .child(section_heading(section.heading.clone()))
-                        .child(section.body.clone())
+                        .child(body(section.body.clone()))
                 })),
         )
     }
@@ -836,39 +1078,42 @@ impl Workbench {
                     }
                     state.providers = providers;
                 }
-                Err(error) => state.settings_message = Some(error),
+                Err(error) => state.settings_error = Some(error),
             },
             Change::Saved(result) => {
                 state.settings_busy = false;
                 match result {
                     Ok(saved) => {
                         state.saved = saved;
-                        state.settings_message = Some("Settings saved.".into());
+                        state.settings_error = None;
                     }
-                    Err(error) => state.settings_message = Some(error),
+                    Err(error) => state.settings_error = Some(error),
                 }
             }
             Change::Connection(result) => {
                 state.settings_busy = false;
-                state.settings_message = Some(
-                    result
-                        .map(|_| "Connection test passed.".into())
-                        .unwrap_or_else(|error| error),
-                );
+                if let Some((_, status)) = &mut state.connection {
+                    *status = result.map_or_else(Connection::Failed, |()| Connection::Ready);
+                }
             }
             Change::Reader {
                 recording_id,
+                generation,
                 result,
-            } if self.requested_recording.as_deref() == Some(&recording_id) => match result {
-                Ok((history, templates, saved)) => {
-                    state.history = Some((recording_id, history));
-                    state.templates = templates;
-                    if saved.revision >= state.saved.revision {
-                        state.saved = saved;
+            } if self.requested_recording.as_deref() == Some(&recording_id)
+                && state.reader_generation == generation =>
+            {
+                match result {
+                    Ok((history, templates, saved)) => {
+                        state.history = Some((recording_id, history));
+                        state.templates = templates;
+                        if saved.revision >= state.saved.revision {
+                            state.saved = saved;
+                        }
                     }
+                    Err(error) => state.reader_message = Some((recording_id, error)),
                 }
-                Err(error) => state.reader_message = Some((recording_id, error)),
-            },
+            }
             Change::Reader { .. } => {}
             Change::NotesSaved {
                 recording_id,
@@ -909,14 +1154,8 @@ impl Workbench {
             } => {
                 state.generating = None;
                 match result {
-                    Ok((outcome, document)) => {
-                        if let Some(row) =
-                            self.records.iter_mut().find(|row| row.id == recording_id)
-                        {
-                            *row = document.recording.clone();
-                        }
-                        self.receive_detail(*document);
-                        self.reload(cx);
+                    Ok(outcome) => {
+                        self.meeting_recording_changed(recording_id, cx);
                         self.status = match outcome {
                             MeetingTitleResult::Generated { .. } => "Meeting title saved",
                             MeetingTitleResult::PreservedTitle => "Existing title kept",
@@ -930,5 +1169,77 @@ impl Workbench {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Connection, DANGER, MeetingProvider, MeetingProviderStatus, MeetingRoute, SUCCESS,
+        connection_status, shows_custom_model,
+    };
+
+    #[test]
+    fn the_model_input_opens_for_custom_choices_and_saved_aliases() {
+        let discovered = ["listed".to_owned()];
+        assert!(!shows_custom_model(false, "", &discovered));
+        assert!(!shows_custom_model(false, "listed", &discovered));
+        assert!(shows_custom_model(false, "saved-alias", &discovered));
+        assert!(shows_custom_model(false, "saved-alias", &[]));
+        assert!(shows_custom_model(true, "", &discovered));
+        assert!(shows_custom_model(true, "listed", &discovered));
+    }
+
+    #[test]
+    fn only_the_tested_provider_and_model_show_ready() {
+        let mut draft = MeetingRoute {
+            provider: MeetingProvider::Codex,
+            model: String::new(),
+        };
+        let cli = MeetingProviderStatus {
+            provider: draft.provider,
+            compatible: true,
+            models: vec![],
+            detail: "Available".into(),
+        };
+        let check = (draft.clone(), Connection::Ready);
+        assert_eq!(connection_status(None, &draft, Some(&cli)).0, "Not tested");
+        assert_eq!(
+            connection_status(Some(&check), &draft, Some(&cli)).1,
+            SUCCESS
+        );
+        draft.model = "other".into();
+        assert_eq!(
+            connection_status(Some(&check), &draft, Some(&cli)).0,
+            "Not tested"
+        );
+        draft.model.clear();
+        draft.provider = MeetingProvider::Claude;
+        assert_eq!(
+            connection_status(Some(&check), &draft, None).0,
+            "Not tested"
+        );
+    }
+
+    #[test]
+    fn a_failed_test_replaces_cli_availability_with_the_reason() {
+        let route = MeetingRoute {
+            provider: MeetingProvider::Codex,
+            model: String::new(),
+        };
+        let cli = MeetingProviderStatus {
+            provider: route.provider,
+            compatible: true,
+            models: vec![],
+            detail: "Available".into(),
+        };
+        let check = (
+            route.clone(),
+            Connection::Failed("capability operation failed: Isolation failed".into()),
+        );
+        assert_eq!(
+            connection_status(Some(&check), &route, Some(&cli)),
+            ("Connection failed", DANGER, "Isolation failed")
+        );
     }
 }

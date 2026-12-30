@@ -1,5 +1,5 @@
 use super::*;
-use parakeet_domain::speaker_wer::{SpeakerText, SpeakerWordScore};
+use jesinia_domain::speaker_wer::{SpeakerText, SpeakerWordScore};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,10 +62,10 @@ impl ScoringService {
     pub async fn diarization(
         &self,
         input: ScoreDiarizationInput,
-    ) -> Result<parakeet_domain::evaluation::DiarizationScore, ScoreDiarizationError> {
+    ) -> Result<jesinia_domain::evaluation::DiarizationScore, ScoreDiarizationError> {
         let reference = self.reader.intervals(&input.reference).await?;
         let prediction = self.reader.intervals(&input.prediction).await?;
-        Ok(parakeet_domain::evaluation::score_diarization(
+        Ok(jesinia_domain::evaluation::score_diarization(
             &reference,
             &prediction,
             input.collar_ms,
@@ -96,7 +96,7 @@ impl ScoringService {
             )
             .into());
         }
-        let score = parakeet_domain::speaker_wer::score_speaker_words(
+        let score = jesinia_domain::speaker_wer::score_speaker_words(
             &r.streams,
             &h.streams,
             &input.normalization,

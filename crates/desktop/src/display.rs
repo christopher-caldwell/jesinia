@@ -1,6 +1,6 @@
 //! Display-only formatting. Keep stored titles, identifiers and CLI receipts intact.
 use chrono::{DateTime, Local, NaiveDate};
-use parakeet_domain::Recording;
+use jesinia_domain::Recording;
 
 pub fn when(raw: &str) -> String {
     let (day, time) = day_time(raw);
@@ -109,12 +109,19 @@ pub fn app_name(bundle: &str) -> String {
     })
 }
 
+pub fn capability_detail(message: &str) -> &str {
+    message
+        .trim_start_matches("capability operation failed: ")
+        .trim()
+}
+
 /// The original diagnostic remains available under Details.
 pub fn problem(error: &str) -> String {
-    let message = error
-        .trim_start_matches("Failed: ")
-        .trim_start_matches("Dictation stopped. ")
-        .trim_start_matches("capability operation failed: ");
+    let message = capability_detail(
+        error
+            .trim_start_matches("Failed: ")
+            .trim_start_matches("Dictation stopped. "),
+    );
     let lower = message.to_lowercase();
     if lower.contains("privacy & security") {
         return message.to_owned();

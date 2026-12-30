@@ -1,0 +1,44 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id, base_revision, model, model_revision, whole_recording AS \"whole_recording!: bool\"\nFROM transcript_candidates WHERE recording_id = ?1\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "base_revision",
+        "ordinal": 1,
+        "type_info": "Integer"
+      },
+      {
+        "name": "model",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "model_revision",
+        "ordinal": 3,
+        "type_info": "Text"
+      },
+      {
+        "name": "whole_recording!: bool",
+        "ordinal": 4,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "0436a414a2bd1be238392ce6305b1fccabef935160290b633ef177fe6bbdcf8c"
+}

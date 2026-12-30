@@ -2,16 +2,16 @@
 //! Audio is synthetic and the engine is a double that takes turns through the
 //! production arbitration; no model runs.
 use async_trait::async_trait;
-use parakeet_application::{
+use jesinia_application::{
     capture::*, dictation::*, jobs::ProcessingQueries, meeting::*, processing::*,
     processing_control::*, settings::*, *,
 };
-use parakeet_database::*;
-use parakeet_domain::{
+use jesinia_database::*;
+use jesinia_domain::{
     gestures::{InsertionTarget, Shortcut},
     *,
 };
-use parakeet_infrastructure::{
+use jesinia_infrastructure::{
     jobs::FileProcessingOwnership,
     models::ModelFiles,
     priority::{ModelTurn, PriorityReservation, select_reservation},
@@ -26,6 +26,9 @@ use std::{
     },
     time::Duration,
 };
+
+struct FixtureCaptureLease;
+impl jesinia_application::capture::CaptureLease for FixtureCaptureLease {}
 
 const LIMIT: Duration = Duration::from_secs(10);
 const WORDS: &str = "dictated words";
@@ -67,7 +70,7 @@ impl LocalModels for Models {
         }
         Ok(ModelSelection {
             dictation_residency: if off {
-                parakeet_application::DictationResidency::SaveMemory
+                jesinia_application::DictationResidency::SaveMemory
             } else {
                 Default::default()
             },
@@ -146,7 +149,6 @@ impl SpeechProcessing for Engine {
                     .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()))
                     .map_err(CapabilityError::new)
             };
-            let mut segments = vec![];
             let mut raw = json!([{"text": WORDS, "evidence": {}}]);
             if run.recording_id == "meeting" {
                 let preparing = root.join("gate-preparation").exists();
@@ -176,7 +178,16 @@ impl SpeechProcessing for Engine {
                     }
                 }
                 raw = json!([]);
-                segments.push(TranscriptSegment {
+            } else {
+                note("dictation".into())?;
+            }
+            let text = if run.recording_id == "meeting" {
+                "meeting words"
+            } else {
+                WORDS
+            };
+            Ok(EngineOutput {
+                segments: vec![TranscriptSegment {
                     id: format!("{}-s", run.id),
                     recording_id: run.recording_id.clone(),
                     run_id: run.id.clone(),
@@ -184,15 +195,10 @@ impl SpeechProcessing for Engine {
                     ordinal: 0,
                     start_ms: Some(0),
                     end_ms: Some(1000),
-                    text: "meeting words".into(),
+                    text: text.into(),
                     speaker_claim: None,
                     evidence: json!({}),
-                });
-            } else {
-                note("dictation".into())?;
-            }
-            Ok(EngineOutput {
-                segments,
+                }],
                 intervals: vec![],
                 raw,
                 metrics: json!({"simulated":true}),
@@ -220,47 +226,44 @@ impl AudioCapture for Capture {
         &self,
         request: &CaptureRecordingInput,
         _: Arc<AtomicBool>,
-    ) -> Result<ImportBundle, CapabilityError> {
+    ) -> Result<jesinia_application::capture::CapturedAudio, CapabilityError> {
         let id = if request.system_audio {
             "meeting".to_owned()
         } else {
             format!("dictation-{}", self.0.fetch_add(1, Ordering::SeqCst))
         };
-        Ok(ImportBundle {
-            recording: Recording {
-                id: id.clone(),
-                source_key: format!("fixture:{id}"),
-                source_kind: "meeting".into(),
-                source_title: "Synthetic".into(),
-                title_override: None,
-                generated_title: None,
-                created_at: "2026-01-01".into(),
-                duration_ms: Some(1000),
-                metadata: json!({}),
+        Ok(jesinia_application::capture::CapturedAudio {
+            bundle: ImportBundle {
+                recording: Recording {
+                    id: id.clone(),
+                    source_key: format!("fixture:{id}"),
+                    source_kind: "meeting".into(),
+                    source_title: "Synthetic".into(),
+                    title_override: None,
+                    generated_title: None,
+                    created_at: "2026-01-01".into(),
+                    duration_ms: Some(1000),
+                    metadata: json!({}),
+                },
+                tracks: vec![AudioTrack {
+                    id: format!("{id}-track"),
+                    recording_id: id,
+                    kind: TrackKind::Microphone,
+                    path: "/synthetic/audio.wav".into(),
+                    start_offset_ms: Some(0),
+                    sample_rate: Some(16000),
+                    duration_ms: Some(1000),
+                    available: true,
+                    size_bytes: None,
+                    modified_unix_ms: None,
+                    provenance: json!({}),
+                }],
+                segments: vec![],
+                original: json!({}),
+                warnings: vec![],
             },
-            tracks: vec![AudioTrack {
-                id: format!("{id}-track"),
-                recording_id: id,
-                kind: TrackKind::Microphone,
-                path: "/synthetic/audio.wav".into(),
-                start_offset_ms: Some(0),
-                sample_rate: Some(16000),
-                duration_ms: Some(1000),
-                available: true,
-                size_bytes: None,
-                modified_unix_ms: None,
-                provenance: json!({}),
-            }],
-            segments: vec![],
-            original: json!({}),
-            warnings: vec![],
+            lease: Box::new(FixtureCaptureLease),
         })
-    }
-    async fn recoverable(&self) -> Result<Value, CapabilityError> {
-        unreachable!()
-    }
-    async fn recover(&self, _: &Path) -> Result<ImportBundle, CapabilityError> {
-        unreachable!()
     }
 }
 
@@ -285,7 +288,7 @@ impl TextInsertion for Delivery {
         self.inserted.lock().unwrap().push(text.into());
         Ok(InsertionReport {
             method: "fixture".into(),
-            verification: "fixture".into(),
+            verification: "value_readback".into(),
             clipboard_status: None,
         })
     }
@@ -381,7 +384,7 @@ fn meeting_input() -> RecordMeetingInput {
             microphone_uid: None,
             system_audio: true,
             title: "Synthetic meeting".into(),
-            maximum_seconds: 1,
+            duration: jesinia_application::capture::CaptureDuration::Timed { maximum_seconds: 1 },
             app_fallback_title: false,
             final_transcription: None,
             release: None,
@@ -495,7 +498,7 @@ async fn dictation_claimed_while_a_chunk_is_prepared_goes_before_its_inference()
 
 #[tokio::test]
 async fn meeting_child() {
-    let Some(root) = std::env::var_os("PARAKEET_TEST_PRIORITY_ROOT") else {
+    let Some(root) = std::env::var_os("JESINIA_TEST_PRIORITY_ROOT") else {
         return;
     };
     record_meeting(app(Path::new(&root)).await.meeting).await;
@@ -506,7 +509,7 @@ async fn dictation_goes_before_the_next_meeting_chunk_in_another_process() {
     let app = app(tmp.path()).await;
     let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "meeting_child", "--nocapture"])
-        .env("PARAKEET_TEST_PRIORITY_ROOT", tmp.path())
+        .env("JESINIA_TEST_PRIORITY_ROOT", tmp.path())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -694,6 +697,94 @@ async fn stopping_the_listener_ends_the_wait_for_the_model() {
     let restored: DictationReceipt = serde_json::from_value(legacy).unwrap();
     assert!(restored.timings.transcription_seconds.is_none());
     assert!(app.delivery.inserted.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn listener_shutdown_finishes_the_active_hold_and_refuses_another() {
+    struct ReleaseObserver(Arc<tokio::sync::Notify>);
+    impl DictationObserver for ReleaseObserver {
+        fn event(&self, event: Value) {
+            if event["state"] == "transcribing" {
+                self.0.notify_one();
+            }
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let app = app(tmp.path()).await;
+    app.settings
+        .save_shortcuts(&[Shortcut {
+            id: "f6".into(),
+            key: "f6".into(),
+            modifiers: vec![],
+            enabled: true,
+        }])
+        .await
+        .unwrap();
+    let lease = ModelFiles::new(tmp.path().join("models"))
+        .acquire()
+        .unwrap();
+    let (keys, events) = tokio::sync::mpsc::channel(3);
+    let released = Arc::new(tokio::sync::Notify::new());
+    let listener = DictationListener::new(
+        Arc::new(Keys(Mutex::new(Some(events)))),
+        app.settings.clone(),
+        app.dictation.clone(),
+        Arc::new(ReleaseObserver(released.clone())),
+    );
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let task = tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move {
+            listener
+                .run_until_shutdown(
+                    "synthetic".into(),
+                    Arc::new(AtomicBool::new(false)),
+                    &shutdown,
+                )
+                .await
+        }
+    });
+    keys.send(ShortcutEvent::Down {
+        binding: "f6".into(),
+        target: target(),
+    })
+    .await
+    .unwrap();
+    until("the active dictation run", async || {
+        !runs(&app, "dictation-0").await.is_empty()
+    })
+    .await;
+    shutdown.store(true, Ordering::SeqCst);
+    keys.send(ShortcutEvent::Up {
+        binding: "f6".into(),
+        released_at: Some(1.0),
+        released_continuous: Some(100.0),
+    })
+    .await
+    .unwrap();
+    keys.send(ShortcutEvent::Down {
+        binding: "f6".into(),
+        target: target(),
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(LIMIT, released.notified())
+        .await
+        .unwrap();
+    assert!(!task.is_finished());
+    assert!(app.store.dictations().await.unwrap().is_empty());
+
+    drop(lease);
+    tokio::time::timeout(LIMIT, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let receipts = app.store.dictations().await.unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].status, "inserted");
+    assert_eq!(receipts[0].raw, WORDS);
+    assert!(app.store.detail("dictation-1").await.unwrap().is_none());
 }
 
 #[tokio::test]

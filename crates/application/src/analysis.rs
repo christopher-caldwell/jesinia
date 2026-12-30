@@ -3,10 +3,13 @@ use super::*;
 use crate::{
     audio_locations::AudioFileIdentityReader,
     jobs::ProcessingOwnership,
-    processing::{ProcessingError, ProcessingService, PublicationGroup, RunProcessingInput},
+    processing::{
+        CheckpointAsr, CheckpointWorkflow, ProcessingError, ProcessingService, PublicationGroup,
+        RunProcessingInput,
+    },
     speakers::{EnrollmentCandidate, SpeakerService, SuggestSpeakerInput},
 };
-use parakeet_domain::recognition::MatchPolicy;
+use jesinia_domain::recognition::MatchPolicy;
 use std::collections::BTreeMap;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AnalysisModel {
@@ -263,6 +266,7 @@ impl MeetingAnalysisService {
             }
             plan.clone()
         } else {
+            let after_stop = recipe.is_some();
             let recipe = if let Some(recipe) = recipe {
                 recipe
             } else {
@@ -282,6 +286,7 @@ impl MeetingAnalysisService {
                 diarization,
                 embedding,
             } = recipe;
+            let finalization = &d.recording.metadata["meeting_finalization"];
             let mut sources = vec![];
             for track in d.tracks.iter().filter(|t| t.kind != TrackKind::Playback) {
                 if !track.available {
@@ -291,7 +296,8 @@ impl MeetingAnalysisService {
                     )));
                 }
                 let hash = self.check_source(track).await?;
-                // Only reuse a currently published full ASR result with verified source content.
+                // A standalone analysis can reuse verified Current. The after-Stop
+                // continuation can also reuse the exact source receipts of its own finalization.
                 let transcription = d
                     .runs
                     .iter()
@@ -301,9 +307,22 @@ impl MeetingAnalysisService {
                             && r.kind == "transcription"
                             && r.model == asr.id
                             && r.model_revision == asr.revision
+                            && covers_full_source(r, &d.runs)
                             && r.configuration["track"] == json!(track)
                             && r.result["metrics"]["source_sha256"] == hash
-                            && d.segments.iter().any(|s| s.run_id == r.id)
+                            && (d.segments.iter().any(|s| s.run_id == r.id)
+                                || (after_stop
+                                    && finalization["status"] == "completed"
+                                    && r.configuration["meeting_finalization_id"]
+                                        == finalization["id"]
+                                    && finalization["completed"].as_array().is_some_and(
+                                        |sources| {
+                                            sources.iter().any(|source| {
+                                                source["track_id"] == track.id
+                                                    && source["run_id"] == r.id
+                                            })
+                                        },
+                                    )))
                     })
                     .map(|r| r.id.clone());
                 sources.push(AnalysisSource {
@@ -317,6 +336,18 @@ impl MeetingAnalysisService {
                 return Err(
                     ValidationError("no authoritative audio sources to analyze".into()).into(),
                 );
+            }
+            if sources.iter().any(|source| source.transcription.is_none()) {
+                for source in &mut sources {
+                    source.transcription = None;
+                }
+            }
+            if sources.iter().any(|source| source.transcription.is_none())
+                && self.processing.has_candidate(&d.recording.id).await?
+            {
+                return Err(AnalyzeMeetingError::Conflict(
+                    "recording already has a transcript candidate; resume its workflow or discard it explicitly".into(),
+                ));
             }
             let id = new_id();
             let publication_group = PublicationGroup {
@@ -345,6 +376,23 @@ impl MeetingAnalysisService {
                 updated_at: now(),
             }
         };
+        if plan.sources.len()
+            != d.tracks
+                .iter()
+                .filter(|track| track.kind != TrackKind::Playback)
+                .count()
+            || d.recording.metadata["meeting_finalization"]["track_ids"]
+                .as_array()
+                .is_some_and(|expected| {
+                    expected
+                        .iter()
+                        .any(|id| !plan.sources.iter().any(|source| *id == source.track.id))
+                })
+        {
+            return Err(AnalyzeMeetingError::Conflict(
+                "planned source inventory is incomplete or changed".into(),
+            ));
+        }
         // Recheck the exact sources even for a completed/idempotent request.
         for source in &plan.sources {
             let current = d
@@ -352,7 +400,8 @@ impl MeetingAnalysisService {
                 .iter()
                 .find(|t| t.id == source.track.id)
                 .ok_or_else(|| AnalyzeMeetingError::Conflict("saved source was removed".into()))?;
-            if json!(current) != json!(source.track)
+            if !current.available
+                || json!(current) != json!(source.track)
                 || self.check_source(current).await? != source.sha256
             {
                 return Err(AnalyzeMeetingError::Conflict(
@@ -374,6 +423,9 @@ impl MeetingAnalysisService {
                             && r.model == model.id
                             && r.model_revision == model.revision
                             && r.configuration["track"] == json!(source.track)
+                            && (kind != "transcription"
+                                || (!plan.publication_group.track_ids.contains(&source.track.id)
+                                    || r.configuration["meeting_analysis_id"] == plan.id))
                     }) {
                         return Err(AnalyzeMeetingError::Conflict(
                             "saved analysis result no longer matches its evidence".into(),
@@ -386,11 +438,13 @@ impl MeetingAnalysisService {
                 }
             }
         }
+        let published = self.checkpoint_publication(&plan).await?;
         if plan.status == "completed" && !input.new_run {
             return Ok(plan);
         }
         for (model, category) in [(&plan.asr, "asr"), (&plan.diarization, "diarization")]
             .into_iter()
+            .filter(|(_, category)| !published || *category != "asr")
             .chain(plan.embedding.iter().map(|m| (m, "embedding")))
         {
             if self.pin(&model.id, category).await?.revision != model.revision {
@@ -442,105 +496,116 @@ impl MeetingAnalysisService {
         }
         Ok(identity.sha256)
     }
+    async fn checkpoint_publication(
+        &self,
+        plan: &MeetingAnalysis,
+    ) -> Result<bool, ProcessingError> {
+        let tracks = &plan.publication_group.track_ids;
+        if tracks.is_empty() {
+            return Ok(false);
+        }
+        Ok(self
+            .processing
+            .checkpoint_publication(
+                &plan.recording_id,
+                CheckpointWorkflow::Analysis(&plan.id),
+                tracks,
+                plan.sources
+                    .iter()
+                    .filter(|source| tracks.contains(&source.track.id))
+                    .filter_map(|source| {
+                        Some((source.track.id.as_str(), source.transcription.as_deref()?))
+                    }),
+            )
+            .await?
+            .is_some())
+    }
     async fn steps(&self, plan: &mut MeetingAnalysis) -> Result<(), AnalyzeMeetingError> {
-        for diarize in [false, true] {
+        let prior = plan.clone();
+        plan.stage = "transcribing".into();
+        self.save(Some(&prior), plan).await?;
+        for index in 0..plan.sources.len() {
+            let source = &plan.sources[index];
+            // A reused Current source is outside this plan's ASR cohort.
+            if !plan.publication_group.track_ids.contains(&source.track.id) {
+                if source.transcription.is_none() {
+                    return Err(AnalyzeMeetingError::Conflict(
+                        "saved analysis is missing a reused Current receipt".into(),
+                    ));
+                }
+                continue;
+            }
+            if self.check_source(&source.track).await? != source.sha256 {
+                return Err(AnalyzeMeetingError::Conflict(
+                    "source content changed during analysis".into(),
+                ));
+            }
+            let run = self
+                .processing
+                .run_analysis(
+                    analysis_request(plan, source, &plan.asr),
+                    &CheckpointAsr {
+                        workflow: CheckpointWorkflow::Analysis(&plan.id),
+                        revision: &plan.asr.revision,
+                        tracks: &plan.publication_group.track_ids,
+                        source_sha256: Some(&source.sha256),
+                        saved_run_id: source.transcription.as_deref(),
+                    },
+                )
+                .await?;
             let prior = plan.clone();
-            plan.stage = if diarize { "diarizing" } else { "transcribing" }.into();
+            plan.sources[index].transcription = Some(run.id);
             self.save(Some(&prior), plan).await?;
-            for index in 0..plan.sources.len() {
-                let source = &plan.sources[index];
-                let model = if diarize {
-                    &plan.diarization
-                } else {
-                    &plan.asr
-                };
-                let saved = if diarize {
-                    &source.diarization
-                } else {
-                    &source.transcription
-                };
-                let detail = self
-                    .queries
-                    .detail(&plan.recording_id)
-                    .await?
-                    .ok_or_else(|| AnalyzeMeetingError::NotFound(plan.recording_id.clone()))?;
-                if detail.runs.iter().any(|r| {
-                    r.status == "running"
-                        && r.configuration["meeting_analysis_id"] == plan.id
-                        && r.configuration["track"]["id"] == source.track.id
-                }) {
-                    return Err(AnalyzeMeetingError::Conflict("a source job still reports running; inspect Background jobs and recover abandoned owners before resuming analysis".into()));
-                }
-                let correlated = detail.runs.iter().rev().find(|r| {
-                    r.status == "completed"
-                        && r.kind
-                            == if diarize {
-                                "diarization"
-                            } else {
-                                "transcription"
-                            }
-                        && r.model == model.id
-                        && r.model_revision == model.revision
-                        && r.configuration["meeting_analysis_id"] == plan.id
-                        && r.configuration["track"] == json!(source.track)
-                });
-                if let Some(id) = saved {
-                    if !detail.runs.iter().any(|r| {
-                        r.id == *id
-                            && r.status == "completed"
-                            && r.kind
-                                == if diarize {
-                                    "diarization"
-                                } else {
-                                    "transcription"
-                                }
-                            && r.model == model.id
-                            && r.model_revision == model.revision
-                            && r.configuration["track"] == json!(source.track)
-                    }) {
-                        return Err(AnalyzeMeetingError::Conflict(
-                            "saved source result no longer matches its evidence".into(),
-                        ));
-                    }
-                    continue;
-                }
+        }
+        let prior = plan.clone();
+        plan.stage = "diarizing".into();
+        self.save(Some(&prior), plan).await?;
+        for index in 0..plan.sources.len() {
+            let source = &plan.sources[index];
+            if source.diarization.is_some() {
+                continue;
+            }
+            let detail = self
+                .queries
+                .detail(&plan.recording_id)
+                .await?
+                .ok_or_else(|| AnalyzeMeetingError::NotFound(plan.recording_id.clone()))?;
+            let correlated = detail.runs.iter().rev().find(|run| {
+                run.kind == "diarization"
+                    && run.model == plan.diarization.id
+                    && run.model_revision == plan.diarization.revision
+                    && run.configuration["meeting_analysis_id"] == plan.id
+                    && run.configuration["track"] == json!(source.track)
+            });
+            let transcription = source.transcription.as_deref().ok_or_else(|| {
+                AnalyzeMeetingError::Conflict(
+                    "diarization requires a source transcript receipt".into(),
+                )
+            })?;
+            let run_id = if let Some(run) = correlated.filter(|run| run.status == "completed") {
+                run.id.clone()
+            } else {
                 if self.check_source(&source.track).await? != source.sha256 {
                     return Err(AnalyzeMeetingError::Conflict(
                         "source content changed during analysis".into(),
                     ));
                 }
-                let run = if let Some(run) = correlated {
-                    run.clone()
-                } else {
-                    self.processing
-                        .run_analysis(
-                            RunProcessingInput {
-                                recording_id: plan.recording_id.clone(),
-                                track_id: source.track.id.clone(),
-                                model: model.id.clone(),
-                                start_ms: 0,
-                                duration_ms: None,
-                                word_timestamps: false,
-                            },
-                            &plan.id,
-                            &model.revision,
-                            if diarize {
-                                None
-                            } else {
-                                Some(&plan.publication_group)
-                            },
-                        )
-                        .await?
-                };
-                let prior = plan.clone();
-                if diarize {
-                    plan.sources[index].diarization = Some(run.id);
-                } else {
-                    plan.sources[index].transcription = Some(run.id);
-                }
-                self.save(Some(&prior), plan).await?;
-            }
+                self.processing
+                    .run_analysis_diarization(
+                        analysis_request(plan, source, &plan.diarization),
+                        &plan.id,
+                        &plan.diarization.revision,
+                        transcription,
+                        correlated,
+                    )
+                    .await?
+                    .id
+            };
+            let prior = plan.clone();
+            plan.sources[index].diarization = Some(run_id);
+            self.save(Some(&prior), plan).await?;
         }
+        self.checkpoint_publication(plan).await?;
         let prior = plan.clone();
         plan.stage = "preparing_speakers".into();
         self.save(Some(&prior), plan).await?;
@@ -586,9 +651,25 @@ impl MeetingAnalysisService {
                 self.save(Some(&prior), plan).await?;
             }
         }
+        self.checkpoint_publication(plan).await?;
         Ok(())
     }
 }
+fn analysis_request(
+    plan: &MeetingAnalysis,
+    source: &AnalysisSource,
+    model: &AnalysisModel,
+) -> RunProcessingInput {
+    RunProcessingInput {
+        recording_id: plan.recording_id.clone(),
+        track_id: source.track.id.clone(),
+        model: model.id.clone(),
+        start_ms: 0,
+        duration_ms: None,
+        word_timestamps: false,
+    }
+}
+
 fn read_plan(recording: &Recording) -> Result<Option<MeetingAnalysis>, ValidationError> {
     let Some(value) = recording
         .metadata
