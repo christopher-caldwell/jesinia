@@ -13,6 +13,8 @@ pub(super) struct MeetingWork {
     pub(super) active: Option<String>,
     /// The one explicit Resume the worker has accepted but not yet dispatched.
     pub(super) queued: Option<String>,
+    /// Saved automatic work the busy worker says it will still reach.
+    pub(super) waiting: BTreeSet<String>,
     pub(super) reader_dirty: bool,
     pub(super) reader_revision: u64,
     reading_detail: bool,
@@ -32,6 +34,7 @@ impl MeetingWork {
             restart_waiter: None,
             active: None,
             queued: None,
+            waiting: BTreeSet::new(),
             reader_dirty: false,
             reader_revision: 0,
             reading_detail: false,
@@ -44,6 +47,7 @@ impl MeetingWork {
 
     pub(super) fn close_admission(&mut self) {
         self.worker.take();
+        self.waiting.clear();
     }
 
     #[cfg(target_os = "macos")]
@@ -78,6 +82,7 @@ impl Workbench {
                 this.meeting_work.open = false;
                 this.meeting_work.active = None;
                 this.meeting_work.queued = None;
+                this.meeting_work.waiting.clear();
                 #[cfg(target_os = "macos")]
                 if let Some(done) = this.meeting_work.restart_waiter.take() {
                     let _ = done.send(());
@@ -118,9 +123,16 @@ impl Workbench {
     fn receive_meeting_event(&mut self, event: MeetingProcessingEvent, cx: &mut Context<Self>) {
         match event {
             MeetingProcessingEvent::DiscoveryFailed(error) => {
+                self.meeting_work.waiting.clear();
                 self.last_error = Some(format!("Couldn’t check saved meeting work. {error}"));
             }
+            MeetingProcessingEvent::Waiting { recording_ids } => {
+                if self.meeting_work.worker.is_some() {
+                    self.meeting_work.waiting = recording_ids.into_iter().collect();
+                }
+            }
             MeetingProcessingEvent::Dispatching { recording_id } => {
+                self.meeting_work.waiting.remove(&recording_id);
                 if self.meeting_work.queued.as_ref() == Some(&recording_id) {
                     self.meeting_work.queued = None;
                 }
@@ -134,6 +146,7 @@ impl Workbench {
                 if self.meeting_work.active.as_ref() == Some(&recording_id) {
                     self.meeting_work.active = None;
                 }
+                self.meeting_work.waiting.remove(&recording_id);
                 if self.meeting_work.queued.as_ref() == Some(&recording_id) {
                     self.meeting_work.queued = None;
                 }

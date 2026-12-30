@@ -432,8 +432,8 @@ impl Workbench {
                     // Developer measurements appear only when diagnostics were requested.
                     .when(self.metrics_path.is_some(), |body| {
                         body.child(caption(format!(
-                            "{} background tasks · render peak {:.2} ms · heartbeat max {:.0} ms",
-                            self.pending, self.render_peak_ms, self.heartbeat_max_ms
+                            "render peak {:.2} ms · heartbeat max {:.0} ms",
+                            self.render_peak_ms, self.heartbeat_max_ms
                         )))
                     })
                     .children(self.processing_recordings().into_iter().filter_map(|id| {

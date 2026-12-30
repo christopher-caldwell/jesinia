@@ -1015,6 +1015,28 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
             .clone()
     });
     assert_eq!(b.metadata["meeting_finalization"]["attempts"], 0);
+    // B was saved while A holds the worker. It waits, counted once, with no run.
+    until(&cx, |_| {
+        cx.update(|cx| owner.read(cx).meeting_work.waiting.contains(&b.id))
+    });
+    cx.update(|cx| {
+        owner.update(cx, |view, cx| {
+            let work = view.recording_work(&b.id).unwrap();
+            assert_eq!(work.stage, "Waiting to start");
+            assert!(work.runs.is_empty());
+            assert_eq!(view.activity_count(), 2);
+            assert_eq!(
+                view.processing_summary().as_deref(),
+                Some("Processing 2 recordings")
+            );
+            view.navigate(Area::Jobs, cx);
+        })
+    });
+    cx.simulate_window_visibility_change(window, WindowVisibility::Visible);
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("meeting-waiting").is_some());
+    cx.update(|cx| owner.update(cx, |view, cx| view.navigate(Area::Library, cx)));
+    cx.simulate_window_visibility_change(window, WindowVisibility::Hidden);
     cx.update(|cx| {
         owner.update(cx, |view, cx| {
             view.cancel_processing_run(
@@ -1032,6 +1054,21 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
     let b_run = next_run(&cx, &mut started);
     assert_eq!(b_run.recording_id, b.id);
     assert_eq!(run(&a.id).status, "interrupted");
+    // Waiting becomes processing, and the cancelled run stops counting.
+    until(&cx, |_| {
+        cx.update(|cx| {
+            let view = owner.read(cx);
+            !view.meeting_work.waiting.contains(&b.id)
+                && view.pending_jobs.iter().any(|run| run.id == b_run.id)
+                && !view.pending_jobs.iter().any(|run| run.id == a.id)
+                && !view.busy()
+        })
+    });
+    cx.update(|cx| {
+        let view = owner.read(cx);
+        assert_eq!(view.recording_work(&b.id).unwrap().runs.len(), 1);
+        assert_eq!(view.activity_count(), 1);
+    });
     cx.update(|cx| {
         let view = owner.read(cx);
         assert!(view.editing_title);

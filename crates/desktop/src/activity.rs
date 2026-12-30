@@ -44,6 +44,7 @@ impl Workbench {
                                 "render_construction_peak_ms":this.render_peak_ms,
                                 "render_count":this.render_count,
                                 "background_jobs":this.pending,
+                                "active_work":this.activity_count(),
                                 "activity_refresh_ticks":this.heartbeat_ticks,
                             }),
                         )

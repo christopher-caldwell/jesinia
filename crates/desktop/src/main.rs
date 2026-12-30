@@ -527,6 +527,7 @@ impl Workbench {
                                 if let Some(warning) = warning { this.last_error = Some(warning); }
                             }
                             Update::MeetingReminderChanged(id) => {
+                                this.meeting_work.waiting.remove(&id);
                                 this.meeting_recording_changed(id, cx);
                             }
                             Update::ResumeMeeting(id, models) => {

@@ -13,6 +13,8 @@ pub(super) struct WindowProcessing {
     download: Option<String>,
 }
 
+pub(super) const WAITING: &str = "Waiting to start";
+
 /// Where one recording's processing currently stands.
 pub(super) struct RecordingWork<'a> {
     /// Durable runs, which carry measured progress and cancellation.
@@ -59,6 +61,7 @@ impl Workbench {
             )
             .chain(self.meeting_work.active.as_deref())
             .chain(self.meeting_work.queued.as_deref())
+            .chain(self.meeting_work.waiting.iter().map(String::as_str))
             .collect()
     }
 
@@ -78,8 +81,10 @@ impl Workbench {
             self.task_stage(task)
         } else if self.meeting_work.active.as_deref() == Some(recording_id) {
             "Preparing transcription".into()
-        } else if self.meeting_work.queued.as_deref() == Some(recording_id) {
-            "Waiting to start".into()
+        } else if self.meeting_work.queued.as_deref() == Some(recording_id)
+            || self.meeting_work.waiting.contains(recording_id)
+        {
+            WAITING.into()
         } else {
             return None;
         };

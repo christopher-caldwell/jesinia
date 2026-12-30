@@ -1,4 +1,5 @@
 use super::*;
+use crate::processing_activity::WAITING;
 use gpui_base::{Slider, SliderIndicator, SliderThumb, SliderTrack};
 use jesinia_application::processing::uses_meeting_asr;
 use jesinia_domain::corrections::{self, SpeakerOverride};
@@ -1675,7 +1676,11 @@ impl Workbench {
                         div()
                             .text_size(px(18.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Processing this recording"),
+                            .child(if work.stage == WAITING {
+                                "Waiting to transcribe"
+                            } else {
+                                "Processing this recording"
+                            }),
                     )
                     .when(work.runs.is_empty(), |card| {
                         card.child(status_tag(work.stage.clone(), ACCENT))

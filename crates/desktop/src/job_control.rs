@@ -1,5 +1,5 @@
 use super::*;
-use crate::library::time_label;
+use crate::{library::time_label, processing_activity::WAITING};
 impl Workbench {
     pub(super) fn monitor_jobs(&mut self, cx: &mut Context<Self>) {
         if self.job_monitor_running {
@@ -315,7 +315,11 @@ impl Workbench {
         let id = &recording.id;
         let dismissed = plan.dismissed_at.is_some();
         let unfinished = plan.needs_attention(recording);
-        let running = self.recording_work(id).is_some();
+        let work = self.recording_work(id);
+        // Saved work that has not started can still be dismissed.
+        let waiting = work.as_ref().is_some_and(|work| work.stage == WAITING)
+            && self.meeting_work.waiting.contains(id);
+        let running = work.is_some();
         let missing = missing_capture(recording, plan);
         let mut card = settings_panel()
             .gap_2()
@@ -340,6 +344,8 @@ impl Workbench {
             )));
         let note = if !unfinished {
             "Transcription complete."
+        } else if waiting {
+            "Waiting to start…"
         } else if running {
             "Processing this recording…"
         } else if let Some(reason) = missing {
@@ -351,16 +357,22 @@ impl Workbench {
         } else {
             "Continue from the last saved step."
         };
-        card = card.child(status_tag(
-            note,
-            if !unfinished {
-                SUCCESS
-            } else if running {
-                ACCENT
-            } else {
-                WARNING
-            },
-        ));
+        card = card.child(
+            div()
+                .when(waiting, |tag| {
+                    tag.debug_selector(|| "meeting-waiting".into())
+                })
+                .child(status_tag(
+                    note,
+                    if !unfinished {
+                        SUCCESS
+                    } else if running {
+                        ACCENT
+                    } else {
+                        WARNING
+                    },
+                )),
+        );
         for failure in &plan.failures {
             if self.show_status_details {
                 card = card.child(caption(failure.message.clone()));
@@ -394,8 +406,8 @@ impl Workbench {
                 )),
             );
         }
-        if unfinished && !running {
-            if missing.is_none() {
+        if unfinished && (!running || waiting) {
+            if missing.is_none() && !waiting {
                 let target = id.clone();
                 let label = match plan.status.as_str() {
                     "completed" => "Continue speaker analysis",
