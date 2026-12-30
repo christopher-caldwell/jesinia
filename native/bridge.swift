@@ -723,20 +723,108 @@ func finishCapture(_ writer: TrackWriter, cutoff: Double?) async throws {
     while !writer.reached(cutoff) && monotonic() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
     writer.cut(at: cutoff)
 }
-final class CaptureSessionMicrophone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
+// What Core Audio reports about the input side of one device. The output route and the
+// device name play no part.
+struct InputTraits { let transport: UInt32?; let channels: Int? }
+func inputTraits(_ device: AudioDeviceID) -> InputTraits {
+    var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyTransportType, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    var transport: UInt32 = 0; var size = UInt32(MemoryLayout<UInt32>.size)
+    let transportStatus = AudioObjectGetPropertyData(device, &address, 0, nil, &size, &transport)
+    var configuration = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration, mScope: kAudioDevicePropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
+    var channels: Int?
+    var length: UInt32 = 0
+    if AudioObjectGetPropertyDataSize(device, &configuration, 0, nil, &length) == noErr, length >= UInt32(MemoryLayout<AudioBufferList>.size) {
+        let data = UnsafeMutableRawPointer.allocate(byteCount: Int(length), alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { data.deallocate() }
+        if AudioObjectGetPropertyData(device, &configuration, 0, nil, &length, data) == noErr {
+            let list = UnsafeMutableAudioBufferListPointer(data.assumingMemoryBound(to: AudioBufferList.self))
+            channels = list.reduce(0) { $0 + Int($1.mNumberChannels) }
+        }
+    }
+    return InputTraits(transport: transportStatus == noErr ? transport : nil, channels: channels)
+}
+// Only a meeting's mono Bluetooth input skips AVAudioEngine. Anything unreadable keeps the engine.
+func usesDirectSession(meeting: Bool, traits: InputTraits) -> Bool {
+    meeting && traits.channels == 1
+        && (traits.transport == kAudioDeviceTransportTypeBluetooth || traits.transport == kAudioDeviceTransportTypeBluetoothLE)
+}
+
+// The one format a direct Bluetooth meeting session requests and accepts.
+let bluetoothSessionSettings: [String: Any] = [
+    AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48_000.0, AVNumberOfChannelsKey: 1,
+    AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true, AVLinearPCMIsBigEndianKey: false,
+    AVLinearPCMIsNonInterleaved: false,
+]
+func isBluetoothSessionFormat(_ format: AudioStreamBasicDescription) -> Bool {
+    let flags = format.mFormatFlags
+    return format.mFormatID == kAudioFormatLinearPCM && format.mSampleRate == 48_000
+        && format.mChannelsPerFrame == 1 && format.mBitsPerChannel == 32
+        && format.mBytesPerFrame == 4 && format.mFramesPerPacket == 1
+        && flags & kAudioFormatFlagIsFloat != 0 && flags & kAudioFormatFlagIsBigEndian == 0
+        && flags & kAudioFormatFlagIsNonInterleaved == 0
+}
+// Hands one session buffer to the writer. With `requiredUID`, nothing is written unless the
+// buffer came from that device in the requested format.
+func deliverSessionSample(_ sample: CMSampleBuffer, deliveredUID: String?, requiredUID: String?,
+                          hostSeconds: Double?, writer: TrackWriter) {
+    guard writer.isAccepting(), CMSampleBufferDataIsReady(sample), CMSampleBufferGetNumSamples(sample) > 0,
+          let description = CMSampleBufferGetFormatDescription(sample),
+          let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description) else { return }
+    if let requiredUID {
+        var details: [String: Any] = ["backend": "av_capture_session"]
+        guard deliveredUID == requiredUID else {
+            details["trigger"] = "delivered_device_mismatch"
+            details["requested_microphone_uid"] = requiredUID
+            details["observed_microphone_uid"] = deliveredUID as Any? ?? NSNull()
+            writer.markFailure("Microphone buffers came from a device other than the selected input",
+                               code: "disconnected", details: details)
+            return
+        }
+        let delivered = asbd.pointee
+        guard isBluetoothSessionFormat(delivered) else {
+            details["trigger"] = "delivered_format_rejected"
+            details["delivered_sample_rate"] = delivered.mSampleRate
+            details["delivered_channels"] = delivered.mChannelsPerFrame
+            details["delivered_format_id"] = delivered.mFormatID
+            details["delivered_format_flags"] = delivered.mFormatFlags
+            details["delivered_bits_per_channel"] = delivered.mBitsPerChannel
+            writer.markFailure("Microphone delivered a format other than the requested 48 kHz mono PCM",
+                               code: "format_changed", details: details)
+            return
+        }
+    }
+    guard let format = AVAudioFormat(streamDescription: asbd),
+          let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(CMSampleBufferGetNumSamples(sample))) else { return }
+    pcm.frameLength = pcm.frameCapacity
+    guard CMSampleBufferCopyPCMDataIntoAudioBufferList(sample, at: 0, frameCount: Int32(pcm.frameLength), into: pcm.mutableAudioBufferList) == noErr else { return }
+    writer.enqueue(pcm, hostSeconds: hostSeconds)
+}
+
+protocol SessionMicrophone: AnyObject {
+    func start() throws
+    func stop()
+    // `uid` is nil once the session stops running or its device disconnects.
+    func route() -> (uid: String?, details: [String: Any])
+}
+
+final class CaptureSessionMicrophone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, SessionMicrophone {
     let writer: TrackWriter
     let session = AVCaptureSession()
     let device: AVCaptureDevice
     private let output = AVCaptureAudioDataOutput()
     private var runtimeFailure: NSObjectProtocol?
 
-    init(uid: String, writer: TrackWriter) throws {
+    private let requiredUID: String?
+
+    // `fixedFormat` is the Bluetooth meeting path; the engine's format fallback keeps the native format.
+    init(uid: String, writer: TrackWriter, fixedFormat: Bool = false) throws {
         guard let device = AVCaptureDevice(uniqueID: uid), device.isConnected,
               device.hasMediaType(.audio) else {
             throw failure("The selected microphone is unavailable to the audio capture session")
         }
         self.device = device
         self.writer = writer
+        self.requiredUID = fixedFormat ? uid : nil
         super.init()
         let input = try AVCaptureDeviceInput(device: device)
         guard session.canAddInput(input), session.canAddOutput(output) else {
@@ -744,6 +832,7 @@ final class CaptureSessionMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         }
         session.addInput(input)
         session.addOutput(output)
+        if fixedFormat { output.audioSettings = bluetoothSessionSettings }
         output.setSampleBufferDelegate(self, queue: DispatchQueue(label: "jesinia.microphone.session"))
         runtimeFailure = NotificationCenter.default.addObserver(
             forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil
@@ -779,24 +868,26 @@ final class CaptureSessionMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         if let runtimeFailure { NotificationCenter.default.removeObserver(runtimeFailure) }
     }
 
+    func route() -> (uid: String?, details: [String: Any]) {
+        let running = session.isRunning
+        let connected = device.isConnected
+        return (running && connected ? device.uniqueID : nil,
+                ["session_running": running, "device_connected": connected])
+    }
+
     func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard writer.isAccepting(), CMSampleBufferDataIsReady(sample),
-              let description = CMSampleBufferGetFormatDescription(sample),
-              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description),
-              let format = AVAudioFormat(streamDescription: asbd),
-              let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(CMSampleBufferGetNumSamples(sample))) else { return }
-        pcm.frameLength = pcm.frameCapacity
-        guard CMSampleBufferCopyPCMDataIntoAudioBufferList(sample, at: 0, frameCount: Int32(pcm.frameLength), into: pcm.mutableAudioBufferList) == noErr else { return }
+        let delivered = connection.inputPorts.compactMap { ($0.input as? AVCaptureDeviceInput)?.device.uniqueID }.first
         let timestamp = session.synchronizationClock.map {
             CMSyncConvertTime(sample.presentationTimeStamp, from: $0, to: CMClockGetHostTimeClock()).seconds
         }.flatMap { $0.isFinite ? $0 : nil }
-        writer.enqueue(pcm, hostSeconds: timestamp)
+        deliverSessionSample(sample, deliveredUID: delivered, requiredUID: requiredUID,
+                             hostSeconds: timestamp, writer: writer)
     }
 }
 
 enum LiveMicrophone {
     case engine(AVAudioEngine)
-    case captureSession(CaptureSessionMicrophone)
+    case captureSession(any SessionMicrophone)
 
     var backend: String {
         switch self {
@@ -824,10 +915,7 @@ enum LiveMicrophone {
             details["device_uid_status"] = uid.status
             return (uid.value, details)
         case .captureSession(let microphone):
-            let running = microphone.session.isRunning
-            let connected = microphone.device.isConnected
-            return (running && connected ? microphone.device.uniqueID : nil,
-                    ["session_running": running, "device_connected": connected])
+            return microphone.route()
         }
     }
 
@@ -842,17 +930,61 @@ enum LiveMicrophone {
     }
 }
 
-func startMicrophone(_ uid:String?,_ mic:TrackWriter) async -> (LiveMicrophone?,String?,String?) {
+// The device-touching steps of microphone startup, replaceable by the self-test.
+struct MicrophoneStartup {
+    var devices: () throws -> [[String: Any]] = inputDevices
+    var traits: (AudioDeviceID) -> InputTraits = inputTraits
+    var permission: () async -> Bool = { await AVCaptureDevice.requestAccess(for: .audio) }
+    var directSession: (String, TrackWriter) throws -> any SessionMicrophone = {
+        try CaptureSessionMicrophone(uid: $0, writer: $1, fixedFormat: true)
+    }
+    var send: ([String: Any]) -> Void = emit
+}
+// Fails the track once the live route no longer reads back as the selected input.
+func checkMicrophoneRoute(_ active: LiveMicrophone?, requested: String?, writer: TrackWriter) {
+    guard let active, let requested, writer.snapshot().terminal == nil else { return }
+    let route = active.currentRoute()
+    guard route.uid != requested else { return }
+    var details = route.details
+    details["trigger"] = "device_readback"
+    details["backend"] = active.backend
+    details["requested_microphone_uid"] = requested
+    details["observed_microphone_uid"] = route.uid as Any? ?? NSNull()
+    writer.markFailure("Selected microphone disconnected or effective device changed; no fallback accepted",
+                       code: "disconnected", details: details)
+}
+func startMicrophone(_ uid:String?,_ mic:TrackWriter, meeting: Bool,
+                     using startup: MicrophoneStartup = MicrophoneStartup()) async -> (LiveMicrophone?,String?,String?) {
     if let uid=uid {
         var stage = "enumerate_inputs"
         var details: [String: Any] = [
             "source": "microphone", "requested_microphone_uid": uid, "bridge_pid": getpid()
         ]
         do {
-            let devices=try inputDevices();guard let device=devices.first(where: { ($0["uid"] as? String)==uid }), var deviceID=device["device_id"] as? AudioDeviceID else { throw failure("Selected microphone is unavailable; no silent default fallback") }
+            let devices=try startup.devices();guard let device=devices.first(where: { ($0["uid"] as? String)==uid }), var deviceID=device["device_id"] as? AudioDeviceID else { throw failure("Selected microphone is unavailable; no silent default fallback") }
             details["requested_device_id"] = deviceID
             stage = "microphone_permission"
-            let permission=await AVCaptureDevice.requestAccess(for:.audio);guard permission else { throw failure("Microphone permission denied") }
+            let permission=await startup.permission();guard permission else { throw failure("Microphone permission denied") }
+            let traits = startup.traits(deviceID)
+            if usesDirectSession(meeting: meeting, traits: traits) {
+                stage = "start_bluetooth_capture_session"
+                details["backend"] = "av_capture_session"
+                let direct = try startup.directSession(uid, mic)
+                do {
+                    try direct.start()
+                    let route = direct.route()
+                    details.merge(route.details) { _, new in new }
+                    guard route.uid == uid else { throw failure("Effective microphone differs from selected input") }
+                } catch {
+                    direct.stop()
+                    throw error
+                }
+                var selected = details
+                selected["event"] = "microphone_device_bound"
+                selected["observed_microphone_uid"] = uid
+                startup.send(selected)
+                return (.captureSession(direct), uid, nil)
+            }
             stage = "bind_audio_unit"
             let e=AVAudioEngine();let node=e.inputNode;guard let unit=node.audioUnit else {throw failure("Microphone AudioUnit unavailable")}
             let status=AudioUnitSetProperty(unit,kAudioOutputUnitProperty_CurrentDevice,kAudioUnitScope_Global,0,&deviceID,UInt32(MemoryLayout<AudioDeviceID>.size))
@@ -895,7 +1027,7 @@ func startMicrophone(_ uid:String?,_ mic:TrackWriter) async -> (LiveMicrophone?,
             details["error_domain"] = error.domain
             details["error_code"] = error.code
             details["message"] = error.localizedDescription
-            emit(details)
+            startup.send(details)
             return (nil, nil, "microphone: " + error.localizedDescription)
         }
     }
@@ -996,7 +1128,7 @@ func record(_ o: [String: Any]) async throws -> [String: Any] {
     }
     let requestedUID = o["microphone_uid"] as? String
     let requestedSystem = o["system_audio"] as? Bool ?? false
-    async let microphoneStart = startMicrophone(initialSpaceStop == nil ? requestedUID : nil, mic)
+    async let microphoneStart = startMicrophone(initialSpaceStop == nil ? requestedUID : nil, mic, meeting: !dictation)
     async let systemStart = startSystemAudio(initialSpaceStop == nil && requestedSystem, system)
     let (microphoneResult, systemResult) = await (microphoneStart, systemStart)
     let (engine, effectiveUID, microphoneError) = microphoneResult
@@ -1031,18 +1163,6 @@ func record(_ o: [String: Any]) async throws -> [String: Any] {
     let sources = [engine == nil ? nil : mic, stream == nil ? nil : system].compactMap { $0 }
     var policy = CaptureRunPolicy(maximum: maximum, origin: origin, started: clockSample())
     var nextHealth = policy.started
-    func checkDevice() {
-        guard let active = engine, let requested = requestedUID, mic.snapshot().terminal == nil else { return }
-        let route = active.currentRoute()
-        guard route.uid != requested else { return }
-        var details = route.details
-        details["trigger"] = "device_readback"
-        details["backend"] = active.backend
-        details["requested_microphone_uid"] = requested
-        details["observed_microphone_uid"] = route.uid as Any? ?? NSNull()
-        mic.markFailure("Selected microphone disconnected or effective device changed; no fallback accepted",
-                        code: "disconnected", details: details)
-    }
     var reason = initialSpaceStop
     while reason == nil {
         let clock = clockSample()
@@ -1055,7 +1175,7 @@ func record(_ o: [String: Any]) async throws -> [String: Any] {
         if clock.awake >= nextHealth {
             reason = space.check(issues)
             if reason != nil { break }
-            checkDevice()
+            checkMicrophoneRoute(engine, requested: requestedUID, writer: mic)
             for writer in sources { policy.retireStalled(writer, at: clock.awake) }
             emit(["event": "health", "elapsed_seconds": clock.awake-origin, "microphone": mic.health(at: clock.awake), "system": system.health(at: clock.awake)])
             nextHealth = clock.awake + 1
@@ -1067,7 +1187,7 @@ func record(_ o: [String: Any]) async throws -> [String: Any] {
     emit(["event": "capture_finalizing", "stop_reason": reason ?? "sources_unavailable"])
     if dictation {
         try await finishCapture(mic, cutoff: stop.requested()?.time ?? monotonic())
-        checkDevice()
+        checkMicrophoneRoute(engine, requested: requestedUID, writer: mic)
     }
     mic.seal(); system.seal()
     engine?.stop()
@@ -1198,7 +1318,175 @@ final class Hotkeys {
     }
 }
 // Feeds synthetic buffers to the dictation finishing code. Opens no device and asks for no permission.
-func captureHealthSelfTest(_ directory: URL) throws -> [String: Any] {
+// Stands in for a live session so startup, disconnect and route loss run without a device.
+final class FakeSessionMicrophone: SessionMicrophone {
+    var liveUID: String?; var startError: Error?; private(set) var starts = 0; private(set) var stops = 0
+    init(uid: String) { liveUID = uid }
+    func start() throws { starts += 1; if let startError { throw startError } }
+    func stop() { stops += 1 }
+    func route() -> (uid: String?, details: [String: Any]) { (liveUID, ["session_running": liveUID != nil]) }
+}
+func syntheticSample(_ format: AudioStreamBasicDescription, frames: Int) throws -> CMSampleBuffer {
+    var asbd = format
+    var description: CMAudioFormatDescription?
+    guard CMAudioFormatDescriptionCreate(allocator: nil, asbd: &asbd, layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &description) == noErr, let description else { throw failure("No synthetic format") }
+    var sample: CMSampleBuffer?
+    guard CMAudioSampleBufferCreateWithPacketDescriptions(allocator: nil, dataBuffer: nil, dataReady: false, makeDataReadyCallback: nil, refcon: nil, formatDescription: description, sampleCount: frames, presentationTimeStamp: .zero, packetDescriptions: nil, sampleBufferOut: &sample) == noErr, let sample else { throw failure("No synthetic sample") }
+    let nonInterleaved = asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0
+    let channels = Int(asbd.mChannelsPerFrame)
+    let list = AudioBufferList.allocate(maximumBuffers: nonInterleaved ? channels : 1)
+    defer { list.unsafeMutablePointer.deallocate() }
+    let bytes = frames * Int(asbd.mBytesPerFrame)
+    for index in 0..<list.count {
+        list[index] = AudioBuffer(mNumberChannels: UInt32(nonInterleaved ? 1 : channels), mDataByteSize: UInt32(bytes), mData: calloc(1, bytes))
+    }
+    defer { for buffer in list { free(buffer.mData) } }
+    guard CMSampleBufferSetDataBufferFromAudioBufferList(sample, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, bufferList: list.unsafePointer) == noErr,
+          CMSampleBufferSetDataReady(sample) == noErr else { throw failure("No synthetic audio data") }
+    return sample
+}
+func bluetoothInputSelfTest(_ directory: URL) async throws -> [String] {
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    var passed: [String] = []
+    func require(_ condition: Bool, _ name: String) throws { guard condition else { throw failure("bluetooth input: " + name) } }
+    let bluetooth = kAudioDeviceTransportTypeBluetooth
+    let mono = InputTraits(transport: bluetooth, channels: 1)
+    try require(usesDirectSession(meeting: true, traits: mono), "classic mono")
+    try require(usesDirectSession(meeting: true, traits: InputTraits(transport: kAudioDeviceTransportTypeBluetoothLE, channels: 1)), "low energy mono")
+    try require(!usesDirectSession(meeting: false, traits: mono), "dictation must keep the engine")
+    for traits in [InputTraits(transport: kAudioDeviceTransportTypeUSB, channels: 1),
+                   InputTraits(transport: kAudioDeviceTransportTypeBuiltIn, channels: 1),
+                   InputTraits(transport: kAudioDeviceTransportTypeAggregate, channels: 1),
+                   InputTraits(transport: nil, channels: 1), InputTraits(transport: bluetooth, channels: nil),
+                   InputTraits(transport: bluetooth, channels: 0), InputTraits(transport: bluetooth, channels: 2)] {
+        try require(!usesDirectSession(meeting: true, traits: traits), "unexpected direct session")
+    }
+    passed.append("bluetooth_routing")
+
+    // AVFoundation raises on unsupported keys. An unattached output opens no device, and
+    // does not report the settings back, so delivery is checked per buffer instead.
+    AVCaptureAudioDataOutput().audioSettings = bluetoothSessionSettings
+
+    let origin = monotonic()
+    var events: [[String: Any]] = []
+    var failures: [[String: Any]] = []
+    // Health reports each source and code once, so every track gets its own.
+    func writer(_ source: String, _ name: String) throws -> TrackWriter {
+        let folder = directory.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return TrackWriter(source: source, directory: folder, origin: origin, issues: CaptureHealth(send: { failures.append($0) }))
+    }
+    let fixed = AudioStreamBasicDescription(mSampleRate: 48_000, mFormatID: kAudioFormatLinearPCM,
+        mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, mBytesPerPacket: 4, mFramesPerPacket: 1,
+        mBytesPerFrame: 4, mChannelsPerFrame: 1, mBitsPerChannel: 32, mReserved: 0)
+    func changed(_ change: (inout AudioStreamBasicDescription) -> Void) -> AudioStreamBasicDescription { var format = fixed; change(&format); return format }
+    let wrong: [(String, AudioStreamBasicDescription)] = [
+        ("rate", changed { $0.mSampleRate = 24_000 }),
+        ("layout", changed { $0.mFormatFlags |= kAudioFormatFlagIsNonInterleaved }),
+        ("channels", changed { $0.mChannelsPerFrame = 2; $0.mBytesPerFrame = 8; $0.mBytesPerPacket = 8 }),
+        ("integer", changed { $0.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked; $0.mBitsPerChannel = 16; $0.mBytesPerFrame = 2; $0.mBytesPerPacket = 2 }),
+    ]
+    func deliver(_ track: TrackWriter, _ format: AudioStreamBasicDescription, uid: String? = "input", required: String? = "input", offset: Double = 0) throws {
+        deliverSessionSample(try syntheticSample(format, frames: 4800), deliveredUID: uid, requiredUID: required, hostSeconds: monotonic() + offset, writer: track)
+    }
+
+    let silent = try writer("microphone", "silent")
+    try require(silent.health(at: monotonic())["first_buffer_ready"] as? Bool == false, "ready before any write")
+    try deliver(silent, fixed); try deliver(silent, fixed, offset: 0.1)
+    let silentReport = try silent.report()
+    try require(silent.health(at: monotonic())["first_buffer_ready"] as? Bool == true
+        && silentReport["writtenFrameCount"] as? Int64 == 9600 && silentReport["sampleRate"] as? Double == 48_000
+        && silentReport["peakAmplitude"] as? Float == 0 && silentReport["readable"] as? Bool == true, "silence not saved \(silentReport)")
+    passed.append("bluetooth_silent_write_ready")
+
+    for (name, format) in wrong {
+        let track = try writer("microphone", "wrong-" + name)
+        try deliver(track, format); try deliver(track, fixed)
+        let report = try track.report()
+        try require(report["writtenFrameCount"] as? Int64 == 0 && report["terminal_code"] as? String == "format_changed"
+            && track.health(at: monotonic())["first_buffer_ready"] as? Bool == false, "accepted wrong \(name)")
+    }
+    let transition = try writer("microphone", "transition")
+    try deliver(transition, fixed); try deliver(transition, wrong[1].1, offset: 0.1); try deliver(transition, fixed, offset: 0.2)
+    let transitionReport = try transition.report()
+    try require(transitionReport["writtenFrameCount"] as? Int64 == 4800 && transitionReport["terminal_code"] as? String == "format_changed", "transition lost or extended audio")
+    let fallback = try writer("microphone", "native-fallback")
+    try deliver(fallback, wrong[0].1, uid: nil, required: nil)
+    try require(try fallback.report()["writtenFrameCount"] as? Int64 == 4800, "engine fallback format changed")
+    passed.append("bluetooth_format_gate")
+
+    let foreign = try writer("microphone", "foreign")
+    try deliver(foreign, fixed, uid: "other"); try deliver(foreign, fixed)
+    try require(try foreign.report()["writtenFrameCount"] as? Int64 == 0 && foreign.snapshot().terminal == "disconnected", "foreign device accepted")
+    passed.append("bluetooth_delivered_uid")
+
+    var sessions: [FakeSessionMicrophone] = []
+    var startError: Error?
+    var routeUID: String? = "input"
+    var startup = MicrophoneStartup()
+    // Two devices share a name; only the exact UID's input traits decide.
+    startup.devices = { [["device_id": AudioDeviceID(1), "uid": "input-other", "name": "Headset", "is_default": true],
+                         ["device_id": AudioDeviceID(2), "uid": "input", "name": "Headset", "is_default": false]] }
+    var inspected: [AudioDeviceID] = []
+    startup.traits = { inspected.append($0); return mono }
+    startup.permission = { true }
+    startup.directSession = { uid, _ in
+        let session = FakeSessionMicrophone(uid: uid); session.startError = startError; session.liveUID = routeUID; sessions.append(session); return session
+    }
+    startup.send = { events.append($0) }
+
+    let system = try writer("system", "preserved")
+    let pcm = AVAudioPCMBuffer(pcmFormat: AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!, frameCapacity: 4800)!
+    pcm.frameLength = 4800
+    for channel in 0..<2 { memset(pcm.floatChannelData![channel], 0, 4800 * 4) }
+    system.enqueue(pcm, hostSeconds: monotonic())
+
+    let failed = try writer("microphone", "start-failed")
+    startError = failure("synthetic start failure")
+    let rejected = await startMicrophone("input", failed, meeting: true, using: startup)
+    try require(rejected.0 == nil && rejected.2 != nil && sessions.last?.stops == 1
+        && events.last?["stage"] as? String == "start_bluetooth_capture_session", "start failure")
+    startError = nil; routeUID = "other"
+    let misrouted = await startMicrophone("input", failed, meeting: true, using: startup)
+    try require(misrouted.0 == nil && sessions.last?.stops == 1, "wrong route accepted at startup")
+    let missing = await startMicrophone("absent", failed, meeting: true, using: startup)
+    try require(missing.0 == nil && sessions.count == 2, "missing device opened a session")
+    passed.append("bluetooth_startup_failures")
+
+    routeUID = "input"
+    for attempt in 1...2 {
+        let track = try writer("microphone", "repeat-\(attempt)")
+        let started = await startMicrophone("input", track, meeting: true, using: startup)
+        try require(started.0?.backend == "av_capture_session" && started.1 == "input" && sessions.last?.starts == 1
+            && inspected.last == 2 && events.last?["event"] as? String == "microphone_device_bound", "repeated start")
+        try require(track.health(at: monotonic())["first_buffer_ready"] as? Bool == false, "start alone reported ready")
+        started.0?.stop()
+        try require(sessions.last?.stops == 1, "session not stopped")
+    }
+    passed.append("bluetooth_repeated_startup")
+
+    let unplugged = try writer("microphone", "disconnect")
+    let live = await startMicrophone("input", unplugged, meeting: true, using: startup)
+    try deliver(unplugged, fixed)
+    checkMicrophoneRoute(live.0, requested: "input", writer: unplugged)
+    try require(unplugged.snapshot().terminal == nil, "healthy route failed")
+    sessions.last?.liveUID = nil
+    checkMicrophoneRoute(live.0, requested: "input", writer: unplugged)
+    try deliver(unplugged, fixed, offset: 0.1)
+    let unpluggedReport = try unplugged.report()
+    try require(unpluggedReport["writtenFrameCount"] as? Int64 == 4800 && unpluggedReport["terminal_code"] as? String == "disconnected"
+        && failures.contains { $0["trigger"] as? String == "device_readback" && $0["backend"] as? String == "av_capture_session" }, "disconnect")
+    passed.append("bluetooth_disconnect")
+
+    system.enqueue(pcm, hostSeconds: monotonic())
+    let policy = CaptureRunPolicy(maximum: nil, origin: origin, started: clockSample())
+    try require(system.snapshot().terminal == nil && policy.sourceStopReason([unplugged, system]) == nil, "system track stopped")
+    let systemReport = try system.report()
+    try require(systemReport["writtenFrameCount"] as? Int64 == 9600 && systemReport["terminal_code"] is NSNull, "system audio lost")
+    passed.append("bluetooth_system_preserved")
+    return passed
+}
+func captureHealthSelfTest(_ directory: URL) async throws -> [String: Any] {
     let rate = 16_000.0
     let now = monotonic()
     let started = ClockSample(awake: now, sleepOffset: 10)
@@ -1310,9 +1598,10 @@ func captureHealthSelfTest(_ directory: URL) throws -> [String: Any] {
           CaptureSpace(readAvailable: { nil }).check(issues) == "disk_check_failed" else {
         throw failure("low disk did not retain a bounded readable prefix")
     }
+    let bluetoothChecks = try await bluetoothInputSelfTest(directory.appendingPathComponent("bluetooth"))
     return ["duration_crossed_seconds": 7201, "timed_seconds": timed as Any, "dictation_seconds": hold as Any,
             "checks": ["user_stop", "wake_grace", "timestamp_jump", "disconnect", "remaining_source",
-                       "stalled", "first_buffer_timeout", "riff_limit", "low_disk", "disk_check_failed"]]
+                       "stalled", "first_buffer_timeout", "riff_limit", "low_disk", "disk_check_failed"] + bluetoothChecks]
 }
 
 func captureSelfTest(_ root: URL) async throws -> [String: Any] {
@@ -1715,7 +2004,7 @@ func playPCM() throws {
             case "delivery-self-test":emit(try deliverySelfTest())
             case "capture-health-self-test":
                 guard args.count == 3 else { throw failure("capture health self-test requires an empty scratch directory") }
-                emit(try captureHealthSelfTest(URL(fileURLWithPath: args[2])))
+                emit(try await captureHealthSelfTest(URL(fileURLWithPath: args[2])))
             case "capture-self-test":guard args.count==3 else{throw failure("capture self-test requires an empty scratch directory")};emit(try await captureSelfTest(URL(fileURLWithPath:args[2])))
             case "clipboard-test-child":guard args.count==4 else{throw failure("test child requires private pasteboard and directory")};try clipboardTestChild(board:args[2],directory:args[3])
             case "clipboard-recover":guard args.count==3 else{throw failure("clipboard recovery requires its own directory")};emit(try recoverClipboard(URL(fileURLWithPath:args[2])))
