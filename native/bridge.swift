@@ -947,6 +947,15 @@ enum LiveMicrophone {
     }
 }
 
+// The engine's bound input must read back as the selected one by number and by UID. Core Audio
+// can give a number to another device between enumeration and binding.
+func boundInputUID(selected: String, device: AudioDeviceID, status: OSStatus,
+                   boundDevice: AudioDeviceID, boundUID: String?) throws -> String {
+    guard status == noErr, boundDevice == device, let boundUID, !boundUID.isEmpty, boundUID == selected else {
+        throw failure("Effective microphone differs from selected input")
+    }
+    return boundUID
+}
 // Binds AVAudioEngine to one input, with a session retry if the engine rejects its format.
 func openEngineMicrophone(_ uid: String, _ device: AudioDeviceID, _ mic: TrackWriter, _ details: inout [String: Any],
                           _ stage: inout String, _ send: ([String: Any]) -> Void) throws -> (live: LiveMicrophone, uid: String) {
@@ -961,8 +970,10 @@ func openEngineMicrophone(_ uid: String, _ device: AudioDeviceID, _ mic: TrackWr
     let readStatus = AudioUnitGetProperty(unit,kAudioOutputUnitProperty_CurrentDevice,kAudioUnitScope_Global,0,&actual,&size)
     details["current_device_status"] = readStatus
     if readStatus == noErr { details["observed_device_id"] = actual }
-    guard readStatus == noErr, actual == deviceID else { throw failure("Effective microphone differs from selected input") }
-    let effectiveUID=stringProperty(actual,kAudioDevicePropertyDeviceUID)
+    let observed = readStatus == noErr ? readStringProperty(actual, kAudioDevicePropertyDeviceUID).value : nil
+    details["observed_microphone_uid"] = observed as Any? ?? NSNull()
+    let effectiveUID = try boundInputUID(selected: uid, device: deviceID, status: readStatus,
+                                         boundDevice: actual, boundUID: observed)
     var selected = details
     selected["event"] = "microphone_device_bound"
     selected["observed_microphone_uid"] = effectiveUID
@@ -2289,6 +2300,55 @@ func captureStartupSelfTest(_ directory: URL) async throws -> [String] {
     try require(sources.opened == ["direct:input"] && systemSaved(result) && result.report["effectiveMicrophoneUID"] is NSNull
         && backupRefusedBecause(result, "unavailable"), "implicit default used: \(sources.opened) \(result.report)")
     passed.append("backup_no_default")
+
+    // The engine's readback decision: a matching number alone does not identify the input.
+    try require(try boundInputUID(selected: "input", device: 2, status: noErr, boundDevice: 2, boundUID: "input") == "input", "matching input rejected")
+    for (status, bound, uid) in [(noErr, AudioDeviceID(2), String?.none), (noErr, 2, ""), (noErr, 2, "backup"),
+                                 (noErr, 3, "input"), (kAudioHardwareBadDeviceError, 2, "input")] {
+        var accepted = true
+        do { _ = try boundInputUID(selected: "input", device: 2, status: status, boundDevice: bound, boundUID: uid) } catch { accepted = false }
+        try require(!accepted, "accepted bound device \(bound) uid \(uid ?? "missing") status \(status)")
+    }
+    // The same rejection on either selection, through the capture loop.
+    for (name, changed) in [("uid-preferred", "input"), ("uid-backup", "backup")] {
+        sources = Sources()
+        result = try await run(name, sources: sources, configure: { environment in
+            environment.microphone.traits = { _ in InputTraits(transport: kAudioDeviceTransportTypeUSB, channels: 1) }
+            let open = environment.microphone.engine
+            environment.microphone.engine = { uid, device, writer, details, stage, send in
+                _ = try boundInputUID(selected: uid, device: device, status: noErr, boundDevice: device,
+                                      boundUID: uid == changed ? "replaced" : uid)
+                if uid == "input" { sources.opened.append("engine:input"); throw failure("synthetic preferred failure") }
+                return try open(uid, device, writer, &details, &stage, send)
+            }
+        }, backup: "backup", onBackup: deliverBackup(sources), stopWhen: { event, probe in
+            changed == "input" ? backupReady(event, probe) : afterHealth(failed("startup_failed"))(event, probe)
+        })
+        if changed == "input" {
+            try require(usedBackup(result, sources) && failover(result)["primary_message"] as? String == "Effective microphone differs from selected input"
+                && sources.opened == ["engine:backup"], name + ": \(result.report)")
+        } else {
+            try require(written(result, "microphone") == 0 && result.report["effectiveMicrophoneUID"] is NSNull && systemSaved(result)
+                && sources.backupStarts == 0 && sources.opened == ["engine:input"]
+                && failover(result)["backup_microphone_uid"] as? String == "backup"
+                && backupRefusedBecause(result, "differs from selected input"), name + ": \(result.report)")
+        }
+    }
+    passed.append("engine_bound_uid")
+
+    // The route is still read back after startup, against the input that actually started.
+    sources = Sources()
+    result = try await run("backup-route-lost", sources: sources, onStart: { _ in throw failure("synthetic preferred failure") },
+                           backup: "backup", onBackup: { [sources] writer in
+        speak(writer, "backup")
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { sources.backup?.liveUID = "replaced" }
+    }, stopWhen: afterHealth(failed("disconnected")))
+    try require(sources.backupStarts == 1 && written(result, "microphone") == 2400 && frames(result, "microphone") == 2400
+        && track(result, "microphone")["terminal_code"] as? String == "disconnected"
+        && health(result, "microphone", "disconnected")?["observed_microphone_uid"] as? String == "replaced"
+        && health(result, "microphone", "disconnected")?["requested_microphone_uid"] as? String == "backup"
+        && systemSaved(result), "backup route lost: \(result.report)")
+    passed.append("backup_route_validation")
 
     // Dictation and a backup matching the preferred input are ignored.
     sources = Sources()
