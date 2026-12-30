@@ -2478,35 +2478,42 @@ impl Workbench {
         &self,
         for_selected_source: bool,
         cx: &mut Context<Self>,
-    ) -> Option<gpui_base::Button> {
+    ) -> Option<Stateful<Div>> {
         self.using_redimnet().then(|| {
-            quiet("voice-pilot-settings", "Load ReDimNet2 pilot settings")
-                .self_start()
-                .disabled(self.busy())
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let threshold = if for_selected_source
-                        && this
-                            .detail
-                            .as_ref()
-                            .zip(this.selected_track.as_ref())
-                            .is_some_and(|(detail, id)| {
-                                detail.tracks.iter().any(|track| {
-                                    &track.id == id
-                                        && matches!(track.kind, TrackKind::File | TrackKind::System)
-                                })
-                            }) {
-                        "0.525"
-                    } else {
-                        "0.55"
-                    };
-                    this.match_score
-                        .update(cx, |field, cx| field.set_value(threshold, window, cx));
-                    this.match_margin
-                        .update(cx, |field, cx| field.set_value("0.05", window, cx));
-                    this.match_examples
-                        .update(cx, |field, cx| field.set_value("2", window, cx));
-                    cx.notify();
-                }))
+            gated(
+                "voice-pilot-settings",
+                quiet("voice-pilot-settings", "Load ReDimNet2 pilot settings").on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        let threshold = if for_selected_source
+                            && this
+                                .detail
+                                .as_ref()
+                                .zip(this.selected_track.as_ref())
+                                .is_some_and(|(detail, id)| {
+                                    detail.tracks.iter().any(|track| {
+                                        &track.id == id
+                                            && matches!(
+                                                track.kind,
+                                                TrackKind::File | TrackKind::System
+                                            )
+                                    })
+                                }) {
+                            "0.525"
+                        } else {
+                            "0.55"
+                        };
+                        this.match_score
+                            .update(cx, |field, cx| field.set_value(threshold, window, cx));
+                        this.match_margin
+                            .update(cx, |field, cx| field.set_value("0.05", window, cx));
+                        this.match_examples
+                            .update(cx, |field, cx| field.set_value("2", window, cx));
+                        cx.notify();
+                    }),
+                ),
+                self.busy_blocker(),
+            )
+            .self_start()
         })
     }
 
@@ -2985,7 +2992,8 @@ impl Workbench {
         use jesinia_application::cluster_edits::ClusterEdit;
         let mut panel=div().flex().flex_col().gap_3().child(section_heading("Anonymous speaker clusters"))
             .child(supporting("Split or merge voices within one source. This creates a derived result and does not enroll or name a person."))
-            .child(button("inspect-clusters","Inspect latest clusters for selected source").self_start().on_click(cx.listener(|this,_,_,cx|this.inspect_clusters(cx))));
+            .child(gated("inspect-clusters",button("inspect-clusters","Inspect latest clusters for selected source").on_click(cx.listener(|this,_,_,cx|this.inspect_clusters(cx))),
+                if self.detail.is_none(){Some(Blocker::NoRecordingOpen)}else{self.selected_track.is_none().then_some(Blocker::NoSourceSelected)}).self_start());
         let Some(review) = self
             .cluster_review
             .as_ref()
@@ -3074,19 +3082,23 @@ impl Workbench {
         }
         panel=panel.child("Select one cluster to split at an explicit meeting time; select two or more to merge.")
             .child(field(&self.split_at))
-            .child(button("split-cluster","Split selected anonymous cluster").self_start().on_click(cx.listener(|this,_,_,cx|{
+            .child(gated("split-cluster",button("split-cluster","Split selected anonymous cluster").on_click(cx.listener(|this,_,_,cx|{
                 let Some(speaker)=this.selected_clusters.first().filter(|_|this.selected_clusters.len()==1).cloned() else{this.status="Select exactly one cluster".into();cx.notify();return};
                 let Ok(at_ms)=this.split_at.read(cx).value().parse::<i64>() else{this.status="Enter a meeting-time split in milliseconds".into();cx.notify();return};
                 this.edit_clusters(ClusterEdit::Split{speaker,at_ms},cx);
-            })))
-            .child(button("merge-clusters","Merge selected anonymous clusters").self_start().on_click(cx.listener(|this,_,_,cx|{this.edit_clusters(ClusterEdit::Merge{speakers:this.selected_clusters.clone()},cx)})));
+            })),self.busy_blocker().or_else(||(self.selected_clusters.len()!=1).then_some(Blocker::SelectOneCluster))).self_start())
+            .child(gated("merge-clusters",button("merge-clusters","Merge selected anonymous clusters").on_click(cx.listener(|this,_,_,cx|{this.edit_clusters(ClusterEdit::Merge{speakers:this.selected_clusters.clone()},cx)})),
+                self.busy_blocker().or_else(||(self.selected_clusters.len()<2).then_some(Blocker::SelectTwoClusters))).self_start());
         if review.can_undo {
             panel = panel.child(
-                button("undo-cluster-edit", "Undo latest cluster edit")
-                    .self_start()
-                    .on_click(
+                gated(
+                    "undo-cluster-edit",
+                    button("undo-cluster-edit", "Undo latest cluster edit").on_click(
                         cx.listener(|this, _, _, cx| this.edit_clusters(ClusterEdit::Undo, cx)),
                     ),
+                    self.busy_blocker(),
+                )
+                .self_start(),
             );
         }
         panel

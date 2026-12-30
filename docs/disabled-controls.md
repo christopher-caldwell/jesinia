@@ -9,7 +9,7 @@ A disabled GPUI button ignores input, so a transparent layer above it receives t
 sizing and alignment on the wrapper that `gated` returns, not on the control. A disabled control
 is not a keyboard stop, so keyboard-only users do not see the hover text.
 
-## Migrated (part 7a)
+## Migrated (parts 7a and 7b)
 
 | Where | Controls |
 |---|---|
@@ -17,36 +17,43 @@ is not a keyboard stop, so keyboard-only users do not see the hover text.
 | Recording settings | Sources, preferred and backup microphone, refresh, after recording, meeting model choices |
 | Dictation and its settings | Enable and disable dictation, shortcut enable/remove/presets/record, keep-model-loaded choices, restoration, clear request, login item buttons |
 | Native status menu | Enable and disable dictation, start and stop meeting, Quit. Status rows say they are not commands |
+| Library and reader | Transcribe, YouTube import, save title, line playback, speaker assignment, teach voice and its clip, save and undo correction, detect speakers, word estimates, retry run |
+| Transcript review | Accept, discard, restore, reload, preview pages, review of saved edits and its pages and history buttons |
+| Analysis and speakers | Prepared voices, analysis runs, pilot settings, rebuild and save voice example, inspect, split, merge and undo clusters |
+| Processing | Cancel, resume, dismiss and restore |
+| Confirmation dialog | The confirm button, for every action it confirms |
 
 The application menu and native pop-up menus have no disabled items.
 
-## Remaining (part 7b)
+Line playback distinguishes removed audio, a missing file, a line without a reliable time and
+audio that isn't lined up with it. Transcript decisions report their own reason from the same
+function that builds the request.
 
-Sites still using a bare `.disabled(...)` with no explanation:
+Handler refusals in this scope:
 
-| File | Controls | Current condition |
-|---|---|---|
-| `shell.rs` | Play clip; confirm dialog | busy; storage busy or busy |
-| `library.rs` | Transcribe; YouTube import; save title; play speech; speaker assignment (Unknown, each speaker, teach voice); save text; undo correction; detect speakers; word estimates; retry run | running, quitting, busy, track unavailable, no timing, nothing to undo |
-| `analysis.rs` | Review prepared voices; analyze; new anonymous; start with matching | no candidates; busy |
-| `speaker_view.rs` | Use with ReDimNet2; save verified example | busy |
-| `main.rs` | ReDimNet2 pilot settings; fallback picker | busy; no native menu |
-| `transcript_review.rs` | Transcript decisions; reload options; previous and next preview | no request, busy, loading, writing, first or last page |
-| `retained_edits.rs` | Review edits; previous and next targets and events | loading, writing, first or last page |
-| `recording_audio.rs` | Protect, review, restore, resume, cancel, confirm, delete and refresh audio or transcript actions | panel busy; a review is open |
-| `job_control.rs` | Cancel job; resume; dismiss | already requested; quitting; busy |
-| `local_models.rs` | Model pickers; download, use for detection or matching, check, remove | busy, platform, no checked model |
-| `meeting_assistance.rs` | Sharing, automatic titles, provider and model pickers, test connection, allow sharing, generate title and notes, save template | settings busy, invalid draft, incompatible CLI, already generating, no transcript |
-| `storage.rs` | Usage, preview, policy, cleanup and restore actions | storage busy; no policy |
-| `storage/content.rs`, `storage/content/report.rs` | Content retention load, preview, reset, save, enable, disable and paging | pending; invalid draft |
+- Cluster inspect, split, merge and undo are now disabled with a reason instead of refusing or
+  doing nothing after a click.
+- Text input is still checked on click and answered with a message: clip times, a cluster split
+  time, matching thresholds and an empty name.
+- Enrollment `Play clip`, `Play source` and the sliders only appear with available audio. The
+  conversation seek bar and `Play conversation` report a playback error if audio can't be read.
 
-Indirect states to decide in 7b. These controls look enabled and then refuse or do nothing:
+## Remaining
 
-- Speaker cluster edits while busy set a status message and return (`Workbench::edit_clusters`).
-- A native pop-up picker with no options ignores the click (`popup_menu`).
-- Enable dictation with no chosen microphone turns into an error after the click.
-- The playback position and conversation seek sliders have no disabled state; check their
-  behaviour with unavailable audio.
-- Interrupted-capture actions are hidden during discovery or recording; their handler also
-  refuses while quit is being confirmed.
-- Other handlers that return early without a message need a pass alongside each file above.
+Sites still using a bare `.disabled(...)` with no explanation.
+
+| Part | File | Controls | Current condition |
+|---|---|---|---|
+| 7c | `recording_audio.rs` | Protect, review, restore, resume, cancel, confirm, delete and refresh audio or transcript actions | panel busy; a review is open |
+| 7c | `storage.rs` | Usage, preview, policy, cleanup and restore actions | storage busy; no policy |
+| 7c | `storage/content.rs`, `storage/content/report.rs` | Content retention load, preview, reset, save, enable, disable and paging | pending; invalid draft |
+| 7d | `local_models.rs` | Model pickers; download, use for detection or matching, check, remove | busy, platform, no checked model |
+| 7d | `meeting_assistance.rs` | Sharing, automatic titles, provider and model pickers, test connection, allow sharing, generate title and notes, save template | settings busy, invalid draft, incompatible CLI, already generating, no transcript |
+| 7d | `main.rs` | Fallback picker without a native menu | always |
+
+Also for 7d: a native pop-up picker with no options ignores the click (`popup_menu`), and a final
+audit of handlers that return early without a message.
+
+Part 8: Enable dictation with no chosen microphone still turns into an error after the click.
+Interrupted-capture actions are hidden, not disabled, during discovery or recording; their handler
+also refuses while quit is being confirmed.

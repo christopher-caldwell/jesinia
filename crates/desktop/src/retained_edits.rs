@@ -77,7 +77,7 @@ impl Workbench {
         scope: RetainedCorrectionScope,
         control: &'static str,
         cx: &mut Context<Self>,
-    ) -> Option<Div> {
+    ) -> Option<Stateful<Div>> {
         let review = &self.transcript_review;
         let inspection = review.inspection.as_ref()?;
         if targets(inspection, &scope)?.is_empty() {
@@ -90,41 +90,40 @@ impl Workbench {
             RetainedCorrectionScope::OutsideCurrent => "Review saved edits",
             _ => "Review affected edits",
         };
-        Some(transcript_control(
+        Some(gated(
             control,
-            quiet(control, title)
-                .disabled(review.loading || review.writing)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let state = &mut this.transcript_review;
-                    if this.navigation_generation != navigation
-                        || this.requested_recording.as_ref() != Some(&id)
-                        || state.loading
-                        || state.writing
-                        || !state.inspection.as_ref().is_some_and(|latest| {
-                            selection == latest.selection
-                                && targets(latest, &scope).is_some_and(|ids| !ids.is_empty())
-                        })
-                    {
-                        return;
-                    }
-                    state.retained.close();
-                    state.retained.panel = Some(RetainedPanel {
-                        scope: scope.clone(),
-                        selection,
-                        target_offset: 0,
-                        selected_id: None,
-                        loading: false,
-                        history: None,
-                        error: None,
-                    });
-                    state.review_origin = state
-                        .confirmation_origin
-                        .take()
-                        .or_else(|| window.focused(cx));
-                    state.review_close_focus.focus(window, cx);
-                    this.clear_transcript_confirmation();
-                    cx.notify();
-                })),
+            quiet(control, title).on_click(cx.listener(move |this, _, window, cx| {
+                let state = &mut this.transcript_review;
+                if this.navigation_generation != navigation
+                    || this.requested_recording.as_ref() != Some(&id)
+                    || state.loading
+                    || state.writing
+                    || !state.inspection.as_ref().is_some_and(|latest| {
+                        selection == latest.selection
+                            && targets(latest, &scope).is_some_and(|ids| !ids.is_empty())
+                    })
+                {
+                    return;
+                }
+                state.retained.close();
+                state.retained.panel = Some(RetainedPanel {
+                    scope: scope.clone(),
+                    selection,
+                    target_offset: 0,
+                    selected_id: None,
+                    loading: false,
+                    history: None,
+                    error: None,
+                });
+                state.review_origin = state
+                    .confirmation_origin
+                    .take()
+                    .or_else(|| window.focused(cx));
+                state.review_close_focus.focus(window, cx);
+                this.clear_transcript_confirmation();
+                cx.notify();
+            })),
+            self.transcript_io_blocker(),
         ))
     }
 
@@ -314,16 +313,14 @@ impl Workbench {
         }
         let start = panel.target_offset;
         let end = (start + TARGET_PAGE_SIZE).min(ids.len());
-        let previous = quiet("previous-edit-targets", "Previous")
-            .disabled(start == 0)
-            .on_click(cx.listener(move |this, _, window, cx| {
+        let previous = quiet("previous-edit-targets", "Previous").on_click(cx.listener(
+            move |this, _, window, cx| {
                 this.page_retained_targets(start.saturating_sub(TARGET_PAGE_SIZE), window, cx)
-            }));
-        let next = quiet("next-edit-targets", "Next")
-            .disabled(end >= ids.len())
-            .on_click(
-                cx.listener(move |this, _, window, cx| this.page_retained_targets(end, window, cx)),
-            );
+            },
+        ));
+        let next = quiet("next-edit-targets", "Next").on_click(
+            cx.listener(move |this, _, window, cx| this.page_retained_targets(end, window, cx)),
+        );
         heading = heading.child(
             div()
                 .flex()
@@ -338,8 +335,16 @@ impl Workbench {
                     ids.len()
                 )))
                 .when(ids.len() > TARGET_PAGE_SIZE, |row| {
-                    row.child(transcript_control("previous-edit-targets", previous))
-                        .child(transcript_control("next-edit-targets", next))
+                    row.child(gated(
+                        "previous-edit-targets",
+                        previous,
+                        (start == 0).then_some(Blocker::FirstPage),
+                    ))
+                    .child(gated(
+                        "next-edit-targets",
+                        next,
+                        (end >= ids.len()).then_some(Blocker::LastPage),
+                    ))
                 }),
         );
         for (index, id) in ids.iter().enumerate().skip(start).take(TARGET_PAGE_SIZE) {
@@ -368,14 +373,16 @@ impl Workbench {
                     .child(
                         div()
                             .debug_selector(move || format!("retained-target-{index}"))
-                            .child(
+                            .child(gated(
+                                ("retained-target", index),
                                 quiet(("retained-target", index), "View history")
                                     .accessibility_label(format!("View saved edits for {id}"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.transcript_review.review_close_focus.focus(window, cx);
                                         this.read_retained_history(id.clone(), 0, cx)
                                     })),
-                            ),
+                                self.transcript_io_blocker(),
+                            )),
                     ),
             );
         }
@@ -398,19 +405,18 @@ impl Workbench {
         let previous_id = target_id.clone();
         let offset = history.offset;
         let next_offset = offset.saturating_add(RETAINED_CORRECTION_PAGE_SIZE);
-        let previous = quiet("previous-edit-events", "Previous")
-            .disabled(offset == 0)
-            .on_click(cx.listener(move |this, _, window, cx| {
+        let previous = quiet("previous-edit-events", "Previous").on_click(cx.listener(
+            move |this, _, window, cx| {
                 this.transcript_review.review_close_focus.focus(window, cx);
                 this.read_retained_history(
                     previous_id.clone(),
                     offset.saturating_sub(RETAINED_CORRECTION_PAGE_SIZE),
                     cx,
                 )
-            }));
-        let next = quiet("next-edit-events", "Next")
-            .disabled(next_offset as usize >= history.total_events)
-            .on_click(cx.listener(move |this, _, window, cx| {
+            },
+        ));
+        let next =
+            quiet("next-edit-events", "Next").on_click(cx.listener(move |this, _, window, cx| {
                 this.transcript_review.review_close_focus.focus(window, cx);
                 this.read_retained_history(target_id.clone(), next_offset, cx)
             }));
@@ -428,8 +434,16 @@ impl Workbench {
             .when(
                 history.total_events > RETAINED_CORRECTION_PAGE_SIZE as usize,
                 |row| {
-                    row.child(transcript_control("previous-edit-events", previous))
-                        .child(transcript_control("next-edit-events", next))
+                    row.child(gated(
+                        "previous-edit-events",
+                        previous,
+                        (offset == 0).then_some(Blocker::FirstPage),
+                    ))
+                    .child(gated(
+                        "next-edit-events",
+                        next,
+                        (next_offset as usize >= history.total_events).then_some(Blocker::LastPage),
+                    ))
                 },
             )
     }

@@ -303,28 +303,58 @@ impl Workbench {
         &self,
         action: Decision,
     ) -> Option<RequestedDecision> {
+        self.transcript_decision(action).ok()
+    }
+
+    /// Why saved transcripts can't be read or changed just now.
+    pub(super) fn transcript_io_blocker(&self) -> Option<Blocker> {
+        if self.transcript_review.writing {
+            Some(Blocker::SavingDecision)
+        } else if self.transcript_review.loading {
+            Some(Blocker::LoadingTranscript)
+        } else {
+            None
+        }
+    }
+
+    /// The decision this action would make, or what stands in its way.
+    fn transcript_decision(&self, action: Decision) -> Result<RequestedDecision, Blocker> {
         let state = &self.transcript_review;
-        if state.loading
-            || state.writing
-            || state.retained.is_open()
-            || self.editing_title
-            || self.editing_segment.is_some()
-            || self.area != Area::Library
-            || self.quit.in_progress()
-            || self.update_installing
+        if let Some(blocker) = self
+            .shutdown_blocker()
+            .or_else(|| self.transcript_io_blocker())
         {
-            return None;
+            return Err(blocker);
+        }
+        if state.retained.is_open() {
+            return Err(Blocker::ReviewingSavedEdits);
+        }
+        if self.editing_title || self.editing_segment.is_some() {
+            return Err(Blocker::UnsavedEdit);
+        }
+        if self.area != Area::Library {
+            return Err(Blocker::NoRecordingOpen);
         }
         let detail = self
             .detail
             .as_ref()
-            .filter(|detail| self.requested_recording.as_ref() == Some(&detail.recording.id))?;
-        let inspection = state.inspection.as_ref()?;
+            .filter(|detail| self.requested_recording.as_ref() == Some(&detail.recording.id))
+            .ok_or(Blocker::LoadingTranscript)?;
+        let inspection = state.inspection.as_ref().ok_or(if state.read_error {
+            Blocker::TranscriptCheckFailed
+        } else {
+            Blocker::LoadingTranscript
+        })?;
         let (candidate_id, displaced) = match action {
             Decision::Accept | Decision::Discard => {
-                let preview = inspection.preview.as_ref()?;
-                if action == Decision::Accept && preview.candidate.state != CandidateState::Ready {
-                    return None;
+                let preview = inspection.preview.as_ref().ok_or(Blocker::NoPreview)?;
+                if action == Decision::Accept {
+                    match preview.candidate.state {
+                        CandidateState::Ready => {}
+                        CandidateState::Staging => return Err(Blocker::PreviewUnfinished),
+                        CandidateState::Ineligible => return Err(Blocker::PreviewIncomplete),
+                        CandidateState::Stale => return Err(Blocker::PreviewStale),
+                    }
                 }
                 (
                     Some(preview.candidate.id.clone()),
@@ -342,9 +372,15 @@ impl Workbench {
                     .newly_unresolved_correction_targets
                     .len(),
             ),
-            Decision::Restore => return None,
+            Decision::Restore => {
+                return Err(match inspection.restore {
+                    RestoreOriginalReadiness::PreviewPending => Blocker::PreviewWaiting,
+                    RestoreOriginalReadiness::OriginalAbsent => Blocker::NoOriginal,
+                    _ => Blocker::OriginalSelected,
+                });
+            }
         };
-        Some(RequestedDecision {
+        Ok(RequestedDecision {
             recording_id: detail.recording.id.clone(),
             candidate_id,
             revision: inspection.selection.revision,
@@ -474,8 +510,18 @@ impl Workbench {
         true
     }
 
-    fn transcript_decision_button(&self, action: Decision, cx: &mut Context<Self>) -> Div {
-        let request = self.proposed_transcript_decision(action);
+    fn transcript_decision_button(
+        &self,
+        action: Decision,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let decision = self.transcript_decision(action);
+        let blocker = decision
+            .as_ref()
+            .err()
+            .copied()
+            .or_else(|| self.busy_blocker());
+        let request = decision.ok();
         let (id, button, focus) = match action {
             Decision::Accept => (
                 "accept-preview",
@@ -494,20 +540,21 @@ impl Workbench {
             ),
         };
         let origin = self.transcript_review.decision_focus[focus].clone();
-        let button = button
-            .track_focus(&origin)
-            .disabled(request.is_none() || self.busy())
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if let Some(request) = &request
-                    && this.proposed_transcript_decision(action).as_ref() == Some(request)
-                {
-                    this.transcript_review.confirmation_origin = Some(origin.clone());
-                    this.confirm_action = Some(shell::ConfirmAction::Transcript(request.clone()));
-                    this.transcript_review.confirmation_focus.focus(window, cx);
-                    cx.notify();
-                }
-            }));
-        transcript_control(id, button)
+        let button =
+            button
+                .track_focus(&origin)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(request) = &request
+                        && this.proposed_transcript_decision(action).as_ref() == Some(request)
+                    {
+                        this.transcript_review.confirmation_origin = Some(origin.clone());
+                        this.confirm_action =
+                            Some(shell::ConfirmAction::Transcript(request.clone()));
+                        this.transcript_review.confirmation_focus.focus(window, cx);
+                        cx.notify();
+                    }
+                }));
+        gated(id, button, blocker)
     }
 
     pub(super) fn transcript_actions(&self, row: Div, cx: &mut Context<Self>) -> Div {
@@ -559,15 +606,16 @@ impl Workbench {
                         .tooltip(text_tooltip(
                             "Reload changes saved by processing or another window",
                         ))
-                        .child(
+                        .child(gated(
+                            "refresh-transcript-options",
                             quiet("refresh-transcript-options", "Reload saved transcript")
-                                .disabled(state.writing || state.loading)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(id) = this.requested_recording.clone() {
                                         this.meeting_recording_changed(id, cx);
                                     }
                                 })),
-                        ),
+                            self.transcript_io_blocker(),
+                        )),
                 )
                 .children(self.retained_review_button(
                     RetainedCorrectionScope::BeforeRestore,
@@ -656,18 +704,26 @@ impl Workbench {
             .child(self.transcript_decision_button(Decision::Discard, cx))
             .when(total > PAGE_SIZE as usize, |row| {
                 let offset = state.offset;
-                let previous = quiet("previous-preview", "Previous")
-                    .disabled(offset == 0 || state.loading || state.writing)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                let previous = quiet("previous-preview", "Previous").on_click(cx.listener(
+                    move |this, _, _, cx| {
                         this.read_transcript_page(offset.saturating_sub(PAGE_SIZE), cx);
-                    }));
-                let next = quiet("next-preview", "Next")
-                    .disabled(end >= total || state.loading || state.writing)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    },
+                ));
+                let next =
+                    quiet("next-preview", "Next").on_click(cx.listener(move |this, _, _, cx| {
                         this.read_transcript_page(offset.saturating_add(PAGE_SIZE), cx);
                     }));
-                row.child(transcript_control("previous-preview", previous))
-                    .child(transcript_control("next-preview", next))
+                let io = self.transcript_io_blocker();
+                row.child(gated(
+                    "previous-preview",
+                    previous,
+                    io.or_else(|| (offset == 0).then_some(Blocker::FirstPage)),
+                ))
+                .child(gated(
+                    "next-preview",
+                    next,
+                    io.or_else(|| (end >= total).then_some(Blocker::LastPage)),
+                ))
             })
             .child(caption(if state.writing {
                 "Saving decision…".into()

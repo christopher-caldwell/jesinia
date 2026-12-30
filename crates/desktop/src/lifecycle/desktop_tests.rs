@@ -1549,6 +1549,8 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
     current_matches_cli(&mut visual, &view, root, RECORDING, false);
     click(&mut visual, "preview-tab");
     query(&|view| view.transcript_review.page_for_test().is_some());
+    query(&|view| !view.busy() && !view.transcript_review.loading);
+    availability_checks::hover_explains(&mut visual, "accept-preview", "reason:PreviewStale");
     click(&mut visual, "accept-preview");
     assert!(cx.update(|cx| view.read(cx).confirm_action.is_none()));
     click(&mut visual, "discard-preview");
@@ -1701,6 +1703,38 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
     current_matches_cli(&mut visual, &view, root, RECORDING, false);
     click(&mut visual, "preview-tab");
     query(&|view| view.transcript_review.page_for_test().is_some());
+    query(&|view| !view.busy() && !view.transcript_review.loading);
+    availability_checks::hover_explains(&mut visual, "previous-preview", "reason:FirstPage");
+    assert!(!availability_checks::shown(
+        &mut visual,
+        "blocked:next-preview"
+    ));
+    // An enabled hint stays, and gives way to the reason while blocked.
+    click(&mut visual, "recording-actions");
+    availability_checks::hover_explains(&mut visual, "refresh-transcript-options", "text-tooltip");
+    let loading = |loading| {
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.transcript_review.loading = loading;
+                cx.notify();
+            })
+        })
+    };
+    loading(true);
+    for control in [
+        "refresh-transcript-options",
+        "accept-preview",
+        "next-preview",
+    ] {
+        availability_checks::hover_explains(&mut visual, control, "reason:LoadingTranscript");
+        assert!(!availability_checks::shown(&mut visual, "text-tooltip"));
+    }
+    loading(false);
+    assert!(!availability_checks::shown(
+        &mut visual,
+        "blocked:accept-preview"
+    ));
+    click(&mut visual, "recording-actions");
     click(&mut visual, "next-preview");
     query(&|view| {
         view.transcript_review
@@ -1732,6 +1766,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                 offset == 1000 && state.preview.as_ref().unwrap().attempts[0].segments.len() == 3
             })
     });
+    availability_checks::hover_explains(&mut visual, "next-preview", "reason:LastPage");
     capture(
         &mut visual,
         "05-preview-tail-560x420-nav76",

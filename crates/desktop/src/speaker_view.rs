@@ -141,9 +141,9 @@ impl Workbench {
                                 )),
                             )
                             .when(may_rebuild, |actions| {
-                                actions.child(
+                                actions.child(gated(
+                                    ("example-rebuild", index),
                                     button(("example-rebuild", index), "Use with ReDimNet2")
-                                        .disabled(self.busy())
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let service = this.speakers.clone();
                                             let id = rebuild.clone();
@@ -160,7 +160,8 @@ impl Workbench {
                                                 cx,
                                             );
                                         })),
-                                )
+                                    self.busy_blocker(),
+                                ))
                             })
                             .child(quiet(("example-remove", index), "Remove…").on_click(
                                 cx.listener(move |this, _, _, cx| {
@@ -508,10 +509,13 @@ impl Workbench {
             name
         )))
         .child(
-            primary("enroll", "I verified this voice · Save example")
-                .self_start()
-                .disabled(self.busy())
-                .on_click(cx.listener(|this, _, _, cx| this.save_voice_example(cx))),
+            gated(
+                "enroll",
+                primary("enroll", "I verified this voice · Save example")
+                    .on_click(cx.listener(|this, _, _, cx| this.save_voice_example(cx))),
+                self.busy_blocker(),
+            )
+            .self_start(),
         )
     }
 }

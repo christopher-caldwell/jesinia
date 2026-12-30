@@ -588,10 +588,10 @@ impl Workbench {
             .children(match &self.confirm_action {
                 Some(ConfirmAction::TeachVoice(input)) => {
                     let input = input.clone();
-                    Some(
+                    Some(gated(
+                        "play-teaching-clip",
                         button("play-teaching-clip", "Play clip")
                             .flex_shrink_0()
-                            .disabled(self.busy())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let playback = this.playback.clone();
                                 let speakers = this.speakers.clone();
@@ -605,7 +605,8 @@ impl Workbench {
                                     cx,
                                 );
                             })),
-                    )
+                        self.busy_blocker(),
+                    ))
                 }
                 _ => None,
             })
@@ -628,7 +629,7 @@ impl Workbench {
                 .flex_shrink_0(),
             )
             .child(
-                transcript_review::transcript_control(
+                gated(
                     "confirm-delete",
                     if matches!(self.confirm_action, Some(ConfirmAction::TeachVoice(_))) {
                         primary("confirm-delete", confirm_label)
@@ -636,16 +637,6 @@ impl Workbench {
                         danger("confirm-delete", confirm_label)
                     }
                     .flex_shrink_0()
-                    .disabled(
-                        if matches!(
-                            self.confirm_action,
-                            Some(ConfirmAction::StageCleanup { .. })
-                        ) {
-                            self.storage_busy
-                        } else {
-                            self.busy()
-                        },
-                    )
                     .on_click(cx.listener(|this, _, _, cx| {
                         match this.confirm_action.take() {
                             Some(ConfirmAction::Transcript(request)) => {
@@ -710,6 +701,14 @@ impl Workbench {
                         }
                         cx.notify();
                     })),
+                    if matches!(
+                        self.confirm_action,
+                        Some(ConfirmAction::StageCleanup { .. })
+                    ) {
+                        self.storage_busy.then_some(Blocker::StorageBusy)
+                    } else {
+                        self.busy_blocker()
+                    },
                 )
                 .flex_shrink_0(),
             )

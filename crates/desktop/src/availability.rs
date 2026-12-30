@@ -29,6 +29,35 @@ pub(super) enum Blocker {
     PlayingAudio,
     WorkInProgress,
     ModelNotReady,
+    ProcessingRecording,
+    WaitingForProcessing,
+    NoAudio,
+    AudioRemoved,
+    AudioMissing,
+    NoSpeechTiming,
+    AudioNotAligned,
+    NoRecordingOpen,
+    NoSourceSelected,
+    NothingToUndo,
+    SelectOneCluster,
+    SelectTwoClusters,
+    NoPreparedVoices,
+    LoadingTranscript,
+    SavingDecision,
+    ReviewingSavedEdits,
+    UnsavedEdit,
+    TranscriptCheckFailed,
+    NoPreview,
+    PreviewUnfinished,
+    PreviewIncomplete,
+    PreviewStale,
+    PreviewWaiting,
+    NoOriginal,
+    OriginalSelected,
+    FirstPage,
+    LastPage,
+    CancellationPending,
+    StorageBusy,
 }
 
 impl Blocker {
@@ -57,6 +86,35 @@ impl Blocker {
             Self::PlayingAudio => "Audio is playing.",
             Self::WorkInProgress => "Jesinia is finishing another task.",
             Self::ModelNotReady => "This model isn’t downloaded and checked.",
+            Self::ProcessingRecording => "This recording is already being processed.",
+            Self::WaitingForProcessing => "This recording is waiting its turn to be transcribed.",
+            Self::NoAudio => "This recording has no audio.",
+            Self::AudioRemoved => "The audio was removed.",
+            Self::AudioMissing => "The audio file is missing.",
+            Self::NoSpeechTiming => "This text has no reliable time in the audio.",
+            Self::AudioNotAligned => "The available audio isn’t lined up with this time.",
+            Self::NoRecordingOpen => "No recording is open.",
+            Self::NoSourceSelected => "No audio source is selected.",
+            Self::NothingToUndo => "This line has no correction to undo.",
+            Self::SelectOneCluster => "Splitting needs exactly one selected voice.",
+            Self::SelectTwoClusters => "Merging needs two or more selected voices.",
+            Self::NoPreparedVoices => "This analysis prepared no voice clips.",
+            Self::LoadingTranscript => "The transcript is loading.",
+            Self::SavingDecision => "A transcript decision is being saved.",
+            Self::ReviewingSavedEdits => "Saved edits are open.",
+            Self::UnsavedEdit => "An edit is still open.",
+            Self::TranscriptCheckFailed => "Jesinia couldn’t check the transcript options.",
+            Self::NoPreview => "There is no preview to decide on.",
+            Self::PreviewUnfinished => "Part of the preview is still running or failed.",
+            Self::PreviewIncomplete => "The preview doesn’t cover the whole recording.",
+            Self::PreviewStale => "The transcript changed after this preview was made.",
+            Self::PreviewWaiting => "A new preview is waiting for your decision.",
+            Self::NoOriginal => "There is no original transcript to restore.",
+            Self::OriginalSelected => "The original transcript is already in use.",
+            Self::FirstPage => "This is the first page.",
+            Self::LastPage => "This is the last page.",
+            Self::CancellationPending => "Cancellation was already requested.",
+            Self::StorageBusy => "Storage is finishing another action.",
         }
     }
 
@@ -86,6 +144,35 @@ impl Blocker {
             Self::ShortcutsOff => "Enable or add one in Settings → Dictation.",
             Self::PlayingAudio => "Stop playback or wait for it to end.",
             Self::ModelNotReady => "Download or check it in Settings → Local models.",
+            Self::ProcessingRecording => "Wait for it to finish.",
+            Self::WaitingForProcessing => "Wait for it to start and finish.",
+            Self::NoAudio => "Import its audio as a new recording to use it.",
+            Self::AudioRemoved => "Check Manage audio and transcript for a copy to restore.",
+            Self::AudioMissing => "Relink it under File details & moved audio in Audio & sources.",
+            Self::NoSpeechTiming => "Listen with Play a clip in Audio & sources.",
+            Self::AudioNotAligned => "Play the source in Audio & sources.",
+            Self::NoRecordingOpen => "Open one in Library.",
+            Self::NoSourceSelected => "Choose one in the recording’s Audio & sources.",
+            Self::NothingToUndo => "Correct its text or speaker first.",
+            Self::SelectOneCluster => "Select one voice.",
+            Self::SelectTwoClusters => "Select at least two voices.",
+            Self::NoPreparedVoices => "Run a new analysis.",
+            Self::LoadingTranscript => "Try again in a moment.",
+            Self::SavingDecision => "Wait for it to finish.",
+            Self::ReviewingSavedEdits => "Close them first.",
+            Self::UnsavedEdit => "Save or cancel it first.",
+            Self::TranscriptCheckFailed => "Choose Reload saved transcript under Actions.",
+            Self::NoPreview => "Transcribe again to make one.",
+            Self::PreviewUnfinished => "Wait for it, or discard it and transcribe again.",
+            Self::PreviewIncomplete => "Discard it and transcribe the whole recording.",
+            Self::PreviewStale => "Discard it and transcribe again.",
+            Self::PreviewWaiting => "Accept or discard it first.",
+            Self::NoOriginal => "Keep the current transcript.",
+            Self::OriginalSelected => "There is nothing to restore.",
+            Self::FirstPage => "Use Next to see more.",
+            Self::LastPage => "Use Previous to go back.",
+            Self::CancellationPending => "Wait for processing to stop.",
+            Self::StorageBusy => "Try again in a moment.",
         }
     }
 
@@ -333,6 +420,53 @@ impl Workbench {
         }
     }
 
+    /// Why this source can't be read, when it can't.
+    pub(super) fn source_blocker(track: &AudioTrack) -> Option<Blocker> {
+        (!track.available).then(|| {
+            if track.intentional_removal_plan_id().is_some() {
+                Blocker::AudioRemoved
+            } else {
+                Blocker::AudioMissing
+            }
+        })
+    }
+
+    /// Explains a line whose speech can't be played. Missing audio comes before
+    /// missing timing, since nothing can be heard without it.
+    pub(super) fn unplayable_speech(
+        detail: &reader::Document,
+        segment: &TranscriptSegment,
+        source_local: bool,
+    ) -> Blocker {
+        if detail.tracks.is_empty() {
+            return Blocker::NoAudio;
+        }
+        if !detail.tracks.iter().any(|track| track.available) {
+            return if detail
+                .tracks
+                .iter()
+                .all(|track| track.intentional_removal_plan_id().is_some())
+            {
+                Blocker::AudioRemoved
+            } else {
+                Blocker::AudioMissing
+            };
+        }
+        if source_local {
+            return detail
+                .tracks
+                .iter()
+                .find(|track| segment.track_id.as_ref() == Some(&track.id))
+                .and_then(Self::source_blocker)
+                .unwrap_or(Blocker::NoSpeechTiming);
+        }
+        if jesinia_application::playback::recording_interval(segment).is_some() {
+            Blocker::AudioNotAligned
+        } else {
+            Blocker::NoSpeechTiming
+        }
+    }
+
     pub(super) fn login_blocker(&self) -> Option<Blocker> {
         self.shutdown_blocker().or_else(|| {
             self.login_update_pending
@@ -533,6 +667,35 @@ mod tests {
             PlayingAudio,
             WorkInProgress,
             ModelNotReady,
+            ProcessingRecording,
+            WaitingForProcessing,
+            NoAudio,
+            AudioRemoved,
+            AudioMissing,
+            NoSpeechTiming,
+            AudioNotAligned,
+            NoRecordingOpen,
+            NoSourceSelected,
+            NothingToUndo,
+            SelectOneCluster,
+            SelectTwoClusters,
+            NoPreparedVoices,
+            LoadingTranscript,
+            SavingDecision,
+            ReviewingSavedEdits,
+            UnsavedEdit,
+            TranscriptCheckFailed,
+            NoPreview,
+            PreviewUnfinished,
+            PreviewIncomplete,
+            PreviewStale,
+            PreviewWaiting,
+            NoOriginal,
+            OriginalSelected,
+            FirstPage,
+            LastPage,
+            CancellationPending,
+            StorageBusy,
         ] {
             assert!(blocker.reason().ends_with('.'), "{blocker:?}");
             assert!(blocker.remedy().ends_with('.'), "{blocker:?}");

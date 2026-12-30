@@ -467,7 +467,14 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Div {
         let plan = &detail.recording.metadata["meeting_finalization"];
-        let running = self.recording_work(&detail.recording.id).is_some();
+        let work = self.recording_work(&detail.recording.id);
+        let running = work.map(|work| {
+            if work.stage == crate::processing_activity::WAITING {
+                Blocker::WaitingForProcessing
+            } else {
+                Blocker::ProcessingRecording
+            }
+        });
         let pinned = plan["model"].as_str();
         let selected = if track.is_none() || uses_meeting_asr(&detail.recording) {
             "selected_for_meetings"
@@ -524,22 +531,28 @@ impl Workbench {
             .items_center()
             .flex_wrap()
             .gap_2()
-            .child(
-                primary("transcribe-recording", action_label.to_owned())
-                    .disabled(
-                        running || self.quit.in_progress() || (track.is_some() && self.busy()),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.transcribe_from_library(
-                            id.clone(),
-                            track.clone(),
-                            model_id.clone(),
-                            download,
-                            verify,
-                            cx,
-                        );
-                    })),
-            )
+            .child({
+                let blocker = self
+                    .shutdown_blocker()
+                    .or(running)
+                    .or_else(|| track.is_some().then(|| self.busy_blocker()).flatten());
+                gated(
+                    "transcribe-recording",
+                    primary("transcribe-recording", action_label.to_owned()).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.transcribe_from_library(
+                                id.clone(),
+                                track.clone(),
+                                model_id.clone(),
+                                download,
+                                verify,
+                                cx,
+                            );
+                        },
+                    )),
+                    blocker,
+                )
+            })
             .child(caption(info))
     }
 
@@ -906,7 +919,7 @@ impl Workbench {
             view=view.child(div().px_5().py_3().border_b_1().border_color(rgb(BORDER)).bg(rgb(PANEL)).flex().flex_col().gap_2()
                 .child(caption(format!("YouTube · Local meeting model · {model}")))
                 .child(div().flex().flex_wrap().items_center().gap_2().child(div().flex_1().min_w(px(200.)).child(field(&self.media_url)))
-                    .child(primary("import-youtube","Download & transcribe").disabled(self.busy()).on_click(cx.listener(|this,_,_,cx|{
+                    .child(gated("import-youtube",primary("import-youtube","Download & transcribe").on_click(cx.listener(|this,_,_,cx|{
                         let service = this.media.clone();
                         let library = this.library.clone();
                         let url = this.media_url.read(cx).value().to_string();
@@ -931,7 +944,7 @@ impl Workbench {
                             },
                             cx,
                         );
-                    })))
+                    })),self.busy_blocker()))
                     .child(quiet("close-media-import","Cancel").on_click(cx.listener(|this,_,_,cx|{this.show_media_import=false;cx.notify();})))));
         }
         view.child(
@@ -1298,11 +1311,12 @@ impl Workbench {
                             .min_w_0()
                             .child(field(&self.title).border_color(rgb(ACCENT))),
                     )
-                    .child(
+                    .child(gated(
+                        "save-title",
                         primary("save-title", "Save title")
-                            .disabled(self.busy())
                             .on_click(cx.listener(|this, _, _, cx| this.save_title(cx))),
-                    )
+                        self.busy_blocker(),
+                    ))
                     .child(div().debug_selector(|| "cancel-title".into()).child(
                         quiet("cancel-title", "Cancel").on_click(cx.listener(
                             |this, _, window, cx| {
@@ -1901,13 +1915,16 @@ impl Workbench {
         } else {
             time_label(segment.start_ms)
         };
-        let time = quiet(format!("play-speech-{}", segment.id), time_text.clone())
-            .px_1()
-            .disabled(!can_play_speech)
-            .accessibility_label(format!("Play speech · {time_text}"))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.play_speech(recording.clone(), play_id.clone(), cx)
-            }));
+        let time = gated(
+            format!("play-speech-{}", segment.id),
+            quiet(format!("play-speech-{}", segment.id), time_text.clone())
+                .px_1()
+                .accessibility_label(format!("Play speech · {time_text}"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.play_speech(recording.clone(), play_id.clone(), cx)
+                })),
+            (!can_play_speech).then(|| Self::unplayable_speech(detail, segment, local)),
+        );
         let actions = div()
             .flex()
             .flex_shrink_0()
@@ -2073,26 +2090,29 @@ impl Workbench {
             .gap_2()
             .child(caption("Speaker").py_1());
         let unknown_id = id.clone();
-        people = people.child(
-            button(format!("unknown-{}", id), "Unknown")
-                .disabled(self.busy())
-                .on_click(cx.listener(move |this, _, _, cx| {
+        people = people.child(gated(
+            format!("unknown-{}", id),
+            button(format!("unknown-{}", id), "Unknown").on_click(cx.listener(
+                move |this, _, _, cx| {
                     this.assign_segment(unknown_id.clone(), None, cx);
-                })),
-        );
+                },
+            )),
+            self.busy_blocker(),
+        ));
         for profile in &self.profiles {
             let profile_id = profile.id.clone();
             let segment_id = id.clone();
-            people = people.child(
+            people = people.child(gated(
+                format!("assign-{}-{}", id, profile.id),
                 button(
                     format!("assign-{}-{}", id, profile.id),
                     profile.name.clone(),
                 )
-                .disabled(self.busy())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.assign_segment(segment_id.clone(), Some(profile_id.clone()), cx)
                 })),
-            );
+                self.busy_blocker(),
+            ));
         }
         let undo_id = id.clone();
         let teaching = match (&correction.speaker, &self.detail) {
@@ -2121,19 +2141,19 @@ impl Workbench {
             .child(caption(
                 "Assign after listening. Use Teach this voice to save a separate voice example.",
             ))
-            .children(teaching.map(|teaching| {
-                match teaching {
-                    Ok(input) => div().child(
-                        button(format!("teach-voice-{id}"), "Teach this voice…")
-                            .disabled(self.busy())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.confirm_action =
-                                    Some(shell::ConfirmAction::TeachVoice(Box::new(input.clone())));
-                                cx.notify();
-                            })),
-                    ),
-                    Err(error) => div().child(caption(error.to_string())),
-                }
+            .children(teaching.map(|teaching| match teaching {
+                Ok(input) => div().child(gated(
+                    format!("teach-voice-{id}"),
+                    button(format!("teach-voice-{id}"), "Teach this voice…").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.confirm_action =
+                                Some(shell::ConfirmAction::TeachVoice(Box::new(input.clone())));
+                            cx.notify();
+                        },
+                    )),
+                    self.busy_blocker(),
+                )),
+                Err(error) => div().child(caption(error.to_string())),
             }))
             .child(
                 div()
@@ -2152,18 +2172,23 @@ impl Workbench {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(
+                    .child(gated(
+                        format!("save-text-{id}"),
                         primary(format!("save-text-{id}"), "Save text")
-                            .disabled(self.busy())
                             .on_click(cx.listener(|this, _, _, cx| this.save_segment_text(cx))),
-                    )
-                    .child(
-                        quiet(format!("undo-{id}"), "Undo latest correction")
-                            .disabled(!correction.can_undo || self.busy())
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                        self.busy_blocker(),
+                    ))
+                    .child(gated(
+                        format!("undo-{id}"),
+                        quiet(format!("undo-{id}"), "Undo latest correction").on_click(
+                            cx.listener(move |this, _, _, cx| {
                                 this.undo_segment(undo_id.clone(), cx)
-                            })),
-                    )
+                            }),
+                        ),
+                        (!correction.can_undo)
+                            .then_some(Blocker::NothingToUndo)
+                            .or_else(|| self.busy_blocker()),
+                    ))
                     .child(caption("⌘↵ to save text")),
             )
     }
@@ -2279,7 +2304,7 @@ impl Workbench {
             view=view.child(div().mt_2().flex().flex_col().gap_2().child(caption(format!("Selected source: {}",track_name(&track.kind))))
                 .when(track.available, |panel| panel.child(self.transcription_action(detail, Some(track), if source_count > 1 { "Transcribe this source" } else { "Transcribe" }, cx)))
                 .child(div().flex().flex_wrap().gap_2()
-                    .child(button("diarize-source","Detect speakers").disabled(!track.available||self.busy()).on_click(cx.listener(|this,_,_,cx|this.process(true,false,cx))))
+                    .child(gated("diarize-source",button("diarize-source","Detect speakers").on_click(cx.listener(|this,_,_,cx|this.process(true,false,cx))),Self::source_blocker(track).or_else(||self.busy_blocker())))
                     .child(quiet("review-source-clusters","Review clusters").on_click(cx.listener(|this,_,_,cx|{this.speaker_mode=SpeakerMode::Clusters;this.navigate(Area::Speakers,cx);this.inspect_clusters(cx);}))))
                 .child(caption("Processing creates a new result. Existing audio, title, and corrections are retained.")));
             view = view.when(track.available, |view| {
@@ -2357,7 +2382,7 @@ impl Workbench {
             view=view.child(div().mt_3().p_4().rounded_lg().border_1().border_color(rgb(BORDER)).flex().flex_col().gap_2()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("Experimental word timing"))
                 .child(caption("Whisper and Parakeet can retain estimated word times for speaker review. These estimates are not verified alignments."))
-                .child(button("transcribe-estimated-words","Transcribe with word estimates").self_start().disabled(!track.available||self.busy()).on_click(cx.listener(|this,_,_,cx|this.process(false,true,cx)))));
+                .child(gated("transcribe-estimated-words",button("transcribe-estimated-words","Transcribe with word estimates").on_click(cx.listener(|this,_,_,cx|this.process(false,true,cx))),Self::source_blocker(track).or_else(||self.busy_blocker())).self_start()));
         }
         div()
             .id("recording-audio")
@@ -2463,10 +2488,9 @@ impl Workbench {
                         |row| {
                             let transcription = run.kind == "transcription";
                             let recording_id = run.recording_id.clone();
-                            row.child(
+                            row.child(gated(
+                                format!("retry-{}", run.id),
                                 button(format!("retry-{}", run.id), "Retry with saved audio")
-                                    .self_start()
-                                    .disabled(self.busy())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let service = this.processing.clone();
                                         let library = this.library.clone();
@@ -2489,8 +2513,7 @@ impl Workbench {
                                             },
                                             cx,
                                         );
-                                    })),
-                            )
+                                    })),self.busy_blocker(),).self_start())
                         },
                     ),
             );

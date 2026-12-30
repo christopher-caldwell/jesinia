@@ -431,6 +431,7 @@ struct TextTooltip(String);
 impl Render for TextTooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         content_surface()
+            .debug_selector(|| "text-tooltip".into())
             .shadow_md()
             .px_2()
             .py_1()

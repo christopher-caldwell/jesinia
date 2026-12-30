@@ -7,13 +7,17 @@ use crate::settings_view::SettingsTab;
 use gpui::{Modifiers, point, px};
 
 /// Draws, then returns whether the selector is on screen.
-fn shown(visual: &mut VisualTestContext, selector: &'static str) -> bool {
+pub(super) fn shown(visual: &mut VisualTestContext, selector: &'static str) -> bool {
     visual.update(|window, cx| window.draw(cx).clear(cx));
     visual.debug_bounds(selector).is_some()
 }
 
 #[track_caller]
-fn hover_explains(visual: &mut VisualTestContext, control: &'static str, reason: &'static str) {
+pub(super) fn hover_explains(
+    visual: &mut VisualTestContext,
+    control: &'static str,
+    reason: &'static str,
+) {
     let rect = bounds(visual, control);
     for position in [point(px(1.), px(1.)), rect.center()] {
         visual.simulate_mouse_move(position, None, Modifiers::none());
@@ -183,4 +187,262 @@ fn recording_and_dictation_controls_say_why_they_are_disabled() {
     assert_eq!(activity.enable_dictation, Some(Blocker::InstallingUpdate));
     assert_eq!(activity.quit, Some(Blocker::InstallingUpdate));
     change(&cx, &|view| view.update_installing = false);
+}
+
+#[test]
+fn library_speaker_and_processing_controls_say_why_they_are_disabled() {
+    use crate::{
+        AudioTrack, ImportBundle, Recording, SpeakerMode, TrackKind, TranscriptSegment,
+        library::RecordingTab,
+    };
+    use jesinia_application::{LibraryWrites, cluster_edits::ClusterReview};
+
+    const ID: &str = "blocked-fixture";
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let bridge = helper(root);
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    fixture_library(root, &runtime);
+    let track = |id: &str, kind, available| AudioTrack {
+        id: id.into(),
+        recording_id: ID.into(),
+        kind,
+        path: root.join(format!("{id}.wav")).display().to_string(),
+        start_offset_ms: Some(0),
+        sample_rate: Some(16000),
+        duration_ms: Some(3000),
+        available,
+        size_bytes: None,
+        modified_unix_ms: None,
+        provenance: serde_json::json!({}),
+    };
+    let segment = |id: &str, ordinal, start_ms: Option<i64>| TranscriptSegment {
+        id: id.into(),
+        recording_id: ID.into(),
+        run_id: format!("import:{ID}"),
+        track_id: Some("present".into()),
+        ordinal,
+        start_ms,
+        end_ms: start_ms.map(|start| start + 500),
+        text: format!("Synthetic line {id}"),
+        speaker_claim: None,
+        evidence: serde_json::json!({}),
+    };
+    runtime.block_on(async {
+        SqliteStore::new(open_existing(&root.join("jesinia.db")).await.unwrap())
+            .import(&ImportBundle {
+                recording: Recording {
+                    id: ID.into(),
+                    source_key: "fixture:blocked".into(),
+                    source_kind: "meeting".into(),
+                    source_title: "Synthetic".into(),
+                    title_override: None,
+                    generated_title: None,
+                    created_at: "2026-01-01".into(),
+                    duration_ms: Some(3000),
+                    metadata: serde_json::json!({}),
+                },
+                tracks: vec![
+                    track("present", TrackKind::System, true),
+                    track("gone", TrackKind::Microphone, false),
+                ],
+                segments: vec![segment("timed", 0, Some(0)), segment("untimed", 1, None)],
+                original: serde_json::json!({}),
+                warnings: vec![],
+            })
+            .await
+            .unwrap();
+    });
+    let reservation =
+        jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, root)
+            .unwrap();
+    let (_events, launch) = prepare_desktop(
+        root.to_path_buf(),
+        runtime.clone(),
+        reservation,
+        #[cfg(feature = "performance")]
+        None,
+        #[cfg(not(feature = "performance"))]
+        (),
+        bridge.into(),
+        None,
+        false,
+    )
+    .unwrap();
+    let cx = context();
+    cx.update(|cx| launch(cx, false));
+    let (window, view) = cx.update(|cx| {
+        let desktop = cx.global::<Desktop>();
+        (desktop.window, desktop.view.clone())
+    });
+    let mut visual = VisualTestContext::from_window(window, &cx);
+    visual.simulate_resize(gpui::size(px(1100.), px(900.)));
+    let change = |cx: &TestAppContext, edit: &dyn Fn(&mut Workbench, &mut Context<Workbench>)| {
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                edit(view, cx);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+    };
+    let settled = |cx: &TestAppContext| {
+        until(cx, |_| {
+            cx.update(|cx| {
+                let view = view.read(cx);
+                view.detail.is_some() && !view.busy()
+            })
+        })
+    };
+    change(&cx, &|view, cx| view.open_recording(ID.into(), cx));
+    settled(&cx);
+
+    // A line's time button separates missing timing from missing audio.
+    assert!(!shown(&mut visual, "blocked:play-speech-timed"));
+    let time = bounds(&mut visual, "play-speech-untimed");
+    hover_explains(&mut visual, "play-speech-untimed", "reason:NoSpeechTiming");
+    visual.simulate_click(time.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.update(|cx| view.read(cx).playback_abort.is_none()));
+    let original = cx.update(|cx| (**view.read(cx).detail.as_ref().unwrap()).clone());
+    let show = |cx: &TestAppContext, edit: &dyn Fn(&mut crate::RecordingDetail)| {
+        let mut detail = original.clone();
+        edit(&mut detail);
+        change(cx, &|view, _| {
+            view.detail = Some(crate::reader::Document::new(detail.clone()));
+            view.refresh_reader_matches();
+        });
+    };
+    let timed = bounds(&mut visual, "play-speech-timed");
+    show(&cx, &|detail| {
+        detail.tracks.iter_mut().for_each(|t| t.available = false)
+    });
+    // Missing audio adds a notice above the reader; the control keeps its size.
+    assert_eq!(bounds(&mut visual, "play-speech-timed").size, timed.size);
+    hover_explains(&mut visual, "play-speech-timed", "reason:AudioMissing");
+    show(&cx, &|detail| {
+        for track in &mut detail.tracks {
+            track.available = false;
+            track.path.clear();
+            track.provenance = serde_json::json!({"intentional_removal_plan_id":"fixture"});
+        }
+    });
+    hover_explains(&mut visual, "play-speech-timed", "reason:AudioRemoved");
+    show(&cx, &|detail| {
+        detail
+            .tracks
+            .iter_mut()
+            .for_each(|t| t.start_offset_ms = None)
+    });
+    hover_explains(&mut visual, "play-speech-timed", "reason:AudioNotAligned");
+    show(&cx, &|_| {});
+    assert!(!shown(&mut visual, "blocked:play-speech-timed"));
+
+    // Correction: nothing to undo, then other work, then a real save and undo.
+    let edit_line = |cx: &TestAppContext| {
+        change(cx, &|view, _| {
+            view.editing_segment = Some("timed".into());
+            view.reset_reader_rows(false);
+        })
+    };
+    edit_line(&cx);
+    hover_explains(&mut visual, "undo-timed", "reason:NothingToUndo");
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.edit_text.update(cx, |input, cx| {
+                input.set_value("Corrected line", window, cx)
+            })
+        })
+    });
+    change(&cx, &|view, _| view.pending += 1);
+    hover_explains(&mut visual, "save-text-timed", "reason:WorkInProgress");
+    click(&mut visual, "save-text-timed");
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| view.read(cx).pending), 1, "nothing started");
+    change(&cx, &|view, _| view.pending -= 1);
+    click(&mut visual, "save-text-timed");
+    settled(&cx);
+    let text = |cx: &TestAppContext| {
+        cx.update(|cx| view.read(cx).detail.as_ref().unwrap().text(0).to_owned())
+    };
+    assert_eq!(text(&cx), "Corrected line");
+    edit_line(&cx);
+    assert!(!shown(&mut visual, "blocked:undo-timed"));
+    click(&mut visual, "undo-timed");
+    settled(&cx);
+    assert_eq!(text(&cx), "Synthetic line timed");
+
+    // Source processing names the missing file, and analysis waits for work.
+    change(&cx, &|view, _| {
+        view.editing_segment = None;
+        view.recording_tab = RecordingTab::Audio;
+        view.selected_track = Some("gone".into());
+    });
+    hover_explains(&mut visual, "diarize-source", "reason:AudioMissing");
+    click(&mut visual, "diarize-source");
+    assert!(cx.update(|cx| view.read(cx).window_processing.is_empty()));
+    change(&cx, &|view, _| view.selected_track = Some("present".into()));
+    assert!(!shown(&mut visual, "blocked:diarize-source"));
+
+    change(&cx, &|view, _| {
+        view.recording_tab = RecordingTab::Processing;
+        view.pending_jobs = vec![crate::ProcessingRun {
+            id: "cancelling".into(),
+            recording_id: ID.into(),
+            kind: "transcription".into(),
+            model: "fixture".into(),
+            model_revision: "fixture".into(),
+            status: "running".into(),
+            started_at: "2026-01-01".into(),
+            completed_at: None,
+            configuration: serde_json::json!({"cancellation_requested_at":"2026-01-01"}),
+            result: serde_json::json!({}),
+            error: None,
+        }];
+    });
+    hover_explains(
+        &mut visual,
+        "cancel-job-cancelling",
+        "reason:CancellationPending",
+    );
+    change(&cx, &|view, _| view.pending += 1);
+    hover_explains(&mut visual, "analyze-meeting", "reason:WorkInProgress");
+    change(&cx, &|view, _| {
+        view.pending -= 1;
+        view.pending_jobs.clear();
+    });
+    assert!(!shown(&mut visual, "blocked:analyze-meeting"));
+
+    // Cluster actions that used to refuse after a click.
+    change(&cx, &|view, cx| {
+        view.navigate(Area::Speakers, cx);
+        view.speaker_mode = SpeakerMode::Clusters;
+        view.selected_track = None;
+    });
+    hover_explains(&mut visual, "inspect-clusters", "reason:NoSourceSelected");
+    change(&cx, &|view, _| {
+        view.selected_track = Some("present".into());
+        view.cluster_review = Some(ClusterReview {
+            recording_id: ID.into(),
+            track_id: "present".into(),
+            run_id: "fixture-run".into(),
+            model: "fixture".into(),
+            can_undo: true,
+            clusters: vec![],
+        });
+    });
+    assert!(!shown(&mut visual, "blocked:inspect-clusters"));
+    hover_explains(&mut visual, "split-cluster", "reason:SelectOneCluster");
+    hover_explains(&mut visual, "merge-clusters", "reason:SelectTwoClusters");
+    change(&cx, &|view, _| {
+        view.selected_clusters = vec!["a".into(), "b".into()]
+    });
+    assert!(!shown(&mut visual, "blocked:merge-clusters"));
+    change(&cx, &|view, _| view.pending += 1);
+    hover_explains(&mut visual, "merge-clusters", "reason:WorkInProgress");
+    hover_explains(&mut visual, "undo-cluster-edit", "reason:WorkInProgress");
+    let status = cx.update(|cx| view.read(cx).status.clone());
+    click(&mut visual, "undo-cluster-edit");
+    assert_eq!(cx.update(|cx| view.read(cx).status.clone()), status);
+    change(&cx, &|view, _| view.pending -= 1);
 }

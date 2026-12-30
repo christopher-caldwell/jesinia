@@ -162,18 +162,21 @@ impl Workbench {
             .find(|r| r.id == run.recording_id)
             .map(display::title)
             .unwrap_or_else(|| "Recording".into());
-        let cancel = button(
+        let cancel = gated(
             format!("cancel-job-{}", run.id),
-            if requested {
-                "Cancellation requested"
-            } else {
-                "Cancel processing"
-            },
-        )
-        .disabled(requested)
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.cancel_processing_run(id.clone(), recording_id.clone(), plan.clone(), cx);
-        }));
+            button(
+                format!("cancel-job-{}", run.id),
+                if requested {
+                    "Cancellation requested"
+                } else {
+                    "Cancel processing"
+                },
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.cancel_processing_run(id.clone(), recording_id.clone(), plan.clone(), cx);
+            })),
+            requested.then_some(Blocker::CancellationPending),
+        );
         settings_panel()
             .gap_2()
             .child(
@@ -414,13 +417,13 @@ impl Workbench {
                     "failed" => "Retry transcription",
                     _ => "Resume transcription",
                 };
-                actions = actions.child(
-                    primary(format!("resume-{}", plan.id), label)
-                        .disabled(self.quit.in_progress())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.resume_meeting(target.clone(), cx)
-                        })),
-                );
+                actions = actions.child(gated(
+                    format!("resume-{}", plan.id),
+                    primary(format!("resume-{}", plan.id), label).on_click(
+                        cx.listener(move |this, _, _, cx| this.resume_meeting(target.clone(), cx)),
+                    ),
+                    self.shutdown_blocker(),
+                ));
             }
             let target = id.clone();
             let (label, action) = if dismissed {
@@ -428,13 +431,13 @@ impl Workbench {
             } else {
                 ("Dismiss", MeetingAction::Dismiss)
             };
-            actions = actions.child(
-                quiet(format!("dismiss-{}", plan.id), label)
-                    .disabled(self.busy())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.meeting_action(target.clone(), action, cx)
-                    })),
-            );
+            actions = actions.child(gated(
+                format!("dismiss-{}", plan.id),
+                quiet(format!("dismiss-{}", plan.id), label).on_click(cx.listener(
+                    move |this, _, _, cx| this.meeting_action(target.clone(), action, cx),
+                )),
+                self.busy_blocker(),
+            ));
             card = card.child(actions).child(caption(if dismissed {
                 "Dismissed from Processing. The recording and any saved text stay in Library."
             } else { "Dismiss removes this reminder only. Restore it from the recording’s Processing tab in Library." }));

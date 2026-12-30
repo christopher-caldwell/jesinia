@@ -1418,3 +1418,11 @@ Recording, dictation, their settings and the native status menu now take enabled
 Synthetic GPUI tests move the pointer over disabled controls and find the explanation, check that bounds do not change between states, that clicks, Enter and Space do nothing and do not reach a parent, that a changed reason replaces an open tooltip, and that the control node carries the disabled flag and description. A desktop test with the simulated helper covers missing and unavailable microphones, microphone checking, recording, saving, no shortcut, shortcuts off, shortcut recording, other work and update installation, with the same reasons in the status menu state. Row visibility and blockers for the status menu are tested as a function; the AppKit items themselves are not created in tests. One headless render confirmed the tooltip wraps and is legible. The workspace suite passed 523 tests with 8 ignored and Clippy passed with warnings denied.
 
 Not exercised: the running app, a physical pointer or keyboard, VoiceOver, or hovering a disabled item in the real status menu.
+
+### Disabled controls, part 7b, December 30, 2026
+
+Library, reader, transcript review, speaker, analysis and processing controls now explain themselves through the same `Blocker`. Cluster actions that previously refused after a click are disabled with the reason; other conditions are unchanged.
+
+Synthetic GPUI desktop tests hover and click representative controls: a line without timing, then missing, removed and unaligned audio; nothing to undo, other work, then a real correction and undo; a missing source for speaker detection; pending cancellation; cluster selection and other work; a stale preview, first and last preview pages and a loading transcript. The enabled hint on Reload saved transcript still appears and gives way to the reason while blocked. Saved-edit paging, teach voice, model pilot settings, retry and the confirmation button have no dedicated hover test. The workspace suite passed 524 tests with 8 ignored with three test threads, and Clippy passed with warnings denied. The default thread count can exhaust a 256 open-file limit across the parallel desktop tests.
+
+Not exercised: the running app, a physical pointer or keyboard, VoiceOver or a real library.
