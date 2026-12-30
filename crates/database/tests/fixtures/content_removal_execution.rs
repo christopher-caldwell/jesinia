@@ -1563,6 +1563,7 @@ printf '%s\n' '{"event":"capture_started","duration_mode":"user_stopped"}'"#,
     let manual_guard = manual.acquire(&physical).await.unwrap();
     let meeting = CaptureRecordingInput {
         microphone_uid: None,
+        backup_microphone_uid: None,
         system_audio: true,
         title: "Synthetic capture during retention".into(),
         app_fallback_title: false,

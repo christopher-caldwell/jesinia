@@ -163,6 +163,7 @@ impl DictationService {
             .record(
                 CaptureRecordingInput {
                     microphone_uid: Some(microphone_uid),
+                    backup_microphone_uid: None,
                     system_audio: false,
                     title: format!("Dictation {}", now()),
                     duration: crate::capture::CaptureDuration::Dictation,

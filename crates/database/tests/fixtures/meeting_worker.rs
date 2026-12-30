@@ -106,6 +106,7 @@ fn input(id: &str) -> RecordMeetingInput {
         capture: CaptureRecordingInput {
             title: id.into(),
             microphone_uid: None,
+            backup_microphone_uid: None,
             system_audio: true,
             app_fallback_title: false,
             final_transcription: None,

@@ -382,6 +382,7 @@ fn meeting_input() -> RecordMeetingInput {
     RecordMeetingInput {
         capture: CaptureRecordingInput {
             microphone_uid: None,
+            backup_microphone_uid: None,
             system_audio: true,
             title: "Synthetic meeting".into(),
             duration: jesinia_application::capture::CaptureDuration::Timed { maximum_seconds: 1 },

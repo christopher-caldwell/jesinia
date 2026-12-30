@@ -1658,6 +1658,7 @@ async fn meeting_capture_saves_a_durable_plan_and_finalization_is_idempotent() {
             jesinia_application::meeting::RecordMeetingInput {
                 capture: jesinia_application::capture::CaptureRecordingInput {
                     microphone_uid: None,
+                    backup_microphone_uid: None,
                     system_audio: true,
                     title: "Fixture capture".into(),
                     duration: jesinia_application::capture::CaptureDuration::Timed {

@@ -251,9 +251,16 @@ pub fn saved_meeting(
     } else {
         None
     };
+    // Only the preferred input has a backup; a backup chosen because it was missing does not.
+    let backup_microphone_uid = microphone_uid
+        .as_ref()
+        .filter(|uid| preferences.microphone_uid.as_ref() == Some(*uid))
+        .and(preferences.meeting_backup_microphone_uid.clone())
+        .filter(|backup| microphone_uid.as_ref() != Some(backup));
     Ok(RecordMeetingInput {
         capture: CaptureRecordingInput {
             microphone_uid,
+            backup_microphone_uid,
             system_audio: sources.includes_system(),
             title,
             duration,
@@ -288,8 +295,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(both.capture.microphone_uid.as_deref(), Some("airpods"));
+        assert_eq!(
+            both.capture.backup_microphone_uid.as_deref(),
+            Some("webcam")
+        );
+        both.capture.validate().unwrap();
         let backup = request(&saved, serde_json::json!({"devices":[{"uid":"webcam"}]})).unwrap();
         assert_eq!(backup.capture.microphone_uid.as_deref(), Some("webcam"));
+        assert!(backup.capture.backup_microphone_uid.is_none());
         assert!(backup.capture.system_audio);
         assert!(
             request(
@@ -297,6 +310,12 @@ mod tests {
                 serde_json::json!({"devices":[{"uid":"other","is_default":true}]})
             )
             .is_err()
+        );
+        let unplugged =
+            request(&saved, serde_json::json!({"devices":[{"uid":"airpods"}]})).unwrap();
+        assert_eq!(
+            unplugged.capture.backup_microphone_uid.as_deref(),
+            Some("webcam")
         );
         saved.meeting_audio_sources = jesinia_domain::MeetingAudioSources::System;
         let system = request(&saved, serde_json::Value::Null).unwrap();

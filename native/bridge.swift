@@ -454,6 +454,8 @@ final class TrackWriter: @unchecked Sendable {
     private var paddedFrames: Int64 = 0
     private var accepting = true
     private var terminalCode: String?
+    private var opened = false
+    private var queuedReports = 0
     private let space: CaptureSpace?
     private let issues: CaptureHealth
     private let payloadBytes: Int64
@@ -488,6 +490,7 @@ final class TrackWriter: @unchecked Sendable {
                     guard abs(hostSeconds - arrival) <= (dictation ? 30 : 5) else { throw CaptureWriterError.timestampJump }
                 }
                 if file == nil {
+                    lock.lock(); opened = true; lock.unlock()
                     file = try AVAudioFile(forWriting: path, settings: buffer.format.settings, commonFormat: buffer.format.commonFormat, interleaved: buffer.format.isInterleaved)
                     rate = buffer.format.sampleRate
                     first = hostSeconds
@@ -563,7 +566,9 @@ final class TrackWriter: @unchecked Sendable {
     }
     // With `keepWriting`, audio that arrives later is still saved on the failed track.
     func markFailure(_ reason: String, keepWriting: Bool = false, code: String = "source_failed", details: [String: Any] = [:]) {
-        if !keepWriting && !seal(code) { return }
+        if !keepWriting {
+            if !seal(code, reporting: true) { return }
+        } else { lock.lock(); queuedReports += 1; lock.unlock() }
         var context = details
         context["elapsed_ms"] = Int((monotonic() - origin) * 1000)
         context["frames_at_failure"] = snapshot().frames
@@ -571,6 +576,7 @@ final class TrackWriter: @unchecked Sendable {
         queue.async { [self] in
             if !keepWriting { failed = true }
             note(code, reason, details: eventDetails)
+            lock.lock(); queuedReports -= 1; lock.unlock()
         }
     }
     private func note(_ code: String, _ message: String, details: [String: Any] = [:]) {
@@ -582,17 +588,28 @@ final class TrackWriter: @unchecked Sendable {
         note(code, message)
     }
     @discardableResult
-    func seal(_ code: String? = nil) -> Bool {
+    func seal(_ code: String? = nil, reporting: Bool = false) -> Bool {
         lock.lock(); defer { lock.unlock() }
         if terminalCode != nil || (code != nil && !accepting && code == "disconnected") { return false }
         accepting = false
         terminalCode = code
+        if reporting { queuedReports += 1 }
         return true
     }
     func snapshot() -> (frames: Int64, lastWrite: Double, terminal: String?) {
         lock.lock(); defer { lock.unlock() }
         return (healthyFrames, lastCallback, terminalCode)
     }
+    // Nil while a write or a failure report may still run. `pending` rises in the same critical section that
+    // checks `accepting`, before the write is queued, so syncing the queue would not prove this.
+    // True means this writer never touched its path and never can.
+    func neverOpened() -> Bool? {
+        lock.lock(); defer { lock.unlock() }
+        if accepting || pending > 0 || queuedReports > 0 { return nil }
+        return !opened
+    }
+    // Lets the self-test leave a write queued.
+    func holdWrites() -> () -> Void { queue.suspend(); return { [queue] in queue.resume() } }
     func isAccepting() -> Bool { lock.lock(); defer { lock.unlock() }; return accepting }
     func health(at now: Double) -> [String: Any] {
         lock.lock(); defer { lock.unlock() }
@@ -1105,12 +1122,39 @@ func stopSources(_ stops: [(source: String, stop: () async throws -> Void)], lim
     }
 }
 
-// When the microphone permission answer arrived; the device start limit counts from it.
-final class PermissionClock: @unchecked Sendable {
+// What one microphone startup has reached. The device start limit counts from the permission answer.
+final class StartupProgress: @unchecked Sendable {
     private let lock = NSLock(); private var asked = false; private var answered: Double?
+    private var listed = false; private var stage: String?; private var message: String?
     func ask() { lock.lock(); asked = true; lock.unlock() }
     func answer() { lock.lock(); answered = monotonic(); lock.unlock() }
-    func state() -> (waiting: Bool, answered: Double?) { lock.lock(); defer { lock.unlock() }; return (asked && answered == nil, answered) }
+    func list() { lock.lock(); listed = true; lock.unlock() }
+    func fail(stage: String?, message: String?) { lock.lock(); self.stage = stage; self.message = message; lock.unlock() }
+    func state() -> (waiting: Bool, answered: Double?, listed: Bool, stage: String?, message: String?) {
+        lock.lock(); defer { lock.unlock() }; return (asked && answered == nil, answered, listed, stage, message)
+    }
+}
+
+// Keeps the preferred microphone's failure reports back until the backup decision, so a
+// failure that a backup replaces cannot mark the microphone source as stopped.
+final class HeldEvents: @unchecked Sendable {
+    private let lock = NSLock(); private var held: [[String: Any]] = []; private var state: Bool?
+    private let forward: ([String: Any]) -> Void
+    init(forward: @escaping ([String: Any]) -> Void) { self.forward = forward }
+    func receive(_ event: [String: Any]) {
+        lock.lock(); defer { lock.unlock() }
+        if state == nil { held.append(event) } else if state == true { forward(event) }
+    }
+    func release() {
+        lock.lock(); defer { lock.unlock() }
+        guard state == nil else { return }
+        state = true; held.forEach(forward); held = []
+    }
+    // Returns what was held; anything later is dropped.
+    func discard() -> [[String: Any]] {
+        lock.lock(); defer { lock.unlock() }
+        state = false; let events = held; held = []; return events
+    }
 }
 
 // The device and process inputs of one capture, replaceable by the self-test.
@@ -1213,33 +1257,60 @@ func record(_ o: [String: Any], using environment: CaptureEnvironment = CaptureE
     let send = environment.send
     let issues = CaptureHealth(send: send)
     let initialSpaceStop = space.check(issues)
-    let mic = TrackWriter(source: "microphone", directory: directory, origin: origin, dictation: dictation, space: space, issues: issues)
+    let requestedUID = o["microphone_uid"] as? String
+    // A meeting's explicitly configured second input, tried at most once.
+    var backupUID = (o["backup_microphone_uid"] as? String).flatMap { uid in
+        !dictation && requestedUID != nil && uid != requestedUID ? uid : nil
+    }
+    let configuredBackupUID = backupUID
+    let held: HeldEvents? = backupUID == nil ? nil : HeldEvents { event in
+        if event["event"] as? String == "capture_health", let code = event["code"] as? String {
+            issues.issue(code, source: event["source"] as? String, message: event["message"] as? String ?? code, details: event)
+        } else { send(event) }
+    }
+    let microphoneIssues = held.map { held in CaptureHealth(send: held.receive) } ?? issues
+    func microphoneWriter(_ health: CaptureHealth) -> TrackWriter {
+        TrackWriter(source: "microphone", directory: directory, origin: origin, dictation: dictation, space: space, issues: health)
+    }
+    var mic = microphoneWriter(microphoneIssues)
     let system = TrackWriter(source: "system", directory: directory, origin: origin, space: space, issues: issues)
     let stop = StopFlag()
     environment.listenForStop(stop)
-    let requestedUID = o["microphone_uid"] as? String
     let requestedSystem = o["system_audio"] as? Bool ?? false
 
     typealias MicrophoneStart = (live: LiveMicrophone?, uid: String?, name: String?, error: String?)
-    let permission = PermissionClock()
-    var microphoneStartup = environment.microphone
-    microphoneStartup.send = send
-    let requestPermission = microphoneStartup.permission
-    microphoneStartup.permission = {
-        permission.ask(); let granted = await requestPermission(); permission.answer(); return granted
+    var progress = StartupProgress()
+    var microphoneSince = origin
+    var currentUID = requestedUID
+    func beginMicrophone(_ uid: String, _ writer: TrackWriter, _ progress: StartupProgress,
+                         report: @escaping ([String: Any]) -> Void) -> PendingStart<MicrophoneStart> {
+        var startup = environment.microphone
+        let devices = startup.devices
+        startup.devices = { let found = try devices(); progress.list(); return found }
+        let requestPermission = startup.permission
+        startup.permission = {
+            progress.ask(); let granted = await requestPermission(); progress.answer(); return granted
+        }
+        startup.send = { event in
+            if event["event"] as? String == "source_failed" {
+                progress.fail(stage: event["stage"] as? String, message: event["message"] as? String)
+            }
+            report(event)
+        }
+        let prepared = startup
+        return PendingStart(discard: { $0.live?.stop() }) {
+            let (live, effective, error) = await startMicrophone(uid, writer, meeting: !dictation, using: prepared)
+            // Read here: a stuck audio system must not reach the capture loop.
+            let name = effective.flatMap { found in
+                (try? prepared.devices())?.first { $0["uid"] as? String == found }?["name"] as? String
+            }
+            return (live, effective, name, error)
+        }
     }
     var microphonePending: PendingStart<MicrophoneStart>?
     var systemPending: PendingStart<SystemStart>?
     if initialSpaceStop == nil, let uid = requestedUID {
-        let startup = microphoneStartup
-        microphonePending = PendingStart(discard: { $0.live?.stop() }) {
-            let (live, effective, error) = await startMicrophone(uid, mic, meeting: !dictation, using: startup)
-            // Read here: a stuck audio system must not reach the capture loop.
-            let name = effective.flatMap { found in
-                (try? startup.devices())?.first { $0["uid"] as? String == found }?["name"] as? String
-            }
-            return (live, effective, name, error)
-        }
+        microphonePending = beginMicrophone(uid, mic, progress, report: held?.receive ?? send)
     }
     if initialSpaceStop == nil && requestedSystem {
         let start = environment.startSystem
@@ -1270,8 +1341,9 @@ func record(_ o: [String: Any], using environment: CaptureEnvironment = CaptureE
                 mic.markFailure(error, code: environment.microphoneDenied() ? "permission_denied" : "startup_failed")
             }
             if case .engine(let active)? = engine {
+                let writer = mic
                 configurationObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: active, queue: nil) { _ in
-                    mic.markFailure("Microphone engine reconfigured; retained audio from the selected input",
+                    writer.markFailure("Microphone engine reconfigured; retained audio from the selected input",
                                     code: "disconnected", details: ["trigger": "engine_configuration_change", "backend": "av_audio_engine"])
                 }
             }
@@ -1320,6 +1392,68 @@ func record(_ o: [String: Any], using environment: CaptureEnvironment = CaptureE
                            details: ["trigger": pending ? "startup_timeout" : "no_first_buffer"])
         return writer.source + ": " + message
     }
+    // Set once the preferred input has failed and is being shut out.
+    var fence: (deadline: Double, stopped: PendingStart<Bool>?, stopDone: Bool, code: String)?
+    var failover: [String: Any]?
+    func keepPreferred(_ why: String? = nil) {
+        backupUID = nil; fence = nil
+        if let why { errors.append("microphone: backup not used: " + why) }
+        held?.release()
+    }
+    // Replaces the preferred input only when it failed for its own reasons before saving
+    // anything, and only once it is proven unable to write.
+    func considerBackup(at now: Double) {
+        guard let backup = backupUID else { return }
+        let source = mic.snapshot()
+        if source.frames > 0 { keepPreferred(); return }
+        guard let code = source.terminal else { return }
+        if fence == nil {
+            let reached = progress.state()
+            guard ["startup_failed", "stalled", "disconnected", "format_changed", "timestamp_jump"].contains(code),
+                  reached.listed, !reached.waiting, reached.stage != "microphone_permission",
+                  !environment.microphoneDenied() else { keepPreferred(); return }
+            if let observer = configurationObserver { NotificationCenter.default.removeObserver(observer); configurationObserver = nil }
+            microphonePending?.abandon(); microphonePending = nil
+            var stopped: PendingStart<Bool>?
+            if let live = engine {
+                let limit = environment.teardownLimit
+                stopped = PendingStart(discard: { _ in }) { await stopSources([("microphone", { live.stop() })], limit: limit).isEmpty }
+                engine = nil
+            }
+            fence = (now + environment.teardownLimit + 0.5, stopped, stopped == nil, code)
+        }
+        guard var current = fence else { return }
+        if !current.stopDone, let result = current.stopped?.take() {
+            guard result else { keepPreferred("the preferred input did not stop"); return }
+            current.stopDone = true; fence = current
+        }
+        guard current.stopDone, let unused = mic.neverOpened() else {
+            if now >= current.deadline { keepPreferred("the preferred input could not be shut out") }
+            return
+        }
+        guard unused else { keepPreferred(); return }
+        // Stop, the time limit and storage can all have changed while waiting.
+        if stop.requested() != nil || policy.timeLimitReached(at: now) || space.reason() != nil { keepPreferred(); return }
+        let reached = progress.state()
+        let reports = held?.discard() ?? []
+        let primary = reports.first { $0["event"] as? String == "capture_health" }
+        var details: [String: Any] = ["requested_microphone_uid": requestedUID as Any? ?? NSNull(),
+                                      "backup_microphone_uid": backup, "primary_code": current.code,
+                                      "elapsed_ms": Int((now - origin) * 1000)]
+        details["primary_stage"] = reached.stage
+        details["primary_trigger"] = primary?["trigger"]
+        details["primary_message"] = reached.message ?? primary?["message"] as? String
+        failover = details
+        issues.issue("backup_microphone", source: "microphone",
+                     message: "The preferred microphone did not start; trying the configured backup", details: details)
+        errors.append("microphone: preferred input did not start; the configured backup was tried")
+        backupUID = nil; fence = nil
+        currentUID = backup; effectiveUID = nil; effectiveName = nil
+        mic = microphoneWriter(issues); progress = StartupProgress(); microphoneSince = now
+        microphoneExpected = true
+        if announced { var event = microphoneFields(); event["event"] = "microphone_switching"; send(event) }
+        microphonePending = beginMicrophone(backup, mic, progress, report: send)
+    }
     var reason = initialSpaceStop
     while reason == nil {
         let clock = clockSample()
@@ -1334,11 +1468,11 @@ func record(_ o: [String: Any], using environment: CaptureEnvironment = CaptureE
         if clock.awake >= nextHealth {
             reason = space.check(issues)
             if reason != nil { break }
-            checkMicrophoneRoute(engine, requested: requestedUID, writer: mic)
+            checkMicrophoneRoute(engine, requested: currentUID, writer: mic)
             if microphoneExpected {
-                let asked = permission.state()
+                let asked = progress.state()
                 if let error = expireStartup(mic, pending: microphonePending != nil, at: clock.awake,
-                                             since: asked.answered ?? origin,
+                                             since: asked.answered ?? microphoneSince,
                                              limit: asked.waiting ? environment.permissionLimit : environment.startupLimit) {
                     errors.append(error)
                     if microphonePending != nil { microphoneExpected = false }
@@ -1357,8 +1491,12 @@ func record(_ o: [String: Any], using environment: CaptureEnvironment = CaptureE
             }
             nextHealth = clock.awake + environment.heartbeat
         }
-        let sources = [microphoneExpected ? mic : nil, systemExpected ? system : nil].compactMap { $0 }
-        if let sourceStop = policy.sourceStopReason(sources) { reason = sourceStop; break }
+        considerBackup(at: clock.awake)
+        // A failed preferred input keeps the capture open until the backup is decided.
+        if backupUID == nil || mic.snapshot().terminal == nil {
+            let sources = [microphoneExpected ? mic : nil, systemExpected ? system : nil].compactMap { $0 }
+            if let sourceStop = policy.sourceStopReason(sources) { reason = sourceStop; break }
+        }
         try await Task.sleep(nanoseconds: dictation ? 15_000_000 : 100_000_000)
     }
 
@@ -1369,7 +1507,7 @@ func record(_ o: [String: Any], using environment: CaptureEnvironment = CaptureE
     if dictation {
         try await finishCapture(mic, cutoff: stop.requested()?.time ?? monotonic())
         settleStarts()
-        checkMicrophoneRoute(engine, requested: requestedUID, writer: mic)
+        checkMicrophoneRoute(engine, requested: currentUID, writer: mic)
     }
     // Seal before abandoning, so an abandoned startup sees that nothing is wanted.
     for (writer, pending) in [(mic, microphonePending != nil), (system, systemPending != nil)] where pending {
@@ -1391,12 +1529,15 @@ func record(_ o: [String: Any], using environment: CaptureEnvironment = CaptureE
     }
     let micReport = try mic.report()
     let sysReport = try system.report()
+    held?.release()
     if space.reason() != nil { reason = space.check(issues) }
     let duration = Int((monotonic()-origin)*1000)
     let report: [String: Any] = [
         "id": sessionID, "sourceAlignment": ["microphone": micReport, "system": sysReport],
         "elapsedDurationMs": duration, "requestedSystemAudio": requestedSystem,
         "requestedMicrophoneUID": requestedUID as Any? ?? NSNull(),
+        "backupMicrophoneUID": configuredBackupUID as Any? ?? NSNull(),
+        "microphoneFailover": failover as Any? ?? NSNull(),
         "effectiveMicrophoneUID": effectiveUID as Any? ?? NSNull(),
         "effectiveMicrophoneName": effectiveName as Any? ?? NSNull(), "errors": errors, "duration_mode": durationMode,
         "stop_reason": reason ?? "sources_unavailable", "health_events": issues.report()
@@ -1707,8 +1848,8 @@ func captureStartupSelfTest(_ directory: URL) async throws -> [String] {
         mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, mBytesPerPacket: 4, mFramesPerPacket: 1,
         mBytesPerFrame: 4, mChannelsPerFrame: 1, mBitsPerChannel: 32, mReserved: 0)
     let microphoneSample = try syntheticSample(fixed, frames: 2400)
-    func speak(_ writer: TrackWriter) {
-        deliverSessionSample(microphoneSample, deliveredUID: "input", requiredUID: "input", hostSeconds: monotonic(), writer: writer)
+    func speak(_ writer: TrackWriter, _ uid: String = "input") {
+        deliverSessionSample(microphoneSample, deliveredUID: uid, requiredUID: uid, hostSeconds: monotonic(), writer: writer)
     }
     func wait(_ condition: () -> Bool) async throws -> Bool {
         let deadline = monotonic() + 5
@@ -1719,22 +1860,32 @@ func captureStartupSelfTest(_ directory: URL) async throws -> [String] {
     struct Run { let folder: URL; let report: [String: Any]; let probe: CaptureProbe; let seconds: Double }
     final class Sources: @unchecked Sendable {
         var session: FakeSessionMicrophone?; var writer: TrackWriter?; var systemStops = 0
+        var backup: FakeSessionMicrophone?; var backupStarts = 0; var preferredStopsAtBackup = -1; var probe: CaptureProbe?
         let microphoneFeed = SyntheticFeed(); let systemFeed = SyntheticFeed()
         let gate = DispatchSemaphore(value: 0)
     }
     func run(_ name: String, sources: Sources, microphone: Bool = true, system: Bool = true, dictation: Bool = false,
              onStart: ((TrackWriter) throws -> Void)? = nil, onStop: (() -> Void)? = nil,
              configure: (inout CaptureEnvironment) -> Void = { _ in },
+             backup: String? = nil, onBackup: ((TrackWriter) throws -> Void)? = nil,
              stopWhen: @escaping ([String: Any], CaptureProbe) -> Bool) async throws -> Run {
         let folder = directory.appendingPathComponent(name)
         let probe = CaptureProbe()
+        sources.probe = probe
         probe.onEvent = { event, probe in if stopWhen(event, probe) { probe.stop() } }
         var environment = CaptureEnvironment()
-        environment.microphone.devices = { [["device_id": AudioDeviceID(2), "uid": "input", "name": "Headset", "is_default": false]] }
+        environment.microphone.devices = { [["device_id": AudioDeviceID(2), "uid": "input", "name": "Headset", "is_default": false],
+                                             ["device_id": AudioDeviceID(3), "uid": "backup", "name": "Webcam", "is_default": true]] }
         environment.microphone.traits = { _ in InputTraits(transport: kAudioDeviceTransportTypeBluetooth, channels: 1) }
         environment.microphone.permission = { true }
         environment.microphone.directSession = { uid, writer in
             let session = FakeSessionMicrophone(uid: uid)
+            if uid == "backup" {
+                sources.backupStarts += 1; sources.preferredStopsAtBackup = sources.session?.stops ?? 0; sources.backup = session
+                session.onStart = { try onBackup?(writer) }
+                session.onStop = { sources.microphoneFeed.cancel() }
+                return session
+            }
             session.onStart = { try onStart?(writer) }
             session.onStop = { sources.microphoneFeed.cancel(); onStop?() }
             sources.session = session; sources.writer = writer
@@ -1757,6 +1908,7 @@ func captureStartupSelfTest(_ directory: URL) async throws -> [String] {
         var request: [String: Any] = ["directory": folder.path, "id": name, "system_audio": system, "dictation": dictation,
                                       "duration": ["mode": dictation ? "dictation" : "user_stopped"]]
         if microphone { request["microphone_uid"] = "input" }
+        if let backup { request["backup_microphone_uid"] = backup }
         let began = monotonic()
         _ = try await record(request, using: environment)
         let seconds = monotonic() - began
@@ -1908,6 +2060,185 @@ func captureStartupSelfTest(_ directory: URL) async throws -> [String] {
     try await Task.sleep(nanoseconds: 100_000_000)
     try require(sources.session == nil && result.probe.named("source_failed").isEmpty, "abandoned dictation startup reported")
     passed.append("startup_dictation_release")
+
+    // A backup that delivers until stopped.
+    func deliverBackup(_ sources: Sources) -> (TrackWriter) throws -> Void {
+        { writer in sources.microphoneFeed.start { speak(writer, "backup") } }
+    }
+    let backupReady: ([String: Any], CaptureProbe) -> Bool = { event, probe in
+        event["event"] as? String == "health" && probe.named("microphone_started").count + probe.named("capture_started").filter { $0["effective_microphone_uid"] as? String == "backup" }.count > 0
+            && (event["microphone"] as? [String: Any])?["first_buffer_ready"] as? Bool == true
+    }
+    func failover(_ run: Run) -> [String: Any] { run.report["microphoneFailover"] as? [String: Any] ?? [:] }
+    func usedBackup(_ run: Run, _ sources: Sources) -> Bool {
+        sources.backupStarts == 1 && run.report["requestedMicrophoneUID"] as? String == "input"
+            && run.report["effectiveMicrophoneUID"] as? String == "backup" && run.report["effectiveMicrophoneName"] as? String == "Webcam"
+            && run.report["backupMicrophoneUID"] as? String == "backup" && failover(run)["backup_microphone_uid"] as? String == "backup"
+            && health(run, "microphone", "backup_microphone") != nil && health(run, "microphone", "startup_failed") == nil
+            && health(run, "microphone", "stalled") == nil && health(run, "microphone", "format_changed") == nil
+            && run.probe.named("source_failed").isEmpty && track(run, "microphone")["terminal_code"] is NSNull
+            && written(run, "microphone") > 0 && Int(frames(run, "microphone")) >= written(run, "microphone") && systemSaved(run)
+            && sources.backup?.stops == 1 && announcedBeforeFinalizing(run)
+    }
+    func keptPreferred(_ run: Run, _ sources: Sources) -> Bool {
+        sources.backupStarts == 0 && run.report["microphoneFailover"] is NSNull && health(run, "microphone", "backup_microphone") == nil
+    }
+    func backupRefusedBecause(_ run: Run, _ why: String) -> Bool { (run.report["errors"] as? [String])?.contains { $0.contains(why) } == true }
+
+    sources = Sources()
+    result = try await run("backup-missing", sources: sources, configure: {
+        $0.microphone.devices = { [["device_id": AudioDeviceID(3), "uid": "backup", "name": "Webcam", "is_default": true]] }
+    }, backup: "backup", onBackup: deliverBackup(sources), stopWhen: backupReady)
+    try require(usedBackup(result, sources) && failover(result)["primary_stage"] as? String == "enumerate_inputs", "missing preferred: \(result.report)")
+    passed.append("backup_missing_preferred")
+
+    sources = Sources()
+    result = try await run("backup-blocked", sources: sources, onStart: { [gate = sources.gate] _ in gate.wait() },
+                           backup: "backup", onBackup: deliverBackup(sources), stopWhen: backupReady)
+    let backupOffset = track(result, "microphone")["startOffsetMs"] as? Int ?? -1
+    try require(usedBackup(result, sources) && failover(result)["primary_trigger"] as? String == "startup_timeout" && backupOffset >= 750,
+                "blocked preferred: \(result.report)")
+    let savedFrames = frames(result, "microphone"); let eventCount = result.probe.all().count
+    sources.gate.signal()
+    try require(try await wait { sources.session?.stops == 1 }, "late preferred session not stopped")
+    if let late = sources.writer, late.neverOpened() == true { speak(late) } else { try require(false, "preferred writer not shut out") }
+    try await Task.sleep(nanoseconds: 100_000_000)
+    try require(frames(result, "microphone") == savedFrames && result.probe.all().count == eventCount, "late preferred changed the backup track")
+    passed.append("backup_blocked_late_success")
+
+    // The preferred input's failure report is still queued when the decision is due.
+    sources = Sources()
+    result = try await run("backup-queued-report", sources: sources, onStart: { [gate = sources.gate] writer in
+        let resume = writer.holdWrites()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 1.1, execute: resume)
+        gate.wait()
+    }, backup: "backup", onBackup: deliverBackup(sources), stopWhen: backupReady)
+    try require(usedBackup(result, sources) && failover(result)["primary_trigger"] as? String == "startup_timeout",
+                "queued report: \(result.report)")
+    sources.gate.signal()
+    passed.append("backup_queued_report")
+
+    sources = Sources()
+    result = try await run("backup-stalled", sources: sources, backup: "backup", onBackup: deliverBackup(sources), stopWhen: backupReady)
+    try require(usedBackup(result, sources) && failover(result)["primary_code"] as? String == "stalled"
+        && sources.preferredStopsAtBackup == 1 && sources.session?.stops == 1, "stalled preferred: \(result.report)")
+    passed.append("backup_stalled")
+
+    sources = Sources()
+    result = try await run("backup-delayed", sources: sources, onStart: { _ in
+        Thread.sleep(forTimeInterval: 0.4); throw failure("synthetic delayed failure")
+    }, backup: "backup", onBackup: deliverBackup(sources), stopWhen: backupReady)
+    try require(usedBackup(result, sources) && failover(result)["primary_message"] as? String == "synthetic delayed failure", "delayed preferred: \(result.report)")
+    passed.append("backup_delayed_failure")
+
+    sources = Sources()
+    result = try await run("backup-format", sources: sources, onStart: { writer in
+        var wrong = fixed; wrong.mSampleRate = 24_000
+        deliverSessionSample(try syntheticSample(wrong, frames: 2400), deliveredUID: "input", requiredUID: "input", hostSeconds: monotonic(), writer: writer)
+    }, backup: "backup", onBackup: deliverBackup(sources), stopWhen: backupReady)
+    try require(usedBackup(result, sources) && failover(result)["primary_code"] as? String == "format_changed", "rejected format: \(result.report)")
+    passed.append("backup_rejected_format")
+
+    // A write already queued when the preferred input fails must land, and rules out the backup.
+    sources = Sources()
+    result = try await run("backup-queued", sources: sources, onStart: { writer in
+        let resume = writer.holdWrites(); speak(writer)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.3, execute: resume)
+        throw failure("synthetic failure behind a queued write")
+    }, backup: "backup", stopWhen: afterHealth(failed("startup_failed")))
+    try require(keptPreferred(result, sources) && written(result, "microphone") == 2400 && frames(result, "microphone") == 2400
+        && health(result, "microphone", "startup_failed") != nil && systemSaved(result), "queued write: \(result.report)")
+    passed.append("backup_queued_write")
+
+    sources = Sources()
+    result = try await run("backup-undrained", sources: sources, onStart: { writer in
+        // Held past the decision deadline: teardown limit plus half a second.
+        let resume = writer.holdWrites(); speak(writer)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2, execute: resume)
+        throw failure("synthetic failure behind a stuck write")
+    }, backup: "backup", stopWhen: afterHealth(failed("startup_failed")))
+    try require(keptPreferred(result, sources) && backupRefusedBecause(result, "could not be shut out")
+        && frames(result, "microphone") == 2400, "undrained write: \(result.report)")
+    passed.append("backup_undrained_fails_closed")
+
+    sources = Sources()
+    result = try await run("backup-stuck-stop", sources: sources, onStop: { [gate = sources.gate] in gate.wait() },
+                           backup: "backup", stopWhen: afterHealth(failed("stalled")))
+    try require(keptPreferred(result, sources) && backupRefusedBecause(result, "did not stop") && systemSaved(result), "stuck stop: \(result.report)")
+    passed.append("backup_stuck_stop_fails_closed")
+
+    sources = Sources()
+    result = try await run("backup-stop-starting", sources: sources, onStart: { [gate = sources.gate] _ in gate.wait() },
+                           configure: { $0.startupLimit = 30 }, backup: "backup",
+                           stopWhen: { event, _ in event["event"] as? String == "health" })
+    try require(keptPreferred(result, sources) && systemSaved(result)
+        && health(result, "microphone", "startup_failed")?["trigger"] as? String == "stopped_during_startup", "stop while starting: \(result.report)")
+    sources.gate.signal()
+    passed.append("backup_stop_during_startup")
+
+    sources = Sources()
+    result = try await run("backup-stop-fencing", sources: sources, onStop: { [sources] in
+        sources.probe?.stop(); Thread.sleep(forTimeInterval: 0.2)
+    }, backup: "backup", stopWhen: { _, _ in false })
+    try require(keptPreferred(result, sources) && health(result, "microphone", "stalled") != nil
+        && result.report["stop_reason"] as? String == "user_stop" && systemSaved(result), "stop while shutting out: \(result.report)")
+    passed.append("backup_stop_race")
+
+    sources = Sources()
+    result = try await run("backup-both-fail", sources: sources, system: false,
+                           onStart: { _ in throw failure("synthetic preferred failure") }, backup: "backup",
+                           onBackup: { _ in throw failure("synthetic backup failure") }, stopWhen: { _, _ in false })
+    try require(sources.backupStarts == 1 && result.report["stop_reason"] as? String == "sources_unavailable"
+        && result.report["effectiveMicrophoneUID"] is NSNull && written(result, "microphone") == 0
+        && failover(result)["primary_message"] as? String == "synthetic preferred failure"
+        && health(result, "microphone", "startup_failed") != nil
+        && backupRefusedBecause(result, "synthetic backup failure"), "both fail: \(result.report)")
+    passed.append("backup_both_fail")
+
+    sources = Sources()
+    result = try await run("backup-after-audio", sources: sources, onStart: { [sources] writer in
+        speak(writer)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { sources.session?.liveUID = nil }
+    }, backup: "backup", stopWhen: afterHealth(failed("disconnected")))
+    try require(keptPreferred(result, sources) && written(result, "microphone") == 2400 && frames(result, "microphone") == 2400
+        && track(result, "microphone")["terminal_code"] as? String == "disconnected", "failover after audio: \(result.report)")
+    passed.append("backup_refused_after_audio")
+
+    sources = Sources()
+    result = try await run("backup-denied", sources: sources, configure: {
+        $0.microphone.permission = { false }; $0.microphoneDenied = { true }
+    }, backup: "backup", stopWhen: afterHealth(failed("permission_denied")))
+    try require(keptPreferred(result, sources) && sources.session == nil && systemSaved(result), "permission denied: \(result.report)")
+    passed.append("backup_refused_permission")
+
+    sources = Sources()
+    result = try await run("backup-enumeration", sources: sources, configure: {
+        $0.microphone.devices = { throw failure("synthetic enumeration failure") }
+    }, backup: "backup", stopWhen: afterHealth(failed("startup_failed")))
+    try require(keptPreferred(result, sources) && systemSaved(result), "shared failure: \(result.report)")
+    passed.append("backup_refused_shared_failure")
+
+    sources = Sources()
+    result = try await run("backup-write-failure", sources: sources, onStart: { writer in
+        try FileManager.default.createDirectory(at: writer.path, withIntermediateDirectories: false)
+        speak(writer)
+    }, backup: "backup", stopWhen: afterHealth(failed("write_failed")))
+    try require(keptPreferred(result, sources) && systemSaved(result), "write failure: \(result.report)")
+    passed.append("backup_refused_write_failure")
+
+    // Dictation and a backup matching the preferred input are ignored.
+    sources = Sources()
+    result = try await run("backup-dictation", sources: sources, system: false, dictation: true, configure: {
+        $0.microphone.devices = { [["device_id": AudioDeviceID(3), "uid": "backup", "name": "Webcam", "is_default": true]] }
+        $0.microphone.traits = { _ in fatalError("dictation opened the backup") }
+    }, backup: "backup", stopWhen: { _, _ in false })
+    try require(keptPreferred(result, sources) && result.report["backupMicrophoneUID"] is NSNull
+        && result.report["stop_reason"] as? String == "sources_unavailable", "dictation backup: \(result.report)")
+    sources = Sources()
+    result = try await run("backup-same", sources: sources, system: false,
+                           onStart: { _ in throw failure("synthetic failure") }, backup: "input", stopWhen: { _, _ in false })
+    try require(keptPreferred(result, sources) && result.report["backupMicrophoneUID"] is NSNull, "same input retried: \(result.report)")
+    passed.append("backup_not_applicable")
     return passed
 }
 func captureHealthSelfTest(_ directory: URL) async throws -> [String: Any] {

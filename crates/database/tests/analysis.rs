@@ -363,6 +363,7 @@ fn native_meeting_input(microphone: bool, analysis: bool) -> RecordMeetingInput 
     RecordMeetingInput {
         capture: CaptureRecordingInput {
             microphone_uid: microphone.then(|| "fixture-mic".into()),
+            backup_microphone_uid: None,
             system_audio: true,
             title: "Fixture".into(),
             duration: jesinia_application::capture::CaptureDuration::Timed { maximum_seconds: 1 },
@@ -911,6 +912,7 @@ async fn after_stop_intent_preflights_and_completes_shared_workflow() {
             RecordMeetingInput {
                 capture: CaptureRecordingInput {
                     microphone_uid: None,
+                    backup_microphone_uid: None,
                     system_audio: true,
                     title: "Synthetic meeting".into(),
                     duration: jesinia_application::capture::CaptureDuration::Timed {
@@ -962,6 +964,7 @@ async fn after_stop_analysis_failure_can_resume_through_finalization() {
             RecordMeetingInput {
                 capture: CaptureRecordingInput {
                     microphone_uid: None,
+                    backup_microphone_uid: None,
                     system_audio: true,
                     title: "Synthetic meeting".into(),
                     duration: jesinia_application::capture::CaptureDuration::Timed {
@@ -1059,6 +1062,7 @@ async fn wrong_model_role_refuses_capture_and_pending_analysis_protects_processi
                 RecordMeetingInput {
                     capture: CaptureRecordingInput {
                         microphone_uid: None,
+                        backup_microphone_uid: None,
                         system_audio: true,
                         title: "Synthetic meeting".into(),
                         duration: jesinia_application::capture::CaptureDuration::Timed {
@@ -1086,6 +1090,7 @@ async fn wrong_model_role_refuses_capture_and_pending_analysis_protects_processi
                 RecordMeetingInput {
                     capture: CaptureRecordingInput {
                         microphone_uid: None,
+                        backup_microphone_uid: None,
                         system_audio: true,
                         title: "Synthetic meeting".into(),
                         duration: jesinia_application::capture::CaptureDuration::Timed {

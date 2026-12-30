@@ -1857,6 +1857,7 @@ async fn execute(
                 meeting::RecordMeetingInput {
                     capture: CaptureRecordingInput {
                         microphone_uid,
+                        backup_microphone_uid: None,
                         system_audio: system,
                         title,
                         duration: jesinia_application::capture::CaptureDuration::Timed {

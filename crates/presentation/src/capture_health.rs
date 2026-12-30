@@ -80,6 +80,9 @@ fn event_message(code: &str, source: &str, live: bool) -> Option<String> {
         "stalled" => {
             format!("{source} stopped delivering audio. Check the input before starting again.")
         }
+        "backup_microphone" => {
+            "The preferred microphone didn’t start, so the backup was tried.".into()
+        }
         "format_changed" => format!(
             "{source} stopped after its format changed. Check the input before starting again."
         ),

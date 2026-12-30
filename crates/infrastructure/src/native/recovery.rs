@@ -385,6 +385,8 @@ struct Request {
     title: String,
     created_at: String,
     microphone_uid: Option<String>,
+    #[serde(default)]
+    backup_microphone_uid: Option<String>,
     system_audio: bool,
     dictation: bool,
     #[serde(default)]
@@ -854,6 +856,10 @@ impl CaptureRecoveryAccess for Access {
         capture.insert(
             "requestedMicrophoneUID".into(),
             json!(evidence.request.microphone_uid),
+        );
+        capture.insert(
+            "backupMicrophoneUID".into(),
+            json!(evidence.request.backup_microphone_uid),
         );
         capture.insert(
             "requestedSystemAudio".into(),

@@ -90,6 +90,7 @@ impl Library {
             json!({
                 "id": id, "title": "Requested title", "created_at": "2026-12-28T11:00:00Z",
                 "microphone_uid": uid, "system_audio": !dictation, "dictation": dictation,
+                "backup_microphone_uid": if dictation { None } else { Some("fixture-backup") },
                 "app_fallback_title": true, "final_transcription": plan,
             }),
         );
@@ -482,6 +483,7 @@ async fn ownership_covers_both_save_and_recovery_through_commit() {
             .record(
                 CaptureRecordingInput {
                     microphone_uid: None,
+                    backup_microphone_uid: None,
                     system_audio: true,
                     title: "Save race".into(),
                     duration: CaptureDuration::Timed { maximum_seconds: 1 },
@@ -607,4 +609,24 @@ async fn unsafe_or_mismatched_entries_do_not_hide_a_trusted_session() {
     assert!(service.recover_directory(external.path()).await.is_err());
     assert_eq!(originals(&path), before);
     assert_eq!(originals(external.path()), external_before);
+}
+
+#[tokio::test]
+async fn recovery_keeps_backup_microphone_provenance() {
+    let lib = Library::new().await;
+    let service = lib.service(lib.guarded());
+    let (id, path) = lib.session(false, None);
+    audio(&path, "microphone-raw.caf");
+    fs::write(path.join("events.jsonl"), concat!(
+        "{\"event\":\"capture_health\",\"source\":\"microphone\",\"code\":\"backup_microphone\",\"backup_microphone_uid\":\"fixture-backup\",\"primary_code\":\"stalled\"}\n",
+        "{\"event\":\"first_buffer\",\"source\":\"microphone\",\"start_offset_ms\":12400}\n",
+    ))
+    .unwrap();
+
+    let bundle = imported(&service, &id).await;
+    let capture = &bundle.recording.metadata["capture"];
+    assert_eq!(capture["requestedMicrophoneUID"], "fixture-meeting");
+    assert_eq!(capture["backupMicrophoneUID"], "fixture-backup");
+    assert_eq!(capture["health_events"][0]["primary_code"], "stalled");
+    assert_eq!(bundle.tracks[0].start_offset_ms, Some(12400));
 }
