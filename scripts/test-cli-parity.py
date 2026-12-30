@@ -23,7 +23,7 @@ def exercise(root, args):
     command = [args.binary, "--data-root", root]
 
     def run(*parts, bridge=None):
-        env = dict(os.environ, PARAKEET_NATIVE_BRIDGE=str(bridge)) if bridge else None
+        env = dict(os.environ, JESINIA_NATIVE_BRIDGE=str(bridge)) if bridge else None
         result = subprocess.run([*command, *parts], capture_output=True, timeout=300, env=env)
         response = json.loads(result.stdout)
         assert result.returncode == 0 and response["ok"], response
@@ -100,7 +100,7 @@ echo '{"event":"completed"}'
     subprocess.run(["ffmpeg", "-loglevel", "error", "-i", sample, root / "sample.caf"], check=True)
     run("capture", "settings", "--sources", "system", "--transcribe-after-stop", "true")
     with subprocess.Popen([*command, "capture", "record", "--saved", "--health"],
-                          env=dict(os.environ, PARAKEET_NATIVE_BRIDGE=str(bridge)),
+                          env=dict(os.environ, JESINIA_NATIVE_BRIDGE=str(bridge)),
                           start_new_session=True, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE) as child:
         try:
@@ -141,5 +141,5 @@ if __name__ == "__main__":
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--model-dir", type=Path, help="Existing installed whisper-base.en directory")
     source.add_argument("--install", action="store_true", help="Download Whisper into the temporary library")
-    with tempfile.TemporaryDirectory(prefix="parakeet-cli-") as folder:
+    with tempfile.TemporaryDirectory(prefix="jesinia-cli-") as folder:
         exercise(Path(folder), parser.parse_args())

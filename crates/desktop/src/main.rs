@@ -34,16 +34,16 @@ use gpui::{div, prelude::*, px, rgb, size, *};
 use gpui_base::Button;
 use gpui_base::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_base::slider::{SliderEvent, SliderState};
-use lifecycle::{AppEvent, Control, Desktop, QuitFlow};
-use parakeet_application::meeting::{SavedMeeting, worker::MeetingProcessingWorker};
-use parakeet_application::{capture::*, dictation::*, processing::*, settings::*, speakers::*, *};
-use parakeet_database::SqliteStore;
-use parakeet_domain::*;
-use parakeet_infrastructure::native::{CaptureDiscoveryPriority, MeetingCaptureProgress};
-use parakeet_infrastructure::{
+use jesinia_application::meeting::{SavedMeeting, worker::MeetingProcessingWorker};
+use jesinia_application::{capture::*, dictation::*, processing::*, settings::*, speakers::*, *};
+use jesinia_database::SqliteStore;
+use jesinia_domain::*;
+use jesinia_infrastructure::native::{CaptureDiscoveryPriority, MeetingCaptureProgress};
+use jesinia_infrastructure::{
     artifacts::MacParakeetArtifacts, audio::LocalPlayback, executables::native_helper,
     models::ModelFiles, speech::LocalSpeech, transformation::AuthorizedCli,
 };
+use lifecycle::{AppEvent, Control, Desktop, QuitFlow};
 use settings_view::SettingsTab;
 use std::{
     future::Future,
@@ -73,11 +73,11 @@ enum SpeakerMode {
     Comparisons,
 }
 enum Update {
-    ConversationFinished(parakeet_application::playback::PlaybackProgress),
+    ConversationFinished(jesinia_application::playback::PlaybackProgress),
     RecordingAudio(Box<recording_audio::Change>),
     Assistance(Box<meeting_assistance::Change>),
     Preferences(ModelSelection, Vec<ModelInfo>),
-    Clusters(parakeet_application::cluster_edits::ClusterReview),
+    Clusters(jesinia_application::cluster_edits::ClusterReview),
     CopyText(String),
     LibrarySearch(u64, Result<Vec<Recording>, ListRecordingsError>),
     TitleSaved(reader::Document),
@@ -101,8 +101,8 @@ enum Update {
     StoragePreview(
         Result<
             (
-                Arc<parakeet_application::storage::RetentionPreview>,
-                Vec<parakeet_application::cleanup::CleanupReview>,
+                Arc<jesinia_application::storage::RetentionPreview>,
+                Vec<jesinia_application::cleanup::CleanupReview>,
             ),
             String,
         >,
@@ -110,15 +110,15 @@ enum Update {
     CleanupReviews(
         Result<
             (
-                Vec<parakeet_application::cleanup::CleanupReview>,
-                Option<parakeet_application::cleanup::CleanupReview>,
+                Vec<jesinia_application::cleanup::CleanupReview>,
+                Option<jesinia_application::cleanup::CleanupReview>,
             ),
             String,
         >,
     ),
-    StoragePolicySaved(Result<parakeet_application::storage::RetentionPolicySnapshot, String>),
+    StoragePolicySaved(Result<jesinia_application::storage::RetentionPolicySnapshot, String>),
     Recovered(
-        parakeet_application::jobs::ProcessingRecoveryReport,
+        jesinia_application::jobs::ProcessingRecoveryReport,
         Vec<ProcessingRun>,
     ),
     Suggestions(String, Vec<SpeakerSuggestion>),
@@ -138,32 +138,32 @@ struct Workbench {
     runtime: Arc<Runtime>,
     library: Arc<LibraryService>,
     legacy_import: Arc<LegacyImportService>,
-    locations: Arc<parakeet_application::audio_locations::AudioLocationService>,
+    locations: Arc<jesinia_application::audio_locations::AudioLocationService>,
     relink_path: Entity<InputState>,
-    clusters: Arc<parakeet_application::cluster_edits::ClusterEditingService>,
-    cluster_review: Option<parakeet_application::cluster_edits::ClusterReview>,
+    clusters: Arc<jesinia_application::cluster_edits::ClusterEditingService>,
+    cluster_review: Option<jesinia_application::cluster_edits::ClusterReview>,
     selected_clusters: Vec<String>,
     split_at: Entity<InputState>,
     media: Arc<MediaTranscriptionService>,
     speakers: Arc<SpeakerService>,
     models: Arc<ModelService>,
     processing: Arc<ProcessingService>,
-    analysis: Arc<parakeet_application::analysis::MeetingAnalysisService>,
-    recovery: Arc<parakeet_application::jobs::ProcessingRecoveryService>,
+    analysis: Arc<jesinia_application::analysis::MeetingAnalysisService>,
+    recovery: Arc<jesinia_application::jobs::ProcessingRecoveryService>,
     pending_jobs: Vec<ProcessingRun>,
     capture_recovery: capture_recovery::CaptureRecoveryView,
-    storage: Arc<parakeet_application::storage::StorageService>,
+    storage: Arc<jesinia_application::storage::StorageService>,
     content_storage: storage::ContentStorage,
     recording_audio: recording_audio::View,
-    cleanup: Arc<parakeet_application::cleanup::CleanupService<SqliteStore, SqliteStore>>,
-    cleanup_reviews: Vec<parakeet_application::cleanup::CleanupReview>,
-    cleanup_selected: Option<parakeet_application::cleanup::CleanupReview>,
-    storage_preview: Option<Arc<parakeet_application::storage::RetentionPreview>>,
-    storage_policy: Option<parakeet_application::storage::RetentionPolicySnapshot>,
+    cleanup: Arc<jesinia_application::cleanup::CleanupService<SqliteStore, SqliteStore>>,
+    cleanup_reviews: Vec<jesinia_application::cleanup::CleanupReview>,
+    cleanup_selected: Option<jesinia_application::cleanup::CleanupReview>,
+    storage_preview: Option<Arc<jesinia_application::storage::RetentionPreview>>,
+    storage_policy: Option<jesinia_application::storage::RetentionPolicySnapshot>,
     storage_days: Entity<InputState>,
     storage_busy: bool,
     storage_show_warnings: bool,
-    job_control: Arc<parakeet_application::processing_control::ProcessingControlService>,
+    job_control: Arc<jesinia_application::processing_control::ProcessingControlService>,
     job_monitor_running: bool,
     suggestions: Vec<SpeakerSuggestion>,
     suggestion_review: Option<SpeakerSuggestionReview>,
@@ -174,19 +174,16 @@ struct Workbench {
     playback: Arc<PlaybackService>,
     conversation: conversation::View,
     capture: Arc<CaptureService>,
-    meeting: Arc<parakeet_application::meeting::MeetingService>,
+    meeting: Arc<jesinia_application::meeting::MeetingService>,
     assistance: meeting_assistance::MeetingAssistanceView,
     transcript_review: transcript_review::TranscriptReview,
     meeting_work: meeting_processing::MeetingWork,
-    meeting_plans: Vec<(
-        Recording,
-        parakeet_application::meeting::MeetingFinalization,
-    )>,
+    meeting_plans: Vec<(Recording, jesinia_application::meeting::MeetingFinalization)>,
     audio_inspection: Arc<AudioInspectionService>,
     audio_settings: Arc<AudioSettingsService>,
     dictation_listener: Arc<DictationListener>,
     startup_root: PathBuf,
-    listener_preferences: parakeet_application::settings::ListenerStartupPreferences,
+    listener_preferences: jesinia_application::settings::ListenerStartupPreferences,
     login_settings: Option<startup::LoginSettings>,
     login_snapshot: Option<startup::LoginSnapshot>,
     login_update_pending: bool,
@@ -447,7 +444,7 @@ impl Workbench {
                 // in-progress quit. A finished native helper alone proves no save.
                 match kind {
                     WorkKind::Capture => {
-                        let stop_explanation = parakeet_presentation::capture_health::reported_stop(&this.meeting_health());
+                        let stop_explanation = jesinia_presentation::capture_health::reported_stop(&this.meeting_health());
                         this.capture_stop = None;
                         this.meeting_progress = None;
                         let failure = match &result {
@@ -1479,7 +1476,7 @@ impl Workbench {
                     } else {
                         serde_json::Value::Null
                     };
-                    let mut request = parakeet_presentation::saved_meeting(
+                    let mut request = jesinia_presentation::saved_meeting(
                         &preferences,
                         &devices,
                         format!("Meeting {}", now()),
@@ -1648,10 +1645,10 @@ impl Workbench {
 fn engine_reservation(
     root: &std::path::Path,
 ) -> Result<
-    std::sync::Arc<dyn parakeet_infrastructure::priority::PriorityReservation>,
-    parakeet_infrastructure::priority::ReservationSettingsError,
+    std::sync::Arc<dyn jesinia_infrastructure::priority::PriorityReservation>,
+    jesinia_infrastructure::priority::ReservationSettingsError,
 > {
-    use parakeet_infrastructure::priority::{ADAPTER_SETTING, FAULTS_SETTING, select_reservation};
+    use jesinia_infrastructure::priority::{ADAPTER_SETTING, FAULTS_SETTING, select_reservation};
     let setting =
         |name: &str| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
     select_reservation(
@@ -1663,9 +1660,9 @@ fn engine_reservation(
 }
 #[cfg(not(feature = "performance"))]
 fn performance_setting() -> anyhow::Result<()> {
-    if std::env::var_os("PARAKEET_PERFORMANCE_DIR").is_some() {
+    if std::env::var_os("JESINIA_PERFORMANCE_DIR").is_some() {
         anyhow::bail!(
-            "PARAKEET_PERFORMANCE_DIR: performance recording requires a build with --features performance"
+            "JESINIA_PERFORMANCE_DIR: performance recording requires a build with --features performance"
         );
     }
     Ok(())
@@ -1682,8 +1679,8 @@ fn main() -> anyhow::Result<()> {
         .map(|home| home.join("Library/Application Support"));
     let login_settings = bundle.as_ref().and(support.as_ref()).map(|support| {
         startup::LoginSettings::new(
-            support.join("Parakeet Local Startup/login.json"),
-            Arc::new(parakeet_infrastructure::native::MainAppLoginItem),
+            support.join("Jesinia Startup/login.json"),
+            Arc::new(jesinia_infrastructure::native::MainAppLoginItem),
         )
     });
     let mut arguments = std::env::args_os().skip(1).peekable();
@@ -1693,10 +1690,10 @@ fn main() -> anyhow::Result<()> {
     );
     let startup::LaunchRoot { root, unattended } = startup::resolve_root(
         arguments,
-        std::env::var_os("PARAKEET_DATA_ROOT"),
+        std::env::var_os("JESINIA_DATA_ROOT"),
         support
             .unwrap_or_else(|| "Library/Application Support".into())
-            .join("ParakeetLocal"),
+            .join("Jesinia"),
         login_settings.as_ref(),
     )?;
     // Every setting is checked, and all refusals named, before anything is created.
@@ -1720,16 +1717,16 @@ fn main() -> anyhow::Result<()> {
             .build()?,
     );
     let _instance = if root.is_dir() {
-        let Some(instance) = parakeet_infrastructure::native::claim_desktop(&root)? else {
+        let Some(instance) = jesinia_infrastructure::native::claim_desktop(&root)? else {
             return Ok(());
         };
         Some(instance)
     } else {
         None
     };
-    let database = root.join("parakeet.db");
+    let database = root.join("jesinia.db");
     if let Some(bundle) = bundle {
-        let schema = runtime.block_on(parakeet_database::library_schema(&database));
+        let schema = runtime.block_on(jesinia_database::library_schema(&database));
         if startup::maybe_show_setup(
             &root,
             bundle,
@@ -1742,7 +1739,7 @@ fn main() -> anyhow::Result<()> {
     }
     #[cfg(feature = "performance")]
     let performance = performance.map(performance::Recorder::start).transpose()?;
-    let bridge = native_helper("parakeet-bridge", "PARAKEET_NATIVE_BRIDGE");
+    let bridge = native_helper("jesinia-bridge", "JESINIA_NATIVE_BRIDGE");
     let (events, launch) = prepare_desktop(
         root.clone(),
         runtime,
@@ -1783,7 +1780,7 @@ impl From<PathBuf> for DesktopCapture {
 fn prepare_desktop(
     root: PathBuf,
     runtime: Arc<Runtime>,
-    reservation: Arc<dyn parakeet_infrastructure::priority::PriorityReservation>,
+    reservation: Arc<dyn jesinia_infrastructure::priority::PriorityReservation>,
     #[cfg(feature = "performance")] performance: Option<performance::Recorder>,
     #[cfg(not(feature = "performance"))] _performance: (),
     adapters: DesktopCapture,
@@ -1793,15 +1790,15 @@ fn prepare_desktop(
     tokio::sync::mpsc::UnboundedSender<AppEvent>,
     impl FnOnce(&mut App, bool),
 )> {
-    let database = root.join("parakeet.db");
-    let pool = runtime.block_on(parakeet_database::open_existing(&database))?;
+    let database = root.join("jesinia.db");
+    let pool = runtime.block_on(jesinia_database::open_existing(&database))?;
     let store = Arc::new(SqliteStore::new(pool));
-    let storage = Arc::new(parakeet_application::storage::StorageService::new(
+    let storage = Arc::new(jesinia_application::storage::StorageService::new(
         store.clone(),
         store.clone(),
-        Arc::new(parakeet_infrastructure::storage::LocalStorageInspection {
+        Arc::new(jesinia_infrastructure::storage::LocalStorageInspection {
             root: root.clone(),
-            database: root.join("parakeet.db"),
+            database: root.join("jesinia.db"),
         }),
     ));
     let recording_audio = recording_audio::service(&store, &root, &database);
@@ -1817,27 +1814,25 @@ fn prepare_desktop(
     let models = Arc::new(ModelFiles::new(root.join("models")));
     let engine = Arc::new(LocalSpeech::new(
         models.clone(),
-        native_helper("parakeet-model-runtime", "PARAKEET_MODEL_RUNTIME"),
+        native_helper("jesinia-model-runtime", "JESINIA_MODEL_RUNTIME"),
         reservation.clone(),
     ));
-    let guarded_audio = Arc::new(parakeet_infrastructure::cleanup::GuardedAudioWrites {
-        gate: parakeet_infrastructure::cleanup::StorageGate::for_database(
-            &root.join("parakeet.db"),
-        )?,
+    let guarded_audio = Arc::new(jesinia_infrastructure::cleanup::GuardedAudioWrites {
+        gate: jesinia_infrastructure::cleanup::StorageGate::for_database(&root.join("jesinia.db"))?,
         library: store.clone(),
         locations: store.clone(),
     });
-    let cleanup = Arc::new(parakeet_application::cleanup::CleanupService::new(
+    let cleanup = Arc::new(jesinia_application::cleanup::CleanupService::new(
         store.clone(),
         store.clone(),
-        Arc::new(parakeet_infrastructure::cleanup::LocalCleanupFiles::new(
+        Arc::new(jesinia_infrastructure::cleanup::LocalCleanupFiles::new(
             root.clone(),
-            root.join("parakeet.db"),
+            root.join("jesinia.db"),
             models.clone(),
         )?),
     ));
     let legacy_import = Arc::new(LegacyImportService::new(
-        Arc::new(parakeet_database::MacParakeetCatalog),
+        Arc::new(jesinia_database::MacParakeetCatalog),
         source.clone(),
         guarded_audio.clone(),
     ));
@@ -1847,20 +1842,20 @@ fn prepare_desktop(
         source,
     ));
     let locations = Arc::new(
-        parakeet_application::audio_locations::AudioLocationService::new(
+        jesinia_application::audio_locations::AudioLocationService::new(
             store.clone(),
             guarded_audio.clone(),
-            Arc::new(parakeet_infrastructure::audio::LocalAudioIdentity),
+            Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
         ),
     );
     let job_control = Arc::new(
-        parakeet_application::processing_control::ProcessingControlService::new(
+        jesinia_application::processing_control::ProcessingControlService::new(
             store.clone(),
             store.clone(),
         ),
     );
     let recording_work = Arc::new(
-        parakeet_infrastructure::recording_work::LocalRecordingWorkOwnership::new(&database),
+        jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(&database),
     );
     let speakers = Arc::new(SpeakerService::new(
         store.clone(),
@@ -1872,8 +1867,8 @@ fn prepare_desktop(
         recording_work.clone(),
     ));
     let ownership = Arc::new(
-        parakeet_infrastructure::jobs::FileProcessingOwnership::for_database(
-            &root.join("parakeet.db"),
+        jesinia_infrastructure::jobs::FileProcessingOwnership::for_database(
+            &root.join("jesinia.db"),
         )?,
     );
     let speech: Arc<dyn SpeechProcessing> = engine;
@@ -1889,13 +1884,13 @@ fn prepare_desktop(
         store.clone(),
     ));
     let clusters = Arc::new(
-        parakeet_application::cluster_edits::ClusterEditingService::new(
+        jesinia_application::cluster_edits::ClusterEditingService::new(
             store.clone(),
             store.clone(),
             ownership.clone(),
         ),
     );
-    let recovery = Arc::new(parakeet_application::jobs::ProcessingRecoveryService::new(
+    let recovery = Arc::new(jesinia_application::jobs::ProcessingRecoveryService::new(
         store.clone(),
         store.clone(),
         ownership.clone(),
@@ -1916,7 +1911,7 @@ fn prepare_desktop(
     let capture_events = events.clone();
     let capture_discovery_priority = Arc::new(CaptureDiscoveryPriority::default());
     let native = Arc::new(
-        parakeet_infrastructure::native::NativeBridge::new(adapters.bridge, root.clone())
+        jesinia_infrastructure::native::NativeBridge::new(adapters.bridge, root.clone())
             .with_discovery_priority(capture_discovery_priority.clone())
             .with_meeting_progress(move |token, progress| {
                 let _ = capture_events.send(AppEvent::MeetingProgress(token.clone(), progress));
@@ -1955,22 +1950,21 @@ fn prepare_desktop(
         store.clone(),
         guarded_audio.clone(),
     ));
-    let analysis = Arc::new(parakeet_application::analysis::MeetingAnalysisService::new(
+    let analysis = Arc::new(jesinia_application::analysis::MeetingAnalysisService::new(
         store.clone(),
         store.clone(),
         processing.clone(),
         speakers.clone(),
         models.clone(),
-        Arc::new(parakeet_infrastructure::audio::LocalAudioIdentity),
+        Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
         ownership.clone(),
     ));
     #[cfg(not(test))]
-    let generation =
-        Arc::new(parakeet_infrastructure::meeting_cli::InstalledMeetingCli::new(&root));
+    let generation = Arc::new(jesinia_infrastructure::meeting_cli::InstalledMeetingCli::new(&root));
     #[cfg(test)]
     let generation = Arc::new(lifecycle::desktop_tests::OfflineAssistance(root.clone()));
     let assistance = Arc::new(
-        parakeet_application::meeting_assistance::MeetingAssistanceService::new(
+        jesinia_application::meeting_assistance::MeetingAssistanceService::new(
             library.clone(),
             store.clone(),
             store.clone(),
@@ -1981,14 +1975,14 @@ fn prepare_desktop(
     );
     let assistance_preferences = runtime.block_on(assistance.preferences())?;
     let transcript_decisions = Arc::new(
-        parakeet_application::transcripts::TranscriptDecisionService::new(
+        jesinia_application::transcripts::TranscriptDecisionService::new(
             store.clone(),
             store.clone(),
         ),
     );
     let (assistance_events, mut assistance_updates) = tokio::sync::mpsc::unbounded_channel();
     let meeting = Arc::new(
-        parakeet_application::meeting::MeetingService::new(
+        jesinia_application::meeting::MeetingService::new(
             capture.clone(),
             store.clone(),
             store.clone(),
@@ -2007,7 +2001,7 @@ fn prepare_desktop(
     // Dictation shares the file lease, but owns a separate status snapshot.
     let dictation_capture = Arc::new(CaptureService::new(
         Arc::new(
-            parakeet_infrastructure::native::NativeBridge::new(
+            jesinia_infrastructure::native::NativeBridge::new(
                 native.executable.clone(),
                 root.clone(),
             )
@@ -2045,8 +2039,8 @@ fn prepare_desktop(
     );
     let media = Arc::new(MediaTranscriptionService::new(
         Arc::new(MediaService::new(
-            Arc::new(parakeet_infrastructure::media::YouTubeMedia {
-                executable: parakeet_infrastructure::executables::youtube_downloader(),
+            Arc::new(jesinia_infrastructure::media::YouTubeMedia {
+                executable: jesinia_infrastructure::executables::youtube_downloader(),
                 root: root.join("media"),
             }),
             guarded_audio.clone(),
@@ -2268,8 +2262,7 @@ fn prepare_desktop(
                             heartbeat_max_ms: 0.,
                             heartbeat_running: false,
                             heartbeat_ticks: 0,
-                            metrics_path: std::env::var_os("PARAKEET_UI_METRICS")
-                                .map(PathBuf::from),
+                            metrics_path: std::env::var_os("JESINIA_UI_METRICS").map(PathBuf::from),
                             area: Area::Library,
                             speaker_mode: SpeakerMode::Profiles,
                             library_filter: library::LibraryFilter::All,
@@ -2440,7 +2433,7 @@ fn prepare_desktop(
 impl Workbench {
     fn using_redimnet(&self) -> bool {
         self.model_list.iter().any(|model| {
-            model.id == parakeet_application::speakers::REDIMNET2_B2
+            model.id == jesinia_application::speakers::REDIMNET2_B2
                 && model.verified
                 && model.detail["selected_for_embeddings"] == true
         })
@@ -2507,7 +2500,7 @@ impl Workbench {
             self.match_examples.read(cx).value().parse::<usize>(),
         ) {
             (Ok(minimum_score), Ok(minimum_margin), Ok(minimum_examples)) => {
-                parakeet_domain::recognition::MatchPolicy {
+                jesinia_domain::recognition::MatchPolicy {
                     minimum_score,
                     minimum_margin,
                     minimum_examples,
@@ -2751,7 +2744,7 @@ impl Workbench {
         };
         panel = panel.child(section_heading(heading));
         let independent = suggestion.decision.reference_scoring
-            == parakeet_domain::recognition::ReferenceScoring::StrongestIndependent;
+            == jesinia_domain::recognition::ReferenceScoring::StrongestIndependent;
         if self.show_status_details {
             let references = suggestion.policy.minimum_examples;
             panel = panel.child(caption(format!(
@@ -2899,7 +2892,7 @@ impl Workbench {
             return;
         };
         let service = self.clusters.clone();
-        let input = parakeet_application::cluster_edits::InspectClustersInput {
+        let input = jesinia_application::cluster_edits::InspectClustersInput {
             recording_id: detail.recording.id.clone(),
             track_id: track,
             run_id: None,
@@ -2912,7 +2905,7 @@ impl Workbench {
     }
     fn edit_clusters(
         &mut self,
-        edit: parakeet_application::cluster_edits::ClusterEdit,
+        edit: jesinia_application::cluster_edits::ClusterEdit,
         cx: &mut Context<Self>,
     ) {
         if self.busy() {
@@ -2929,7 +2922,7 @@ impl Workbench {
             cx.notify();
             return;
         }
-        let input = parakeet_application::cluster_edits::EditClustersInput {
+        let input = jesinia_application::cluster_edits::EditClustersInput {
             recording_id: review.recording_id.clone(),
             run_id: review.run_id.clone(),
             edit,
@@ -2942,7 +2935,7 @@ impl Workbench {
                 let run = service.edit(input).await?;
                 Ok(Update::Clusters(
                     service
-                        .inspect(parakeet_application::cluster_edits::InspectClustersInput {
+                        .inspect(jesinia_application::cluster_edits::InspectClustersInput {
                             recording_id: run.recording_id,
                             track_id: track,
                             run_id: Some(run.id),
@@ -2954,7 +2947,7 @@ impl Workbench {
         );
     }
     fn cluster_panel(&self, cx: &mut Context<Self>) -> Div {
-        use parakeet_application::cluster_edits::ClusterEdit;
+        use jesinia_application::cluster_edits::ClusterEdit;
         let mut panel=div().flex().flex_col().gap_3().child(section_heading("Anonymous speaker clusters"))
             .child(supporting("Split or merge voices within one source. This creates a derived result and does not enroll or name a person."))
             .child(button("inspect-clusters","Inspect latest clusters for selected source").self_start().on_click(cx.listener(|this,_,_,cx|this.inspect_clusters(cx))));
@@ -3070,7 +3063,7 @@ impl Workbench {
         let (Some(detail), Some(track)) = (&self.detail, self.selected_track.clone()) else {
             return;
         };
-        let input = parakeet_application::audio_locations::FingerprintAudioInput {
+        let input = jesinia_application::audio_locations::FingerprintAudioInput {
             recording_id: detail.recording.id.clone(),
             track_id: track,
         };
@@ -3089,7 +3082,7 @@ impl Workbench {
         let (Some(detail), Some(track)) = (&self.detail, self.selected_track.clone()) else {
             return;
         };
-        let input = parakeet_application::audio_locations::RelinkAudioInput {
+        let input = jesinia_application::audio_locations::RelinkAudioInput {
             recording_id: detail.recording.id.clone(),
             track_id: track,
             path: PathBuf::from(self.relink_path.read(cx).value().to_string()),

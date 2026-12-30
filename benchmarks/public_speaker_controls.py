@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare independent public controls or export actual Parakeet candidate intervals."""
+"""Prepare independent public controls or export actual Jesinia candidate intervals."""
 
 import argparse
 import json
@@ -215,7 +215,7 @@ def main():
     parser.add_argument("action", choices=("librispeech", "ami-transfer", "automatic", "microphone-stress", "podcasts"))
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--primary", type=Path)
-    parser.add_argument("--cli", type=Path, default=Path("target/debug/parakeet"))
+    parser.add_argument("--cli", type=Path, default=Path("target/debug/jesinia"))
     parser.add_argument("--group", choices=("ES2003", "ES2004"), default="ES2003")
     parser.add_argument("--split", choices=("development", "holdout"), default="holdout")
     args = parser.parse_args()

@@ -1,7 +1,7 @@
 //! Scoped reads of persisted transcript selections and immutable evidence.
 
 use async_trait::async_trait;
-use parakeet_domain::TranscriptSegment;
+use jesinia_domain::TranscriptSegment;
 use serde::Serialize;
 
 use crate::PersistenceError;

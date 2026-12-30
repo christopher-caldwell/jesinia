@@ -1,6 +1,6 @@
 use crate::{PersistenceError, now};
 use async_trait::async_trait;
-use parakeet_domain::{ValidationError, storage::content::ContentRetentionPolicy};
+use jesinia_domain::{ValidationError, storage::content::ContentRetentionPolicy};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 

@@ -2,7 +2,7 @@
 use super::{audio::*, evidence::*};
 use crate::{CapabilityError, PersistenceError};
 use async_trait::async_trait;
-use parakeet_domain::storage::content::{
+use jesinia_domain::storage::content::{
     ContentRetentionDecision, ContentRetentionPolicy, ContentRetentionReason,
 };
 use serde::{Deserialize, Serialize};

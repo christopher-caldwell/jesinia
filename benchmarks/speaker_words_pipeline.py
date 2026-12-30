@@ -21,12 +21,12 @@ from public_fixtures import prepare_librispeech
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--fixtures", type=Path, default=Path(".local/public/librispeech"))
 parser.add_argument("--root", type=Path, required=True)
-parser.add_argument("--cli", type=Path, default=Path("target/debug/parakeet"))
+parser.add_argument("--cli", type=Path, default=Path("target/debug/jesinia"))
 parser.add_argument("--models-source", type=Path)
 parser.add_argument("--word-timestamps", action="store_true", help="Evaluate experimental model-estimated words and same-ASR segment baseline")
 parser.add_argument("--run", action="store_true", help="Explicitly create an isolated DB, clone verified models and run locally")
 args = parser.parse_args()
-if (args.root / "parakeet.db").exists():
+if (args.root / "jesinia.db").exists():
     raise SystemExit("Use a fresh isolated root; existing databases are not modified by this preparer")
 voices = prepare_librispeech(args.fixtures)[:3]
 clips = [(voice["speaker"], voice["heldout"][turn]) for turn in range(2) for voice in voices]

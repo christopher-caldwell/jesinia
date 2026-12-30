@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build fixed public AMI turn scoring suites for Parakeet's benchmark CLI."""
+"""Build fixed public AMI turn scoring suites for Jesinia's benchmark CLI."""
 
 import argparse
 import json

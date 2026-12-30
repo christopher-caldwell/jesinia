@@ -1,5 +1,5 @@
 use super::*;
-use parakeet_application::playback::{ConversationPlan, PlaybackFile, PlaybackProgress};
+use jesinia_application::playback::{ConversationPlan, PlaybackFile, PlaybackProgress};
 use std::{os::unix::fs::MetadataExt, process::Stdio};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -130,7 +130,7 @@ struct Decoder {
 impl Input {
     fn open(&self) -> Result<Decoder, CapabilityError> {
         let format = |frames| format!("{:.6}", frames as f64 / RATE as f64);
-        let mut child = Command::new(media_tool("ffmpeg", "PARAKEET_FFMPEG"))
+        let mut child = Command::new(media_tool("ffmpeg", "JESINIA_FFMPEG"))
             .args([
                 "-nostdin",
                 "-v",
@@ -151,7 +151,7 @@ impl Input {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|error| media_tool_error(error, "ffmpeg", "PARAKEET_FFMPEG"))?;
+            .map_err(|error| media_tool_error(error, "ffmpeg", "JESINIA_FFMPEG"))?;
         let output = child
             .stdout
             .take()

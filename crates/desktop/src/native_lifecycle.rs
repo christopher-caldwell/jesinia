@@ -128,7 +128,7 @@ define_class!(
     struct StatusTarget;
 
     impl StatusTarget {
-        #[unsafe(method(parakeetStatusCommand:))]
+        #[unsafe(method(jesiniaStatusCommand:))]
         fn command(&self, sender: &NSMenuItem) {
             dispatch_status_command(sender.tag());
         }
@@ -204,7 +204,7 @@ impl StatusItem {
             // The selector is implemented by this target and only accepts NSMenuItem.
             unsafe {
                 row.setTarget(Some(&target));
-                row.setAction(Some(sel!(parakeetStatusCommand:)));
+                row.setAction(Some(sel!(jesiniaStatusCommand:)));
             }
             menu.addItem(&row);
             row
@@ -278,7 +278,7 @@ mod tests {
 
         assert!(
             StatusTarget::class()
-                .instance_method(sel!(parakeetStatusCommand:))
+                .instance_method(sel!(jesiniaStatusCommand:))
                 .is_some()
         );
         let (sender, mut events) = mpsc::unbounded_channel();

@@ -3,8 +3,8 @@ use super::{
     owned_audio_settlement::{locking, settlement, stage, staging_path},
     *,
 };
-use parakeet_application::{LibraryQueries, storage::content::removal::*};
-use parakeet_infrastructure::storage::LocalAudioPayloadRelease;
+use jesinia_application::{LibraryQueries, storage::content::removal::*};
+use jesinia_infrastructure::storage::LocalAudioPayloadRelease;
 use tokio::sync::Semaphore;
 
 async fn settled(library: &Library, two: bool) -> (Seed, AudioRemovalPlan) {
@@ -454,7 +454,7 @@ async fn competing_approval_and_dropped_caller_do_not_release_worker_guards() {
     ));
     job.abort();
     let gate =
-        parakeet_infrastructure::cleanup::StorageGate::for_database(&library.database).unwrap();
+        jesinia_infrastructure::cleanup::StorageGate::for_database(&library.database).unwrap();
     assert!(gate.acquire(false).await.is_err());
     resume.add_permits(1);
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
@@ -525,7 +525,7 @@ async fn saved_alias_to_the_staged_payload_blocks_release() {
 
 struct UnexpectedPlayback;
 #[async_trait::async_trait]
-impl parakeet_application::AudioPlayback for UnexpectedPlayback {
+impl jesinia_application::AudioPlayback for UnexpectedPlayback {
     async fn play(&self, _: &AudioTrack, _: i64, _: i64) -> Result<(), CapabilityError> {
         panic!("removed audio reached playback")
     }
@@ -537,7 +537,7 @@ impl parakeet_application::AudioPlayback for UnexpectedPlayback {
 
 #[tokio::test]
 async fn native_lifecycle_releases_exact_tracks_and_preserves_transcript_and_tombstones() {
-    use parakeet_application::{
+    use jesinia_application::{
         PlayAudioError, PlayAudioInput, PlaybackService, storage::StorageQueries,
     };
     let library = Library::new().await;
@@ -954,7 +954,7 @@ async fn batch_release_measures_one_reference_walk_and_one_hash_per_present_trac
 
 #[tokio::test]
 async fn batch_returns_committed_prefix_if_generation_changes_between_tracks() {
-    use parakeet_application::storage::content::{
+    use jesinia_application::storage::content::{
         ContentRetentionService, SetContentProtectionInput,
     };
     let library = Library::new().await;

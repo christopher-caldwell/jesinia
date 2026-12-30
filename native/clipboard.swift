@@ -3,7 +3,7 @@ import AppKit
 import ApplicationServices
 import Darwin
 
-private let pasteMarkerPrefix = "dev.caldwell.parakeet.paste."
+private let pasteMarkerPrefix = "dev.caldwell.jesinia.paste."
 private let restoredMarker = Data("restored".utf8)
 private struct ClipboardDatum: Codable { let type: String; let data: Data }
 private struct ClipboardJournal: Codable {
@@ -98,7 +98,7 @@ final class ClipboardTransaction {
 }
 
 func clipboardLease() throws -> Int32 {
-    let path = NSTemporaryDirectory() + "dev.caldwell.parakeet-clipboard-\(getuid()).lock"
+    let path = NSTemporaryDirectory() + "dev.caldwell.jesinia-clipboard-\(getuid()).lock"
     let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
     guard fd >= 0 else { throw failure("Cannot open clipboard ownership lock") }
     guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { close(fd); throw failure("Another Jesinia paste/recovery is active; text retained") }
@@ -150,9 +150,9 @@ func clipboardInsert(element: AXUIElement, pid: pid_t, token: String, expiresAt:
 
 func clipboardSelfTest() throws -> [String: Any] {
     let board = NSPasteboard.withUniqueName(); defer { board.releaseGlobally() }
-    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("parakeet-clipboard-test-" + UUID().uuidString)
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("jesinia-clipboard-test-" + UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: directory) }
-    let custom = NSPasteboard.PasteboardType("dev.parakeet.test-binary")
+    let custom = NSPasteboard.PasteboardType("dev.jesinia.test-binary")
     board.declareTypes([.string, custom], owner: nil); board.setString("original fixture", forType: .string); board.setData(Data([1, 2, 3]), forType: custom)
     let transaction = try ClipboardTransaction(board: board, directory: directory); try transaction.begin("temporary"); _ = try transaction.restore()
     guard board.string(forType: .string) == "original fixture", board.data(forType: custom) == Data([1, 2, 3]) else { throw failure("Typed clipboard restoration failed") }

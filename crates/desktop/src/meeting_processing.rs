@@ -1,6 +1,6 @@
 //! Workbench ownership and readback for the application meeting worker.
 use super::*;
-use parakeet_application::meeting::worker::{MeetingProcessingEvent, MeetingProcessingOutcome};
+use jesinia_application::meeting::worker::{MeetingProcessingEvent, MeetingProcessingOutcome};
 use std::collections::BTreeSet;
 use tokio::sync::mpsc;
 
@@ -156,7 +156,7 @@ impl Workbench {
             return;
         }
         self.capture_setup.saved_warning =
-            parakeet_presentation::capture_health::saved_warning(&saved)
+            jesinia_presentation::capture_health::saved_warning(&saved)
                 .map(|warning| (saved.recording_id.clone(), warning));
         self.meeting_recording_changed(saved.recording_id.clone(), cx);
         if self.navigation_generation == navigation
@@ -279,7 +279,7 @@ impl Workbench {
             return;
         };
 
-        match parakeet_application::meeting::MeetingService::pending_plan(&recording) {
+        match jesinia_application::meeting::MeetingService::pending_plan(&recording) {
             Ok(Some(plan)) => {
                 insert_recording_row(&mut self.meeting_plans, (recording.clone(), plan), |row| {
                     &row.0

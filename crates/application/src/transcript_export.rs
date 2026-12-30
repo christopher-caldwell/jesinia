@@ -1,5 +1,5 @@
 use super::{LibraryService, RecordingDetail, ShowRecordingError};
-use parakeet_domain::{
+use jesinia_domain::{
     Correction, SpeakerProfile, TrackKind,
     corrections::{SpeakerOverride, resolve},
 };

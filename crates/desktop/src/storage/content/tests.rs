@@ -7,7 +7,7 @@ use crate::lifecycle::{
     },
 };
 use gpui::{Entity, TestAppContext, VisualTestContext};
-use parakeet_application::{LibraryWrites, capture::CaptureSessionId};
+use jesinia_application::{LibraryWrites, capture::CaptureSessionId};
 use serde_json::{Value, json};
 use std::{fs, process::Command};
 
@@ -46,7 +46,7 @@ fn reveal(visual: &mut VisualTestContext, selector: &'static str) {
 }
 
 fn cli(root: &Path, args: &[&str]) -> Option<Value> {
-    let binary = std::env::var_os("PARAKEET_TEST_CLI")?;
+    let binary = std::env::var_os("JESINIA_TEST_CLI")?;
     let output = Command::new(binary)
         .arg("--data-root")
         .arg(root)
@@ -92,10 +92,10 @@ fn compare_page(
 
 #[::core::prelude::v1::test]
 fn desktop_content_retention_reviews_current_evidence_and_preserves_draft() {
-    use parakeet_application::storage::content::preview::ContentPreviewBlocker::*;
+    use jesinia_application::storage::content::preview::ContentPreviewBlocker::*;
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
-    let database = root.join("parakeet.db");
+    let database = root.join("jesinia.db");
     let runtime = Arc::new(Runtime::new().unwrap());
     let mut sessions: Vec<_> = (1..=21)
         .map(|index| {
@@ -105,10 +105,10 @@ fn desktop_content_retention_reviews_current_evidence_and_preserves_draft() {
         .collect();
     sessions.sort();
     let (store, source, alias, enrollment) = runtime.block_on(async {
-        parakeet_database::create_empty(&database).await.unwrap();
-        parakeet_database::migrate(&database).await.unwrap();
+        jesinia_database::create_empty(&database).await.unwrap();
+        jesinia_database::migrate(&database).await.unwrap();
         let store = Arc::new(SqliteStore::new(
-            parakeet_database::open_existing(&database).await.unwrap(),
+            jesinia_database::open_existing(&database).await.unwrap(),
         ));
         let source = content_recordings::seed(&store, &root, &sessions[0].1, None).await;
         let enrollment = content_recordings::seed(&store, &root, &sessions[1].1, None).await;
@@ -120,7 +120,7 @@ fn desktop_content_retention_reviews_current_evidence_and_preserves_draft() {
         (store, source, alias, enrollment)
     });
     let reservation =
-        parakeet_infrastructure::priority::select_reservation(Some("local"), None, false, &root)
+        jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, &root)
             .unwrap();
     let (_, launch) = crate::prepare_desktop(
         root.clone(),
@@ -286,8 +286,8 @@ fn desktop_content_retention_reviews_current_evidence_and_preserves_draft() {
     let change_audio = || {
         runtime.block_on(async {
             store
-                .import(&parakeet_domain::ImportBundle {
-                    recording: parakeet_domain::Recording {
+                .import(&jesinia_domain::ImportBundle {
+                    recording: jesinia_domain::Recording {
                         id: "new-evidence".into(),
                         source_key: "new-evidence".into(),
                         source_kind: "file".into(),
@@ -321,7 +321,7 @@ fn desktop_content_retention_reviews_current_evidence_and_preserves_draft() {
     let service = ContentRetentionService::new(store.clone(), store.clone());
     runtime
         .block_on(service.set_protection(
-            parakeet_application::storage::content::SetContentProtectionInput {
+            jesinia_application::storage::content::SetContentProtectionInput {
                 recording_id: enrollment.id,
                 keep_indefinitely: true,
                 expected_revision: 0,
@@ -417,17 +417,17 @@ fn desktop_content_retention_reviews_current_evidence_and_preserves_draft() {
 
 #[::core::prelude::v1::test]
 fn desktop_automatic_retention_upgrades_preview_only_then_enables_from_saved_preview() {
-    use parakeet_application::{
+    use jesinia_application::{
         LibraryQueries,
         storage::content::{ContentRetentionWrites, automatic::AutomaticRetentionStore},
     };
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
-    let database = root.join("parakeet.db");
+    let database = root.join("jesinia.db");
     let runtime = Arc::new(Runtime::new().unwrap());
     let (store, source) = runtime.block_on(async {
-        parakeet_database::create_empty(&database).await.unwrap();
-        let pool = parakeet_database::open_existing(&database).await.unwrap();
+        jesinia_database::create_empty(&database).await.unwrap();
+        let pool = jesinia_database::open_existing(&database).await.unwrap();
         let old = sqlx::migrate::Migrator {
             migrations: std::borrow::Cow::Owned(
                 sqlx::migrate!("../database/migrations")
@@ -455,13 +455,13 @@ fn desktop_automatic_retention_upgrades_preview_only_then_enables_from_saved_pre
             .unwrap();
         drop(store);
         pool.close().await;
-        parakeet_database::migrate(&database).await.unwrap();
-        let store = SqliteStore::new(parakeet_database::open_existing(&database).await.unwrap());
+        jesinia_database::migrate(&database).await.unwrap();
+        let store = SqliteStore::new(jesinia_database::open_existing(&database).await.unwrap());
         (store, source)
     });
     std::fs::write(root.join("capture.lock"), []).unwrap();
     let reservation =
-        parakeet_infrastructure::priority::select_reservation(Some("local"), None, false, &root)
+        jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, &root)
             .unwrap();
     let (_, launch) = crate::prepare_desktop(
         root.clone(),

@@ -4,8 +4,8 @@ use super::{
     locked_audio_review::review,
     *,
 };
-use parakeet_application::PersistenceError;
-use parakeet_application::storage::content::{
+use jesinia_application::PersistenceError;
+use jesinia_application::storage::content::{
     exact_review::{
         ContentReviewFreshness, ContentReviewStamp, ExactContentReviewQueries,
         ExactContentReviewStore,
@@ -647,7 +647,7 @@ async fn populated_0022_upgrade_and_long_review_keep_existing_content_and_audio_
     captured_sidecars(&library, &seed, A);
     // Use a schema-0022 receipt. The current review queries require tables
     // from subsequent releases and cannot run against a pre-upgrade database.
-    use parakeet_application::storage::content::removal::{
+    use jesinia_application::storage::content::removal::{
         AudioRemovalEvidence, AudioRemovalIntent, AudioRemovalPlan, AudioRemovalPlanWrites,
         InsertAudioRemovalPlan, ReviewedOwnedAudioTrack,
     };
@@ -721,7 +721,7 @@ async fn populated_0022_upgrade_and_long_review_keep_existing_content_and_audio_
     );
     migrate(&library.database).await.unwrap();
     assert_eq!(
-        parakeet_database::verify(&library.database).await.unwrap()["schema_version"],
+        jesinia_database::verify(&library.database).await.unwrap()["schema_version"],
         28
     );
     gate(&library).await;

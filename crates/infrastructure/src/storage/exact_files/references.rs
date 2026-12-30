@@ -1,5 +1,5 @@
 use super::*;
-use parakeet_application::storage::content::audio::MAX_AUDIO_LOCATOR_BYTES;
+use jesinia_application::storage::content::audio::MAX_AUDIO_LOCATOR_BYTES;
 use sha2::{Digest, Sha256};
 use std::{fs, path::Component};
 

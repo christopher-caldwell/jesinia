@@ -7,7 +7,7 @@ use super::{
     recovery_artifact_inventory::{review_id, save_cleanup, scratch},
     *,
 };
-use parakeet_application::{
+use jesinia_application::{
     cleanup::CleanupState,
     storage::content::{
         exact_files::ExactOwnedFileInspection,
@@ -245,7 +245,7 @@ async fn imported_transcript_and_managed_media_have_distinct_preservation_rules(
     let original = external.path().join("read-only-original.caf");
     fs::write(&original, b"synthetic external audio").unwrap();
     let source_key = "macparakeet:synthetic";
-    let recording = parakeet_domain::stable_id("recording", source_key);
+    let recording = jesinia_domain::stable_id("recording", source_key);
     let mut track =
         fixture_audio_track(&recording, "external-track", TrackKind::File, &original).await;
     track.provenance["ownership"] = json!("external_read_only");
@@ -313,7 +313,7 @@ async fn imported_transcript_and_managed_media_have_distinct_preservation_rules(
     assert_eq!(fs::read(&original).unwrap(), b"synthetic external audio");
 
     let source_key = "youtube:synthetic_planning";
-    let recording = parakeet_domain::stable_id("recording", source_key);
+    let recording = jesinia_domain::stable_id("recording", source_key);
     let path = library.root.join("media/synthetic_planning/source.m4a");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, b"synthetic managed audio").unwrap();

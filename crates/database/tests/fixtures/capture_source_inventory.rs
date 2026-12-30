@@ -1,9 +1,9 @@
 use super::*;
-use parakeet_application::storage::content::{
+use jesinia_application::storage::content::{
     capture_inventory::*,
     inventory::{ContentInventoryScope, UninspectedContentEvidence},
 };
-use parakeet_infrastructure::native::LocalCaptureSourceInspection;
+use jesinia_infrastructure::native::LocalCaptureSourceInspection;
 
 async fn service(library: &Library) -> CaptureSourceInventoryService<SqliteStore> {
     let store = Arc::new(SqliteStore::new(
@@ -265,8 +265,8 @@ async fn missing_marker_missing_session_and_busy_capture_are_distinct() {
     );
     assert!(!library.root.join("capture.lock").exists());
     captured_sidecars(&library, &seed, A);
-    use parakeet_application::capture::CaptureRecoveryFiles;
-    let bridge = parakeet_infrastructure::native::NativeBridge::new(
+    use jesinia_application::capture::CaptureRecoveryFiles;
+    let bridge = jesinia_infrastructure::native::NativeBridge::new(
         library.root.join("unused-fixture-executable"),
         library.root.clone(),
     );

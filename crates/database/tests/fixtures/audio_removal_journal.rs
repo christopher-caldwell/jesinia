@@ -3,8 +3,8 @@ use super::{
     owned_audio_review::review_service,
     *,
 };
-use parakeet_application::{LibraryQueries, processing::RunWrites, storage::content::removal::*};
-use parakeet_infrastructure::cleanup::StorageGate;
+use jesinia_application::{LibraryQueries, processing::RunWrites, storage::content::removal::*};
+use jesinia_infrastructure::cleanup::StorageGate;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::time::Duration;
 use tokio::sync::oneshot;

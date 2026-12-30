@@ -1,6 +1,6 @@
 use super::*;
 use gpui_base::{Slider, SliderIndicator, SliderThumb, SliderTrack};
-use parakeet_application::playback::{
+use jesinia_application::playback::{
     ConversationStart, PlayConversationInput, PlaybackClock, PlaybackMode, PlaybackProgress,
 };
 

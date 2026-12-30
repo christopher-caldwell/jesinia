@@ -1,5 +1,5 @@
 //! Scoped C callbacks. The context outlives the synchronous whisper full call.
-use parakeet_application::processing_control::*;
+use jesinia_application::processing_control::*;
 use std::ffi::c_void;
 pub struct Callbacks {
     pub control: ProcessingControl,

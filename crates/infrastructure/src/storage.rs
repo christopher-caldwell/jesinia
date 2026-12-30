@@ -1,6 +1,6 @@
 //! Metadata-only accounting. No source directory traversal, content reads, cleanup
 //! or model initialization occurs here; symlinks inside the root are not followed.
-use parakeet_application::{CapabilityError, storage::*};
+use jesinia_application::{CapabilityError, storage::*};
 use std::{
     collections::{BTreeMap, BTreeSet},
     os::unix::fs::MetadataExt,
@@ -318,7 +318,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("owned");
         std::fs::create_dir(&root).unwrap();
-        let database = root.join("parakeet.db");
+        let database = root.join("jesinia.db");
         std::fs::write(&database, b"database").unwrap();
         let outside = tmp.path().join("original.wav");
         std::fs::write(&outside, b"preserved original").unwrap();

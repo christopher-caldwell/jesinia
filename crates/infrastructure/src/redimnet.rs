@@ -1,4 +1,4 @@
-use parakeet_application::CapabilityError;
+use jesinia_application::CapabilityError;
 use parakeet_rs::ort::{self, session::Session, value::TensorRef};
 use std::path::Path;
 

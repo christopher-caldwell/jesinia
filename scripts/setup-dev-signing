@@ -27,7 +27,7 @@ def main():
         print("Development signing is already configured.")
         return
     if not matches:
-        with tempfile.TemporaryDirectory(prefix="parakeet-sign-") as directory:
+        with tempfile.TemporaryDirectory(prefix="jesinia-sign-") as directory:
             tmp = Path(directory)
             config = tmp / "certificate.cnf"
             config.write_text(f"""[req]

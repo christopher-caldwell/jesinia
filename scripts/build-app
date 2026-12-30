@@ -6,18 +6,18 @@ build_features=
 for option in "$@"; do
   case "$option" in
     --release) build_profile=release; build_release=--release ;;
-    --performance) build_features=--features=parakeet-desktop/performance ;;
+    --performance) build_features=--features=jesinia-desktop/performance ;;
     *) echo "Usage: scripts/build-app [--release] [--performance]" >&2; exit 2 ;;
   esac
 done
-scripts/cargo build --locked -p parakeet-cli -p parakeet-desktop $build_release $build_features
+scripts/cargo build --locked -p jesinia-cli -p jesinia-desktop $build_release $build_features
 metadata=$(scripts/cargo metadata --locked --no-deps --format-version 1)
 build_target=$(printf '%s' "$metadata" | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
-version=$(printf '%s' "$metadata" | python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "parakeet-desktop"))')
+version=$(printf '%s' "$metadata" | python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "jesinia-desktop"))')
 scripts/build-native
 scripts/build-model-runtime
 name='Jesinia'
-identifier=dev.caldwell.parakeet-local
+identifier=dev.caldwell.jesinia
 identity=-
 pin="$HOME/Library/Application Support/Parakeet Local/development-signing.sha1"
 if [ "$build_profile" = debug ] && [ -f "$pin" ]; then
@@ -31,11 +31,11 @@ if [ "$build_profile" = debug ] && [ -f "$pin" ]; then
 fi
 bundle="target/$name.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
-cp "$build_target/$build_profile/parakeet-desktop" "$bundle/Contents/MacOS/.JesiniaDesktop.new"
+cp "$build_target/$build_profile/jesinia-desktop" "$bundle/Contents/MacOS/.JesiniaDesktop.new"
 mv -f "$bundle/Contents/MacOS/.JesiniaDesktop.new" "$bundle/Contents/MacOS/JesiniaDesktop"
 cp "$build_target/$build_profile/jesinia" "$bundle/Contents/MacOS/jesinia"
-cp target/native/parakeet-bridge "$bundle/Contents/MacOS/parakeet-bridge"
-cp target/native/parakeet-model-runtime "$bundle/Contents/MacOS/parakeet-model-runtime"
+cp target/native/jesinia-bridge "$bundle/Contents/MacOS/jesinia-bridge"
+cp target/native/jesinia-model-runtime "$bundle/Contents/MacOS/jesinia-model-runtime"
 iconset=$(mktemp -d target/jesinia-icon.XXXXXXXX)
 trap 'rm -rf "$iconset"' EXIT
 mkdir "$iconset/Jesinia.iconset"
@@ -84,7 +84,7 @@ if [ "$identity" = - ]; then
   codesign --force --deep --sign - "$bundle"
 else
   # Sign nested executables first. Linker ad-hoc signatures change on every rebuild.
-  for helper in jesinia parakeet-bridge parakeet-model-runtime; do
+  for helper in jesinia jesinia-bridge jesinia-model-runtime; do
     codesign --force --timestamp=none --sign "$identity" --identifier "$identifier.$helper" "$bundle/Contents/MacOS/$helper"
   done
   codesign --force --timestamp=none --sign "$identity" "$bundle"

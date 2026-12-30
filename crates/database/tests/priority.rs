@@ -2,16 +2,16 @@
 //! Audio is synthetic and the engine is a double that takes turns through the
 //! production arbitration; no model runs.
 use async_trait::async_trait;
-use parakeet_application::{
+use jesinia_application::{
     capture::*, dictation::*, jobs::ProcessingQueries, meeting::*, processing::*,
     processing_control::*, settings::*, *,
 };
-use parakeet_database::*;
-use parakeet_domain::{
+use jesinia_database::*;
+use jesinia_domain::{
     gestures::{InsertionTarget, Shortcut},
     *,
 };
-use parakeet_infrastructure::{
+use jesinia_infrastructure::{
     jobs::FileProcessingOwnership,
     models::ModelFiles,
     priority::{ModelTurn, PriorityReservation, select_reservation},
@@ -28,7 +28,7 @@ use std::{
 };
 
 struct FixtureCaptureLease;
-impl parakeet_application::capture::CaptureLease for FixtureCaptureLease {}
+impl jesinia_application::capture::CaptureLease for FixtureCaptureLease {}
 
 const LIMIT: Duration = Duration::from_secs(10);
 const WORDS: &str = "dictated words";
@@ -70,7 +70,7 @@ impl LocalModels for Models {
         }
         Ok(ModelSelection {
             dictation_residency: if off {
-                parakeet_application::DictationResidency::SaveMemory
+                jesinia_application::DictationResidency::SaveMemory
             } else {
                 Default::default()
             },
@@ -226,13 +226,13 @@ impl AudioCapture for Capture {
         &self,
         request: &CaptureRecordingInput,
         _: Arc<AtomicBool>,
-    ) -> Result<parakeet_application::capture::CapturedAudio, CapabilityError> {
+    ) -> Result<jesinia_application::capture::CapturedAudio, CapabilityError> {
         let id = if request.system_audio {
             "meeting".to_owned()
         } else {
             format!("dictation-{}", self.0.fetch_add(1, Ordering::SeqCst))
         };
-        Ok(parakeet_application::capture::CapturedAudio {
+        Ok(jesinia_application::capture::CapturedAudio {
             bundle: ImportBundle {
                 recording: Recording {
                     id: id.clone(),
@@ -384,7 +384,7 @@ fn meeting_input() -> RecordMeetingInput {
             microphone_uid: None,
             system_audio: true,
             title: "Synthetic meeting".into(),
-            duration: parakeet_application::capture::CaptureDuration::Timed { maximum_seconds: 1 },
+            duration: jesinia_application::capture::CaptureDuration::Timed { maximum_seconds: 1 },
             app_fallback_title: false,
             final_transcription: None,
             release: None,
@@ -498,7 +498,7 @@ async fn dictation_claimed_while_a_chunk_is_prepared_goes_before_its_inference()
 
 #[tokio::test]
 async fn meeting_child() {
-    let Some(root) = std::env::var_os("PARAKEET_TEST_PRIORITY_ROOT") else {
+    let Some(root) = std::env::var_os("JESINIA_TEST_PRIORITY_ROOT") else {
         return;
     };
     record_meeting(app(Path::new(&root)).await.meeting).await;
@@ -509,7 +509,7 @@ async fn dictation_goes_before_the_next_meeting_chunk_in_another_process() {
     let app = app(tmp.path()).await;
     let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "meeting_child", "--nocapture"])
-        .env("PARAKEET_TEST_PRIORITY_ROOT", tmp.path())
+        .env("JESINIA_TEST_PRIORITY_ROOT", tmp.path())
         .kill_on_drop(true)
         .spawn()
         .unwrap();

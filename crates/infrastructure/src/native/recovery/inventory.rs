@@ -1,7 +1,7 @@
 //! Read-side inspection of a single database-attributed capture directory.
 use super::*;
 use crate::cleanup::observation::{open_root, reference_target};
-use parakeet_application::storage::content::{
+use jesinia_application::storage::content::{
     audio::{AUDIO_REFERENCE_BATCH_SIZE, ContentAudioLocator, ContentAudioReference},
     capture_inventory::{
         CaptureArtifactKind, CaptureArtifactObservation, CaptureArtifactReview,
@@ -602,17 +602,17 @@ fn sidecar_state(
 /// cannot reopen and recovery excludes by source identity.
 pub(crate) fn inspect_exact_capture(
     root: &File,
-    library: &parakeet_application::storage::content::removal::OwnedAudioScope,
+    library: &jesinia_application::storage::content::removal::OwnedAudioScope,
     capture_marker_present: bool,
-    input: &parakeet_application::storage::content::exact_files::ExactCaptureInput,
+    input: &jesinia_application::storage::content::exact_files::ExactCaptureInput,
     scope: ContentInventoryScope,
-    pass: parakeet_application::storage::content::exact_files::ExactFilePass,
+    pass: jesinia_application::storage::content::exact_files::ExactFilePass,
 ) -> Result<
-    parakeet_application::storage::content::exact_files::ExactCaptureObservation,
+    jesinia_application::storage::content::exact_files::ExactCaptureObservation,
     CapabilityError,
 > {
     use crate::storage::content_audio::{ExactNameTarget, exact_inventory_name};
-    use parakeet_application::storage::content::{
+    use jesinia_application::storage::content::{
         artifact_inventory::ArtifactNameState, exact_files::ExactCaptureObservation,
     };
 
@@ -763,7 +763,7 @@ pub(crate) fn inspect_exact_capture(
     }
     // Active source locators without a recognized, verified name remain
     // unresolved even if every inspected name was absent.
-    if pass == parakeet_application::storage::content::exact_files::ExactFilePass::VerifyContent {
+    if pass == jesinia_application::storage::content::exact_files::ExactFilePass::VerifyContent {
         let mut unmatched = input
             .audio
             .targets
@@ -807,10 +807,9 @@ fn exact_source_hash<'a>(
     kind: CaptureArtifactKind,
     session: &CaptureSessionId,
     saved_path: &Path,
-    inventory: &'a parakeet_application::storage::content::audio::ContentAudioInventory,
-) -> Result<&'a str, parakeet_application::storage::content::artifact_inventory::ArtifactNameState>
-{
-    use parakeet_application::storage::content::artifact_inventory::ArtifactNameState::*;
+    inventory: &'a jesinia_application::storage::content::audio::ContentAudioInventory,
+) -> Result<&'a str, jesinia_application::storage::content::artifact_inventory::ArtifactNameState> {
+    use jesinia_application::storage::content::artifact_inventory::ArtifactNameState::*;
     if !inventory.truncated_recordings.is_empty() {
         return Err(Uncertain);
     }

@@ -1,5 +1,5 @@
 // Shared synthetic pre-manifest evidence for desktop and CLI recovery tests.
-use parakeet_application::{capture::CaptureSessionId, meeting::MeetingFinalization};
+use jesinia_application::{capture::CaptureSessionId, meeting::MeetingFinalization};
 use serde_json::json;
 use std::{
     fs,
@@ -7,7 +7,7 @@ use std::{
 };
 
 pub fn seed(root: &Path) -> (CaptureSessionId, PathBuf) {
-    let id = CaptureSessionId::parse(&parakeet_application::new_id()).unwrap();
+    let id = CaptureSessionId::parse(&jesinia_application::new_id()).unwrap();
     let directory = root.join("captures").join(id.as_str());
     fs::create_dir_all(&directory).unwrap();
     fs::OpenOptions::new()
@@ -19,7 +19,7 @@ pub fn seed(root: &Path) -> (CaptureSessionId, PathBuf) {
     let plan = MeetingFinalization {
         version: 1,
         speaker_analysis: None,
-        id: parakeet_application::new_id(),
+        id: jesinia_application::new_id(),
         recording_id: String::new(),
         model: "fixture-unused".into(),
         model_revision: "pinned-revision".into(),

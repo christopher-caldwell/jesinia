@@ -1,5 +1,5 @@
 [package]
-name = "parakeet-domain"
+name = "jesinia-domain"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

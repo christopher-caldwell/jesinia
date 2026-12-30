@@ -1,13 +1,13 @@
 [package]
-name = "parakeet-database"
+name = "jesinia-database"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-parakeet-domain.workspace = true
-parakeet-application.workspace = true
+jesinia-domain.workspace = true
+jesinia-application.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 uuid.workspace = true
@@ -20,4 +20,4 @@ sha2 = "0.10"
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
-parakeet-infrastructure.workspace = true
+jesinia-infrastructure.workspace = true

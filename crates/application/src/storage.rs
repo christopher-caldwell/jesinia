@@ -1,5 +1,5 @@
 use super::*;
-use parakeet_domain::storage::*;
+use jesinia_domain::storage::*;
 use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RetentionPolicySnapshot {

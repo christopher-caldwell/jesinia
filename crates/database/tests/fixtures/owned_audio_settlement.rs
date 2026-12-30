@@ -3,7 +3,7 @@ use super::{
     owned_audio_staging::intent,
     *,
 };
-use parakeet_application::{
+use jesinia_application::{
     AudioPlayback, LibraryQueries, PlayAudioError, PlayAudioInput, PlaybackService,
     audio_locations::{
         AudioLocationService, AudioLocationWrites, RelinkAudioError, RelinkAudioInput,
@@ -11,7 +11,7 @@ use parakeet_application::{
     processing::RunWrites,
     storage::content::removal::*,
 };
-use parakeet_infrastructure::storage::LocalAudioRemovalLocking;
+use jesinia_infrastructure::storage::LocalAudioRemovalLocking;
 
 pub(super) fn locking(library: &Library) -> Arc<LocalAudioRemovalLocking> {
     Arc::new(LocalAudioRemovalLocking::new(

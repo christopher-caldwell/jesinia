@@ -1,5 +1,5 @@
 use super::*;
-use parakeet_application::{
+use jesinia_application::{
     storage::content::inventory::*,
     transcripts::{CandidateDecision, DecideCandidateInput, TranscriptDecisionService},
 };

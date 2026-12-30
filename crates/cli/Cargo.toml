@@ -1,16 +1,16 @@
 [package]
-name = "parakeet-cli"
+name = "jesinia-cli"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-parakeet-presentation.workspace = true
-parakeet-domain.workspace = true
-parakeet-application.workspace = true
-parakeet-database.workspace = true
-parakeet-infrastructure.workspace = true
+jesinia-presentation.workspace = true
+jesinia-domain.workspace = true
+jesinia-application.workspace = true
+jesinia-database.workspace = true
+jesinia-infrastructure.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

@@ -1,6 +1,6 @@
 use super::{DictationCaptureEvent, Quit, Workbench};
 use gpui::{AnyWindowHandle, App, Context, Entity, Global, PromptButton, PromptLevel};
-use parakeet_infrastructure::native::MeetingCaptureProgress;
+use jesinia_infrastructure::native::MeetingCaptureProgress;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},

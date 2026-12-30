@@ -1,4 +1,4 @@
-use parakeet_application::{
+use jesinia_application::{
     LibraryWrites,
     dictation::{DictationReceipt, DictationWrites, InsertionReport},
     jobs::OWNERSHIP_PROTOCOL,
@@ -7,8 +7,8 @@ use parakeet_application::{
     storage::content::{evidence::*, *},
     transcripts::*,
 };
-use parakeet_database::{SqliteStore, create_empty, migrate, open_existing, open_read_only};
-use parakeet_domain::{
+use jesinia_database::{SqliteStore, create_empty, migrate, open_existing, open_read_only};
+use jesinia_domain::{
     AudioTrack, ImportBundle, ProcessingRun, Recording, TrackKind, TranscriptSegment,
     gestures::InsertionTarget, storage::content::*,
 };
@@ -889,7 +889,7 @@ async fn explicit_index_and_generation_migration_preserves_populated_schema_14()
             .is_err()
     );
     assert_eq!(
-        parakeet_database::verify(&path).await.unwrap()["schema_version"],
+        jesinia_database::verify(&path).await.unwrap()["schema_version"],
         14
     );
     pool.close().await;
@@ -920,7 +920,7 @@ async fn explicit_index_and_generation_migration_preserves_populated_schema_14()
         ContentRetentionReason::RecordingProtected
     );
     assert_eq!(
-        parakeet_database::verify(&path).await.unwrap()["schema_version"],
+        jesinia_database::verify(&path).await.unwrap()["schema_version"],
         28
     );
 }

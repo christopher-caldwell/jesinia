@@ -85,7 +85,7 @@ impl Workbench {
                 let rebuild = example.id.clone();
                 let rebuild_profile = profile.clone();
                 let may_rebuild = self.using_redimnet()
-                    && example.model != parakeet_application::speakers::REDIMNET2_B2;
+                    && example.model != jesinia_application::speakers::REDIMNET2_B2;
                 div()
                     .flex()
                     .items_center()

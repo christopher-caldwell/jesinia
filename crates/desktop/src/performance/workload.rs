@@ -15,7 +15,7 @@ impl Workbench {
             return;
         };
         let fixture = |count| {
-            let key = format!("macparakeet:meeting:parakeet-ui-performance-v1-{count}");
+            let key = format!("macparakeet:meeting:jesinia-ui-performance-v1-{count}");
             self.records
                 .iter()
                 .find(|r| r.source_key == key)

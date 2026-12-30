@@ -1,5 +1,5 @@
 use super::*;
-use parakeet_application::storage::content::{
+use jesinia_application::storage::content::{
     audio::ContentAudioQueries, evidence::ContentFactsRevision, removal::*,
 };
 use std::os::unix::fs::MetadataExt;

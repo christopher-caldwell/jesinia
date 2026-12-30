@@ -4,7 +4,7 @@ use crate::recording_work::{
     RecordingAdmissionError, RecordingWorkAdmission, RecordingWorkError, RecordingWorkLease,
     RecordingWorkOwnership, RecordingWorkQueries, finish_recording_work,
 };
-use parakeet_domain::{
+use jesinia_domain::{
     corrections::{SpeakerOverride, resolve},
     meeting_assistance::*,
 };

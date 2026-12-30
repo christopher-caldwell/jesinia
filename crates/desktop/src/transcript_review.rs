@@ -1,6 +1,6 @@
 use super::*;
 use crate::library::{RecordingTab, time_label, track_name};
-use parakeet_application::transcripts::*;
+use jesinia_application::transcripts::*;
 
 const PAGE_SIZE: u32 = 40;
 
@@ -403,7 +403,7 @@ impl Workbench {
                     }
                     this.transcript_review.offset = 0;
                     if this.detail.as_ref().is_some_and(|detail| {
-                        parakeet_application::meeting_assistance::is_meeting(&detail.recording)
+                        jesinia_application::meeting_assistance::is_meeting(&detail.recording)
                     }) && !this.quit.draining() && !this.update_installing {
                         this.refresh_meeting_notes(request.recording_id.clone(), cx);
                     }

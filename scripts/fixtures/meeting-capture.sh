@@ -7,7 +7,7 @@ directory=$(dirname "$session")
 id=$(/usr/bin/plutil -extract id raw -o - "$session")
 printf '%s\n' '{"event":"first_buffer","source":"system","start_offset_ms":0}'
 reason=time_limit
-if [ "${PARAKEET_FIXTURE_TIMED_CAPTURE:-0}" != 1 ]; then
+if [ "${JESINIA_FIXTURE_TIMED_CAPTURE:-0}" != 1 ]; then
     read -r command
     [ "$command" = stop ]
     reason=user_stop

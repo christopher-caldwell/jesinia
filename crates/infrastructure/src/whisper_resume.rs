@@ -1,9 +1,7 @@
 //! Private, versioned checkpoints. Incompatible evidence causes a recorded full
 //! restart; it can never be transplanted into a different source or model.
-use parakeet_application::{
-    CapabilityError, processing::RunProcessingInput, processing_control::*,
-};
-use parakeet_domain::{AudioTrack, ProcessingRun, TranscriptSegment, stable_id};
+use jesinia_application::{CapabilityError, processing::RunProcessingInput, processing_control::*};
+use jesinia_domain::{AudioTrack, ProcessingRun, TranscriptSegment, stable_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -435,7 +433,7 @@ fn read_compatible(input: &ResumeInput<'_>, prior: &str) -> Result<Vec<Chunk>, C
 /// output or asserting source/model compatibility for a future retry.
 pub(crate) fn inventory_checkpoint(
     bytes: &[u8],
-    run: &parakeet_application::storage::content::processing_inventory::ProcessingArtifactRun,
+    run: &jesinia_application::storage::content::processing_inventory::ProcessingArtifactRun,
     folder: &str,
     name: &str,
 ) -> Result<bool, serde_json::Error> {
@@ -494,7 +492,7 @@ mod tests {
             let track = AudioTrack {
                 id: "track".into(),
                 recording_id: "recording".into(),
-                kind: parakeet_domain::TrackKind::File,
+                kind: jesinia_domain::TrackKind::File,
                 path: path.to_str().unwrap().into(),
                 start_offset_ms: offset,
                 sample_rate: Some(16000),

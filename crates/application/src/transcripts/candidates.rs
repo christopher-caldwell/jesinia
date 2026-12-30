@@ -1,6 +1,6 @@
 use crate::{PersistenceError, processing::RunProcessingInput};
 use async_trait::async_trait;
-use parakeet_domain::{ProcessingRun, TranscriptSegment};
+use jesinia_domain::{ProcessingRun, TranscriptSegment};
 use serde::{Deserialize, Serialize};
 
 pub const TRANSCRIPT_CANDIDATE_KEY: &str = "transcript_candidate";

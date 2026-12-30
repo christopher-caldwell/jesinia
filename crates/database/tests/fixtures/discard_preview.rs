@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use parakeet_application::transcripts::{
+use jesinia_application::transcripts::{
     CandidateDecision, DecideCandidateError, DecideCandidateInput, TranscriptDecisionService,
     TranscriptSelectionQueries,
 };
-use parakeet_database::SqliteStore;
+use jesinia_database::SqliteStore;
 
 pub(super) async fn discard_preview(
     store: &SqliteStore,

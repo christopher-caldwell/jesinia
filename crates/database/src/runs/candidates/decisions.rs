@@ -1,6 +1,6 @@
 use super::*;
 use crate::library::selection;
-use parakeet_domain::corrections::{CorrectionHistory, SpeakerOverride, resolve};
+use jesinia_domain::corrections::{CorrectionHistory, SpeakerOverride, resolve};
 use std::collections::BTreeMap;
 
 #[async_trait]

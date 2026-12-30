@@ -10,7 +10,7 @@ use crate::{
     models::MODEL_ACCESS_LOCK,
     whisper_resume::{inventory_checkpoint, is_checkpoint},
 };
-use parakeet_application::{
+use jesinia_application::{
     CapabilityError,
     storage::content::{
         audio::{AUDIO_REFERENCE_BATCH_SIZE, ContentAudioReference},

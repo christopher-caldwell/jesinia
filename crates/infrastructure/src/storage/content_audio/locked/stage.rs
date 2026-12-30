@@ -1,7 +1,7 @@
 //! The bounded descriptor-relative transfer. Bulk hashing belongs to revalidation.
 use super::*;
 use crate::cleanup::{components, rename_exclusive};
-use parakeet_application::storage::content::removal::{
+use jesinia_application::storage::content::removal::{
     AudioRecoveryState, AudioRemovalJournal, ReviewedOwnedAudioTrack,
 };
 

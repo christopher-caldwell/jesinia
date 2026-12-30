@@ -1,6 +1,6 @@
 use async_trait::async_trait;
-use parakeet_application::*;
-use parakeet_domain::*;
+use jesinia_application::*;
+use jesinia_domain::*;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -137,7 +137,7 @@ fn parse_folder(folder: &Path) -> Result<ImportBundle, CapabilityError> {
         ));
     }
     if native {
-        if let Ok(reason) = serde_json::from_value::<parakeet_application::capture::CaptureStopReason>(
+        if let Ok(reason) = serde_json::from_value::<jesinia_application::capture::CaptureStopReason>(
             metadata["stop_reason"].clone(),
         ) && reason.is_abnormal()
         {
@@ -531,7 +531,7 @@ impl LegacyNormalization for MacParakeetArtifacts {
     }
 }
 async fn fingerprint_import(track: &mut AudioTrack) -> Result<(), CapabilityError> {
-    let identity = parakeet_application::audio_locations::AudioFileIdentityReader::identify(
+    let identity = jesinia_application::audio_locations::AudioFileIdentityReader::identify(
         &crate::audio::LocalAudioIdentity,
         Path::new(&track.path),
     )

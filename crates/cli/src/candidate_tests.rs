@@ -1,5 +1,5 @@
 use super::*;
-use parakeet_application::transcripts::*;
+use jesinia_application::transcripts::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Default)]
@@ -15,7 +15,7 @@ impl SpeechProcessing for SpeechFixture {
         assert_eq!(request.model, "whisper-base.en");
         assert_eq!(
             run.model_revision,
-            parakeet_infrastructure::models::WHISPER_REV
+            jesinia_infrastructure::models::WHISPER_REV
         );
         assert!(run.configuration[TRANSCRIPT_CANDIDATE_KEY]["candidate_id"].is_string());
         if self.0.swap(false, Ordering::SeqCst) {
@@ -56,7 +56,7 @@ fn verified_model_fixture(root: &std::path::Path) {
         "../../infrastructure/src/model-checksums.json"
     ))
     .unwrap();
-    let revision = parakeet_infrastructure::models::WHISPER_REV;
+    let revision = jesinia_infrastructure::models::WHISPER_REV;
     std::fs::write(dir.join("installed.json"), json!({
         "id":"whisper-base.en", "revision":revision, "files": catalog["whisper-base.en"]["sha256"],
         "bytes":metadata.len(), "installed_at":"fixture", "upstream":null
@@ -75,10 +75,10 @@ fn verified_model_fixture(root: &std::path::Path) {
 #[tokio::test]
 async fn cli_direct_whole_and_retry_use_explicit_candidate_settlement() {
     let tmp = tempfile::tempdir().unwrap();
-    let db = tmp.path().join("parakeet.db");
-    parakeet_database::create_empty(&db).await.unwrap();
-    parakeet_database::migrate(&db).await.unwrap();
-    let store = SqliteStore::new(parakeet_database::open_existing(&db).await.unwrap());
+    let db = tmp.path().join("jesinia.db");
+    jesinia_database::create_empty(&db).await.unwrap();
+    jesinia_database::migrate(&db).await.unwrap();
+    let store = SqliteStore::new(jesinia_database::open_existing(&db).await.unwrap());
     verified_model_fixture(tmp.path());
     let audio = tmp.path().join("fixture.wav");
     let mut wave = Vec::new();

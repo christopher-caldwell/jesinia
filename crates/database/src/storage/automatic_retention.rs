@@ -1,9 +1,9 @@
 use super::{content_removal::SqliteAudioRemovalUnit, *};
-use parakeet_application::storage::content::{
+use jesinia_application::storage::content::{
     automatic::{AutomaticRetentionApproval, AutomaticRetentionJob, AutomaticRetentionStore},
     evidence::ContentFactsRevision,
 };
-use parakeet_domain::storage::content::ContentKind;
+use jesinia_domain::storage::content::ContentKind;
 use uuid::Uuid;
 
 #[async_trait::async_trait]

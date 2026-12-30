@@ -1,6 +1,6 @@
 use super::*;
 use crate::cleanup::{directory, signature};
-use parakeet_application::storage::content::capture_inventory::{
+use jesinia_application::storage::content::capture_inventory::{
     CaptureArtifactKind, CaptureArtifactReview, CaptureInventoryStatus,
 };
 use rustix::fs::Dir;

@@ -1,6 +1,6 @@
 //! User-facing summaries of the native capture report and live observations.
-use parakeet_application::{RecordingDetail, capture::CaptureStopReason, meeting::SavedMeeting};
-use parakeet_domain::TrackKind;
+use jesinia_application::{RecordingDetail, capture::CaptureStopReason, meeting::SavedMeeting};
+use jesinia_domain::TrackKind;
 use serde_json::Value;
 
 pub const SOURCES: [(&str, &str, TrackKind); 2] = [

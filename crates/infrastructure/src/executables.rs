@@ -22,7 +22,7 @@ pub fn native_helper(name: &str, setting: &str) -> PathBuf {
 }
 
 pub fn youtube_downloader() -> PathBuf {
-    if let Some(path) = env::var_os("PARAKEET_YT_DLP") {
+    if let Some(path) = env::var_os("JESINIA_YT_DLP") {
         return path.into();
     }
     if let Some(home) = env::var_os("HOME") {
@@ -32,7 +32,7 @@ pub fn youtube_downloader() -> PathBuf {
             return bundled;
         }
     }
-    media_tool("yt-dlp", "PARAKEET_YT_DLP")
+    media_tool("yt-dlp", "JESINIA_YT_DLP")
 }
 
 pub fn media_tool(name: &str, setting: &str) -> PathBuf {
@@ -54,13 +54,13 @@ pub(crate) fn media_tool_error(
     error: std::io::Error,
     name: &str,
     setting: &str,
-) -> parakeet_application::CapabilityError {
+) -> jesinia_application::CapabilityError {
     if error.kind() == std::io::ErrorKind::NotFound {
-        return parakeet_application::CapabilityError::message(format!(
+        return jesinia_application::CapabilityError::message(format!(
             "{name} was not found. Install it or set {setting} to its absolute path."
         ));
     }
-    parakeet_application::CapabilityError::new(error)
+    jesinia_application::CapabilityError::new(error)
 }
 
 pub(crate) fn executable(path: &Path) -> bool {

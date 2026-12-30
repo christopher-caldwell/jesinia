@@ -8,7 +8,7 @@ use crate::{
     },
     whisper_resume::{inventory_checkpoint, is_checkpoint},
 };
-use parakeet_application::{
+use jesinia_application::{
     cleanup::{CleanupFile, CleanupState, MAX_FILES},
     storage::content::processing_inventory::{
         ProcessingArtifactKind, ProcessingArtifactRun, ProcessingArtifactState,

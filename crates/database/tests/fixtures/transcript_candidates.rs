@@ -1,5 +1,5 @@
 use super::*;
-use parakeet_application::{
+use jesinia_application::{
     jobs::{OWNERSHIP_PROTOCOL, ProcessingQueries, RecoveryWrites},
     processing_control::{CONTROL_PROTOCOL, RunControlWrites},
     transcripts::*,
@@ -222,7 +222,7 @@ async fn mixed_import_and_inflight_correction_survive_experiment_empty_and_stale
     let library = LibraryService::new(
         Arc::new(store.clone()),
         Arc::new(store.clone()),
-        Arc::new(parakeet_infrastructure::artifacts::MacParakeetArtifacts),
+        Arc::new(jesinia_infrastructure::artifacts::MacParakeetArtifacts),
     );
     let original = member_ids(&pool, "saved", "original").await;
     let experiment = store

@@ -1,19 +1,19 @@
 //! Prepared reader data. Raw evidence stays in RecordingDetail.
-use parakeet_application::{
+use jesinia_application::{
     RecordingDetail,
     capture::{CaptureDuration, CaptureRecordingInput},
     meeting::RecordMeetingInput,
     playback::ReaderSpeaker,
 };
-use parakeet_domain::corrections::{CorrectionHistory, CorrectionState, SpeakerOverride};
-use parakeet_domain::{AudioPreferences, Recording, ValidationError};
+use jesinia_domain::corrections::{CorrectionHistory, CorrectionState, SpeakerOverride};
+use jesinia_domain::{AudioPreferences, Recording, ValidationError};
 use std::{collections::HashMap, ops::Deref, rc::Rc};
 
 pub mod capture_health;
 
 pub struct Document {
     detail: RecordingDetail,
-    pub analysis: Result<Option<parakeet_application::analysis::MeetingAnalysis>, String>,
+    pub analysis: Result<Option<jesinia_application::analysis::MeetingAnalysis>, String>,
     pub capture_warnings: Vec<String>,
     pub row_corrections: Vec<CorrectionState>,
     pub row_attributions: Vec<Option<usize>>,
@@ -94,7 +94,7 @@ impl Document {
             .get("meeting_analysis")
             .filter(|v| !v.is_null())
             .map(|v| {
-                let plan: parakeet_application::analysis::MeetingAnalysis =
+                let plan: jesinia_application::analysis::MeetingAnalysis =
                     serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
                 plan.validate().map_err(|e| e.to_string())?;
                 Ok(plan)
@@ -105,7 +105,7 @@ impl Document {
             .iter()
             .enumerate()
             .filter_map(|(row, segment)| {
-                let (start, end) = parakeet_application::playback::recording_interval(segment)?;
+                let (start, end) = jesinia_application::playback::recording_interval(segment)?;
                 Some(PlaybackRow {
                     start,
                     end,
@@ -172,7 +172,7 @@ impl Document {
 
     pub fn timing_confidence(&self, index: usize) -> &'static str {
         let segment = &self.segments[index];
-        if parakeet_application::playback::recording_interval(segment).is_some() {
+        if jesinia_application::playback::recording_interval(segment).is_some() {
             if segment.run_id.starts_with("import:") {
                 "imported_recording_clock"
             } else {
@@ -210,7 +210,7 @@ impl Document {
 /// generated source title, never a user rename or an imported meeting title.
 pub fn is_dictation(recording: &Recording) -> bool {
     recording.source_kind == "meeting"
-        && !parakeet_application::meeting_assistance::is_meeting(recording)
+        && !jesinia_application::meeting_assistance::is_meeting(recording)
 }
 
 pub fn recent_meetings(recordings: Vec<Recording>) -> Vec<Recording> {
@@ -298,7 +298,7 @@ mod tests {
             )
             .is_err()
         );
-        saved.meeting_audio_sources = parakeet_domain::MeetingAudioSources::System;
+        saved.meeting_audio_sources = jesinia_domain::MeetingAudioSources::System;
         let system = request(&saved, serde_json::Value::Null).unwrap();
         assert!(system.capture.microphone_uid.is_none());
         assert!(system.capture.system_audio);

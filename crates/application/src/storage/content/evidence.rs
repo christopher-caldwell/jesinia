@@ -1,7 +1,7 @@
 //! Read-only database evidence for the content-retention policy.
 use crate::PersistenceError;
 use async_trait::async_trait;
-use parakeet_domain::{ValidationError, storage::content::*};
+use jesinia_domain::{ValidationError, storage::content::*};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 

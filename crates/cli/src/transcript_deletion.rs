@@ -3,10 +3,10 @@ use super::{
     value,
 };
 use clap::{Args, Subcommand};
-use parakeet_application::storage::content::{
+use jesinia_application::storage::content::{
     inventory::ContentInventoryScope, removal::OwnedAudioScopeInspection, removal_review::*,
 };
-use parakeet_infrastructure::storage::{LocalExactOwnedFileInspection, LocalStorageInspection};
+use jesinia_infrastructure::storage::{LocalExactOwnedFileInspection, LocalStorageInspection};
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc};
 use uuid::Uuid;

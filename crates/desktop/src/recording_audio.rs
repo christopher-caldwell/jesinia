@@ -1,5 +1,5 @@
 use super::*;
-use parakeet_application::storage::content::{
+use jesinia_application::storage::content::{
     SetContentProtectionInput,
     audio_workflow::*,
     evidence::ContentWorkEvidence,
@@ -8,7 +8,7 @@ use parakeet_application::storage::content::{
     removal::{OwnedAudioBlocker, OwnedAudioScopeInspection},
     removal_review::*,
 };
-use parakeet_infrastructure::storage::{
+use jesinia_infrastructure::storage::{
     LocalAudioPayloadRelease, LocalAudioRemovalLocking, LocalContentActivity,
     LocalExactOwnedFileInspection, LocalStorageInspection,
 };

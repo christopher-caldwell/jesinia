@@ -1,9 +1,9 @@
 use super::*;
-use parakeet_application::storage::content::{
+use jesinia_application::storage::content::{
     capture_inventory::CaptureInventoryStatus, inventory::ContentInventoryScope,
     processing_inventory::*,
 };
-use parakeet_infrastructure::{
+use jesinia_infrastructure::{
     native::LocalCaptureSourceInspection, storage::LocalProcessingArtifactInspection,
 };
 use sha2::{Digest, Sha256};

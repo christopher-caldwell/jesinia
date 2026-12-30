@@ -6,7 +6,7 @@ use crate::{
     reservation::EngineReservation,
     settings::{SettingsService, TransformResult},
 };
-use parakeet_domain::gestures::InsertionTarget;
+use jesinia_domain::gestures::InsertionTarget;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 /// Seconds after key release during which text may still be inserted automatically.

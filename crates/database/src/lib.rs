@@ -1,5 +1,5 @@
-use parakeet_application::*;
-use parakeet_domain::*;
+use jesinia_application::*;
+use jesinia_domain::*;
 use sqlx::{
     SqlitePool,
     migrate::Migrate,
@@ -168,7 +168,7 @@ mod startup_schema_tests {
     #[tokio::test]
     async fn setup_check_leaves_missing_and_unmigrated_libraries_untouched() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("parakeet.db");
+        let path = directory.path().join("jesinia.db");
         assert!(matches!(
             library_schema(&path).await.unwrap(),
             LibrarySchema::Missing

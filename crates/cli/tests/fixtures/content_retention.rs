@@ -3,12 +3,12 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 #[path = "content_recordings.rs"]
 mod content_recordings;
 use content_recordings::{PRIVATE_TEXT, Seed, policy};
-use parakeet_application::storage::content::{
+use jesinia_application::storage::content::{
     audio::ContentAudioService, evidence::*, preview::ContentPreviewService,
 };
-use parakeet_database::{SqliteStore, open_existing, open_read_only};
-use parakeet_domain::storage::content::*;
-use parakeet_infrastructure::storage::{LocalContentActivity, LocalStorageInspection};
+use jesinia_database::{SqliteStore, open_existing, open_read_only};
+use jesinia_domain::storage::content::*;
+use jesinia_infrastructure::storage::{LocalContentActivity, LocalStorageInspection};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -63,7 +63,7 @@ impl Library {
         let root = directory.path().canonicalize().unwrap().join(PRIVATE_PATH);
         assert_eq!(run(&root, &["db", "create"]).0, 0);
         assert_eq!(run(&root, &["db", "migrate"]).0, 0);
-        let database = root.join("parakeet.db");
+        let database = root.join("jesinia.db");
         let store = Arc::new(SqliteStore::new(open_existing(&database).await.unwrap()));
         Self {
             directory,
@@ -133,9 +133,9 @@ async fn content_commands_are_discoverable_bounded_and_revision_checked() {
         assert!(!absent.exists());
     }
     assert_eq!(run(&absent, &["db", "create"]).0, 0);
-    let before = fs::read(absent.join("parakeet.db")).unwrap();
+    let before = fs::read(absent.join("jesinia.db")).unwrap();
     failure(command(&absent, &["preview"]), 1, "persistence");
-    assert_eq!(fs::read(absent.join("parakeet.db")).unwrap(), before);
+    assert_eq!(fs::read(absent.join("jesinia.db")).unwrap(), before);
 
     let help = Command::new(env!("CARGO_BIN_EXE_jesinia"))
         .args(["storage", "content", "--help"])

@@ -1,6 +1,6 @@
 use crate::executables::{media_tool, media_tool_error};
-use parakeet_application::CapabilityError;
-use parakeet_domain::AudioTrack;
+use jesinia_application::CapabilityError;
+use jesinia_domain::AudioTrack;
 use serde_json::{Value, json};
 use std::{
     path::Path,
@@ -24,7 +24,7 @@ async fn probe_input(
     path: &Path,
     retained: Option<std::fs::File>,
 ) -> Result<Value, CapabilityError> {
-    let mut command = Command::new(media_tool("ffprobe", "PARAKEET_FFPROBE"));
+    let mut command = Command::new(media_tool("ffprobe", "JESINIA_FFPROBE"));
     let require_packet = retained.is_some();
     let mut entries = "stream=codec_name,sample_rate,channels,duration:format=duration";
     if let Some(file) = retained {
@@ -58,7 +58,7 @@ async fn probe_input(
     )
     .await
     .map_err(CapabilityError::new)?
-    .map_err(|error| media_tool_error(error, "ffprobe", "PARAKEET_FFPROBE"))?;
+    .map_err(|error| media_tool_error(error, "ffprobe", "JESINIA_FFPROBE"))?;
     if !output.status.success() {
         return Err(CapabilityError::message(format!(
             "ffprobe failed: {}",
@@ -117,7 +117,7 @@ fn decoder(
             "invalid decode interval (maximum 2 hours)",
         ));
     }
-    let mut command = Command::new(media_tool("ffmpeg", "PARAKEET_FFMPEG"));
+    let mut command = Command::new(media_tool("ffmpeg", "JESINIA_FFMPEG"));
     command
         .args([
             "-nostdin",
@@ -148,7 +148,7 @@ pub async fn decode(
 ) -> Result<Vec<f32>, CapabilityError> {
     let mut child = decoder(track, start_ms, duration_ms)?
         .spawn()
-        .map_err(|error| media_tool_error(error, "ffmpeg", "PARAKEET_FFMPEG"))?;
+        .map_err(|error| media_tool_error(error, "ffmpeg", "JESINIA_FFMPEG"))?;
     use tokio::io::AsyncReadExt;
     let stdout = child
         .stdout
@@ -258,7 +258,7 @@ impl LocalPlayback {
         start_ms: i64,
         duration_ms: i64,
         recording_lease: Option<
-            std::sync::Arc<dyn parakeet_application::recording_work::RecordingWorkLease>,
+            std::sync::Arc<dyn jesinia_application::recording_work::RecordingWorkLease>,
         >,
     ) -> Result<(), CapabilityError> {
         let _output = self.output.lock().await;
@@ -266,7 +266,7 @@ impl LocalPlayback {
         let samples = decode(track, start_ms, duration_ms).await?;
         let path = self
             .root
-            .join(format!("{}.wav", parakeet_application::new_id()));
+            .join(format!("{}.wav", jesinia_application::new_id()));
         let (scratch, _playback_lease, _recording_lease) = tokio::task::spawn_blocking(move || {
             // Return the scratch owner before the lease so abandoned results
             // remove the scratch before releasing recording ownership.
@@ -309,21 +309,21 @@ impl LocalPlayback {
 }
 
 #[async_trait::async_trait]
-impl parakeet_application::AudioPlayback for LocalPlayback {
+impl jesinia_application::AudioPlayback for LocalPlayback {
     async fn playback_file(
         &self,
         track: &AudioTrack,
-    ) -> Option<parakeet_application::playback::PlaybackFile> {
+    ) -> Option<jesinia_application::playback::PlaybackFile> {
         self.inspect_file(track).await
     }
 
     async fn play_conversation(
         &self,
-        plan: &parakeet_application::playback::ConversationPlan,
+        plan: &jesinia_application::playback::ConversationPlan,
         start_ms: i64,
         duration_ms: i64,
         progress: Option<
-            tokio::sync::watch::Sender<parakeet_application::playback::PlaybackProgress>,
+            tokio::sync::watch::Sender<jesinia_application::playback::PlaybackProgress>,
         >,
     ) -> Result<(), CapabilityError> {
         self.stream_conversation(plan, start_ms, duration_ms, progress)
@@ -344,7 +344,7 @@ impl parakeet_application::AudioPlayback for LocalPlayback {
         track: &AudioTrack,
         start_ms: i64,
         duration_ms: i64,
-        lease: std::sync::Arc<dyn parakeet_application::recording_work::RecordingWorkLease>,
+        lease: std::sync::Arc<dyn jesinia_application::recording_work::RecordingWorkLease>,
     ) -> Result<(), CapabilityError> {
         self.play_interval(track, start_ms, duration_ms, Some(lease))
             .await
@@ -361,9 +361,9 @@ impl parakeet_application::AudioPlayback for LocalPlayback {
         // Fall back to a local audio file for formats AVAudioPlayer cannot open.
         let scratch = PlaybackScratch(
             self.root
-                .join(format!("{}.m4a", parakeet_application::new_id())),
+                .join(format!("{}.m4a", jesinia_application::new_id())),
         );
-        let status = Command::new(media_tool("ffmpeg", "PARAKEET_FFMPEG"))
+        let status = Command::new(media_tool("ffmpeg", "JESINIA_FFMPEG"))
             .args([
                 "-nostdin",
                 "-v",
@@ -380,7 +380,7 @@ impl parakeet_application::AudioPlayback for LocalPlayback {
             .kill_on_drop(true)
             .status()
             .await
-            .map_err(|error| media_tool_error(error, "ffmpeg", "PARAKEET_FFMPEG"))?;
+            .map_err(|error| media_tool_error(error, "ffmpeg", "JESINIA_FFMPEG"))?;
         if status.success() && self.play_file(&scratch.0, 0).await? {
             Ok(())
         } else {
@@ -412,11 +412,11 @@ pub(crate) fn stream_audio_sha256(
 #[derive(Clone, Default)]
 pub struct LocalAudioIdentity;
 #[async_trait::async_trait]
-impl parakeet_application::audio_locations::AudioFileIdentityReader for LocalAudioIdentity {
+impl jesinia_application::audio_locations::AudioFileIdentityReader for LocalAudioIdentity {
     async fn identify(
         &self,
         path: &Path,
-    ) -> Result<parakeet_application::audio_locations::AudioFileIdentity, CapabilityError> {
+    ) -> Result<jesinia_application::audio_locations::AudioFileIdentity, CapabilityError> {
         let path = path.to_path_buf();
         tokio::task::spawn_blocking(move || {
             let path = path.canonicalize().map_err(CapabilityError::new)?;
@@ -448,7 +448,7 @@ impl parakeet_application::audio_locations::AudioFileIdentityReader for LocalAud
                 .duration_since(UNIX_EPOCH)
                 .map_err(CapabilityError::new)?
                 .as_millis() as u64;
-            Ok(parakeet_application::audio_locations::AudioFileIdentity {
+            Ok(jesinia_application::audio_locations::AudioFileIdentity {
                 path: path.to_string_lossy().into(),
                 size_bytes: after.len(),
                 modified_unix_ms,
@@ -494,7 +494,7 @@ pub(crate) async fn decode_to_file(
         .map_err(CapabilityError::new)?;
     let mut child = command
         .spawn()
-        .map_err(|error| media_tool_error(error, "ffmpeg", "PARAKEET_FFMPEG"))?;
+        .map_err(|error| media_tool_error(error, "ffmpeg", "JESINIA_FFMPEG"))?;
     let mut stdout = child
         .stdout
         .take()
@@ -592,7 +592,7 @@ mod decoder_tests {
         AudioTrack {
             id: "pcm".into(),
             recording_id: "fixture".into(),
-            kind: parakeet_domain::TrackKind::File,
+            kind: jesinia_domain::TrackKind::File,
             path: path.to_string_lossy().into(),
             start_offset_ms: Some(1250),
             sample_rate: Some(16000),
@@ -692,10 +692,10 @@ mod decoder_tests {
     #[tokio::test]
     #[ignore = "requires an explicitly selected public/synthetic PCM probe input"]
     async fn decoder_resource_probe() {
-        let path = std::env::var_os("PARAKEET_PCM_PROBE_INPUT").expect("explicit probe input");
-        let mode = std::env::var("PARAKEET_PCM_PROBE_MODE").expect("probe mode");
+        let path = std::env::var_os("JESINIA_PCM_PROBE_INPUT").expect("explicit probe input");
+        let mode = std::env::var("JESINIA_PCM_PROBE_MODE").expect("probe mode");
         let mut track = source(Path::new(&path));
-        let duration = std::env::var("PARAKEET_PCM_PROBE_MS")
+        let duration = std::env::var("JESINIA_PCM_PROBE_MS")
             .unwrap()
             .parse()
             .unwrap();
@@ -705,7 +705,7 @@ mod decoder_tests {
             decode(&track, 0, duration).await.unwrap().len() as u64
         } else {
             assert_eq!(mode, "disk");
-            let output = std::env::var_os("PARAKEET_PCM_PROBE_OUTPUT").expect("new output path");
+            let output = std::env::var_os("JESINIA_PCM_PROBE_OUTPUT").expect("new output path");
             decode_to_file(&track, 0, duration, Path::new(&output))
                 .await
                 .unwrap()

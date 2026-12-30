@@ -244,7 +244,7 @@ impl Workbench {
     }
 }
 
-use parakeet_application::meeting::MeetingFinalization;
+use jesinia_application::meeting::MeetingFinalization;
 
 #[derive(Clone, Copy)]
 enum MeetingAction {

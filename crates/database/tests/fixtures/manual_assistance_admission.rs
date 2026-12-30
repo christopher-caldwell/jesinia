@@ -6,15 +6,15 @@ use super::{
     exact_owned_files::gate,
     *,
 };
-use parakeet_application::{
+use jesinia_application::{
     LibraryQueries, LibraryService, PersistenceError, RecordingDetail,
     meeting_assistance::*,
     storage::content::{inventory::ContentInventoryScope::*, removal_review::*},
 };
-use parakeet_domain::meeting_assistance::{
+use jesinia_domain::meeting_assistance::{
     MeetingAssistancePreferences, MeetingProvider, MeetingRoute,
 };
-use parakeet_infrastructure::{
+use jesinia_infrastructure::{
     artifacts::MacParakeetArtifacts, recording_work::LocalRecordingWorkOwnership,
 };
 use serde_json::Value;
@@ -404,7 +404,7 @@ async fn cancellation_timeout_and_provider_failure_release_the_guard_without_pub
 
 #[tokio::test]
 async fn manual_owner_child() {
-    let Some(path) = std::env::var_os("PARAKEET_TEST_MANUAL_ADMISSION_DB") else {
+    let Some(path) = std::env::var_os("JESINIA_TEST_MANUAL_ADMISSION_DB") else {
         return;
     };
     let database = PathBuf::from(path);
@@ -453,7 +453,7 @@ async fn process_death_releases_manual_admission_and_pending_preparation_can_res
             "manual_assistance_admission::manual_owner_child",
             "--nocapture",
         ])
-        .env("PARAKEET_TEST_MANUAL_ADMISSION_DB", &alias)
+        .env("JESINIA_TEST_MANUAL_ADMISSION_DB", &alias)
         .stdout(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
@@ -550,7 +550,7 @@ impl MeetingAssistanceWrites for PausedNotesWrite {
 
     async fn save_notes_template(
         &self,
-        template: &parakeet_domain::meeting_assistance::NotesTemplate,
+        template: &jesinia_domain::meeting_assistance::NotesTemplate,
     ) -> Result<(), PersistenceError> {
         self.store.save_notes_template(template).await
     }

@@ -13,7 +13,7 @@ use crate::{
     native::{inspect_exact_capture, maintenance_capture_available},
     recording_work::LocalRecordingWorkOwnership,
 };
-use parakeet_application::{
+use jesinia_application::{
     CapabilityError,
     recording_work::{
         RecordingWorkAccess, RecordingWorkError, RecordingWorkLease, RecordingWorkOwnership,

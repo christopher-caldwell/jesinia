@@ -1,9 +1,9 @@
 use super::*;
-use parakeet_application::{
+use jesinia_application::{
     CapabilityError, LibraryService, MediaImport, MediaService, MediaTranscriptionService,
     TranscribeMediaInput, jobs::*, processing::*,
 };
-use parakeet_infrastructure::jobs::FileProcessingOwnership;
+use jesinia_infrastructure::jobs::FileProcessingOwnership;
 use std::sync::{Arc, Mutex};
 
 fn sources(imported: bool) -> ImportBundle {
@@ -358,7 +358,7 @@ async fn media_import_initializes_on_first_full_result_and_stages_retranscriptio
             store.clone(),
             store.clone(),
             Arc::new(
-                parakeet_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
+                jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
                     &tmp.path().join("test.db"),
                 ),
             ),

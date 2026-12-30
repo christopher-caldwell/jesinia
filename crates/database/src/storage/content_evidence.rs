@@ -1,5 +1,5 @@
 use super::*;
-use parakeet_application::storage::content::evidence::*;
+use jesinia_application::storage::content::evidence::*;
 
 #[async_trait::async_trait]
 impl ContentFactsQueries for SqliteStore {

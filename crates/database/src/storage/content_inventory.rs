@@ -1,5 +1,5 @@
 use super::*;
-use parakeet_application::storage::content::inventory::*;
+use jesinia_application::storage::content::inventory::*;
 
 #[async_trait::async_trait]
 impl ContentInventoryQueries for SqliteStore {

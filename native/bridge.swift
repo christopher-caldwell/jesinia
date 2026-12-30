@@ -461,7 +461,7 @@ final class TrackWriter: @unchecked Sendable {
          space: CaptureSpace? = nil, issues: CaptureHealth = CaptureHealth(),
          payloadBytes: Int64 = CaptureFormatLimit.payloadBytes) {
         self.source = source; self.path = directory.appendingPathComponent(source + "-raw.caf")
-        self.origin = origin; self.dictation = dictation; self.queue = DispatchQueue(label: "parakeet.writer." + source)
+        self.origin = origin; self.dictation = dictation; self.queue = DispatchQueue(label: "jesinia.writer." + source)
         self.space = space; self.issues = issues; self.payloadBytes = payloadBytes
     }
     // A nil host time means the buffer carried none: it proves no coverage. A dictation appends it in order and
@@ -737,7 +737,7 @@ final class CaptureSessionMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
         }
         session.addInput(input)
         session.addOutput(output)
-        output.setSampleBufferDelegate(self, queue: DispatchQueue(label: "parakeet.microphone.session"))
+        output.setSampleBufferDelegate(self, queue: DispatchQueue(label: "jesinia.microphone.session"))
         runtimeFailure = NotificationCenter.default.addObserver(
             forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil
         ) { [weak self] notification in
@@ -843,7 +843,7 @@ func startSystemAudio(_ enabled:Bool,_ system:TrackWriter) async -> (SCStream?,S
         do {
             let content=try await SCShareableContent.excludingDesktopWindows(false,onScreenWindowsOnly:true);guard let display=content.displays.first else{throw failure("No display available for system audio capture")}
             let filter=SCContentFilter(display:display,excludingWindows:[]);let config=SCStreamConfiguration();config.width=2;config.height=2;config.minimumFrameInterval=CMTime(value:1,timescale:1);config.showsCursor=false;config.capturesAudio=true;config.excludesCurrentProcessAudio=true;config.sampleRate=48000;config.channelCount=2
-            let output=SystemOutput(system);let capture=SCStream(filter:filter,configuration:config,delegate:output);try capture.addStreamOutput(output,type:.audio,sampleHandlerQueue:DispatchQueue(label:"parakeet.system"));try await capture.startCapture();return (capture,output,nil,nil)
+            let output=SystemOutput(system);let capture=SCStream(filter:filter,configuration:config,delegate:output);try capture.addStreamOutput(output,type:.audio,sampleHandlerQueue:DispatchQueue(label:"jesinia.system"));try await capture.startCapture();return (capture,output,nil,nil)
         } catch {
             let code = (error as NSError).code == SCStreamError.Code.userDeclined.rawValue
                 ? "permission_denied" : "startup_failed"

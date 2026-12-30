@@ -4,15 +4,13 @@
 
 ## Switching from Parakeet Local
 
-Releases through v0.0.2 are named Parakeet Local. Their updater rejects repository redirects and expects the original installer name. When the first Jesinia release is available, download it manually from [GitHub Releases](https://github.com/christopher-caldwell/jesinia/releases). Quit the old app from its menu, back up your library, then install Jesinia. Keep only one copy in Applications because both names use the same bundle identifier. Check login and privacy permissions after the switch.
-
-Jesinia opens the existing library in place. The default data folder, database filename, saved login selection, and signing identity stay unchanged. Scripts should use `Contents/MacOS/jesinia` for the bundled CLI. The `PARAKEET_*` environment overrides are still supported.
+Releases through v0.0.2 use the old name. Install the first Jesinia build manually from [GitHub Releases](https://github.com/christopher-caldwell/jesinia/releases). Jesinia has its own macOS identity, permissions, login settings and library. It leaves the old application and library untouched. Use the bundled `jesinia` CLI and `JESINIA_*` runtime settings for new installations.
 
 ## Install on a Mac
 
 Download `Jesinia-<version>-macos-arm64.dmg` from [GitHub Releases](https://github.com/christopher-caldwell/jesinia/releases), open it, drag **Jesinia** to **Applications**, and eject the disk image. The build is ad-hoc signed and unnotarized, like Smaller Talk. If macOS blocks a download you trust, see [Apple’s instructions for opening it](https://support.apple.com/en-us/102445).
 
-Open the app and choose **Set Up** to create its default library under `~/Library/Application Support/ParakeetLocal`. For a separate library, open the app with `open -a '/Applications/Jesinia.app' --args --data-root '/absolute/path/to/library'`. Quit any running copy first. The dual-source capture bridge, model runtime and `jesinia` CLI come with the app. Install FFmpeg and FFprobe for reading and processing audio, and yt-dlp if you use YouTube import. The app can find the tools on `PATH` and in standard Homebrew locations. The explicit overrides are `PARAKEET_FFMPEG`, `PARAKEET_FFPROBE` and `PARAKEET_YT_DLP`. Install models separately from the Models screen or with the bundled CLI. [Model setup](mac-mini-handoff.md#build-and-open-a-fresh-library)
+Open the app and choose **Set Up** to create its default library under `~/Library/Application Support/Jesinia`. For a separate library, open the app with `open -a '/Applications/Jesinia.app' --args --data-root '/absolute/path/to/library'`. Quit any running copy first. The dual-source capture bridge, model runtime and `jesinia` CLI come with the app. Install FFmpeg and FFprobe for reading and processing audio, and yt-dlp if you use YouTube import. The app can find the tools on `PATH` and in standard Homebrew locations. The explicit overrides are `JESINIA_FFMPEG`, `JESINIA_FFPROBE` and `JESINIA_YT_DLP`. Install models separately from the Models screen or with the bundled CLI. [Model setup](mac-mini-handoff.md#build-and-open-a-fresh-library)
 
 ## Update
 
@@ -84,7 +82,7 @@ The tag points to the tested commit. Pushing it leaves the current release in pl
 
 Check that GitHub’s latest stable release is `v<version>` and the remote tag still resolves to the tested commit. Download both assets from their public URLs to a temporary directory. Compare their bytes to the signed local pair, then verify the downloaded DMG with `minisign -V -H -p release.pub -m '<downloaded DMG>'` and confirm `Trusted comment: version:<version>`. Check the mounted copy’s bundle version and strict code signature.
 
-Run **Check for Updates… → Install and Restart** in a disposable copy of the previous version with a temporary library. Confirm the new version opens the same library, and that a second check reports it is current. For the first Jesinia release, verify manual migration from v0.0.2 and use a disposable lower-version Jesinia build for the in-app update test. Include the one-time manual installation instructions in that release’s notes. Keep the signed pair, build receipt, and verification logs. Remove temporary test copies once the app has quit and the disk images are ejected. Report the public release and download links, the tagged commit, the verification results, and any checks left open. See the [v0.0.1 release evidence](verification.md#published-v001) for the completed sequence.
+Run **Check for Updates… → Install and Restart** in a disposable copy of the previous version with a temporary library. Confirm the new version opens the same library, and that a second check reports it is current. For the first Jesinia release, verify a fresh install and use a disposable lower-version Jesinia build for the in-app update test. Include the one-time manual installation instructions in that release’s notes. Keep the signed pair, build receipt, and verification logs. Remove temporary test copies once the app has quit and the disk images are ejected. Report the public release and download links, the tagged commit, the verification results, and any checks left open. See the [v0.0.1 release evidence](verification.md#published-v001) for the completed sequence.
 
 ### Resume an interrupted release
 

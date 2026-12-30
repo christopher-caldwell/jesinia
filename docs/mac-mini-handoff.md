@@ -9,7 +9,7 @@ git clone https://github.com/christopher-caldwell/jesinia.git
 cd jesinia
 rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
 scripts/build-app
-library="$PWD/.local/app"
+library="$PWD/.local/jesinia"
 target/debug/jesinia --data-root "$library" db create
 target/debug/jesinia --data-root "$library" db migrate
 target/debug/jesinia --data-root "$library" db verify
@@ -18,9 +18,9 @@ scripts/run-desktop "$library"
 
 For repeated development builds, run `scripts/setup-dev-signing` once before `scripts/build-app`. It creates a local self-signed code signing identity with a non-exportable key in the login Keychain. It pins the public certificate fingerprint outside the repository and leaves system trust unchanged. Keep this Keychain entry across rebuilds. If macOS asks to let codesign use the key, check the prompt names the development identity. A missing pinned identity fails signing.
 
-With this setup, debug builds and `scripts/run-desktop` use `target/Jesinia Dev.app` with its own bundle ID. Grant microphone, Accessibility and Input Monitoring to the development app as needed. To test persistence, grant access, quit, rebuild after a code change, reopen with the same library and try a physical hold. Stable signature requirements alone do not prove macOS retained access. Release packaging remains separate. To run a release build explicitly, set `PARAKEET_APP_BUNDLE='target/Jesinia.app'` for the launcher.
+With this setup, debug builds and `scripts/run-desktop` use `target/Jesinia Dev.app` with its own bundle ID. Grant microphone, Accessibility and Input Monitoring to the development app as needed. To test persistence, grant access, quit, rebuild after a code change, reopen with the same library and try a physical hold. Stable signature requirements alone do not prove macOS retained access. Release packaging remains separate. To run a release build explicitly, set `JESINIA_APP_BUNDLE='target/Jesinia.app'` for the launcher.
 
-Without development signing, the build creates an ad-hoc signed `target/Jesinia.app` alongside the CLI. Use the launcher to select the library explicitly. Opening the bundle directly uses `~/Library/Application Support/ParakeetLocal` and offers setup if the library is missing. For an optimized build, use `scripts/build-app --release` and the CLI under `target/release`.
+Without development signing, the build creates an ad-hoc signed `target/Jesinia.app` alongside the CLI. Use the launcher to select the library explicitly. Opening the bundle directly uses `~/Library/Application Support/Jesinia` and offers setup if the library is missing. For an optimized build, use `scripts/build-app --release` and the CLI under `target/release`.
 
 For offline transcription and diarization after setup, explicitly install the default local models. The install commands download and verify the weights for the selected library.
 
@@ -34,7 +34,7 @@ Meeting analysis that prepares voice candidates also needs an [embedding model](
 
 ## Continue work from another Mac
 
-Git carries the source. Libraries, model weights, recordings and development receipts stay outside Git. To continue with an existing Jesinia library, quit its desktop and CLI processes on the original Mac before making a private backup of its data root and restoring it to a separate directory. Run `db verify` against that directory and explicitly run `db migrate` if its schema is older. The current schema is 7. Keep referenced original audio accessible, or [relink moved originals](../README.md#useful-commands) using saved fingerprints. To bring in a MacParakeet database, use the [read-only source importer](source-import.md).
+Git carries the source. Libraries, model weights, recordings and development receipts stay outside Git. To continue with an existing Jesinia library, quit its desktop and CLI processes on the original Mac before making a private backup of its data root and restoring it to a separate directory. Run `db verify` against that directory and explicitly run `db migrate` if its schema is older. Keep referenced original audio accessible, or [relink moved originals](../README.md#useful-commands) using saved fingerprints. To bring in a MacParakeet database, use the [read-only source importer](source-import.md).
 
 Run the development checks from the repository root. The Cargo commands below assume the dependency cache is populated.
 
@@ -42,15 +42,15 @@ Run the development checks from the repository root. The Cargo commands below as
 scripts/cargo fmt --all --check
 scripts/cargo test --locked --offline --workspace
 scripts/cargo clippy --locked --offline --workspace --all-targets -- -D warnings
-scripts/cargo clippy --locked --offline --workspace --all-targets --features parakeet-desktop/performance -- -D warnings
+scripts/cargo clippy --locked --offline --workspace --all-targets --features jesinia-desktop/performance -- -D warnings
 ```
 
 After `scripts/build-app`, the native helper offers synthetic checks that use an empty scratch directory, unposted keyboard events and a private pasteboard.
 
 ```sh
-target/native/parakeet-bridge capture-self-test "$(mktemp -d)"
-target/native/parakeet-bridge delivery-self-test
-target/native/parakeet-bridge clipboard-self-test
+target/native/jesinia-bridge capture-self-test "$(mktemp -d)"
+target/native/jesinia-bridge delivery-self-test
+target/native/jesinia-bridge clipboard-self-test
 # Use the bundle path printed by scripts/build-app.
 codesign --verify --deep --strict 'target/Jesinia Dev.app'
 ```

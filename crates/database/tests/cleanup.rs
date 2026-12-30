@@ -1,10 +1,10 @@
-use parakeet_application::speakers::SpeakerWrites;
-use parakeet_application::{
+use jesinia_application::speakers::SpeakerWrites;
+use jesinia_application::{
     audio_locations::AudioLocationWrites, cleanup::*, processing::RunWrites, storage::*, *,
 };
-use parakeet_database::*;
-use parakeet_domain::*;
-use parakeet_infrastructure::{cleanup::*, models::ModelFiles};
+use jesinia_database::*;
+use jesinia_domain::*;
+use jesinia_infrastructure::{cleanup::*, models::ModelFiles};
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc};
 type Service = CleanupService<SqliteStore, SqliteStore>;
@@ -115,8 +115,8 @@ async fn fixture_named(database_name: &str) -> Fixture {
         models,
     }
 }
-fn aged() -> Option<parakeet_domain::storage::RetentionPolicy> {
-    Some(parakeet_domain::storage::RetentionPolicy {
+fn aged() -> Option<jesinia_domain::storage::RetentionPolicy> {
+    Some(jesinia_domain::storage::RetentionPolicy {
         completed_scratch_after_days: Some(30),
     })
 }
@@ -129,7 +129,7 @@ async fn reviewed_staging_restores_exact_bytes_without_touching_source_titles_or
     let before = f.store.detail("r").await.unwrap().unwrap();
     assert!(
         f.service
-            .review(parakeet_application::cleanup::ReviewCleanupInput {
+            .review(jesinia_application::cleanup::ReviewCleanupInput {
                 policy: None,
                 limit: 128
             })
@@ -139,7 +139,7 @@ async fn reviewed_staging_restores_exact_bytes_without_touching_source_titles_or
     );
     let review = f
         .service
-        .review(parakeet_application::cleanup::ReviewCleanupInput {
+        .review(jesinia_application::cleanup::ReviewCleanupInput {
             policy: aged(),
             limit: 128,
         })
@@ -150,7 +150,7 @@ async fn reviewed_staging_restores_exact_bytes_without_touching_source_titles_or
     assert_eq!(review.state, CleanupState::Reviewed);
     assert!(matches!(
         f.service
-            .apply(parakeet_application::cleanup::ApplyCleanupInput {
+            .apply(jesinia_application::cleanup::ApplyCleanupInput {
                 id: review.id.to_string(),
                 review_digest: review.digest.to_string(),
                 confirmed: false
@@ -160,7 +160,7 @@ async fn reviewed_staging_restores_exact_bytes_without_touching_source_titles_or
     ));
     assert!(matches!(
         f.service
-            .apply(parakeet_application::cleanup::ApplyCleanupInput {
+            .apply(jesinia_application::cleanup::ApplyCleanupInput {
                 id: review.id.to_string(),
                 review_digest: ("wrong").to_string(),
                 confirmed: true
@@ -171,7 +171,7 @@ async fn reviewed_staging_restores_exact_bytes_without_touching_source_titles_or
     assert!(f.root.join(&f.relative).exists());
     let staged = f
         .service
-        .apply(parakeet_application::cleanup::ApplyCleanupInput {
+        .apply(jesinia_application::cleanup::ApplyCleanupInput {
             id: review.id.to_string(),
             review_digest: review.digest.to_string(),
             confirmed: true,
@@ -187,7 +187,7 @@ async fn reviewed_staging_restores_exact_bytes_without_touching_source_titles_or
     );
     assert_eq!(
         f.service
-            .apply(parakeet_application::cleanup::ApplyCleanupInput {
+            .apply(jesinia_application::cleanup::ApplyCleanupInput {
                 id: review.id.to_string(),
                 review_digest: review.digest.to_string(),
                 confirmed: true
@@ -197,7 +197,7 @@ async fn reviewed_staging_restores_exact_bytes_without_touching_source_titles_or
             .state,
         CleanupState::Staged
     );
-    let inspection = parakeet_infrastructure::storage::LocalStorageInspection {
+    let inspection = jesinia_infrastructure::storage::LocalStorageInspection {
         root: f.root.clone(),
         database: f.root.join("test.db"),
     };
@@ -250,7 +250,7 @@ async fn fresh_policy_references_and_missing_sources_block_stale_reviews() {
         let f = fixture().await;
         let review = f
             .service
-            .review(parakeet_application::cleanup::ReviewCleanupInput {
+            .review(jesinia_application::cleanup::ReviewCleanupInput {
                 policy: aged(),
                 limit: 128,
             })
@@ -261,7 +261,7 @@ async fn fresh_policy_references_and_missing_sources_block_stale_reviews() {
             "policy" => {
                 f.store
                     .save_retention_policy(
-                        &parakeet_domain::storage::RetentionPolicy::default(),
+                        &jesinia_domain::storage::RetentionPolicy::default(),
                         0,
                         "now",
                     )
@@ -324,8 +324,8 @@ async fn fresh_policy_references_and_missing_sources_block_stale_reviews() {
                     .unwrap();
             }
             _ => {
-                use parakeet_application::meeting::MeetingFinalizationWrites;
-                let plan = parakeet_application::meeting::MeetingFinalization {
+                use jesinia_application::meeting::MeetingFinalizationWrites;
+                let plan = jesinia_application::meeting::MeetingFinalization {
                     dismissed_at: None,
                     background_dispatch: false,
                     speaker_analysis: None,
@@ -350,7 +350,7 @@ async fn fresh_policy_references_and_missing_sources_block_stale_reviews() {
         assert!(
             matches!(
                 f.service
-                    .apply(parakeet_application::cleanup::ApplyCleanupInput {
+                    .apply(jesinia_application::cleanup::ApplyCleanupInput {
                         id: review.id.to_string(),
                         review_digest: review.digest.to_string(),
                         confirmed: true
@@ -366,7 +366,7 @@ async fn fresh_policy_references_and_missing_sources_block_stale_reviews() {
 }
 #[tokio::test]
 async fn changed_hash_symlink_parent_hardlink_and_live_owners_never_move_reviewed_files() {
-    use parakeet_application::jobs::ProcessingOwnership;
+    use jesinia_application::jobs::ProcessingOwnership;
     for reason in [
         "same-size-write",
         "symlink-parent",
@@ -377,7 +377,7 @@ async fn changed_hash_symlink_parent_hardlink_and_live_owners_never_move_reviewe
         let f = fixture().await;
         let review = f
             .service
-            .review(parakeet_application::cleanup::ReviewCleanupInput {
+            .review(jesinia_application::cleanup::ReviewCleanupInput {
                 policy: aged(),
                 limit: 128,
             })
@@ -400,7 +400,7 @@ async fn changed_hash_symlink_parent_hardlink_and_live_owners_never_move_reviewe
             }
             "model-owner" => model_lease = Some(f.models.acquire().unwrap()),
             _ => {
-                run_lease = parakeet_infrastructure::jobs::FileProcessingOwnership::for_database(
+                run_lease = jesinia_infrastructure::jobs::FileProcessingOwnership::for_database(
                     &f.root.join("test.db"),
                 )
                 .unwrap()
@@ -411,7 +411,7 @@ async fn changed_hash_symlink_parent_hardlink_and_live_owners_never_move_reviewe
         }
         match f
             .service
-            .apply(parakeet_application::cleanup::ApplyCleanupInput {
+            .apply(jesinia_application::cleanup::ApplyCleanupInput {
                 id: review.id.to_string(),
                 review_digest: review.digest.to_string(),
                 confirmed: true,
@@ -433,7 +433,7 @@ async fn restore_refuses_overwrite_and_recovers_durable_partial_intent() {
     let f = fixture().await;
     let mut review = f
         .service
-        .review(parakeet_application::cleanup::ReviewCleanupInput {
+        .review(jesinia_application::cleanup::ReviewCleanupInput {
             policy: aged(),
             limit: 128,
         })
@@ -444,7 +444,7 @@ async fn restore_refuses_overwrite_and_recovers_durable_partial_intent() {
     std::fs::write(&second, b"second file").unwrap();
     // A later file cannot sneak into an existing review.
     f.service
-        .apply(parakeet_application::cleanup::ApplyCleanupInput {
+        .apply(jesinia_application::cleanup::ApplyCleanupInput {
             id: review.id.to_string(),
             review_digest: review.digest.to_string(),
             confirmed: true,
@@ -501,7 +501,7 @@ async fn gate_serializes_reference_publication_and_stale_prepared_import_fails()
     drop(held);
     let review = f
         .service
-        .review(parakeet_application::cleanup::ReviewCleanupInput {
+        .review(jesinia_application::cleanup::ReviewCleanupInput {
             policy: aged(),
             limit: 128,
         })
@@ -521,7 +521,7 @@ async fn gate_serializes_reference_publication_and_stale_prepared_import_fails()
     b.tracks[0].recording_id = "prepared".into();
     b.tracks[0].path = f.root.join(&f.relative).to_str().unwrap().into();
     f.service
-        .apply(parakeet_application::cleanup::ApplyCleanupInput {
+        .apply(jesinia_application::cleanup::ApplyCleanupInput {
             id: review.id.to_string(),
             review_digest: review.digest.to_string(),
             confirmed: true,
@@ -560,7 +560,7 @@ async fn cleanup_uses_one_connection_per_unit_and_drops_uncommitted_work() {
     );
     let review = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        service.review(parakeet_application::cleanup::ReviewCleanupInput {
+        service.review(jesinia_application::cleanup::ReviewCleanupInput {
             policy: aged(),
             limit: 128,
         }),
@@ -585,7 +585,7 @@ async fn cleanup_uses_one_connection_per_unit_and_drops_uncommitted_work() {
     );
     let staged = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        service.apply(parakeet_application::cleanup::ApplyCleanupInput {
+        service.apply(jesinia_application::cleanup::ApplyCleanupInput {
             id: review.id.to_string(),
             review_digest: review.digest.to_string(),
             confirmed: true,
@@ -665,7 +665,7 @@ async fn caller_cancellation_retains_owned_driver_unit_and_leases_until_settleme
     let f = fixture().await;
     let review = f
         .service
-        .review(parakeet_application::cleanup::ReviewCleanupInput {
+        .review(jesinia_application::cleanup::ReviewCleanupInput {
             policy: aged(),
             limit: 128,
         })
@@ -689,7 +689,7 @@ async fn caller_cancellation_retains_owned_driver_unit_and_leases_until_settleme
     let (id, digest) = (review.id.clone(), review.digest.clone());
     let task = tokio::spawn(async move {
         service
-            .apply(parakeet_application::cleanup::ApplyCleanupInput {
+            .apply(jesinia_application::cleanup::ApplyCleanupInput {
                 id: id.to_string(),
                 review_digest: digest.to_string(),
                 confirmed: true,
@@ -724,7 +724,7 @@ async fn caller_cancellation_retains_owned_driver_unit_and_leases_until_settleme
         async move {
             store
                 .save_retention_policy(
-                    &parakeet_domain::storage::RetentionPolicy::default(),
+                    &jesinia_domain::storage::RetentionPolicy::default(),
                     0,
                     "contended update",
                 )
@@ -760,7 +760,7 @@ async fn recovery_links_and_wrong_roots_are_refused_without_following_them() {
     let f = fixture().await;
     let review = f
         .service
-        .review(parakeet_application::cleanup::ReviewCleanupInput {
+        .review(jesinia_application::cleanup::ReviewCleanupInput {
             policy: aged(),
             limit: 128,
         })
@@ -783,7 +783,7 @@ async fn recovery_links_and_wrong_roots_are_refused_without_following_them() {
     );
     assert!(matches!(
         service
-            .apply(parakeet_application::cleanup::ApplyCleanupInput {
+            .apply(jesinia_application::cleanup::ApplyCleanupInput {
                 id: review.id.to_string(),
                 review_digest: review.digest.to_string(),
                 confirmed: true
@@ -792,7 +792,7 @@ async fn recovery_links_and_wrong_roots_are_refused_without_following_them() {
         Err(ApplyCleanupError::Conflict(_))
     ));
     f.service
-        .apply(parakeet_application::cleanup::ApplyCleanupInput {
+        .apply(jesinia_application::cleanup::ApplyCleanupInput {
             id: review.id.to_string(),
             review_digest: review.digest.to_string(),
             confirmed: true,
@@ -814,11 +814,11 @@ async fn recovery_links_and_wrong_roots_are_refused_without_following_them() {
 }
 
 #[tokio::test]
-#[ignore = "explicit isolated native QA fixture; requires PARAKEET_CLEANUP_FIXTURE_RECEIPT"]
+#[ignore = "explicit isolated native QA fixture; requires JESINIA_CLEANUP_FIXTURE_RECEIPT"]
 async fn prepare_native_cleanup_fixture() {
-    let receipt = std::env::var_os("PARAKEET_CLEANUP_FIXTURE_RECEIPT")
+    let receipt = std::env::var_os("JESINIA_CLEANUP_FIXTURE_RECEIPT")
         .expect("explicit receipt path required");
-    let f = fixture_named("parakeet.db").await;
+    let f = fixture_named("jesinia.db").await;
     drop(f.service);
     drop(f.store);
     let root = f._tmp.keep();

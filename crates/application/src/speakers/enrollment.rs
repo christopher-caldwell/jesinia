@@ -192,7 +192,7 @@ impl SpeakerService {
         &self,
         input: &TeachSpeakerTurnInput,
     ) -> Result<(), EnrollSpeakerError> {
-        use parakeet_domain::corrections::{SpeakerOverride, resolve};
+        use jesinia_domain::corrections::{SpeakerOverride, resolve};
 
         let detail = self
             .library

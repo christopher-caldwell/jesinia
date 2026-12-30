@@ -1,6 +1,6 @@
 use super::*;
 use async_trait::async_trait;
-use parakeet_application::speakers::{
+use jesinia_application::speakers::{
     SpeakerQueries, SpeakerSuggestion, SpeakerWrites, SuggestionResolution,
 };
 #[async_trait]
@@ -215,7 +215,7 @@ impl SqliteStore {
 }
 
 #[async_trait]
-impl parakeet_application::speakers::RecordingEnrollmentStore for SqliteStore {
+impl jesinia_application::speakers::RecordingEnrollmentStore for SqliteStore {
     async fn enrollment_track(
         &self,
         recording_id: &str,

@@ -1,5 +1,5 @@
 use super::*;
-use parakeet_application::{
+use jesinia_application::{
     CapabilityError, LibraryService,
     capture::{AudioCapture, CaptureRecordingInput, CaptureService},
     jobs::ProcessingQueries,
@@ -15,7 +15,7 @@ use parakeet_application::{
     processing::SpeechProcessing,
     processing_control::{ProcessingControlService, ProcessingStage},
 };
-use parakeet_domain::meeting_assistance::{
+use jesinia_domain::meeting_assistance::{
     MeetingAssistancePreferences, MeetingProvider, MeetingRoute,
 };
 use std::{
@@ -29,7 +29,7 @@ use std::{
 use tokio::{sync::mpsc, time::timeout};
 
 struct FixtureCaptureLease;
-impl parakeet_application::capture::CaptureLease for FixtureCaptureLease {}
+impl jesinia_application::capture::CaptureLease for FixtureCaptureLease {}
 
 struct NamedCapture;
 
@@ -51,17 +51,17 @@ impl AudioCapture for NamedCapture {
         &self,
         request: &CaptureRecordingInput,
         _: Arc<AtomicBool>,
-    ) -> Result<parakeet_application::capture::CapturedAudio, CapabilityError> {
+    ) -> Result<jesinia_application::capture::CapturedAudio, CapabilityError> {
         let mut bundle = bundle();
         let id = &request.title;
         bundle.recording.id.clone_from(id);
         bundle.recording.source_key = format!("fixture:{id}");
-        bundle.recording.created_at = parakeet_application::now();
+        bundle.recording.created_at = jesinia_application::now();
         bundle.tracks[0].id = format!("{id}:system");
         bundle.tracks[0].recording_id.clone_from(id);
         bundle.tracks[0].available = true;
         bundle.segments.clear();
-        Ok(parakeet_application::capture::CapturedAudio {
+        Ok(jesinia_application::capture::CapturedAudio {
             bundle,
             lease: Box::new(FixtureCaptureLease),
         })
@@ -89,7 +89,7 @@ fn service_with_writes(
         Arc::new(FixtureModels),
         controlled_service(tmp, store.clone(), engine, store.clone(), store),
         Arc::new(
-            parakeet_infrastructure::jobs::FileProcessingOwnership::for_database(
+            jesinia_infrastructure::jobs::FileProcessingOwnership::for_database(
                 &tmp.path().join("test.db"),
             )
             .unwrap(),
@@ -109,7 +109,7 @@ fn input(id: &str) -> RecordMeetingInput {
             system_audio: true,
             app_fallback_title: false,
             final_transcription: None,
-            duration: parakeet_application::capture::CaptureDuration::Timed { maximum_seconds: 1 },
+            duration: jesinia_application::capture::CaptureDuration::Timed { maximum_seconds: 1 },
             release: None,
         },
         transcribe_after_stop: true,
@@ -256,7 +256,7 @@ async fn saves_behind_stalled_work_and_dispatches_a_coalesced_wake_after_cancell
 
 #[tokio::test]
 async fn paged_discovery_skips_unrelated_rows_and_owners_without_losing_a_wake() {
-    use parakeet_application::jobs::ProcessingOwnership;
+    use jesinia_application::jobs::ProcessingOwnership;
 
     let (tmp, store) = database().await;
     let store = Arc::new(store);
@@ -298,7 +298,7 @@ async fn paged_discovery_skips_unrelated_rows_and_owners_without_losing_a_wake()
             .collect::<Vec<_>>(),
         eligible[MEETING_DISCOVERY_PAGE_SIZE..]
     );
-    let ownership = parakeet_infrastructure::jobs::FileProcessingOwnership::for_database(
+    let ownership = jesinia_infrastructure::jobs::FileProcessingOwnership::for_database(
         &tmp.path().join("test.db"),
     )
     .unwrap();
@@ -536,14 +536,14 @@ async fn discovers_saved_work_after_reopen_and_does_not_replay_automatic_assista
         Arc::new(LibraryService::new(
             store.clone(),
             store.clone(),
-            Arc::new(parakeet_infrastructure::artifacts::MacParakeetArtifacts),
+            Arc::new(jesinia_infrastructure::artifacts::MacParakeetArtifacts),
         )),
         store.clone(),
         store.clone(),
         store.clone(),
         provider.clone(),
         Arc::new(
-            parakeet_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
+            jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
                 &tmp.path().join("test.db"),
             ),
         ),
@@ -623,14 +623,14 @@ async fn opted_in_assistance(
         Arc::new(LibraryService::new(
             store.clone(),
             store.clone(),
-            Arc::new(parakeet_infrastructure::artifacts::MacParakeetArtifacts),
+            Arc::new(jesinia_infrastructure::artifacts::MacParakeetArtifacts),
         )),
         store.clone(),
         store.clone(),
         store,
         provider.clone(),
         Arc::new(
-            parakeet_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
+            jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
                 &tmp.path().join("test.db"),
             ),
         ),
@@ -658,11 +658,11 @@ impl MeetingFinalizationWrites for LoseFirstSourceCheckpoint {
     async fn replace_finalization(
         &self,
         id: &str,
-        expected: Option<&parakeet_application::meeting::MeetingFinalization>,
-        next: &parakeet_application::meeting::MeetingFinalization,
-    ) -> Result<bool, parakeet_application::PersistenceError> {
+        expected: Option<&jesinia_application::meeting::MeetingFinalization>,
+        next: &jesinia_application::meeting::MeetingFinalization,
+    ) -> Result<bool, jesinia_application::PersistenceError> {
         if expected.is_some_and(|prior| prior.completed.is_empty()) && !next.completed.is_empty() {
-            return Err(parakeet_application::PersistenceError::new(
+            return Err(jesinia_application::PersistenceError::new(
                 std::io::Error::other("lost checkpoint after SQLite committed the source"),
             ));
         }
@@ -672,7 +672,7 @@ impl MeetingFinalizationWrites for LoseFirstSourceCheckpoint {
 
 #[tokio::test]
 async fn first_publication_survives_checkpoint_loss_and_restarts_assistance_only_while_fresh() {
-    use parakeet_application::meeting_assistance::{
+    use jesinia_application::meeting_assistance::{
         AutomaticMeetingPublication, MeetingAssistanceWrites,
     };
     for changed in [false, true] {
@@ -765,7 +765,7 @@ async fn first_publication_survives_checkpoint_loss_and_restarts_assistance_only
                         profile_id: None,
                         replacement_text: Some("Edited while Europe was asleep".into()),
                         action: "text".into(),
-                        created_at: parakeet_application::now(),
+                        created_at: jesinia_application::now(),
                     },
                     0,
                 )
@@ -801,10 +801,10 @@ async fn first_publication_survives_checkpoint_loss_and_restarts_assistance_only
 
 #[tokio::test]
 async fn staged_checkpoint_loss_never_sends_and_discard_never_adopts_a_competing_preview() {
-    use parakeet_application::meeting_assistance::{
+    use jesinia_application::meeting_assistance::{
         AutomaticMeetingPublication, MeetingAssistanceWrites,
     };
-    use parakeet_application::processing::RunProcessingInput;
+    use jesinia_application::processing::RunProcessingInput;
     for disposition in ["staged", "discard", "legacy discard"] {
         let discard = disposition != "staged";
         let (tmp, store) = database().await;
@@ -1055,7 +1055,7 @@ async fn discard_before_source_checkpoint_blocks_late_worker_and_resume() {
 
 #[tokio::test]
 async fn legacy_checkpoint_keeps_completed_peer_and_never_claims_a_mixed_cohort() {
-    use parakeet_application::processing::{PublicationGroup, RunProcessingInput};
+    use jesinia_application::processing::{PublicationGroup, RunProcessingInput};
     let (tmp, store) = database().await;
     let store = Arc::new(store);
     let mut b = bundle();
@@ -1067,17 +1067,17 @@ async fn legacy_checkpoint_keeps_completed_peer_and_never_claims_a_mixed_cohort(
     b.tracks.push(second);
     store.import(&b).await.unwrap();
     let models = FixtureModels;
-    let model = parakeet_application::LocalModels::selection(&models)
+    let model = jesinia_application::LocalModels::selection(&models)
         .await
         .unwrap()
         .asr;
-    let model = parakeet_application::LocalModels::readiness(&models, &model)
+    let model = jesinia_application::LocalModels::readiness(&models, &model)
         .await
         .unwrap();
-    let mut plan = parakeet_application::meeting::MeetingFinalization {
+    let mut plan = jesinia_application::meeting::MeetingFinalization {
         version: 1,
         speaker_analysis: None,
-        id: parakeet_application::new_id(),
+        id: jesinia_application::new_id(),
         recording_id: "r".into(),
         model: model.id,
         model_revision: model.revision,
@@ -1088,7 +1088,7 @@ async fn legacy_checkpoint_keeps_completed_peer_and_never_claims_a_mixed_cohort(
         dismissed_at: None,
         background_dispatch: true,
         attempts: 1,
-        updated_at: parakeet_application::now(),
+        updated_at: jesinia_application::now(),
     };
     let request = RunProcessingInput {
         recording_id: "r".into(),
@@ -1105,7 +1105,7 @@ async fn legacy_checkpoint_keeps_completed_peer_and_never_claims_a_mixed_cohort(
         model: plan.model.clone(),
         model_revision: plan.model_revision.clone(),
         status: "running".into(),
-        started_at: parakeet_application::now(),
+        started_at: jesinia_application::now(),
         completed_at: None,
         configuration: json!({
             "meeting_finalization_id":plan.id, "request":request, "track":b.tracks[0],
@@ -1116,7 +1116,7 @@ async fn legacy_checkpoint_keeps_completed_peer_and_never_claims_a_mixed_cohort(
     };
     store.start(&run).await.unwrap();
     run.status = "completed".into();
-    run.completed_at = Some(parakeet_application::now());
+    run.completed_at = Some(jesinia_application::now());
     let evidence = TranscriptSegment {
         id: "legacy-text".into(),
         recording_id: "r".into(),
@@ -1131,7 +1131,7 @@ async fn legacy_checkpoint_keeps_completed_peer_and_never_claims_a_mixed_cohort(
     };
     store.finish(&run, &[evidence]).await.unwrap();
     plan.completed
-        .push(parakeet_application::meeting::CompletedMeetingTrack {
+        .push(jesinia_application::meeting::CompletedMeetingTrack {
             track_id: "track".into(),
             run_id: run.id.clone(),
         });
@@ -1231,7 +1231,7 @@ async fn correction_during_finalization_keeps_the_candidate_stale_and_provider_i
                 profile_id: None,
                 replacement_text: Some("User text remains searchable".into()),
                 action: "text".into(),
-                created_at: parakeet_application::now(),
+                created_at: jesinia_application::now(),
             },
             0,
         )
@@ -1266,7 +1266,7 @@ async fn correction_during_finalization_keeps_the_candidate_stale_and_provider_i
 
 #[tokio::test]
 async fn finalization_replays_exact_acceptance_after_edit_restore_or_supersession() {
-    use parakeet_application::meeting_assistance::{
+    use jesinia_application::meeting_assistance::{
         AutomaticMeetingPublication, MeetingAssistanceWrites,
     };
 
@@ -1341,7 +1341,7 @@ async fn finalization_replays_exact_acceptance_after_edit_restore_or_supersessio
                                 profile_id: None,
                                 replacement_text: Some("Corrected release plan".into()),
                                 action: "text".into(),
-                                created_at: parakeet_application::now(),
+                                created_at: jesinia_application::now(),
                             },
                             0
                         )

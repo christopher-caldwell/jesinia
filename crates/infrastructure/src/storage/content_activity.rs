@@ -4,7 +4,7 @@ use crate::{
     jobs::FileProcessingOwnership,
     models::MODEL_ACCESS_LOCK,
 };
-use parakeet_application::{
+use jesinia_application::{
     CapabilityError,
     storage::content::{evidence::MAX_CONTENT_FACTS_PAGE, preview::*},
 };

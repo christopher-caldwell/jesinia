@@ -1,10 +1,10 @@
 use super::*;
 use gpui_base::{Slider, SliderIndicator, SliderThumb, SliderTrack};
-use parakeet_application::processing::uses_meeting_asr;
-use parakeet_domain::corrections::{self, SpeakerOverride};
+use jesinia_application::processing::uses_meeting_asr;
+use jesinia_domain::corrections::{self, SpeakerOverride};
 
 #[cfg(target_os = "macos")]
-const DRAWER_KEY: &str = "ParakeetLibraryDrawerCollapsed";
+const DRAWER_KEY: &str = "JesiniaLibraryDrawerCollapsed";
 
 pub(super) fn saved_drawer_state() -> bool {
     #[cfg(target_os = "macos")]
@@ -46,7 +46,7 @@ enum TranscriptExport {
 }
 fn recording_kind(recording: &Recording) -> &'static str {
     match recording.source_kind.as_str() {
-        "meeting" if parakeet_presentation::is_dictation(recording) => "Dictation",
+        "meeting" if jesinia_presentation::is_dictation(recording) => "Dictation",
         "meeting" => "Meeting",
         "youtube" => "YouTube",
         "file" => "Audio file",
@@ -716,11 +716,11 @@ impl Workbench {
                     .segments
                     .iter()
                     .find(|row| row.id == segment)
-                    .and_then(parakeet_application::playback::recording_interval)
+                    .and_then(jesinia_application::playback::recording_interval)
                     .is_some()
         }) {
             self.play_conversation_at(
-                parakeet_application::playback::ConversationStart::Segment(segment),
+                jesinia_application::playback::ConversationStart::Segment(segment),
                 cx,
             );
             return;
@@ -923,9 +923,9 @@ impl Workbench {
         let matching = |r: &&Recording| match self.library_filter {
             LibraryFilter::All => true,
             LibraryFilter::Meetings => {
-                r.source_kind == "meeting" && !parakeet_presentation::is_dictation(r)
+                r.source_kind == "meeting" && !jesinia_presentation::is_dictation(r)
             }
-            LibraryFilter::Dictations => parakeet_presentation::is_dictation(r),
+            LibraryFilter::Dictations => jesinia_presentation::is_dictation(r),
             LibraryFilter::Media => r.source_kind != "meeting",
         };
         let visible = self.records.iter().filter(matching).collect::<Vec<_>>();
@@ -963,7 +963,7 @@ impl Workbench {
             let active = self.requested_recording.as_deref() == Some(id.as_str());
             let title = display::title(recording);
             let glyph = match recording.source_kind.as_str() {
-                "meeting" if parakeet_presentation::is_dictation(recording) => "keyboard",
+                "meeting" if jesinia_presentation::is_dictation(recording) => "keyboard",
                 "meeting" => "mic",
                 "youtube" => "link",
                 _ => "file",
@@ -1426,7 +1426,7 @@ impl Workbench {
                 continue;
             }
             if tab == RecordingTab::Notes
-                && !parakeet_application::meeting_assistance::is_meeting(&detail.recording)
+                && !jesinia_application::meeting_assistance::is_meeting(&detail.recording)
             {
                 continue;
             }
@@ -1753,10 +1753,10 @@ impl Workbench {
             }
             Some(SpeakerOverride::Unknown) => ("Unknown · reviewed".into(), false, WARNING),
             None => match detail.speaker_provenance(index) {
-                parakeet_application::playback::ReaderSpeaker::ImportedUnverified { label } => {
+                jesinia_application::playback::ReaderSpeaker::ImportedUnverified { label } => {
                     (format!("{label} · unverified"), false, WARNING)
                 }
-                parakeet_application::playback::ReaderSpeaker::AnonymousModel => {
+                jesinia_application::playback::ReaderSpeaker::AnonymousModel => {
                     let attribution = attribution.expect("anonymous speaker has attribution");
                     (
                         attribution
@@ -1811,7 +1811,7 @@ impl Workbench {
             )
             .when(confirmed, |row| row.child(status_tag("Confirmed", SUCCESS)))
             .child(caption(source));
-        let recorded = parakeet_application::playback::recording_interval(segment).is_some();
+        let recorded = jesinia_application::playback::recording_interval(segment).is_some();
         let local = detail.timing_confidence(index) == "source_local_only";
         let can_play_speech = detail.tracks.iter().any(|track| {
             track.available
@@ -2297,7 +2297,7 @@ impl Workbench {
             .get("meeting_finalization")
             .filter(|v| !v.is_null())
         {
-            match serde_json::from_value::<parakeet_application::meeting::MeetingFinalization>(raw.clone()) {
+            match serde_json::from_value::<jesinia_application::meeting::MeetingFinalization>(raw.clone()) {
                 Ok(plan) => view = view.child(self.meeting_card(&detail.recording, &plan, false, cx)),
                 Err(_) => view = view.child(caption("The saved transcription status couldn’t be read. Your audio is still in Audio & sources.").text_color(rgb(WARNING))),
             }
@@ -2312,7 +2312,7 @@ impl Workbench {
         view = view.child(self.analysis_panel(detail, cx));
         view = view.child(section_heading("Processing history"));
         view = view.children(self.retained_review_button(
-            parakeet_application::transcripts::RetainedCorrectionScope::OutsideCurrent,
+            jesinia_application::transcripts::RetainedCorrectionScope::OutsideCurrent,
             "review-processing-edits",
             cx,
         ));

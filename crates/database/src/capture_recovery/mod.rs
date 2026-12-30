@@ -1,6 +1,6 @@
 use super::*;
 use async_trait::async_trait;
-use parakeet_application::capture::{
+use jesinia_application::capture::{
     CaptureExclusion, CaptureRecoveryQueries, CaptureRecoveryWrites, CaptureSessionId,
 };
 use std::{collections::HashMap, io};

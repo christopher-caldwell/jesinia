@@ -1,6 +1,6 @@
 use super::*;
 use gpui_base::{Button, Radio, RadioGroup};
-use parakeet_presentation::capture_health;
+use jesinia_presentation::capture_health;
 use serde_json::Value;
 
 #[derive(Default)]
@@ -28,7 +28,7 @@ impl CaptureSetup {
         rows.retain(|row| row.id != id);
         if let Some(recording) = recording
             && recording.source_kind == "meeting"
-            && !parakeet_presentation::is_dictation(recording)
+            && !jesinia_presentation::is_dictation(recording)
         {
             crate::meeting_processing::insert_recording_row(rows, recording.clone(), |row| row);
             rows.truncate(5);
@@ -127,7 +127,7 @@ impl Workbench {
                 let result = library
                     .list(None)
                     .await
-                    .map(parakeet_presentation::recent_meetings);
+                    .map(jesinia_presentation::recent_meetings);
                 Ok(Update::RecentMeetings(
                     result.map_err(|error| error.to_string()),
                 ))

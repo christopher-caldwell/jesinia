@@ -3,8 +3,8 @@ use super::{
     owned_audio_staging::{intent, private_dir},
     *,
 };
-use parakeet_application::{LibraryQueries, processing::RunWrites, storage::content::removal::*};
-use parakeet_infrastructure::{cleanup::StorageGate, storage::LocalAudioRemovalLocking};
+use jesinia_application::{LibraryQueries, processing::RunWrites, storage::content::removal::*};
+use jesinia_infrastructure::{cleanup::StorageGate, storage::LocalAudioRemovalLocking};
 use std::time::Duration;
 
 async fn reopened(library: &Library) -> AudioRecoveryService {
@@ -515,7 +515,7 @@ async fn invalid_journal_sequence_is_discoverable_but_never_gets_guards() {
 async fn restoration(library: &Library) -> AudioRestorationService<SqliteStore> {
     AudioRestorationService::new(
         Arc::new(SqliteStore::new(
-            parakeet_database::open_existing(&library.database)
+            jesinia_database::open_existing(&library.database)
                 .await
                 .unwrap(),
         )),

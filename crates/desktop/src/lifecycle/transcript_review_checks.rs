@@ -94,7 +94,7 @@ pub(crate) fn capture(
             "{name}: {evidence} {row:?} cannot be read in {body} {scroll:?}"
         );
     }
-    if let Some(directory) = std::env::var_os("PARAKEET_TEST_RENDERS") {
+    if let Some(directory) = std::env::var_os("JESINIA_TEST_RENDERS") {
         let path = PathBuf::from(directory).join(format!("{name}.svg"));
         let width = f32::from(viewport.width);
         let height = f32::from(viewport.height);
@@ -178,7 +178,7 @@ pub(super) fn current_matches_cli(
         "the visible Notes tab should reflect freshness against Current"
     );
 
-    let cli = std::env::var_os("PARAKEET_TEST_CLI");
+    let cli = std::env::var_os("JESINIA_TEST_CLI");
     let run_cli = |args: &[&str]| -> Option<Value> {
         let output = Command::new(cli.as_ref()?)
             .arg("--data-root")

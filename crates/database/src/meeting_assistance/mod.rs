@@ -1,7 +1,7 @@
 use super::*;
 use async_trait::async_trait;
-use parakeet_application::meeting_assistance::*;
-use parakeet_domain::meeting_assistance::*;
+use jesinia_application::meeting_assistance::*;
+use jesinia_domain::meeting_assistance::*;
 
 async fn automatic_publication_is_current(
     db: &mut sqlx::SqliteConnection,

@@ -3,7 +3,7 @@ use super::{
     value,
 };
 use clap::{Args, Subcommand};
-use parakeet_application::storage::content::{
+use jesinia_application::storage::content::{
     SetContentProtectionError, SetContentProtectionInput,
     audio_workflow::*,
     evidence::ContentFactsRevision,
@@ -12,7 +12,7 @@ use parakeet_application::storage::content::{
         ReviewOwnedAudioError, StageOwnedAudioError,
     },
 };
-use parakeet_infrastructure::storage::{
+use jesinia_infrastructure::storage::{
     LocalAudioPayloadRelease, LocalAudioRemovalLocking, LocalContentActivity,
     LocalStorageInspection,
 };
@@ -219,7 +219,7 @@ fn failure(error: AudioWorkflowError) -> ContentFailure {
         | ReadPlan(ReadAudioRemovalPlanError::NotFound)
         | SetProtection(SetContentProtectionError::NotFound(_))
         | Protection(
-            parakeet_application::storage::content::ReadContentProtectionError::NotFound(_),
+            jesinia_application::storage::content::ReadContentProtectionError::NotFound(_),
         ) => ("not_found", "The recording or audio review was not found."),
         ReadPlan(ReadAudioRemovalPlanError::Invalid(_))
         | Review(ReviewOwnedAudioError::Invalid(_))

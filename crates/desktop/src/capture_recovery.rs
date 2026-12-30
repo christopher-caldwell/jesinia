@@ -504,7 +504,7 @@ impl Workbench {
         let Some(detail) = selected else { return row };
         let stop = facts
             .stop_reason
-            .and_then(parakeet_presentation::capture_health::stop_explanation);
+            .and_then(jesinia_presentation::capture_health::stop_explanation);
         row = row
             .when_some(stop, |row, stop| row.child(supporting(stop)))
             .when(!facts.has_manifest, |row| {

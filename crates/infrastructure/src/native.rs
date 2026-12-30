@@ -1,6 +1,6 @@
 use async_trait::async_trait;
-use parakeet_application::{capture::*, *};
-use parakeet_domain::*;
+use jesinia_application::{capture::*, *};
+use jesinia_domain::*;
 use serde_json::{Value, json};
 use std::{
     os::unix::process::ExitStatusExt,
@@ -174,7 +174,7 @@ impl NativeBridge {
         target: &gestures::InsertionTarget,
         text: &str,
         expires_at: f64,
-    ) -> Result<parakeet_application::dictation::InsertionReport, CapabilityError> {
+    ) -> Result<jesinia_application::dictation::InsertionReport, CapabilityError> {
         tokio::fs::create_dir_all(&self.root)
             .await
             .map_err(CapabilityError::new)?;
@@ -217,7 +217,7 @@ impl NativeBridge {
             ));
         }
         let inserted = result["inserted"].as_bool();
-        let report: parakeet_application::dictation::InsertionReport =
+        let report: jesinia_application::dictation::InsertionReport =
             serde_json::from_value(result).map_err(CapabilityError::new)?;
         let confirmed = report.confirmed() && inserted == Some(true);
         let dispatched = report.method == "clipboard"
@@ -232,10 +232,10 @@ impl NativeBridge {
     }
 }
 #[async_trait]
-impl parakeet_application::dictation::TextInsertionRecovery for NativeBridge {
+impl jesinia_application::dictation::TextInsertionRecovery for NativeBridge {
     async fn recover(
         &self,
-    ) -> Result<parakeet_application::dictation::InsertionRecoveryReport, CapabilityError> {
+    ) -> Result<jesinia_application::dictation::InsertionRecoveryReport, CapabilityError> {
         let directory = self.root.join("clipboard-recovery");
         if !directory.exists() {
             return Ok(Default::default());
@@ -599,13 +599,13 @@ impl AudioCapture for NativeBridge {
     }
 }
 #[async_trait]
-impl parakeet_application::dictation::TextInsertion for NativeBridge {
+impl jesinia_application::dictation::TextInsertion for NativeBridge {
     async fn insert(
         &self,
         target: &gestures::InsertionTarget,
         text: &str,
         expires_at: f64,
-    ) -> Result<parakeet_application::dictation::InsertionReport, CapabilityError> {
+    ) -> Result<jesinia_application::dictation::InsertionReport, CapabilityError> {
         NativeBridge::insert(self, target, text, expires_at).await
     }
 }
@@ -616,10 +616,10 @@ struct NativeShortcutStream {
     _lease: std::fs::File,
 }
 #[async_trait]
-impl parakeet_application::dictation::ShortcutStream for NativeShortcutStream {
+impl jesinia_application::dictation::ShortcutStream for NativeShortcutStream {
     async fn next_event(
         &mut self,
-    ) -> Result<Option<parakeet_application::dictation::ShortcutEvent>, CapabilityError> {
+    ) -> Result<Option<jesinia_application::dictation::ShortcutEvent>, CapabilityError> {
         loop {
             let Some(line) = self.lines.next_line().await.map_err(CapabilityError::new)? else {
                 let status = self.child.wait().await.map_err(CapabilityError::new)?;
@@ -646,11 +646,11 @@ impl parakeet_application::dictation::ShortcutStream for NativeShortcutStream {
     }
 }
 #[async_trait]
-impl parakeet_application::dictation::GlobalShortcuts for NativeBridge {
+impl jesinia_application::dictation::GlobalShortcuts for NativeBridge {
     async fn listen(
         &self,
         bindings: &[gestures::Shortcut],
-    ) -> Result<Box<dyn parakeet_application::dictation::ShortcutStream>, CapabilityError> {
+    ) -> Result<Box<dyn jesinia_application::dictation::ShortcutStream>, CapabilityError> {
         self.start_shortcuts(bindings, None).await
     }
 
@@ -658,7 +658,7 @@ impl parakeet_application::dictation::GlobalShortcuts for NativeBridge {
         &self,
         bindings: &[gestures::Shortcut],
         microphone_uid: &str,
-    ) -> Result<Box<dyn parakeet_application::dictation::ShortcutStream>, CapabilityError> {
+    ) -> Result<Box<dyn jesinia_application::dictation::ShortcutStream>, CapabilityError> {
         let device_list = self.query("devices").await?;
         let present = device_list["devices"].as_array().is_some_and(|devices| {
             devices
@@ -688,7 +688,7 @@ impl NativeBridge {
         &self,
         bindings: &[gestures::Shortcut],
         silent_microphone: Option<&str>,
-    ) -> Result<Box<dyn parakeet_application::dictation::ShortcutStream>, CapabilityError> {
+    ) -> Result<Box<dyn jesinia_application::dictation::ShortcutStream>, CapabilityError> {
         if silent_microphone.is_none() {
             tokio::fs::create_dir_all(&self.root)
                 .await
@@ -761,7 +761,7 @@ impl NativeBridge {
 // The full event is for the local UI. Never mirror text, field snapshots or
 // arbitrary helper errors into terminal logs.
 fn dictation_diagnostic(event: &Value) -> Value {
-    let timings = serde_json::from_value::<parakeet_application::dictation::DictationTimings>(
+    let timings = serde_json::from_value::<jesinia_application::dictation::DictationTimings>(
         event["receipt"]["timings"].clone(),
     )
     .ok();
@@ -769,8 +769,8 @@ fn dictation_diagnostic(event: &Value) -> Value {
 }
 #[derive(Default)]
 pub struct StderrDictationObserver;
-impl parakeet_application::dictation::DictationObserver for StderrDictationObserver {
-    fn preload(&self, diagnostic: parakeet_application::processing::PreloadDiagnostic) {
+impl jesinia_application::dictation::DictationObserver for StderrDictationObserver {
+    fn preload(&self, diagnostic: jesinia_application::processing::PreloadDiagnostic) {
         eprintln!("dictation: {}", json!({"preload": diagnostic}));
     }
     fn event(&self, event: Value) {
@@ -1069,7 +1069,7 @@ printf '{{"requestedMicrophoneUID":"mic","requestedSystemAudio":false,"sourceAli
             element_token: "fixture".into(),
         };
         // Long past on any running clock: the adapter must not refresh or convert it.
-        parakeet_application::dictation::TextInsertion::insert(&bridge, &target, "text", 12.5)
+        jesinia_application::dictation::TextInsertion::insert(&bridge, &target, "text", 12.5)
             .await
             .unwrap();
         let request: Value =
@@ -1090,13 +1090,13 @@ printf '{{"requestedMicrophoneUID":"mic","requestedSystemAudio":false,"sourceAli
     /// A misnamed field would read as absent and silently stop every insertion.
     #[test]
     fn key_up_line_carries_the_continuous_release_instant() {
-        let up: parakeet_application::dictation::ShortcutEvent = serde_json::from_value(
+        let up: jesinia_application::dictation::ShortcutEvent = serde_json::from_value(
             json!({"event":"up","binding":"f6","released_at":1.5,"released_continuous":1801.5}),
         )
         .unwrap();
         assert!(matches!(
             up,
-            parakeet_application::dictation::ShortcutEvent::Up {
+            jesinia_application::dictation::ShortcutEvent::Up {
                 released_continuous: Some(at),
                 ..
             } if at == 1801.5
@@ -1134,9 +1134,9 @@ pub struct MainAppLoginItem;
 #[link(name = "ServiceManagement", kind = "framework")]
 unsafe extern "C" {}
 
-impl parakeet_application::settings::LoginItem for MainAppLoginItem {
-    fn status(&self) -> parakeet_application::settings::LoginRegistration {
-        use parakeet_application::settings::LoginRegistration::*;
+impl jesinia_application::settings::LoginItem for MainAppLoginItem {
+    fn status(&self) -> jesinia_application::settings::LoginRegistration {
+        use jesinia_application::settings::LoginRegistration::*;
         #[cfg(target_os = "macos")]
         {
             objc2::rc::autoreleasepool(|_| {
@@ -1159,7 +1159,7 @@ impl parakeet_application::settings::LoginItem for MainAppLoginItem {
     }
 
     fn set_registered(&self, enabled: bool) -> Result<(), CapabilityError> {
-        use parakeet_application::settings::LoginRegistration::*;
+        use jesinia_application::settings::LoginRegistration::*;
         match (enabled, self.status()) {
             (true, Enabled | RequiresApproval) | (false, NotRegistered) => return Ok(()),
             (_, Unavailable | Unknown) => {

@@ -1,5 +1,5 @@
 use super::*;
-use parakeet_domain::gestures::Shortcut;
+use jesinia_domain::gestures::Shortcut;
 operation_error!(ListPromptsError,sources{Persistence:PersistenceError=>"persistence"},values{});
 operation_error!(SavePromptError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence"},values{});
 operation_error!(RevokePromptError,sources{Persistence:PersistenceError=>"persistence"},values{NotFound=>"not_found"});

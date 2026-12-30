@@ -13,7 +13,7 @@ use crate::{
     capture::CaptureRecoveryFiles,
     recording_work::{RecordingWorkAccess, RecordingWorkOwnership},
 };
-use parakeet_domain::storage::content::{
+use jesinia_domain::storage::content::{
     AudioRetentionRule, ContentKind, ContentRetentionDecision, ContentRetentionReason,
     TranscriptRetentionRule,
 };

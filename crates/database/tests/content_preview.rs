@@ -1,4 +1,4 @@
-use parakeet_application::{
+use jesinia_application::{
     CapabilityError, LibraryWrites,
     audio_locations::AudioFileIdentityReader,
     capture::CaptureSessionId,
@@ -9,12 +9,12 @@ use parakeet_application::{
     storage::content::{audio::*, evidence::*, preview::*, *},
     transcripts::*,
 };
-use parakeet_database::{SqliteStore, create_empty, migrate, open_existing, open_read_only};
-use parakeet_domain::{
+use jesinia_database::{SqliteStore, create_empty, migrate, open_existing, open_read_only};
+use jesinia_domain::{
     AudioTrack, Correction, ImportBundle, ProcessingRun, Recording, SpeakerProfile, TrackKind,
     TranscriptSegment, VoiceExample, storage::content::*,
 };
-use parakeet_infrastructure::{
+use jesinia_infrastructure::{
     audio::LocalAudioIdentity,
     jobs::FileProcessingOwnership,
     storage::{LocalContentActivity, LocalStorageInspection},
@@ -473,7 +473,7 @@ async fn playback_processing_enrollment_and_saved_text_dependencies_are_scoped()
     );
     drop(lease);
 
-    let model_lock = parakeet_infrastructure::models::ModelFiles::new(library.root.join("models"))
+    let model_lock = jesinia_infrastructure::models::ModelFiles::new(library.root.join("models"))
         .acquire()
         .unwrap();
     let preview = service.page(input()).await.unwrap();

@@ -1,13 +1,13 @@
 use super::*;
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
-use parakeet_application::transcripts::{
+use jesinia_application::transcripts::{
     RecordingOriginal, TranscriptAvailability, TranscriptSelection, TranscriptSelectionQueries,
 };
 use sqlx::SqliteConnection;
 
 #[async_trait]
-impl parakeet_application::audio_locations::AudioLocationWrites for SqliteStore {
+impl jesinia_application::audio_locations::AudioLocationWrites for SqliteStore {
     async fn replace_locator(
         &self,
         expected: &AudioTrack,

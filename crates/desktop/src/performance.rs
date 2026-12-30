@@ -28,7 +28,7 @@ fn unix_seconds() -> f64 {
 }
 /// Checks the opt-in evidence directory without creating anything in it.
 pub(super) fn setting() -> anyhow::Result<Option<PathBuf>> {
-    let Some(root) = std::env::var_os("PARAKEET_PERFORMANCE_DIR") else {
+    let Some(root) = std::env::var_os("JESINIA_PERFORMANCE_DIR") else {
         return Ok(None);
     };
     let checked = || {
@@ -39,7 +39,7 @@ pub(super) fn setting() -> anyhow::Result<Option<PathBuf>> {
     };
     checked().map(Some).ok_or_else(|| {
         anyhow::anyhow!(
-            "PARAKEET_PERFORMANCE_DIR: expected a directory with a protocol 1 benchmark.json"
+            "JESINIA_PERFORMANCE_DIR: expected a directory with a protocol 1 benchmark.json"
         )
     })
 }

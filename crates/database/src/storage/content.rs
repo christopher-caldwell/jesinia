@@ -1,6 +1,6 @@
 use super::*;
-use parakeet_application::storage::content::*;
-use parakeet_domain::storage::content::ContentRetentionPolicy;
+use jesinia_application::storage::content::*;
+use jesinia_domain::storage::content::ContentRetentionPolicy;
 
 #[async_trait::async_trait]
 impl ContentRetentionQueries for SqliteStore {

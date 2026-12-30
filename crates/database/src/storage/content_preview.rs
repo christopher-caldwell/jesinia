@@ -1,5 +1,5 @@
 use super::*;
-use parakeet_application::{
+use jesinia_application::{
     jobs::OWNERSHIP_PROTOCOL,
     storage::content::{
         evidence::{ContentFactsRevision, MAX_CONTENT_FACTS_PAGE},

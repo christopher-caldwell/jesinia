@@ -4,7 +4,7 @@ Both entry points open the same SQLite library and call the same Rust applicatio
 
 ## Try a recording
 
-Build with `scripts/cargo build -p parakeet-cli`. These commands assume an existing library and a verified transcription model. Replace the paths and IDs with your own. Each successful command returns its value under `data`.
+Build with `scripts/cargo build -p jesinia-cli`. These commands assume an existing library and a verified transcription model. Replace the paths and IDs with your own. Each successful command returns its value under `data`.
 
 ```sh
 jesinia_cli() { target/debug/jesinia --data-root "$library" "$@"; }
@@ -184,8 +184,8 @@ Recovery imports retained audio and evidence only. It leaves the original files 
 ## Reproduce the checks
 
 ```sh
-scripts/cargo test -p parakeet-cli --test contract
-scripts/cargo build -p parakeet-cli
+scripts/cargo test -p jesinia-cli --test contract
+scripts/cargo build -p jesinia-cli
 python3 scripts/test-cli-parity.py --model-dir /path/to/models/whisper-base.en
 ```
 

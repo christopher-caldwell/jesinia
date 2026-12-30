@@ -1,6 +1,6 @@
 use async_trait::async_trait;
-use parakeet_application::{CapabilityError, evaluation::*};
-use parakeet_domain::SpeakerInterval;
+use jesinia_application::{CapabilityError, evaluation::*};
+use jesinia_domain::SpeakerInterval;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 #[derive(Clone)]
@@ -24,14 +24,14 @@ async fn bounded_input(path: &Path) -> Result<Vec<u8>, CapabilityError> {
     Ok(bytes)
 }
 #[async_trait]
-impl parakeet_application::scoring::ScoringInputReader for EvaluationFiles {
+impl jesinia_application::scoring::ScoringInputReader for EvaluationFiles {
     async fn speaker_transcript(
         &self,
         path: &Path,
-    ) -> Result<parakeet_application::scoring::SpeakerTranscriptEvidence, CapabilityError> {
+    ) -> Result<jesinia_application::scoring::SpeakerTranscriptEvidence, CapabilityError> {
         use sha2::{Digest, Sha256};
         let bytes = bounded_input(path).await?;
-        Ok(parakeet_application::scoring::SpeakerTranscriptEvidence {
+        Ok(jesinia_application::scoring::SpeakerTranscriptEvidence {
             transcript: serde_json::from_slice(&bytes).map_err(CapabilityError::new)?,
             sha256: format!("{:x}", Sha256::digest(&bytes)),
         })

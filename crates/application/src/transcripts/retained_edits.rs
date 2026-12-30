@@ -1,4 +1,4 @@
-use parakeet_domain::{
+use jesinia_domain::{
     Correction,
     corrections::{CorrectionEventState, CorrectionState},
 };

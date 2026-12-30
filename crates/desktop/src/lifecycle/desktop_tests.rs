@@ -9,10 +9,10 @@ use crate::{
     prepare_desktop,
 };
 use gpui::{AppContext, Focusable, TestAppContext, VisualTestContext, WindowVisibility};
-use parakeet_application::settings::{
+use jesinia_application::settings::{
     AudioPreferencesQueries, AudioPreferencesWrites, SettingsQueries, SettingsWrites,
 };
-use parakeet_database::{SqliteStore, create_empty, migrate, open_existing};
+use jesinia_database::{SqliteStore, create_empty, migrate, open_existing};
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -23,17 +23,17 @@ use std::{
 pub(crate) struct OfflineAssistance(pub std::path::PathBuf);
 
 #[async_trait::async_trait]
-impl parakeet_application::meeting_assistance::MeetingTextGeneration for OfflineAssistance {
+impl jesinia_application::meeting_assistance::MeetingTextGeneration for OfflineAssistance {
     async fn check(
         &self,
-        _: parakeet_domain::meeting_assistance::MeetingProvider,
+        _: jesinia_domain::meeting_assistance::MeetingProvider,
     ) -> Result<Vec<String>, crate::CapabilityError> {
         Ok(Vec::new())
     }
 
     async fn generate(
         &self,
-        _: &parakeet_domain::meeting_assistance::MeetingRoute,
+        _: &jesinia_domain::meeting_assistance::MeetingRoute,
         _: &str,
         _: &serde_json::Value,
         _: &serde_json::Value,
@@ -179,7 +179,7 @@ fn menu_action(cx: &TestAppContext, events: &mpsc::UnboundedSender<AppEvent>, co
 }
 
 fn fixture_library(root: &Path, runtime: &tokio::runtime::Runtime) {
-    let db = root.join("parakeet.db");
+    let db = root.join("jesinia.db");
     runtime.block_on(async {
         create_empty(&db).await.unwrap();
         migrate(&db).await.unwrap();
@@ -210,11 +210,11 @@ fn shared_controls_survive_hidden_close_reopen_and_preserve_quit_settlement() {
     let root = fixture.path();
     let bridge = helper(root);
     let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
-    let db = root.join("parakeet.db");
+    let db = root.join("jesinia.db");
     fixture_library(root, &runtime);
     fs::create_dir(root.join("clipboard-recovery")).unwrap();
     let reservation =
-        parakeet_infrastructure::priority::select_reservation(Some("local"), None, false, root)
+        jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, root)
             .unwrap();
     let (events, launch) = prepare_desktop(
         root.to_path_buf(),
@@ -381,7 +381,7 @@ fn shared_controls_survive_hidden_close_reopen_and_preserve_quit_settlement() {
     cx.update(|cx| assert!(owner.read(cx).quit.phase == QuitPhase::Exiting));
     runtime.block_on(async {
         let store = SqliteStore::new(open_existing(&db).await.unwrap());
-        let rows = parakeet_application::LibraryQueries::list(&store, None)
+        let rows = jesinia_application::LibraryQueries::list(&store, None)
             .await
             .unwrap();
         assert_eq!(rows.len(), 3);
@@ -390,15 +390,15 @@ fn shared_controls_survive_hidden_close_reopen_and_preserve_quit_settlement() {
 
 #[test]
 fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
-    use parakeet_application::LibraryQueries;
-    use parakeet_presentation::capture_health;
+    use jesinia_application::LibraryQueries;
+    use jesinia_presentation::capture_health;
     use serde_json::Value;
 
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
     let bridge = helper(root);
     let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
-    let db = root.join("parakeet.db");
+    let db = root.join("jesinia.db");
     fixture_library(root, &runtime);
     let store = runtime.block_on(async {
         let store = SqliteStore::new(open_existing(&db).await.unwrap());
@@ -414,7 +414,7 @@ fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
     });
     fs::write(root.join("health-fixture"), []).unwrap();
     let reservation =
-        parakeet_infrastructure::priority::select_reservation(Some("local"), None, false, root)
+        jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, root)
             .unwrap();
     let (events, launch) = prepare_desktop(
         root.to_path_buf(),
@@ -502,9 +502,9 @@ fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
         1
     );
     assert!(detail.tracks.iter().any(|track| track.available
-        && track.kind == parakeet_domain::TrackKind::System
+        && track.kind == jesinia_domain::TrackKind::System
         && track.meeting_offset_ms().is_none()));
-    let document = parakeet_presentation::Document::new(detail);
+    let document = jesinia_presentation::Document::new(detail);
     for message in [
         "storage ran low",
         "Microphone audio is unavailable",
@@ -547,7 +547,7 @@ fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
         .unwrap();
     assert!(detail.recording.metadata["capture"]["stop_reason"].is_null());
     assert!(
-        parakeet_presentation::Document::new(detail)
+        jesinia_presentation::Document::new(detail)
             .capture_warnings
             .is_empty()
     );
@@ -591,7 +591,7 @@ fn verified_model_fixture(root: &Path) {
         "../../../infrastructure/src/model-checksums.json"
     ))
     .unwrap();
-    let revision = parakeet_infrastructure::models::WHISPER_REV;
+    let revision = jesinia_infrastructure::models::WHISPER_REV;
     fs::write(
         directory.join("installed.json"),
         serde_json::json!({
@@ -611,7 +611,7 @@ fn verified_model_fixture(root: &Path) {
 #[test]
 fn silent_startup_uses_prerequisites_and_acknowledged_listener_state() {
     use crate::startup::{listener_preferences, save_listener_preferences};
-    use parakeet_application::settings::ListenerStartupPreferences;
+    use jesinia_application::settings::ListenerStartupPreferences;
 
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
@@ -627,7 +627,7 @@ fn silent_startup_uses_prerequisites_and_acknowledged_listener_state() {
     fs::create_dir(root.join("clipboard-recovery")).unwrap();
 
     let reservation =
-        parakeet_infrastructure::priority::select_reservation(Some("local"), None, false, root)
+        jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, root)
             .unwrap();
     let (events, launch) = prepare_desktop(
         root.to_owned(),
@@ -694,7 +694,7 @@ fn silent_startup_uses_prerequisites_and_acknowledged_listener_state() {
     assert!(!root.join("silent-listeners").exists());
     let store = SqliteStore::new(
         runtime
-            .block_on(open_existing(&root.join("parakeet.db")))
+            .block_on(open_existing(&root.join("jesinia.db")))
             .unwrap(),
     );
     let bindings = runtime.block_on(store.shortcuts()).unwrap();
@@ -810,7 +810,7 @@ impl crate::SpeechProcessing for GatedSpeech {
 #[test]
 fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
     use crate::{DesktopCapture, Recording, library::RecordingTab};
-    use parakeet_application::{
+    use jesinia_application::{
         LibraryQueries, jobs::ProcessingQueries, meeting::AutomaticMeetingEvent,
     };
 
@@ -820,7 +820,7 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
     let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
     fixture_library(root, &runtime);
     verified_model_fixture(root);
-    let db = root.join("parakeet.db");
+    let db = root.join("jesinia.db");
     let pool = runtime.block_on(open_existing(&db)).unwrap();
     let store = runtime.block_on(async {
         let store = SqliteStore::new(pool.clone());
@@ -862,7 +862,7 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
     });
     let prepare = || {
         let reservation =
-            parakeet_infrastructure::priority::select_reservation(Some("local"), None, false, root)
+            jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, root)
                 .unwrap();
         prepare_desktop(
             root.to_owned(),
@@ -1173,11 +1173,11 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
         AudioTrack, ImportBundle, Recording, TrackKind, library::RecordingTab,
         transcript_review::Decision,
     };
-    use parakeet_application::{
+    use jesinia_application::{
         LibraryQueries, LibraryWrites, meeting_assistance::*, speakers::SpeakerWrites,
         transcripts::*,
     };
-    use parakeet_domain::{
+    use jesinia_domain::{
         corrections::{CorrectionEventState, SpeakerOverride},
         meeting_assistance::*,
     };
@@ -1216,7 +1216,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
     fixture_library(root, &runtime);
     verified_model_fixture(root);
     let store = runtime.block_on(async {
-        let store = SqliteStore::new(open_existing(&root.join("parakeet.db")).await.unwrap());
+        let store = SqliteStore::new(open_existing(&root.join("jesinia.db")).await.unwrap());
         store
             .import(&ImportBundle {
                 recording: Recording {
@@ -1258,7 +1258,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
     });
     let prepare = || {
         let reservation =
-            parakeet_infrastructure::priority::select_reservation(Some("local"), None, false, root)
+            jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, root)
                 .unwrap();
         prepare_desktop(
             root.to_owned(),
@@ -1353,7 +1353,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                         profile_id: None,
                         replacement_text: Some("Corrected original".into()),
                         action: "unknown".into(),
-                        created_at: parakeet_application::now(),
+                        created_at: jesinia_application::now(),
                     },
                     0
                 )
@@ -1361,7 +1361,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                 .unwrap()
         );
         let store = Arc::new(store.clone());
-        let library = Arc::new(parakeet_application::LibraryService::new(
+        let library = Arc::new(jesinia_application::LibraryService::new(
             store.clone(),
             store.clone(),
             Arc::new(crate::MacParakeetArtifacts),
@@ -1373,8 +1373,8 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
             store,
             Arc::new(NotesFixture),
             Arc::new(
-                parakeet_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
-                    &root.join("parakeet.db"),
+                jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
+                    &root.join("jesinia.db"),
                 ),
             ),
         );
@@ -1523,7 +1523,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                 .await
                 .unwrap();
             run.status = "completed".into();
-            run.completed_at = Some(parakeet_application::now());
+            run.completed_at = Some(jesinia_application::now());
             let segments = (0..count)
                 .map(|ordinal| crate::TranscriptSegment {
                     id: format!("{name}-{ordinal}"),
@@ -1806,7 +1806,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
             .create_profile(&crate::SpeakerProfile {
                 id: "fixture-profile".into(),
                 name: "Fixture speaker".into(),
-                created_at: parakeet_application::now(),
+                created_at: jesinia_application::now(),
             })
             .await
             .unwrap();
@@ -1826,7 +1826,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                             action: action.into(),
                             replacement_text: (sequence > 0)
                                 .then(|| format!("Retained revision {sequence}")),
-                            created_at: parakeet_application::now(),
+                            created_at: jesinia_application::now(),
                         },
                         sequence
                     )
@@ -1844,7 +1844,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                             profile_id: None,
                             action: action.into(),
                             replacement_text: (sequence == 0).then(|| "Undone wording".into()),
-                            created_at: parakeet_application::now(),
+                            created_at: jesinia_application::now(),
                         },
                         sequence
                     )
@@ -1862,7 +1862,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                             profile_id: None,
                             action: "text".into(),
                             replacement_text: Some("Other saved edit".into()),
-                            created_at: parakeet_application::now(),
+                            created_at: jesinia_application::now(),
                         },
                         0
                     )
@@ -2128,7 +2128,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                         profile_id: None,
                         replacement_text: Some("Corrected original".into()),
                         action: "text".into(),
-                        created_at: parakeet_application::now(),
+                        created_at: jesinia_application::now(),
                     },
                     1
                 )
@@ -2256,7 +2256,7 @@ pub(crate) mod recording_audio_fixture;
 #[test]
 fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_after_reopen() {
     use crate::recording_audio;
-    use parakeet_application::{
+    use jesinia_application::{
         LibraryQueries, storage::content::audio_workflow::RecordingAudioReview,
     };
     use recording_audio_fixture::{WORDS, seed, stop_after_first_move};
@@ -2267,7 +2267,7 @@ fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_aft
     let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
     let bridge = helper(&root);
     let (store, meeting, dictation) = runtime.block_on(async {
-        let database = root.join("parakeet.db");
+        let database = root.join("jesinia.db");
         create_empty(&database).await.unwrap();
         let pool = open_existing(&database).await.unwrap();
         let legacy = sqlx::migrate::Migrator {
@@ -2297,21 +2297,17 @@ fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_aft
         drop(store);
         pool.close().await;
         assert!(matches!(
-            parakeet_database::library_schema(&database).await.unwrap(),
-            parakeet_database::LibrarySchema::NeedsMigration
+            jesinia_database::library_schema(&database).await.unwrap(),
+            jesinia_database::LibrarySchema::NeedsMigration
         ));
         migrate(&database).await.unwrap();
         let store = Arc::new(SqliteStore::new(open_existing(&database).await.unwrap()));
         (store, meeting, dictation)
     });
     let prepare = || {
-        let reservation = parakeet_infrastructure::priority::select_reservation(
-            Some("local"),
-            None,
-            false,
-            &root,
-        )
-        .unwrap();
+        let reservation =
+            jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, &root)
+                .unwrap();
         prepare_desktop(
             root.clone(),
             runtime.clone(),
@@ -2354,7 +2350,7 @@ fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_aft
     click(&mut visual, "protect-recording-audio");
     wait();
 
-    let service = recording_audio::service(&store, &root, &root.join("parakeet.db"));
+    let service = recording_audio::service(&store, &root, &root.join("jesinia.db"));
     assert!(
         runtime
             .block_on(service.status(&meeting.recording))
@@ -2450,11 +2446,11 @@ fn desktop_imports_and_follows_conversation_until_manual_scroll_and_stop() {
     };
     grant(187_200);
     runtime.block_on(async {
-        let store = SqliteStore::new(open_existing(&root.join("parakeet.db")).await.unwrap());
+        let store = SqliteStore::new(open_existing(&root.join("jesinia.db")).await.unwrap());
         assert!(load_native(&store, &native).await);
     });
     let reservation =
-        parakeet_infrastructure::priority::select_reservation(Some("local"), None, false, &root)
+        jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, &root)
             .unwrap();
     let launch = prepare_desktop(
         root.clone(),
@@ -2537,13 +2533,13 @@ fn desktop_imports_and_follows_conversation_until_manual_scroll_and_stop() {
     click(&mut visual, "stop-playback");
     query(&|view| !view.conversation.running && !view.busy());
     runtime.block_on(async {
-        use parakeet_application::storage::content::preview::{
+        use jesinia_application::storage::content::preview::{
             ContentActivityInspection, ContentActivityState,
         };
-        use parakeet_infrastructure::storage::LocalContentActivity;
+        use jesinia_infrastructure::storage::LocalContentActivity;
         let activity = LocalContentActivity {
             root: root.clone(),
-            database: root.join("parakeet.db"),
+            database: root.join("jesinia.db"),
         };
         tokio::time::timeout(Duration::from_secs(4), async {
             while activity
@@ -2572,7 +2568,7 @@ fn desktop_imports_and_follows_conversation_until_manual_scroll_and_stop() {
 
 #[test]
 fn desktop_delete_recording_and_transcript_for_meeting_and_dictation() {
-    use parakeet_application::{LibraryQueries, dictation::DictationQueries};
+    use jesinia_application::{LibraryQueries, dictation::DictationQueries};
     use recording_audio_fixture::{WORDS, seed};
     use transcript_review_checks::{click, compact, context};
 
@@ -2582,7 +2578,7 @@ fn desktop_delete_recording_and_transcript_for_meeting_and_dictation() {
     fs::write(root.join("capture.lock"), []).unwrap();
     let bridge = helper(&root);
     let (store, meeting, dictation) = runtime.block_on(async {
-        let database = root.join("parakeet.db");
+        let database = root.join("jesinia.db");
         create_empty(&database).await.unwrap();
         let pool = open_existing(&database).await.unwrap();
         let old = sqlx::migrate::Migrator {
@@ -2606,7 +2602,7 @@ fn desktop_delete_recording_and_transcript_for_meeting_and_dictation() {
         (store, meeting, dictation)
     });
     let reservation =
-        parakeet_infrastructure::priority::select_reservation(Some("local"), None, false, &root)
+        jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, &root)
             .unwrap();
     let launch = prepare_desktop(
         root.clone(),

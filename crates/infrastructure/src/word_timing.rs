@@ -1,4 +1,4 @@
-use parakeet_domain::word_timing::RecognizedWord;
+use jesinia_domain::word_timing::RecognizedWord;
 
 struct WordGroup {
     bytes: Vec<u8>,

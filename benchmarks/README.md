@@ -9,7 +9,7 @@ Obtain the official annotations from `https://github.com/joonson/voxconverse` (v
 ```sh
 python3 scripts/prepare_voxconverse.py --split dev
 python3 scripts/prepare_voxconverse.py --split test --output .local/public/voxconverse-heldout
-target/debug/parakeet --data-root .local/app benchmark run .local/public/voxconverse/suite.json
+target/debug/jesinia --data-root .local/jesinia benchmark run .local/public/voxconverse/suite.json
 ```
 
 Each suite's `models` array determines the candidates; use a copied suite to compare `nemotron3-fast128`, `nemotron3-offline` or `speakrs-community-1-coreml`. Fix development choices before running the test suite. The scorer defaults here to zero collar with overlap included. Reports record input/reference hashes and model/runtime/configuration. They remain in the selected root's `evaluations/` directory.
@@ -20,15 +20,15 @@ Download the official LibriSpeech dev-clean archive from `https://www.openslr.or
 
 ```sh
 python3 benchmarks/prepare_asr.py
-target/debug/parakeet --data-root .local/app benchmark run .local/public/librispeech/asr-development-suite.json
+target/debug/jesinia --data-root .local/jesinia benchmark run .local/public/librispeech/asr-development-suite.json
 # Record model choice before evaluating this separate suite:
-target/debug/parakeet --data-root .local/app benchmark run .local/public/librispeech/asr-heldout-suite.json
-target/debug/parakeet --data-root .local/app benchmark run .local/public/non-speech/suite.json
+target/debug/jesinia --data-root .local/jesinia benchmark run .local/public/librispeech/asr-heldout-suite.json
+target/debug/jesinia --data-root .local/jesinia benchmark run .local/public/non-speech/suite.json
 python3 benchmarks/recognition-librispeech.py --backend coreml
 python3 benchmarks/recognition-librispeech.py --backend cpu
 ```
 
-The identification probe requires the corresponding speakrs model installed in `.local/app/models`; it uses an independent APFS clone and database under its result directory, preserving personal model selection. Dataset IDs serve as fixture identities. It enrolls two disjoint examples for each of three speakers, tunes score on designated utterances, then evaluates separate known/unfamiliar utterances. Do not use held-out results to retune the policy and continue calling them held-out.
+The identification probe requires the corresponding speakrs model installed in `.local/jesinia/models`; it uses an independent APFS clone and database under its result directory, preserving personal model selection. Dataset IDs serve as fixture identities. It enrolls two disjoint examples for each of three speakers, tunes score on designated utterances, then evaluates separate known/unfamiliar utterances. Do not use held-out results to retune the policy and continue calling them held-out.
 
 `recognition-public.py` is an older strict-threshold regression probe. Its recall assertion currently fails and is deliberately retained; see [verification](../docs/verification.md). A calibrated result is not evidence that the strict gate passed.
 
@@ -43,7 +43,7 @@ python3 benchmarks/prepare_asr_expanded.py --archive .local/public/librispeech/d
 
 The VoxConverse filter yields 16 entries, including the earlier three. Set the copied diarization suite's `models` to `["nemotron3-fast128"]` to reproduce the fixed-preset run. Run each ASR model separately in a copied one-model suite to measure reuse across all 24 utterances. Use an explicitly provisioned isolated root with deliberately installed/verified model copies, then `benchmark run SUITE.json`; no benchmark implicitly installs weights. The [expanded numeric report](results/2026-10-27-expanded-public.json) includes hashes, errors, counts and resource measurements; no audio/transcript text is included.
 
-The opt-in Rust cache probe requires `PARAKEET_MODEL_PROBE_ROOT` and `PARAKEET_MODEL_PROBE_AUDIO` as **absolute paths** to disposable model copies and a public audio file. Run `scripts/cargo test -p parakeet-infrastructure --test model_cache -- --ignored --nocapture`. It temporarily removes/restores the copy's verification receipt, checks stable output and waits 75 seconds for idle eviction. Do not point it at a live personal model root. It performs no downloads. Ordinary workspace tests skip this environment-dependent probe; its separate execution is recorded in verification.
+The opt-in Rust cache probe requires `JESINIA_MODEL_PROBE_ROOT` and `JESINIA_MODEL_PROBE_AUDIO` as **absolute paths** to disposable model copies and a public audio file. Run `scripts/cargo test -p jesinia-infrastructure --test model_cache -- --ignored --nocapture`. It temporarily removes/restores the copy's verification receipt, checks stable output and waits 75 seconds for idle eviction. Do not point it at a live personal model root. It performs no downloads. Ordinary workspace tests skip this environment-dependent probe; its separate execution is recorded in verification.
 
 ## Speaker-attributed word diagnostics
 
@@ -51,8 +51,8 @@ The opt-in Rust cache probe requires `PARAKEET_MODEL_PROBE_ROOT` and `PARAKEET_M
 
 ```sh
 # Fresh independent roots; explicit APFS clones of already-installed verified models:
-python3 benchmarks/speaker_words_pipeline.py --root .local/speaker-word-eval --models-source .local/app/models --run
-python3 benchmarks/speaker_words_pipeline.py --root .local/speaker-word-estimated --models-source .local/app/models --word-timestamps --run
+python3 benchmarks/speaker_words_pipeline.py --root .local/speaker-word-eval --models-source .local/jesinia/models --run
+python3 benchmarks/speaker_words_pipeline.py --root .local/speaker-word-estimated --models-source .local/jesinia/models --word-timestamps --run
 ```
 
 The preparer refuses an existing database/audio target, makes six different public utterances into two synthetic conversations, and records source placements/hashes. `--word-timestamps` also records the same-ASR segment-attribution baseline, avoiding a recognition-change confound. No words/voices are inferred as reference truth from model predictions. Utterance placements cannot serve as word/speech-alignment ground truth. The small results remain poor and must not be generalized to meetings. No production model choice or personal threshold is silently changed.
@@ -65,4 +65,4 @@ The [native performance guide](../docs/ui-performance.md) describes opt-in relea
 
 [Workflow behavior](../docs/meeting-workflow.md) and the [numeric report](results/2026-10-27-meeting-workflow.json) separate actual system capture/recovery, real local model regressions, SQLite failure injection and synthetic decoder resource measurements. Original recordings are never moved to inject failures; use newly generated copies under an isolated root.
 
-The ignored `audio::decoder_tests::decoder_resource_probe` requires explicit `PARAKEET_PCM_PROBE_INPUT`, `PARAKEET_PCM_PROBE_MODE=memory|disk`, `PARAKEET_PCM_PROBE_MS`, and a new `PARAKEET_PCM_PROBE_OUTPUT` in disk mode. It decodes only; no model downloads or inference. Generate silence with `ffmpeg -f lavfi -i anullsrc=r=16000:cl=mono -t 1800 -c:a flac <new-file.flac>`. Compile with `scripts/cargo test -p parakeet-infrastructure --lib --no-run --message-format=json`, then select that command's emitted test executable. Run it directly with `--ignored --exact audio::decoder_tests::decoder_resource_probe --nocapture`, separately for each mode. Measure the executable with `/usr/bin/time -l`; measuring the Cargo command would include build work. Output and raw resource logs belong under ignored `.local/`. These preparation-stage RSS observations do not measure Core ML or all filesystem-cache memory.
+The ignored `audio::decoder_tests::decoder_resource_probe` requires explicit `JESINIA_PCM_PROBE_INPUT`, `JESINIA_PCM_PROBE_MODE=memory|disk`, `JESINIA_PCM_PROBE_MS`, and a new `JESINIA_PCM_PROBE_OUTPUT` in disk mode. It decodes only; no model downloads or inference. Generate silence with `ffmpeg -f lavfi -i anullsrc=r=16000:cl=mono -t 1800 -c:a flac <new-file.flac>`. Compile with `scripts/cargo test -p jesinia-infrastructure --lib --no-run --message-format=json`, then select that command's emitted test executable. Run it directly with `--ignored --exact audio::decoder_tests::decoder_resource_probe --nocapture`, separately for each mode. Measure the executable with `/usr/bin/time -l`; measuring the Cargo command would include build work. Output and raw resource logs belong under ignored `.local/`. These preparation-stage RSS observations do not measure Core ML or all filesystem-cache memory.

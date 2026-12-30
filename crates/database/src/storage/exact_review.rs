@@ -1,7 +1,7 @@
 //! Read and stamp scoped evidence on one SQLx connection.
 use super::*;
 use futures_util::TryStreamExt;
-use parakeet_application::{
+use jesinia_application::{
     cleanup::{CleanupReview, CleanupState, MAX_FILES},
     storage::content::{
         audio::MAX_AUDIO_TRACKS_PER_RECORDING,

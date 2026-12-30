@@ -4,7 +4,7 @@ use std::{borrow::Cow, sync::Arc};
 mod discard_preview;
 use discard_preview::discard_preview;
 
-use parakeet_application::{
+use jesinia_application::{
     LibraryQueries, LibraryService, LibraryWrites, RecordingListEntryQueries,
     jobs::ProcessingQueries,
     processing::RunWrites,
@@ -14,10 +14,10 @@ use parakeet_application::{
         TranscriptCandidateWrites, TranscriptSelectionQueries,
     },
 };
-use parakeet_database::{
+use jesinia_database::{
     LibrarySchema, SqliteStore, create_empty, library_schema, migrate, open_existing,
 };
-use parakeet_domain::{
+use jesinia_domain::{
     AudioTrack, Correction, ImportBundle, ProcessingRun, Recording, SpeakerProfile, TrackKind,
     TranscriptSegment,
     corrections::{SpeakerOverride, resolve},
@@ -790,7 +790,7 @@ async fn verify_upgrade(stop_at_9: bool) {
         let library = LibraryService::new(
             Arc::new(store.clone()),
             Arc::new(store.clone()),
-            Arc::new(parakeet_infrastructure::artifacts::MacParakeetArtifacts),
+            Arc::new(jesinia_infrastructure::artifacts::MacParakeetArtifacts),
         );
         let detail = library.show("mixed").await.unwrap();
         assert_eq!(detail.unmapped_corrected_segments, ["mixed-import"]);

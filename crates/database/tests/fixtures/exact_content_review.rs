@@ -3,7 +3,7 @@ use super::{
     recovery_artifact_inventory::{review_id, save_cleanup, scratch},
     *,
 };
-use parakeet_application::{
+use jesinia_application::{
     cleanup::CleanupState,
     storage::content::{
         exact_review::*,

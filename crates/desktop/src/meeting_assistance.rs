@@ -1,10 +1,10 @@
 use super::*;
-use parakeet_application::meeting::AutomaticMeetingEvent;
-use parakeet_application::meeting_assistance::{
+use jesinia_application::meeting::AutomaticMeetingEvent;
+use jesinia_application::meeting_assistance::{
     GenerateMeetingNotesInput, MeetingAssistanceHistory, MeetingAssistanceService,
     MeetingProviderStatus, MeetingTitleResult, can_generate_title,
 };
-use parakeet_domain::meeting_assistance::{
+use jesinia_domain::meeting_assistance::{
     MeetingAssistancePreferences, MeetingProvider, MeetingRoute, NotesTemplate,
 };
 use std::collections::BTreeSet;

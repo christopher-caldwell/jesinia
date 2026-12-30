@@ -3,15 +3,15 @@ use super::{
     owned_audio_settlement::{locking, settlement, stage, staging_path},
     *,
 };
-use parakeet_application::{
+use jesinia_application::{
     cleanup::{CleanupFile, CleanupReview, CleanupScope, CleanupState},
     storage::{
         RetentionPolicySnapshot,
         content::{artifact_inventory::*, inventory::ContentInventoryScope, removal::*},
     },
 };
-use parakeet_domain::storage::RetentionPolicy;
-use parakeet_infrastructure::{
+use jesinia_domain::storage::RetentionPolicy;
+use jesinia_infrastructure::{
     cleanup::StorageGate,
     native::LocalCaptureSourceInspection,
     storage::{LocalProcessingArtifactInspection, LocalRecoveryArtifactInspection},

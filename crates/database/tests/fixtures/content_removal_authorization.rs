@@ -7,7 +7,7 @@ use super::{
     locked_audio_review::{approval, review, service as audio_revalidation},
     *,
 };
-use parakeet_application::{
+use jesinia_application::{
     PersistenceError,
     storage::content::{
         inventory::{
@@ -561,7 +561,7 @@ async fn populated_0023_upgrade_authorizes_long_review_and_preserves_durable_rec
         .unwrap();
     migrate(&library.database).await.unwrap();
     assert_eq!(
-        parakeet_database::verify(&library.database).await.unwrap()["schema_version"],
+        jesinia_database::verify(&library.database).await.unwrap()["schema_version"],
         28
     );
     let worker = service(

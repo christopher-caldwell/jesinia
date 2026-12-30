@@ -2,8 +2,8 @@ use super::{
     owned_audio_review::{ready, review_service},
     *,
 };
-use parakeet_application::storage::content::removal::*;
-use parakeet_infrastructure::{
+use jesinia_application::storage::content::removal::*;
+use jesinia_infrastructure::{
     cleanup::StorageGate, models::ModelFiles, storage::LocalAudioRemovalLocking,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};

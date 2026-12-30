@@ -11,7 +11,7 @@ pub(super) enum ConfirmAction {
 }
 
 #[cfg(target_os = "macos")]
-const SIDEBAR_KEY: &str = "ParakeetSidebarCollapsed";
+const SIDEBAR_KEY: &str = "JesiniaSidebarCollapsed";
 
 pub(super) fn saved_sidebar_state() -> bool {
     #[cfg(target_os = "macos")]
@@ -422,11 +422,9 @@ impl Workbench {
                         self.pending, self.render_peak_ms, self.heartbeat_max_ms
                     )))
                     .children(
-                        parakeet_presentation::capture_health::live_warnings(
-                            &self.meeting_health(),
-                        )
-                        .into_iter()
-                        .map(supporting),
+                        jesinia_presentation::capture_health::live_warnings(&self.meeting_health())
+                            .into_iter()
+                            .map(supporting),
                     )
                     .when_some(
                         self.capture_setup.saved_warning.as_ref(),

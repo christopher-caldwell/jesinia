@@ -1,7 +1,7 @@
 //! Text-only Claude Code and Codex adapters for explicitly authorized meeting work.
 use async_trait::async_trait;
-use parakeet_application::{CapabilityError, meeting_assistance::MeetingTextGeneration};
-use parakeet_domain::meeting_assistance::{MeetingProvider, MeetingRoute};
+use jesinia_application::{CapabilityError, meeting_assistance::MeetingTextGeneration};
+use jesinia_domain::meeting_assistance::{MeetingProvider, MeetingRoute};
 use serde_json::Value;
 use std::{
     env,
@@ -197,7 +197,7 @@ impl InstalledMeetingCli {
 
     fn temporary_directory(&self) -> Result<tempfile::TempDir, CapabilityError> {
         tempfile::Builder::new()
-            .prefix("parakeet-meeting-")
+            .prefix("jesinia-meeting-")
             .tempdir_in("/tmp")
             .map_err(|_| {
                 CapabilityError::message(
@@ -404,7 +404,7 @@ mod tests {
     async fn isolated_claude_and_codex_commands_read_stdin_and_parse_terminal_frames() {
         let (_home, cli) = cli();
         let input = r#"
-case "$PWD" in /tmp/parakeet-meeting-*|/private/tmp/parakeet-meeting-*) ;; *) exit 8;; esac
+case "$PWD" in /tmp/jesinia-meeting-*|/private/tmp/jesinia-meeting-*) ;; *) exit 8;; esac
 case "$*" in *fixture-untrusted-text*) exit 9;; esac
 [ "$(cat)" = '{"transcript":"fixture-untrusted-text"}' ] || exit 10
 "#;

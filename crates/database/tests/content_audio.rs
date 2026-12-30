@@ -1,12 +1,12 @@
-use parakeet_application::{
+use jesinia_application::{
     CapabilityError, LibraryWrites,
     audio_locations::AudioFileIdentityReader,
     capture::CaptureSessionId,
     storage::content::{audio::*, evidence::*, *},
 };
-use parakeet_database::{SqliteStore, create_empty, migrate, open_existing, open_read_only};
-use parakeet_domain::{AudioTrack, ImportBundle, Recording, TrackKind};
-use parakeet_infrastructure::{audio::LocalAudioIdentity, storage::LocalStorageInspection};
+use jesinia_database::{SqliteStore, create_empty, migrate, open_existing, open_read_only};
+use jesinia_domain::{AudioTrack, ImportBundle, Recording, TrackKind};
+use jesinia_infrastructure::{audio::LocalAudioIdentity, storage::LocalStorageInspection};
 use serde_json::json;
 use sqlx::SqlitePool;
 use std::{
@@ -156,7 +156,7 @@ async fn owned_capture_and_media_have_verified_identity_and_distinct_byte_measur
     fs::create_dir_all(media_path.parent().unwrap()).unwrap();
     fs::write(&media_path, b"synthetic downloaded media").unwrap();
     let key = "youtube:abc-123";
-    let media_id = parakeet_domain::stable_id("recording", key);
+    let media_id = jesinia_domain::stable_id("recording", key);
     let media = owned_track(&media_path, &media_id, "video-track", TrackKind::File).await;
     library
         .store
@@ -561,7 +561,7 @@ async fn scoped_lookahead_and_hash_budget_fail_closed() {
         .set_len(MAX_AUDIO_HASH_BYTES + 1)
         .unwrap();
     let meta = fs::metadata(&media_path).unwrap();
-    let media_id = parakeet_domain::stable_id("recording", "youtube:sparse");
+    let media_id = jesinia_domain::stable_id("recording", "youtube:sparse");
     let mut media = reference_track(&media_path, &media_id, "over-budget", TrackKind::File);
     media.provenance = json!({"ownership":"application_owned","content_sha256":"0".repeat(64)});
     media.size_bytes = Some(meta.len());
@@ -826,7 +826,7 @@ impl ContentAudioQueries for BatchQueries {
         &self,
         recording_ids: &[String],
         expected: ContentFactsRevision,
-    ) -> Result<ReadContentAudioInventory, parakeet_application::PersistenceError> {
+    ) -> Result<ReadContentAudioInventory, jesinia_application::PersistenceError> {
         self.store
             .content_audio_inventory(recording_ids, expected)
             .await
@@ -836,7 +836,7 @@ impl ContentAudioQueries for BatchQueries {
         &self,
         after: Option<&str>,
         expected: ContentFactsRevision,
-    ) -> Result<ReadContentAudioReferences, parakeet_application::PersistenceError> {
+    ) -> Result<ReadContentAudioReferences, jesinia_application::PersistenceError> {
         let reads = self
             .reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -864,7 +864,7 @@ impl ContentAudioQueries for BatchQueries {
                     fs::rename(replacement, path).unwrap();
                 }
                 BetweenBatches::Interrupt => {
-                    return Err(parakeet_application::PersistenceError::new(
+                    return Err(jesinia_application::PersistenceError::new(
                         std::io::Error::other("fixture batch interruption"),
                     ));
                 }
@@ -876,7 +876,7 @@ impl ContentAudioQueries for BatchQueries {
 
     async fn current_content_audio_revision(
         &self,
-    ) -> Result<ContentFactsRevision, parakeet_application::PersistenceError> {
+    ) -> Result<ContentFactsRevision, jesinia_application::PersistenceError> {
         self.store.current_content_audio_revision().await
     }
 }

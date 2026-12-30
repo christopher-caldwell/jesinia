@@ -1,6 +1,6 @@
 //! Local NVIDIA Parakeet TDT v3. ModelFiles verifies this exact INT8 export.
 use crate::word_timing::{TokenTiming, timed_words};
-use parakeet_application::CapabilityError;
+use jesinia_application::CapabilityError;
 use parakeet_rs::{ParakeetTDT, TimedToken};
 use serde_json::json;
 use std::path::Path;

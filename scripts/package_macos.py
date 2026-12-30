@@ -15,10 +15,10 @@ import tempfile
 
 
 NAME = "Jesinia"
-BUNDLE_ID = "dev.caldwell.parakeet-local"
+BUNDLE_ID = "dev.caldwell.jesinia"
 MINIMUM_OS = "14.0"
 TARGET = Path("target")
-EXECUTABLES = ("JesiniaDesktop", "jesinia", "parakeet-bridge", "parakeet-model-runtime")
+EXECUTABLES = ("JesiniaDesktop", "jesinia", "jesinia-bridge", "jesinia-model-runtime")
 LICENSES = {
     "LICENSE": "Jesinia.txt",
     "native/fluidaudio/LICENSE": "FluidAudio.txt",
@@ -40,7 +40,7 @@ def run(*args, **kwargs):
 def release_version():
     metadata = json.loads(output("scripts/cargo", "metadata", "--locked", "--no-deps",
                                  "--format-version", "1"))
-    version = next(p["version"] for p in metadata["packages"] if p["name"] == "parakeet-desktop")
+    version = next(p["version"] for p in metadata["packages"] if p["name"] == "jesinia-desktop")
     if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version):
         raise SystemExit("Release versions must be MAJOR.MINOR.PATCH")
     return version

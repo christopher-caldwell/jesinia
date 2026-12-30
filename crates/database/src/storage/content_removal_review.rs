@@ -1,5 +1,5 @@
 use super::{content_removal::SqliteAudioRemovalUnit, *};
-use parakeet_application::storage::content::{
+use jesinia_application::storage::content::{
     inventory::ContentInventoryScope,
     removal::{AudioRemovalRevalidationStore, AudioRemovalRevalidationUnit},
     removal_review::*,

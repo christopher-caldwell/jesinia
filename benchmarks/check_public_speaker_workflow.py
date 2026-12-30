@@ -11,7 +11,7 @@ from pathlib import Path
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("--cli", type=Path, default=Path("target/debug/parakeet"))
+    parser.add_argument("--cli", type=Path, default=Path("target/debug/jesinia"))
     args = parser.parse_args()
     root = args.root.resolve()
     library = root / "library"

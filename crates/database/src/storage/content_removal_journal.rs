@@ -1,5 +1,5 @@
 use super::*;
-use parakeet_application::storage::content::{audio::MAX_AUDIO_TRACKS_PER_RECORDING, removal::*};
+use jesinia_application::storage::content::{audio::MAX_AUDIO_TRACKS_PER_RECORDING, removal::*};
 
 #[async_trait::async_trait]
 impl AudioRemovalJournalQueries for SqliteStore {
@@ -451,7 +451,7 @@ impl AudioPayloadReleaseStore for SqliteStore {
 }
 
 #[async_trait::async_trait]
-impl parakeet_application::storage::content::audio_workflow::RecordingAudioOperations
+impl jesinia_application::storage::content::audio_workflow::RecordingAudioOperations
     for SqliteStore
 {
     async fn current_audio_operation(

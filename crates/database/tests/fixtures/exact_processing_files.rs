@@ -8,7 +8,7 @@ use super::{
     recovery_artifact_inventory::{review_id, save_cleanup, scratch, scratch_stage},
     *,
 };
-use parakeet_application::{
+use jesinia_application::{
     cleanup::CleanupState,
     storage::content::{
         artifact_inventory::{ArtifactNameState, LedgerNamePair, LedgerPhase},

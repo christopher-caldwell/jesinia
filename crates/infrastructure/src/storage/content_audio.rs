@@ -3,7 +3,7 @@ use crate::{
     audio::stream_audio_sha256,
     cleanup::{directory, open_file},
 };
-use parakeet_application::{
+use jesinia_application::{
     CapabilityError,
     capture::CaptureSessionId,
     storage::content::{
@@ -322,7 +322,7 @@ pub(super) fn matches_managed_layout(locator: &ContentAudioLocator, relative: &P
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
                 && locator.track_kind.as_deref() == Some("file")
                 && locator.source_key == format!("youtube:{video}")
-                && parakeet_domain::stable_id("recording", &locator.source_key)
+                && jesinia_domain::stable_id("recording", &locator.source_key)
                     == locator.reference.recording_id
         }
         _ => false,

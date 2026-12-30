@@ -2,8 +2,8 @@ use super::{
     locked_audio_review::{approval, review, service},
     *,
 };
-use parakeet_application::{LibraryQueries, storage::content::removal::*};
-use parakeet_infrastructure::cleanup::StorageGate;
+use jesinia_application::{LibraryQueries, storage::content::removal::*};
+use jesinia_infrastructure::cleanup::StorageGate;
 use std::{os::unix::fs::PermissionsExt, time::Duration};
 use tokio::sync::oneshot;
 

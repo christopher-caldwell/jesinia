@@ -2,7 +2,7 @@
 use super::{evidence::ContentFactsRevision, validate_recording_id};
 use crate::PersistenceError;
 use async_trait::async_trait;
-use parakeet_domain::ValidationError;
+use jesinia_domain::ValidationError;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 

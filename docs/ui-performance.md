@@ -6,7 +6,7 @@ Build with `CARGO_BUILD_JOBS=2 scripts/build-app --release --performance`. The d
 
 ```
 python3 scripts/ui-performance.py prepare --out .local/performance/trial
-PARAKEET_PERFORMANCE_DIR="$PWD/.local/performance/trial" scripts/run-desktop <isolated-existing-data-root>
+JESINIA_PERFORMANCE_DIR="$PWD/.local/performance/trial" scripts/run-desktop <isolated-existing-data-root>
 python3 scripts/ui-performance.py record --out .local/performance/trial \
   --pid <app-pid> --binary '<absolute-bundle>/Contents/MacOS/JesiniaDesktop' \
   --data-root <isolated-existing-data-root> --label baseline
@@ -17,7 +17,7 @@ python3 scripts/ui-performance.py stop --out .local/performance/trial
 python3 scripts/ui-performance.py report --out .local/performance/trial
 ```
 
-The recorder observes; phase commands do not perform UI actions. Native scrolling, navigation, finding and processing use the actual application controls. `PARAKEET_APP_BUNDLE` selects a preserved benchmark bundle when using `scripts/run-desktop`. It does not change database provisioning rules. `scripts/prepare-ui-fixture.py --directory <new-path>` generates a deterministic 2,000-segment transcript without audio or identities; import it through the ordinary `meetings import` operation.
+The recorder observes; phase commands do not perform UI actions. Native scrolling, navigation, finding and processing use the actual application controls. `JESINIA_APP_BUNDLE` selects a preserved benchmark bundle when using `scripts/run-desktop`. It does not change database provisioning rules. `scripts/prepare-ui-fixture.py --directory <new-path>` generates a deterministic 2,000-segment transcript without audio or identities; import it through the ordinary `meetings import` operation.
 
 Use the same window dimensions, data snapshot, page, text, model settings and scroll sequence on both builds. Mark idle, open, repeated down/up scrolling, find, inference and post-close phases. Wait for content and allow multiple resource samples. Repeat captures; warm filesystem/font caches, host load and trial order can affect the result. The harness is intended for targeted diagnosis, not an automatic release verdict.
 
@@ -53,7 +53,7 @@ The resource sampler explicitly retained one baseline and three candidate read f
 
 Native regression checks covered page 41–80, multiline save, an editor scrolled offscreen while retaining focus, correction-aware search and Undo. They found and repaired stale cached matches when Escape or the Find button cleared the field programmatically. Both dismissal paths were rechecked in the final release. Variable-height wrapping and scrolling were also checked at approximately 920 points wide. Only isolated synthetic content was edited. Full cross-row selection and VoiceOver coverage remain open.
 
-A follow-up removes the application's permanent 100 ms activity timer. The loop starts with work, shuts down after completion, and restarts for later work. Settled idle performs no activity ticks or diagnostic JSON construction. An already scheduled final timer can drain within one interval after a short operation. Explicit `PARAKEET_UI_METRICS` observation intentionally keeps the diagnostic loop alive, with at most one asynchronous file write in flight. Capturing, dictation and model-progress feedback retain their active refresh path; actual microphone behavior was not newly exercised.
+A follow-up removes the application's permanent 100 ms activity timer. The loop starts with work, shuts down after completion, and restarts for later work. Settled idle performs no activity ticks or diagnostic JSON construction. An already scheduled final timer can drain within one interval after a short operation. Explicit `JESINIA_UI_METRICS` observation intentionally keeps the diagnostic loop alive, with at most one asynchronous file write in flight. Capturing, dictation and model-progress feedback retain their active refresh path; actual microphone behavior was not newly exercised.
 
 The [idle follow-up report](../benchmarks/results/2026-10-27-native-idle.json) contains two 25-second ordinary-release observations of the same quiet public transcript in the personal library. Process interrupt wakeups changed from 153.62/s to 144.51/s; CPU from 1.40% to 1.27% of one logical CPU. Memory was approximately 67–69 MiB. Package-idle wakeups increased in the later observation, which depends on other host work. These short sequential samples support a modest reduction in polling, not a battery-life or energy-saving percentage. The pinned macOS GPUI display-link implementation remains subscribed while a visible window is active, so residual regular callbacks require a separate framework-level investigation.
 
@@ -84,7 +84,7 @@ for count in 60 2000; do
 done
 python3 scripts/ui-performance.py prepare --out "$trial/run"
 touch "$trial/run/replay-fixture"
-PARAKEET_APP_BUNDLE="$bundle" PARAKEET_PERFORMANCE_DIR="$trial/run" \
+JESINIA_APP_BUNDLE="$bundle" JESINIA_PERFORMANCE_DIR="$trial/run" \
   scripts/run-desktop "$trial/lib" &
 pid=$!
 sleep 1
@@ -161,7 +161,7 @@ Ordinary release Library footprint medians were 65.7 MB before and 61.3 MB after
 
 ### Text-only meeting replay
 
-For an isolated two-record benchmark, the marker can instead contain a JSON pair of segment counts, smaller first. Use distinct fixture IDs of the form `parakeet-ui-performance-v1-<count>`. The driver checks those identities, uses a generic twelve-character English search and the report checks the observed segment counts. Keep private artifacts, database files and raw traces outside version control.
+For an isolated two-record benchmark, the marker can instead contain a JSON pair of segment counts, smaller first. Use distinct fixture IDs of the form `jesinia-ui-performance-v1-<count>`. The driver checks those identities, uses a generic twelve-character English search and the report checks the observed segment counts. Keep private artifacts, database files and raw traces outside version control.
 
 Eight original MacParakeet meeting sidecars were ranked by whitespace-delimited transcript word count. This measures text volume independently of capture gaps. A disposable library contained the longest text (9,678 words, 643 segments) and a combined copy with the second longest (17,018 words, 1,338 segments total). The second timeline started at an offset of the first meeting's last end time plus one second. Titles and IDs were synthetic, speaker IDs were mapped to neutral labels, and no audio or model data was copied. Text and timings were compared segment by segment after import. All eight source sidecars retained their hashes and modification times. This measures reading imported transcripts, excluding transcription, playback, word evidence and inference.
 

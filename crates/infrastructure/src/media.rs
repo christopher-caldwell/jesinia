@@ -1,6 +1,6 @@
 use crate::executables::{media_tool, media_tool_error};
-use parakeet_application::{CapabilityError, MediaImport, RecordingSource};
-use parakeet_domain::ImportBundle;
+use jesinia_application::{CapabilityError, MediaImport, RecordingSource};
+use jesinia_domain::ImportBundle;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -52,7 +52,7 @@ fn youtube_id(value: &str) -> Result<String, CapabilityError> {
 }
 
 fn youtube_recording_id(id: &str) -> String {
-    parakeet_domain::stable_id("recording", &format!("youtube:{id}"))
+    jesinia_domain::stable_id("recording", &format!("youtube:{id}"))
 }
 
 impl YouTubeMedia {
@@ -74,7 +74,7 @@ impl YouTubeMedia {
         )
         .await
         .map_err(CapabilityError::new)?
-        .map_err(|error| media_tool_error(error, "yt-dlp", "PARAKEET_YT_DLP"))?;
+        .map_err(|error| media_tool_error(error, "yt-dlp", "JESINIA_YT_DLP"))?;
         if !out.status.success() {
             return Err(CapabilityError::message(format!(
                 "yt-dlp metadata failed: {}",
@@ -136,7 +136,7 @@ impl MediaImport for YouTubeMedia {
             )
         })?;
         let output = dir.join("source.%(ext)s");
-        let ffmpeg = media_tool("ffmpeg", "PARAKEET_FFMPEG");
+        let ffmpeg = media_tool("ffmpeg", "JESINIA_FFMPEG");
         let mut command = Command::new(&self.executable);
         if ffmpeg.is_absolute() {
             command.arg("--ffmpeg-location").arg(ffmpeg);
@@ -184,7 +184,7 @@ impl MediaImport for YouTubeMedia {
         bundle.original = metadata.clone();
         for t in &mut bundle.tracks {
             t.recording_id = recording_id.clone();
-            t.id = parakeet_domain::stable_id("track", &format!("{recording_id}:file"));
+            t.id = jesinia_domain::stable_id("track", &format!("{recording_id}:file"));
             t.provenance["ownership"] = json!("application_owned");
         }
         tokio::fs::write(

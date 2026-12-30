@@ -1,7 +1,7 @@
 //! Remove only reviewed, attributable names under the held exact-review guards.
 use super::*;
 use crate::cleanup::{components, directory};
-use parakeet_application::storage::content::artifact_inventory::ArtifactNameState;
+use jesinia_application::storage::content::artifact_inventory::ArtifactNameState;
 
 impl LocalExactAccess {
     pub(super) async fn check_transcript_names(

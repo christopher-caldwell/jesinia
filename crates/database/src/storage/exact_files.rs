@@ -1,6 +1,6 @@
 use super::*;
 use futures_util::TryStreamExt;
-use parakeet_application::storage::content::{
+use jesinia_application::storage::content::{
     artifact_inventory::{ArtifactLedger, ArtifactLedgerCursor},
     audio::ContentAudioInventory,
     exact_files::*,

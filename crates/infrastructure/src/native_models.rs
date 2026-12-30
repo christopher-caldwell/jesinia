@@ -1,6 +1,6 @@
 use crate::{audio, models::ModelFiles, priority::ModelTurn};
-use parakeet_application::{processing::*, *};
-use parakeet_domain::*;
+use jesinia_application::{processing::*, *};
+use jesinia_domain::*;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ pub struct NemotronJob<'a> {
     pub duration: i64,
     pub started: Instant,
     pub executable: &'a std::path::Path,
-    pub control: &'a parakeet_application::processing_control::ProcessingControl,
+    pub control: &'a jesinia_application::processing_control::ProcessingControl,
     pub turn: &'a mut ModelTurn,
 }
 pub fn nemotron(job: NemotronJob<'_>) -> Result<EngineOutput, CapabilityError> {
@@ -33,7 +33,7 @@ pub fn nemotron(job: NemotronJob<'_>) -> Result<EngineOutput, CapabilityError> {
     let scratch = models.root.join("work").join(&run.id);
     std::fs::create_dir_all(&scratch).map_err(CapabilityError::new)?;
     let pcm = scratch.join("audio.f32");
-    use parakeet_application::processing_control::ProcessingStage;
+    use jesinia_application::processing_control::ProcessingStage;
     control.check()?;
     control.publish(ProcessingStage::Decoding, 0, Some(duration), 0, None);
     let decoded = Instant::now();
@@ -123,7 +123,7 @@ fn yielding_runtime(
     executable: &std::path::Path,
     options: &std::path::Path,
     duration: i64,
-    control: &parakeet_application::processing_control::ProcessingControl,
+    control: &jesinia_application::processing_control::ProcessingControl,
 ) -> Result<Vec<u8>, CapabilityError> {
     loop {
         turn.yield_to_dictation(&identity)?;
@@ -141,10 +141,10 @@ async fn supervised_runtime(
     executable: &std::path::Path,
     options: &std::path::Path,
     duration: i64,
-    control: &parakeet_application::processing_control::ProcessingControl,
+    control: &jesinia_application::processing_control::ProcessingControl,
     turn: &ModelTurn,
 ) -> Result<Option<Vec<u8>>, CapabilityError> {
-    use parakeet_application::processing_control::ProcessingStage;
+    use jesinia_application::processing_control::ProcessingStage;
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
     let mut child = tokio::process::Command::new(executable)
@@ -264,7 +264,7 @@ async fn supervised_runtime(
 mod tests {
     use super::*;
     use crate::priority::{PriorityReservation, select_reservation};
-    use parakeet_application::processing_control::{ModelPriority, ProcessingControl};
+    use jesinia_application::processing_control::{ModelPriority, ProcessingControl};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 

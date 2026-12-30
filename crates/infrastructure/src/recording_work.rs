@@ -1,6 +1,6 @@
 use crate::cleanup::{directory, observation::open_root, open_file};
 use async_trait::async_trait;
-use parakeet_application::{
+use jesinia_application::{
     CapabilityError,
     recording_work::{
         RecordingWorkAccess, RecordingWorkError, RecordingWorkLease, RecordingWorkOwnership,

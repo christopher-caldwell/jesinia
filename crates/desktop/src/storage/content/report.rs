@@ -1,9 +1,9 @@
 use super::*;
-use parakeet_application::storage::content::{
+use jesinia_application::storage::content::{
     evidence::{RetentionRecordingCategory, RetentionRecordingTime},
     preview::{ContentPreviewBlocker, ContentPreviewRecording},
 };
-use parakeet_domain::storage::content::{ContentRetentionDecision, ContentRetentionReason};
+use jesinia_domain::storage::content::{ContentRetentionDecision, ContentRetentionReason};
 use std::collections::BTreeSet;
 
 impl Workbench {

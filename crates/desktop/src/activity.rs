@@ -163,7 +163,7 @@ impl Workbench {
             (Some(stop), progress)
                 if stop.load(Ordering::SeqCst)
                     || progress == Some(MeetingCaptureProgress::Saving)
-                    || parakeet_presentation::capture_health::native_finishing(
+                    || jesinia_presentation::capture_health::native_finishing(
                         &self.meeting_health(),
                     ) =>
             {
@@ -198,7 +198,7 @@ impl Workbench {
             failed: self.last_error.is_some(),
             recovery_attention: self.capture_recovery.needs_attention(),
             capture_attention: self.capture_setup.saved_warning.is_some()
-                || !parakeet_presentation::capture_health::live_warnings(&self.meeting_health())
+                || !jesinia_presentation::capture_health::live_warnings(&self.meeting_health())
                     .is_empty(),
             enable_dictation: self.can_enable_dictation(),
             disable_dictation: self.can_disable_dictation(),

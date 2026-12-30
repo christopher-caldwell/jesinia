@@ -1,5 +1,5 @@
 use super::*;
-use parakeet_application::{
+use jesinia_application::{
     capture::CaptureSessionId,
     storage::content::capture_inventory::{CaptureInventoryAnchor, CaptureInventoryQueries},
 };

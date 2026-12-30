@@ -4,13 +4,13 @@ mod discard_preview;
 use discard_preview::discard_preview;
 
 use async_trait::async_trait;
-use parakeet_application::{
+use jesinia_application::{
     analysis::*, audio_locations::*, capture::*, meeting::*, processing::*, processing_control::*,
     speakers::*, *,
 };
-use parakeet_database::*;
-use parakeet_domain::{recognition::MatchPolicy, *};
-use parakeet_infrastructure::{
+use jesinia_database::*;
+use jesinia_domain::{recognition::MatchPolicy, *};
+use jesinia_infrastructure::{
     audio::LocalAudioIdentity, jobs::FileProcessingOwnership, native::NativeBridge,
 };
 use serde_json::json;
@@ -283,9 +283,7 @@ impl Fixture {
             engine.clone(),
             models.clone(),
             store.clone(),
-            Arc::new(
-                parakeet_infrastructure::recording_work::LocalRecordingWorkOwnership::new(&db),
-            ),
+            Arc::new(jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(&db)),
         ));
         let analysis = Arc::new(MeetingAnalysisService::new(
             store.clone(),
@@ -340,7 +338,7 @@ impl Fixture {
     }
 
     fn native_capture(&self) -> Arc<CaptureService> {
-        use parakeet_infrastructure::cleanup::{GuardedAudioWrites, StorageGate};
+        use jesinia_infrastructure::cleanup::{GuardedAudioWrites, StorageGate};
         use std::os::unix::fs::PermissionsExt;
 
         let bridge = self.tmp.path().join("fixture-bridge");
@@ -367,7 +365,7 @@ fn native_meeting_input(microphone: bool, analysis: bool) -> RecordMeetingInput 
             microphone_uid: microphone.then(|| "fixture-mic".into()),
             system_audio: true,
             title: "Fixture".into(),
-            duration: parakeet_application::capture::CaptureDuration::Timed { maximum_seconds: 1 },
+            duration: jesinia_application::capture::CaptureDuration::Timed { maximum_seconds: 1 },
             app_fallback_title: false,
             final_transcription: None,
             release: None,
@@ -399,7 +397,7 @@ async fn capture_and_save_returns_durable_evidence_before_inference() {
     assert!(saved.pending_work);
     assert_eq!(
         saved.stop_reason,
-        Some(parakeet_application::capture::CaptureStopReason::UserStop)
+        Some(jesinia_application::capture::CaptureStopReason::UserStop)
     );
     assert!(saved.warnings.is_empty());
     assert!(f.engine.calls.lock().unwrap().is_empty());
@@ -706,7 +704,7 @@ async fn partial_source_resume_keeps_coherent_publication_and_no_duplicate_compl
     );
     let detail = f.store.detail("r").await.unwrap().unwrap();
     assert_eq!(detail.segments, f.bundle.segments);
-    use parakeet_application::transcripts::{CandidateState, TranscriptCandidateQueries};
+    use jesinia_application::transcripts::{CandidateState, TranscriptCandidateQueries};
     let candidate = f.store.transcript_candidate("r").await.unwrap().unwrap();
     assert_eq!(candidate.state, CandidateState::Ready);
     assert_eq!(
@@ -724,7 +722,7 @@ async fn partial_source_resume_keeps_coherent_publication_and_no_duplicate_compl
     let library = LibraryService::new(
         f.store.clone(),
         f.store.clone(),
-        Arc::new(parakeet_infrastructure::artifacts::MacParakeetArtifacts),
+        Arc::new(jesinia_infrastructure::artifacts::MacParakeetArtifacts),
     );
     assert_eq!(
         library.export_text("r").await.unwrap().trim(),
@@ -888,7 +886,7 @@ impl AudioCapture for Capture {
         &self,
         request: &CaptureRecordingInput,
         _: Arc<AtomicBool>,
-    ) -> Result<parakeet_application::capture::CapturedAudio, CapabilityError> {
+    ) -> Result<jesinia_application::capture::CapturedAudio, CapabilityError> {
         assert!(
             request
                 .final_transcription
@@ -897,7 +895,7 @@ impl AudioCapture for Capture {
                 .speaker_analysis
                 .is_some()
         );
-        Ok(parakeet_application::capture::CapturedAudio {
+        Ok(jesinia_application::capture::CapturedAudio {
             bundle: self.bundle.clone(),
             lease: Box::new(FixtureCaptureLease),
         })
@@ -915,7 +913,7 @@ async fn after_stop_intent_preflights_and_completes_shared_workflow() {
                     microphone_uid: None,
                     system_audio: true,
                     title: "Synthetic meeting".into(),
-                    duration: parakeet_application::capture::CaptureDuration::Timed {
+                    duration: jesinia_application::capture::CaptureDuration::Timed {
                         maximum_seconds: 1,
                     },
                     app_fallback_title: false,
@@ -966,7 +964,7 @@ async fn after_stop_analysis_failure_can_resume_through_finalization() {
                     microphone_uid: None,
                     system_audio: true,
                     title: "Synthetic meeting".into(),
-                    duration: parakeet_application::capture::CaptureDuration::Timed {
+                    duration: jesinia_application::capture::CaptureDuration::Timed {
                         maximum_seconds: 1,
                     },
                     app_fallback_title: false,
@@ -1052,7 +1050,7 @@ async fn explicit_matching_can_suggest_fixture_identity_without_creating_more_ex
 }
 #[tokio::test]
 async fn wrong_model_role_refuses_capture_and_pending_analysis_protects_processing_files() {
-    use parakeet_application::storage::StorageQueries;
+    use jesinia_application::storage::StorageQueries;
     let f = Fixture::new(false, false).await;
     f.models.wrong.store(true, Ordering::SeqCst);
     assert!(
@@ -1063,7 +1061,7 @@ async fn wrong_model_role_refuses_capture_and_pending_analysis_protects_processi
                         microphone_uid: None,
                         system_audio: true,
                         title: "Synthetic meeting".into(),
-                        duration: parakeet_application::capture::CaptureDuration::Timed {
+                        duration: jesinia_application::capture::CaptureDuration::Timed {
                             maximum_seconds: 1
                         },
                         app_fallback_title: false,
@@ -1090,7 +1088,7 @@ async fn wrong_model_role_refuses_capture_and_pending_analysis_protects_processi
                         microphone_uid: None,
                         system_audio: true,
                         title: "Synthetic meeting".into(),
-                        duration: parakeet_application::capture::CaptureDuration::Timed {
+                        duration: jesinia_application::capture::CaptureDuration::Timed {
                             maximum_seconds: 1
                         },
                         app_fallback_title: false,
@@ -1132,7 +1130,7 @@ async fn wrong_model_role_refuses_capture_and_pending_analysis_protects_processi
 }
 #[tokio::test]
 async fn cancellation_settles_analysis_as_interrupted_and_resume_reuses_prior_work() {
-    use parakeet_application::processing_control::RunControlWrites;
+    use jesinia_application::processing_control::RunControlWrites;
     let f = Fixture::new(false, true).await;
     f.engine.delay.store(true, Ordering::SeqCst);
     let analysis = f.analysis.clone();
@@ -1158,7 +1156,7 @@ async fn cancellation_settles_analysis_as_interrupted_and_resume_reuses_prior_wo
 }
 #[tokio::test]
 async fn abandoned_source_is_recovered_on_resume_only_after_its_lease_ends() {
-    use parakeet_application::{
+    use jesinia_application::{
         jobs::{ProcessingOwnership, ProcessingQueries},
         transcripts::{CandidateRunOwner, TranscriptCandidateWrites},
     };
@@ -1303,7 +1301,7 @@ async fn analysis_and_explicit_retranscription_follow_the_meeting_choice() {
 
 #[tokio::test]
 async fn youtube_uses_meeting_weights_without_enabling_meeting_assistance() {
-    use parakeet_application::{
+    use jesinia_application::{
         processing::{ProcessingError, TranscribeRecordingError},
         transcripts::TranscriptCandidateQueries,
     };
@@ -1311,7 +1309,7 @@ async fn youtube_uses_meeting_weights_without_enabling_meeting_assistance() {
     let mut f = Fixture::new(false, false).await;
     f.bundle.recording.source_kind = "youtube".into();
     f.store.import(&f.bundle).await.unwrap();
-    assert!(!parakeet_application::meeting_assistance::is_meeting(
+    assert!(!jesinia_application::meeting_assistance::is_meeting(
         &f.bundle.recording
     ));
     for (choice, model, expected) in [
@@ -1393,14 +1391,14 @@ async fn only_always_ready_warms_and_a_local_save_applies_at_once() {
 
 #[tokio::test]
 async fn staged_analysis_runs_embeddings_without_changing_current_attribution_or_corrections() {
-    use parakeet_application::transcripts::{CandidateState, TranscriptCandidateQueries};
+    use jesinia_application::transcripts::{CandidateState, TranscriptCandidateQueries};
     let f = Fixture::new(false, false).await;
     f.import_without_transcript().await;
     let first = f.analysis.analyze(f.input()).await.unwrap();
     let library = LibraryService::new(
         f.store.clone(),
         f.store.clone(),
-        Arc::new(parakeet_infrastructure::artifacts::MacParakeetArtifacts),
+        Arc::new(jesinia_infrastructure::artifacts::MacParakeetArtifacts),
     );
     let published = library.show("r").await.unwrap();
     assert_eq!(published.attributions.len(), 1);
@@ -1493,7 +1491,7 @@ impl MeetingAnalysisWrites for LostAsrCheckpoint {
 
 #[tokio::test]
 async fn analysis_reopens_missing_checkpoints_before_and_after_candidate_consumption() {
-    use parakeet_application::transcripts::{
+    use jesinia_application::transcripts::{
         TranscriptCandidateQueries, TranscriptSelectionQueries,
     };
     for committed in [1, 2] {
@@ -1514,7 +1512,7 @@ async fn analysis_reopens_missing_checkpoints_before_and_after_candidate_consump
                 f.models.clone(),
                 f.store.clone(),
                 Arc::new(
-                    parakeet_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
+                    jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
                         &f.tmp.path().join("db"),
                     ),
                 ),
@@ -1581,7 +1579,7 @@ async fn analysis_reopens_missing_checkpoints_before_and_after_candidate_consump
                 f.models.clone(),
                 reopened.clone(),
                 Arc::new(
-                    parakeet_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
+                    jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
                         &f.tmp.path().join("db"),
                     ),
                 ),
@@ -1615,7 +1613,7 @@ async fn analysis_reopens_missing_checkpoints_before_and_after_candidate_consump
 
 #[tokio::test]
 async fn analysis_recovers_accepted_sources_after_restore_and_refuses_discard_after_reopen() {
-    use parakeet_application::transcripts::*;
+    use jesinia_application::transcripts::*;
 
     for decision in [CandidateDecision::Accept, CandidateDecision::Discard] {
         let f = Fixture::new(true, true).await;
@@ -1634,7 +1632,7 @@ async fn analysis_recovers_accepted_sources_after_restore_and_refuses_discard_af
                 f.models.clone(),
                 f.store.clone(),
                 Arc::new(
-                    parakeet_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
+                    jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
                         &f.tmp.path().join("db"),
                     ),
                 ),
@@ -1702,7 +1700,7 @@ async fn analysis_recovers_accepted_sources_after_restore_and_refuses_discard_af
                 f.models.clone(),
                 reopened.clone(),
                 Arc::new(
-                    parakeet_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
+                    jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
                         &f.tmp.path().join("db"),
                     ),
                 ),
@@ -1750,8 +1748,8 @@ async fn analysis_recovers_accepted_sources_after_restore_and_refuses_discard_af
 
 #[tokio::test]
 async fn notes_follow_effective_current_after_staging_decisions_attribution_and_restore() {
-    use parakeet_application::{meeting_assistance::*, transcripts::*};
-    use parakeet_domain::meeting_assistance::*;
+    use jesinia_application::{meeting_assistance::*, transcripts::*};
+    use jesinia_domain::meeting_assistance::*;
     use serde_json::Value;
 
     #[derive(Default)]
@@ -1779,7 +1777,7 @@ async fn notes_follow_effective_current_after_staging_decisions_attribution_and_
     let library = Arc::new(LibraryService::new(
         f.store.clone(),
         f.store.clone(),
-        Arc::new(parakeet_infrastructure::artifacts::MacParakeetArtifacts),
+        Arc::new(jesinia_infrastructure::artifacts::MacParakeetArtifacts),
     ));
     let provider = Arc::new(Provider::default());
     let assistance = MeetingAssistanceService::new(
@@ -1789,7 +1787,7 @@ async fn notes_follow_effective_current_after_staging_decisions_attribution_and_
         f.store.clone(),
         provider.clone(),
         Arc::new(
-            parakeet_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
+            jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
                 &f.tmp.path().join("db"),
             ),
         ),

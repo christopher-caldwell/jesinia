@@ -1,8 +1,8 @@
 use super::*;
 use async_trait::async_trait;
-use parakeet_application::jobs::{ProcessingQueries, RecoveryWrites};
-use parakeet_application::processing::RunWrites;
-use parakeet_application::transcripts::TRANSCRIPT_CANDIDATE_KEY;
+use jesinia_application::jobs::{ProcessingQueries, RecoveryWrites};
+use jesinia_application::processing::RunWrites;
+use jesinia_application::transcripts::TRANSCRIPT_CANDIDATE_KEY;
 use sqlx::SqliteConnection;
 
 pub(crate) mod candidates;
@@ -11,14 +11,14 @@ impl ProcessingQueries for SqliteStore {
     async fn control_state(
         &self,
         id: &str,
-    ) -> Result<Option<parakeet_application::processing_control::RunControlState>, PersistenceError>
+    ) -> Result<Option<jesinia_application::processing_control::RunControlState>, PersistenceError>
     {
         Ok(sqlx::query_file!("src/runs/control.sql", id)
             .fetch_optional(&self.pool)
             .await
             .map_err(PersistenceError::new)?
             .map(
-                |r| parakeet_application::processing_control::RunControlState {
+                |r| jesinia_application::processing_control::RunControlState {
                     status: r.status,
                     cancellation_requested_at: r.cancellation_requested_at,
                 },
@@ -155,11 +155,11 @@ async fn insert_run_segments(
 }
 
 #[async_trait]
-impl parakeet_application::processing_control::RunControlWrites for SqliteStore {
+impl jesinia_application::processing_control::RunControlWrites for SqliteStore {
     async fn save_progress(
         &self,
         id: &str,
-        p: &parakeet_application::processing_control::RunProgress,
+        p: &jesinia_application::processing_control::RunProgress,
     ) -> Result<bool, PersistenceError> {
         let data = encode(p)?;
         Ok(sqlx::query_file!("src/runs/progress.sql", id, data)

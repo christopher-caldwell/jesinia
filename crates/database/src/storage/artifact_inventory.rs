@@ -1,5 +1,5 @@
 use super::*;
-use parakeet_application::storage::content::{
+use jesinia_application::storage::content::{
     artifact_inventory::*, evidence::ContentFactsRevision,
 };
 
@@ -99,7 +99,7 @@ pub(super) async fn read_cleanup_ledger_page(
     };
     for row in rows {
         if let (Some(review), Some(ordinals)) = (row.review, row.ordinals) {
-            let decoded = decode::<parakeet_application::cleanup::CleanupReview>(&review)
+            let decoded = decode::<jesinia_application::cleanup::CleanupReview>(&review)
                 .and_then(|review| Ok((review, decode::<Vec<usize>>(&ordinals)?)));
             match decoded {
                 Ok((review, matching_ordinals)) if review.id == row.id => {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::capture_view::{radio_listener, radio_mark, recording_radio};
 use gpui_base::RadioGroup;
-use parakeet_application::DictationResidency;
+use jesinia_application::DictationResidency;
 
 /// A model preference saved from Settings.
 #[derive(Clone)]

@@ -1,5 +1,5 @@
 //! Shared disposable owned-audio fixtures for compiled CLI and headless GPUI.
-use parakeet_application::{
+use jesinia_application::{
     LibraryWrites,
     audio_locations::AudioFileIdentityReader,
     capture::CaptureSessionId,
@@ -10,12 +10,12 @@ use parakeet_application::{
     storage::content::{audio_workflow::AudioReviewSelection, removal::*},
     transcripts::*,
 };
-use parakeet_database::SqliteStore;
-use parakeet_domain::{
+use jesinia_database::SqliteStore;
+use jesinia_domain::{
     AudioTrack, ImportBundle, ProcessingRun, Recording, TrackKind, TranscriptSegment,
     gestures::InsertionTarget,
 };
-use parakeet_infrastructure::{audio::LocalAudioIdentity, storage::LocalAudioRemovalLocking};
+use jesinia_infrastructure::{audio::LocalAudioIdentity, storage::LocalAudioRemovalLocking};
 use serde_json::json;
 use std::{
     fs,
@@ -53,7 +53,7 @@ async fn seed_inner(
     external: Option<&Path>,
     pcm: bool,
 ) -> AudioFixture {
-    let session = CaptureSessionId::parse(&parakeet_application::new_id()).unwrap();
+    let session = CaptureSessionId::parse(&jesinia_application::new_id()).unwrap();
     let media = mode == "youtube";
     let failed = mode == "failed-dictation";
     let capture_mode = if failed { "dictation" } else { mode };
@@ -63,7 +63,7 @@ async fn seed_inner(
         session.source_key()
     };
     let recording = if media {
-        parakeet_domain::stable_id("recording", &source_key)
+        jesinia_domain::stable_id("recording", &source_key)
     } else {
         session.recording_id()
     };
@@ -174,7 +174,7 @@ async fn seed_inner(
             duration_ms: None,
             word_timestamps: false,
         };
-        let run_id = parakeet_application::new_id();
+        let run_id = jesinia_application::new_id();
         let mut run = store.start_candidate_run(
             &owner,
             &ProcessingRun {
@@ -256,7 +256,7 @@ pub async fn stop_after_first_move(
 ) {
     let locking = Arc::new(LocalAudioRemovalLocking::new(
         root.into(),
-        root.join("parakeet.db"),
+        root.join("jesinia.db"),
     ));
     let worker = LockedAudioRemovalService::new(store.clone(), locking);
     let approval = ApprovedAudioRemoval {

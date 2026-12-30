@@ -1,7 +1,7 @@
 use super::*;
 use crate::transcript_review::transcript_control;
-use parakeet_application::transcripts::*;
-use parakeet_domain::corrections::{CorrectionEventState, SpeakerOverride};
+use jesinia_application::transcripts::*;
+use jesinia_domain::corrections::{CorrectionEventState, SpeakerOverride};
 
 const TARGET_PAGE_SIZE: usize = 20;
 

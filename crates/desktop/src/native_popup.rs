@@ -11,7 +11,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "ParakeetPopupSelection"]
+    #[name = "JesiniaPopupSelection"]
     #[ivars = Cell<Option<usize>>]
     struct PopupSelection;
 

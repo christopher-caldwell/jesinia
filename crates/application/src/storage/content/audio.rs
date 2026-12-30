@@ -2,7 +2,7 @@
 use super::evidence::{ContentFactsPage, ContentFactsRevision, MAX_CONTENT_FACTS_PAGE};
 use crate::{CapabilityError, PersistenceError};
 use async_trait::async_trait;
-use parakeet_domain::ValidationError;
+use jesinia_domain::ValidationError;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Arc};
 

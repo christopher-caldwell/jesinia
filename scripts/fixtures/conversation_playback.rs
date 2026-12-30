@@ -1,5 +1,5 @@
 //! Synthetic local fixtures. The test output helper consumes PCM without a device.
-use parakeet_application::capture::CaptureSessionId;
+use jesinia_application::capture::CaptureSessionId;
 use serde_json::json;
 use std::{
     fs,
@@ -66,7 +66,7 @@ pub fn native_folder(
     system_ms: u32,
     turns: usize,
 ) -> NativeFixture {
-    let session = CaptureSessionId::parse(&parakeet_application::new_id()).unwrap();
+    let session = CaptureSessionId::parse(&jesinia_application::new_id()).unwrap();
     let directory = root.join("captures").join(session.as_str());
     fs::create_dir_all(&directory).unwrap();
     // FFprobe sniffs the PCM container. The native naming and alignment
@@ -137,9 +137,9 @@ with (base / 'heard.pcm').open('wb') as output:
     path
 }
 
-pub async fn load_native(store: &parakeet_database::SqliteStore, fixture: &NativeFixture) -> bool {
-    use parakeet_application::{LibraryWrites, RecordingSource};
-    let result = parakeet_infrastructure::artifacts::MacParakeetArtifacts
+pub async fn load_native(store: &jesinia_database::SqliteStore, fixture: &NativeFixture) -> bool {
+    use jesinia_application::{LibraryWrites, RecordingSource};
+    let result = jesinia_infrastructure::artifacts::MacParakeetArtifacts
         .discover(&fixture.directory)
         .await
         .unwrap();

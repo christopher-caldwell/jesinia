@@ -6,7 +6,7 @@ use super::{
     exact_owned_files::gate,
     *,
 };
-use parakeet_application::{
+use jesinia_application::{
     AudioPlayback, LibraryQueries, LocalModels, ModelInfo, ModelSelection, PersistenceError,
     PlaybackService,
     processing::{EmbeddingOutput, EmbeddingRequest, VoiceEmbeddings},
@@ -14,7 +14,7 @@ use parakeet_application::{
     speakers::*,
     storage::content::{inventory::ContentInventoryScope::*, removal_review::*},
 };
-use parakeet_infrastructure::recording_work::LocalRecordingWorkOwnership;
+use jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership;
 use std::time::Duration;
 use tokio::sync::Notify;
 

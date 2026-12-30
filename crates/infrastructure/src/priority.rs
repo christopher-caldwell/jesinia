@@ -3,7 +3,7 @@
 //! the operating system releases it if the holder dies.
 use crate::models::{ModelFiles, ModelLease};
 use async_trait::async_trait;
-use parakeet_application::{
+use jesinia_application::{
     CapabilityError,
     processing_control::{ModelPriority, ProcessingControl},
     reservation::{EngineReservation, ReservationGuard},
@@ -228,8 +228,8 @@ impl PriorityReservation for FaultyReservation {
     }
 }
 
-pub const ADAPTER_SETTING: &str = "PARAKEET_RESERVATION";
-pub const FAULTS_SETTING: &str = "PARAKEET_RESERVATION_FAULTS";
+pub const ADAPTER_SETTING: &str = "JESINIA_RESERVATION";
+pub const FAULTS_SETTING: &str = "JESINIA_RESERVATION_FAULTS";
 /// Names every refused setting. Values are never repeated.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]

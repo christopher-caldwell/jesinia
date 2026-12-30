@@ -1,5 +1,5 @@
 use super::*;
-use parakeet_application::storage::content::{
+use jesinia_application::storage::content::{
     ContentRetentionPolicySnapshot, ContentRetentionService, SaveContentRetentionPolicyError,
     audio::ContentAudioService,
     automatic::{
@@ -10,11 +10,11 @@ use parakeet_application::storage::content::{
     preview::{ContentPreviewService, ContentRetentionPreview, ReadContentPreviewError},
     removal_review::{ContentRemovalReviewPlanner, ContentRemovalReviewService},
 };
-use parakeet_domain::storage::content::{
+use jesinia_domain::storage::content::{
     AudioRetentionRule, ContentRetentionDefaults, ContentRetentionOverrides,
     ContentRetentionPolicy, RetentionAgeDays, TranscriptRetentionRule,
 };
-use parakeet_infrastructure::{
+use jesinia_infrastructure::{
     native::NativeBridge,
     storage::{LocalContentActivity, LocalExactOwnedFileInspection, LocalStorageInspection},
 };
@@ -328,7 +328,7 @@ impl Workbench {
                     .unwrap_or_default();
                 if view
                     .update(cx, |this, cx| {
-                        use parakeet_domain::storage::content::ContentKind;
+                        use jesinia_domain::storage::content::ContentKind;
                         let mut any_text = false;
                         for result in &removed {
                             if result.kind == ContentKind::Transcript {

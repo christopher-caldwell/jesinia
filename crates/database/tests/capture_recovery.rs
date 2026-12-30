@@ -1,14 +1,14 @@
 //! Disposable libraries and local synthetic native capture evidence.
 use async_trait::async_trait;
-use parakeet_application::{
+use jesinia_application::{
     capture::*,
     meeting::{MeetingFinalization, worker::MeetingDiscoveryQueries},
     processing::RunWrites,
     *,
 };
-use parakeet_database::{SqliteStore, create_empty, migrate, open_existing, open_read_only};
-use parakeet_domain::{ImportBundle, ProcessingRun, TrackKind};
-use parakeet_infrastructure::{
+use jesinia_database::{SqliteStore, create_empty, migrate, open_existing, open_read_only};
+use jesinia_domain::{ImportBundle, ProcessingRun, TrackKind};
+use jesinia_infrastructure::{
     cleanup::{GuardedAudioWrites, StorageGate},
     native::NativeBridge,
 };
@@ -30,7 +30,7 @@ struct Library {
 impl Library {
     async fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
-        let database = root.path().join("parakeet.db");
+        let database = root.path().join("jesinia.db");
         create_empty(&database).await.unwrap();
         migrate(&database).await.unwrap();
         let store = Arc::new(SqliteStore::new(open_existing(&database).await.unwrap()));

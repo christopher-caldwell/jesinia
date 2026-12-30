@@ -4,7 +4,7 @@ use crate::recording_work::{RecordingWorkAdmission, RecordingWorkError, Recordin
 mod enrollment;
 pub use enrollment::*;
 
-use parakeet_domain::recognition::{
+use jesinia_domain::recognition::{
     IdentityDecision, MatchPolicy, ReferenceScoring, suggest_with_scoring,
 };
 pub const REDIMNET2_B2: &str = "redimnet2-b2";

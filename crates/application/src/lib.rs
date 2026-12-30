@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use chrono::Utc;
-use parakeet_domain::*;
+use jesinia_domain::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc};
@@ -93,9 +93,9 @@ pub struct RecordingDetail {
     pub segments: Vec<TranscriptSegment>,
     pub runs: Vec<ProcessingRun>,
     pub corrections: Vec<Correction>,
-    pub attributions: Vec<parakeet_domain::reconciliation::SegmentAttribution>,
+    pub attributions: Vec<jesinia_domain::reconciliation::SegmentAttribution>,
     #[serde(default)]
-    pub word_attributions: Vec<parakeet_domain::word_timing::WordAttribution>,
+    pub word_attributions: Vec<jesinia_domain::word_timing::WordAttribution>,
     pub unmapped_corrected_segments: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -380,8 +380,8 @@ impl LibraryService {
             .into_values()
             .flat_map(|(_, intervals)| intervals)
             .collect::<Vec<_>>();
-        d.attributions = parakeet_domain::reconciliation::reconcile(&d.segments, &intervals);
-        d.word_attributions = parakeet_domain::word_timing::reconcile_words(
+        d.attributions = jesinia_domain::reconciliation::reconcile(&d.segments, &intervals);
+        d.word_attributions = jesinia_domain::word_timing::reconcile_words(
             &d.segments,
             &intervals,
             &d.attributions,
@@ -410,10 +410,10 @@ impl LibraryService {
             d.recording.id
         );
         for segment in d.segments {
-            let correction = parakeet_domain::corrections::resolve(&segment.id, &d.corrections);
+            let correction = jesinia_domain::corrections::resolve(&segment.id, &d.corrections);
             let words = correction.text.as_deref().unwrap_or(&segment.text);
             let speaker = match correction.speaker.as_ref() {
-                Some(parakeet_domain::corrections::SpeakerOverride::Profile(id)) => id.as_str(),
+                Some(jesinia_domain::corrections::SpeakerOverride::Profile(id)) => id.as_str(),
                 _ => "Unknown",
             };
             let time = segment
@@ -430,7 +430,7 @@ impl LibraryService {
             .segments
             .iter()
             .map(|segment| {
-                parakeet_domain::corrections::resolve(&segment.id, &detail.corrections)
+                jesinia_domain::corrections::resolve(&segment.id, &detail.corrections)
                     .text
                     .unwrap_or_else(|| segment.text.clone())
             })

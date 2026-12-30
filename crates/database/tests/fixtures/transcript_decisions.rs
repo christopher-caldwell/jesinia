@@ -2,7 +2,7 @@ use super::transcript_candidates::{
     attempt, available_bundle, finish_text, input, owner, start, terminal,
 };
 use super::*;
-use parakeet_application::transcripts::*;
+use jesinia_application::transcripts::*;
 
 fn services(store: &SqliteStore) -> (TranscriptDecisionService, LibraryService) {
     let store = Arc::new(store.clone());
@@ -11,7 +11,7 @@ fn services(store: &SqliteStore) -> (TranscriptDecisionService, LibraryService) 
         LibraryService::new(
             store.clone(),
             store,
-            Arc::new(parakeet_infrastructure::artifacts::MacParakeetArtifacts),
+            Arc::new(jesinia_infrastructure::artifacts::MacParakeetArtifacts),
         ),
     )
 }
@@ -507,7 +507,7 @@ async fn stale_accept_and_stale_revision_discard_fail_then_late_worker_loses_own
                 &[run_segment(&sys_run)]
             )
             .await,
-        Err(parakeet_application::transcripts::TranscriptCandidateError::NotFound)
+        Err(jesinia_application::transcripts::TranscriptCandidateError::NotFound)
     ));
     assert_eq!(
         service

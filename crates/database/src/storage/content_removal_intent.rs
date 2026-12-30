@@ -1,5 +1,5 @@
 use super::{content_removal::SqliteAudioRemovalUnit, content_removal_review::decode_scope, *};
-use parakeet_application::storage::content::{removal::OwnedAudioScope, removal_review::*};
+use jesinia_application::storage::content::{removal::OwnedAudioScope, removal_review::*};
 use uuid::Uuid;
 
 struct IntentRow {

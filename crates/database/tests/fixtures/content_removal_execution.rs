@@ -6,7 +6,7 @@ use super::{
     locked_audio_review::{approval, review, service as audio_revalidation},
     *,
 };
-use parakeet_application::{
+use jesinia_application::{
     LibraryQueries, PersistenceError,
     meeting_assistance::{
         AutomaticMeetingPublication, MeetingAssistanceQueries, MeetingAssistanceWrites,
@@ -19,7 +19,7 @@ use parakeet_application::{
         removal_review::*,
     },
 };
-use parakeet_domain::meeting_assistance::{
+use jesinia_domain::meeting_assistance::{
     MeetingAssistancePreferences, MeetingNotes, MeetingProvider, MeetingRoute,
 };
 use sqlx::migrate::Migrator;
@@ -708,7 +708,7 @@ struct MediaIngressProbe {
 }
 
 #[async_trait::async_trait]
-impl parakeet_application::MediaImport for MediaIngressProbe {
+impl jesinia_application::MediaImport for MediaIngressProbe {
     async fn inspect(&self, _: &str) -> Result<serde_json::Value, CapabilityError> {
         unreachable!("this fixture uses only the import producer")
     }
@@ -728,10 +728,10 @@ impl parakeet_application::MediaImport for MediaIngressProbe {
 
 #[tokio::test]
 async fn media_producer_and_preparation_exclude_each_other_across_disconnect_and_reopen() {
-    use parakeet_application::{
+    use jesinia_application::{
         MediaImportError, MediaService, recording_work::RecordingAdmissionError,
     };
-    use parakeet_infrastructure::{
+    use jesinia_infrastructure::{
         cleanup::{GuardedAudioWrites, StorageGate},
         recording_work::LocalRecordingWorkOwnership,
     };
@@ -849,8 +849,8 @@ async fn media_producer_and_preparation_exclude_each_other_across_disconnect_and
 
 #[tokio::test]
 async fn delete_transcript_native_settles_both_modes_and_replays_after_reopen() {
-    use parakeet_application::dictation::{DictationQueries, DictationReceipt, DictationWrites};
-    use parakeet_domain::gestures::InsertionTarget;
+    use jesinia_application::dictation::{DictationQueries, DictationReceipt, DictationWrites};
+    use jesinia_domain::gestures::InsertionTarget;
 
     let library = Library::new().await;
     let a = library
@@ -1136,7 +1136,7 @@ async fn delete_transcript_refuses_a_new_file_link_and_allows_fresh_explicit_pro
 
 #[tokio::test]
 async fn delete_recording_resumes_and_keeps_only_minimal_receipt_after_reopen() {
-    use parakeet_application::{
+    use jesinia_application::{
         capture::{CaptureExclusion, CaptureRecoveryQueries},
         speakers::SpeakerQueries,
     };
@@ -1245,12 +1245,11 @@ async fn delete_recording_resumes_and_keeps_only_minimal_receipt_after_reopen() 
 fn automatic_service(
     library: &Library,
     store: Arc<SqliteStore>,
-) -> Arc<parakeet_application::storage::content::automatic::AutomaticRetentionService<SqliteStore>>
-{
-    use parakeet_application::storage::content::{
+) -> Arc<jesinia_application::storage::content::automatic::AutomaticRetentionService<SqliteStore>> {
+    use jesinia_application::storage::content::{
         audio_workflow::RecordingAudioWorkflow, automatic::AutomaticRetentionService,
     };
-    use parakeet_infrastructure::{
+    use jesinia_infrastructure::{
         native::NativeBridge,
         storage::{
             LocalAudioPayloadRelease, LocalAudioRemovalLocking, LocalExactOwnedFileInspection,
@@ -1297,12 +1296,12 @@ fn automatic_service(
 
 #[tokio::test]
 async fn automatic_retention_maintenance_rechecks_writer_consent_and_resumes_after_reopen() {
-    use parakeet_application::{
+    use jesinia_application::{
         capture::CaptureRecoveryFiles,
         recording_work::{RecordingWorkAccess, RecordingWorkOwnership},
         storage::content::automatic::AutomaticResult,
     };
-    use parakeet_infrastructure::{
+    use jesinia_infrastructure::{
         native::NativeBridge, recording_work::LocalRecordingWorkOwnership,
     };
 
@@ -1488,7 +1487,7 @@ async fn automatic_retention_maintenance_rechecks_writer_consent_and_resumes_aft
 #[tokio::test]
 async fn automatic_exact_inspection_yields_to_native_capture_and_keeps_key_release() {
     use super::exact_owned_files::{Change, Interleave, adapter, services};
-    use parakeet_application::{
+    use jesinia_application::{
         capture::{
             AudioCapture, CaptureDuration, CaptureRecordingInput, CaptureRecoveryFiles,
             CaptureService, ReleaseTime,
@@ -1497,7 +1496,7 @@ async fn automatic_exact_inspection_yields_to_native_capture_and_keeps_key_relea
             exact_files::ExactOwnedFileInspection, removal::OwnedAudioScopeInspection,
         },
     };
-    use parakeet_infrastructure::{cleanup::GuardedAudioWrites, native::NativeBridge};
+    use jesinia_infrastructure::{cleanup::GuardedAudioWrites, native::NativeBridge};
     use std::{os::unix::fs::PermissionsExt, sync::atomic::AtomicBool};
     use tokio::{sync::Notify, time::timeout};
 
@@ -1510,7 +1509,7 @@ async fn automatic_exact_inspection_yields_to_native_capture_and_keeps_key_relea
     let sidecar = seed.path.with_file_name("transcript.json");
     let helper = library.root.join("fixture-bridge");
     let script = include_str!("../../../../scripts/fixtures/meeting-capture.sh")
-        .replace("${PARAKEET_FIXTURE_TIMED_CAPTURE:-0}", "0")
+        .replace("${JESINIA_FIXTURE_TIMED_CAPTURE:-0}", "0")
         .replace(
             "session=$2",
             r#"session=$2
@@ -1661,7 +1660,7 @@ printf '%s\n' '{"event":"capture_started","duration_mode":"user_stopped"}'"#,
             row.recording_id == seed.id
                 && matches!(
                     row.result,
-                    parakeet_application::storage::content::automatic::AutomaticResult::Removed
+                    jesinia_application::storage::content::automatic::AutomaticResult::Removed
                 )
         }),
         "{retry:?}"

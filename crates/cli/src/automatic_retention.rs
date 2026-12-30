@@ -3,13 +3,13 @@ use super::{
     value,
 };
 use clap::Subcommand;
-use parakeet_application::storage::content::{
+use jesinia_application::storage::content::{
     audio_workflow::RecordingAudioWorkflow,
     automatic::{AutomaticRetentionError, AutomaticRetentionService},
     evidence::ContentFactsRevision,
     removal_review::{ContentRemovalReviewPlanner, ContentRemovalReviewService},
 };
-use parakeet_infrastructure::{
+use jesinia_infrastructure::{
     executables::native_helper,
     native::NativeBridge,
     storage::{
@@ -71,7 +71,7 @@ impl Command {
             inspection.clone(),
         );
         let capture = Arc::new(NativeBridge::new(
-            native_helper("parakeet-bridge", "PARAKEET_NATIVE_BRIDGE"),
+            native_helper("jesinia-bridge", "JESINIA_NATIVE_BRIDGE"),
             root.into(),
         ));
         let service = Arc::new(AutomaticRetentionService::new(

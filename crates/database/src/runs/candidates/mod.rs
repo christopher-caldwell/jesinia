@@ -1,5 +1,5 @@
 use super::*;
-use parakeet_application::{
+use jesinia_application::{
     jobs::OWNERSHIP_PROTOCOL, processing::RunProcessingInput, processing_control::CONTROL_PROTOCOL,
     transcripts::*,
 };

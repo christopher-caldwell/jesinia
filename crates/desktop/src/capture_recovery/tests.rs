@@ -2,15 +2,15 @@ use super::{Action, CaptureCoverage, Workbench, source_details};
 use crate::{Area, Desktop, DesktopCapture, library, prepare_desktop};
 use gpui::{AppContext, TestAppContext, VisualTestContext};
 use gpui::{Context, Entity};
-use parakeet_application::{LibraryQueries, capture::CaptureRecoveryFiles};
-use parakeet_application::{
+use jesinia_application::{LibraryQueries, capture::CaptureRecoveryFiles};
+use jesinia_application::{
     meeting::worker::MeetingDiscoveryQueries,
     settings::{AudioPreferencesWrites, SettingsWrites},
 };
-use parakeet_database::SqliteStore;
-use parakeet_database::{create_empty, migrate, open_existing};
-use parakeet_domain::{AudioPreferences, MeetingAudioSources, gestures::Shortcut};
-use parakeet_infrastructure::native::NativeBridge;
+use jesinia_database::SqliteStore;
+use jesinia_database::{create_empty, migrate, open_existing};
+use jesinia_domain::{AudioPreferences, MeetingAudioSources, gestures::Shortcut};
+use jesinia_infrastructure::native::NativeBridge;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -45,7 +45,7 @@ fn interrupted_capture_startup_busy_review_and_scoped_import() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
     let runtime = Arc::new(Runtime::new().unwrap());
-    let database = root.join("parakeet.db");
+    let database = root.join("jesinia.db");
     let pool = runtime.block_on(async {
         create_empty(&database).await.unwrap();
         migrate(&database).await.unwrap();
@@ -79,7 +79,7 @@ fn interrupted_capture_startup_busy_review_and_scoped_import() {
         let (events, launch) = prepare_desktop(
             root.into(),
             runtime.clone(),
-            parakeet_infrastructure::priority::select_reservation(Some("local"), None, false, root)
+            jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, root)
                 .unwrap(),
             #[cfg(feature = "performance")]
             None,
@@ -310,7 +310,7 @@ fn interrupted_capture_startup_busy_review_and_scoped_import() {
 fn capture_discovery_retries_missed_work_and_skips_saved_hidden_holds() {
     use crate::{Control, UiDictationObserver};
     use gpui::WindowVisibility;
-    use parakeet_application::dictation::DictationObserver;
+    use jesinia_application::dictation::DictationObserver;
     use serde_json::json;
     use std::sync::{atomic::AtomicBool, mpsc};
 
@@ -324,7 +324,7 @@ fn capture_discovery_retries_missed_work_and_skips_saved_hidden_holds() {
             .unwrap(),
     );
     let (session, _) = fixture::seed(root);
-    let database = root.join("parakeet.db");
+    let database = root.join("jesinia.db");
     runtime.block_on(async {
         create_empty(&database).await.unwrap();
         migrate(&database).await.unwrap();
@@ -340,7 +340,7 @@ fn capture_discovery_retries_missed_work_and_skips_saved_hidden_holds() {
     let (events, launch) = prepare_desktop(
         root.into(),
         runtime.clone(),
-        parakeet_infrastructure::priority::select_reservation(Some("local"), None, false, root)
+        jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, root)
             .unwrap(),
         #[cfg(feature = "performance")]
         None,

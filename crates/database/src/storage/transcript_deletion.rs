@@ -1,6 +1,6 @@
 use super::{content_removal::SqliteAudioRemovalUnit, *};
-use parakeet_application::storage::content::inventory::ContentInventoryScope;
-use parakeet_application::storage::content::removal_review::{
+use jesinia_application::storage::content::inventory::ContentInventoryScope;
+use jesinia_application::storage::content::removal_review::{
     LiveTranscriptDeletion, TranscriptDeletionReceipt, TranscriptDeletionStore,
 };
 use std::collections::BTreeSet;

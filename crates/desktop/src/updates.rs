@@ -22,8 +22,8 @@ const KEY_PATH: &str = "Contents/Resources/release.pub";
 const EXECUTABLES: [&str; 4] = [
     "JesiniaDesktop",
     "jesinia",
-    "parakeet-bridge",
-    "parakeet-model-runtime",
+    "jesinia-bridge",
+    "jesinia-model-runtime",
 ];
 
 pub(super) fn available() -> bool {
@@ -246,7 +246,7 @@ fn verify_app(mount: &Path, key: &str) -> Result<()> {
     );
     let app = apps[0].path();
     ensure!(
-        bundle_property(&app, "CFBundleIdentifier")? == "dev.caldwell.parakeet-local",
+        bundle_property(&app, "CFBundleIdentifier")? == "dev.caldwell.jesinia",
         "The disk image contains the wrong app bundle identifier"
     );
     ensure!(
@@ -335,11 +335,11 @@ mod tests {
     fn verifies_and_installs_a_signed_dmg() -> Result<()> {
         let work = tempfile::tempdir()?;
         let bundle = work.path().join("Jesinia.app");
-        let installed = std::env::var_os("PARAKEET_TEST_INSTALLED_APP").context("test app path")?;
+        let installed = std::env::var_os("JESINIA_TEST_INSTALLED_APP").context("test app path")?;
         command(Command::new("/usr/bin/ditto").arg(installed).arg(&bundle))?;
         let image =
-            PathBuf::from(std::env::var_os("PARAKEET_TEST_UPDATE_DMG").context("test DMG path")?);
-        let version = Version::parse(&std::env::var("PARAKEET_TEST_UPDATE_VERSION")?)?;
+            PathBuf::from(std::env::var_os("JESINIA_TEST_UPDATE_DMG").context("test DMG path")?);
+        let version = Version::parse(&std::env::var("JESINIA_TEST_UPDATE_VERSION")?)?;
         let signature = fs::read_to_string(image.with_extension("dmg.minisig"))?;
         let key = fs::read_to_string(bundle.join(KEY_PATH))?;
         let staging = tempfile::tempdir()?;

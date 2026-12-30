@@ -12,9 +12,9 @@ The [core implementation plan](docs/core-build-plan.md) sets out the next six mi
 
 ## Start on a fresh Mac
 
-Clone the repository and follow the [Mac mini development handoff](docs/mac-mini-handoff.md) to install build prerequisites, create a separate library and run the app. Each checkout starts without a library or model weights. The command examples below use `.local/app`; substitute the data root of the library you want to open.
+Clone the repository and follow the [Mac mini development handoff](docs/mac-mini-handoff.md) to install build prerequisites, create a separate library and run the app. Each checkout starts without a library or model weights. The command examples below use `.local/jesinia`; substitute the data root of the library you want to open.
 
-The original development library lives outside version control and references original recordings in place. If you already have that library on this Mac, open it with `scripts/run-desktop .local/app`.
+Jesinia uses `~/Library/Application Support/Jesinia/jesinia.db` by default. To open an existing Jesinia development library, run `scripts/run-desktop .local/jesinia` with its data directory. Keep each library in its own directory.
 
 [Meeting assistance](docs/meeting-assistance.md) explains how to enable generated titles and notes with an installed Claude Code or Codex CLI. Meeting transcript sharing is off by default.
 
@@ -25,21 +25,21 @@ See the [desktop-to-CLI action map and repeatable speech test](docs/cli-parity.m
 All normal results are JSON envelopes (`schema_version: 1`, `ok`, `data` or `error`). Progress is stderr. Help/version are plain text. Exit codes: 0 success, 2 invalid input, 3 missing entity, 4 confirmation required, 5 conflict, 6 cancelled processing, 1 other failure. Use `--data-root` and optionally `--database` to isolate experiments. `--json` is accepted; JSON is already the default.
 
 ```sh
-target/debug/jesinia --data-root .local/app meetings discover
+target/debug/jesinia --data-root .local/jesinia meetings discover
 target/debug/jesinia meetings import /path/to/audio-or-artifacts --dry-run
-target/debug/jesinia --data-root .local/app meetings import /path/to/artifacts
-target/debug/jesinia --data-root .local/app meetings import-source-db /path/to/macparakeet.db
-target/debug/jesinia --data-root .local/app meetings show RECORDING_ID
-target/debug/jesinia --data-root .local/app meetings tracks RECORDING_ID
-target/debug/jesinia --data-root .local/app meetings fingerprint RECORDING_ID --track TRACK_ID
-target/debug/jesinia --data-root .local/app meetings relink RECORDING_ID --track TRACK_ID /path/to/moved-audio --dry-run
-target/debug/jesinia --data-root .local/app meetings rename RECORDING_ID 'My title'
-target/debug/jesinia --data-root .local/app meetings export RECORDING_ID --format markdown
-target/debug/jesinia --data-root .local/app meetings play RECORDING_ID --track TRACK_ID --start-ms 10000 --duration-ms 5000
-target/debug/jesinia --data-root .local/app transcribe RECORDING_ID --track TRACK_ID --model selected-asr
-target/debug/jesinia --data-root .local/app transcribe-all RECORDING_ID --model selected-diarization
+target/debug/jesinia --data-root .local/jesinia meetings import /path/to/artifacts
+target/debug/jesinia --data-root .local/jesinia meetings import-source-db /path/to/macparakeet.db
+target/debug/jesinia --data-root .local/jesinia meetings show RECORDING_ID
+target/debug/jesinia --data-root .local/jesinia meetings tracks RECORDING_ID
+target/debug/jesinia --data-root .local/jesinia meetings fingerprint RECORDING_ID --track TRACK_ID
+target/debug/jesinia --data-root .local/jesinia meetings relink RECORDING_ID --track TRACK_ID /path/to/moved-audio --dry-run
+target/debug/jesinia --data-root .local/jesinia meetings rename RECORDING_ID 'My title'
+target/debug/jesinia --data-root .local/jesinia meetings export RECORDING_ID --format markdown
+target/debug/jesinia --data-root .local/jesinia meetings play RECORDING_ID --track TRACK_ID --start-ms 10000 --duration-ms 5000
+target/debug/jesinia --data-root .local/jesinia transcribe RECORDING_ID --track TRACK_ID --model selected-asr
+target/debug/jesinia --data-root .local/jesinia transcribe-all RECORDING_ID --model selected-diarization
 # Explicit experimental model-estimated word evidence, separate from corrections:
-target/debug/jesinia --data-root .local/app transcribe RECORDING_ID --track TRACK_ID --word-timestamps
+target/debug/jesinia --data-root .local/jesinia transcribe RECORDING_ID --track TRACK_ID --word-timestamps
 # Read-only anonymous speaker-word evaluation, without a database:
 target/debug/jesinia benchmark score-speakers reference.json prediction.json
 ```
@@ -68,7 +68,7 @@ Speakers expose profile creation/rename/deletion, verified `enroll`, `examples`,
 
 `prompts put FILE` saves a disabled authorization state unless `--authorize` is explicitly supplied; `prompts revoke ID` revokes it. Profiles specify an exact bundle identifier, user prompt, absolute CLI executable, argument array, declared local/remote route and timeout. `prompts test BUNDLE_ID TEXT --dry-run` resolves without execution. No remote route has been authorized during development.
 
-`media inspect URL` reads metadata, `media import URL` downloads locally, and `media transcribe URL` also runs selected local ASR. Configure `PARAKEET_YT_DLP` if yt-dlp is not on PATH. The desktop additionally checks the existing MacParakeet bundled executable. Reliable source titles and explicit title overrides survive reprocessing. An ASR failure returns `ok: false`, exit 1 and a `retained_result` identifying the saved import, rather than reporting complete success or discarding the download.
+`media inspect URL` reads metadata, `media import URL` downloads locally, and `media transcribe URL` also runs selected local ASR. Configure `JESINIA_YT_DLP` if yt-dlp is not on PATH. The desktop additionally checks the existing MacParakeet bundled executable. Reliable source titles and explicit title overrides survive reprocessing. An ASR failure returns `ok: false`, exit 1 and a `retained_result` identifying the saved import, rather than reporting complete success or discarding the download.
 
 ## Evidence and next checkpoint
 

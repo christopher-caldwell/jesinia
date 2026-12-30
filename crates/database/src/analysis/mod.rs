@@ -1,5 +1,5 @@
 use super::*;
-use parakeet_application::analysis::{MeetingAnalysis, MeetingAnalysisWrites};
+use jesinia_application::analysis::{MeetingAnalysis, MeetingAnalysisWrites};
 #[async_trait::async_trait]
 impl MeetingAnalysisWrites for SqliteStore {
     async fn replace_analysis(

@@ -2,7 +2,7 @@ use anyhow::{Context as _, Result};
 use gpui::{
     App, AppContext, Bounds, PromptButton, PromptLevel, Render, WindowOptions, div, px, size,
 };
-use parakeet_database::LibrarySchema;
+use jesinia_database::LibrarySchema;
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -10,7 +10,7 @@ use std::{
 };
 use tokio::runtime::Runtime;
 
-use parakeet_application::settings::{ListenerStartupPreferences, LoginItem, LoginRegistration};
+use jesinia_application::settings::{ListenerStartupPreferences, LoginItem, LoginRegistration};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{fs, io::ErrorKind, os::unix::fs::MetadataExt};
 
@@ -76,10 +76,10 @@ impl LibraryTarget {
             .canonicalize()
             .context("The selected library is unavailable")?;
         let directory = fs::symlink_metadata(&root)?;
-        let database = fs::symlink_metadata(root.join("parakeet.db"))?;
+        let database = fs::symlink_metadata(root.join("jesinia.db"))?;
         anyhow::ensure!(
             directory.is_dir() && database.is_file(),
-            "The selected library needs an existing, ordinary parakeet.db"
+            "The selected library needs an existing, ordinary jesinia.db"
         );
         Ok(Self {
             root,
@@ -148,7 +148,7 @@ impl LoginSettings {
             .parent()
             .context("Missing login preference directory")?;
         fs::create_dir_all(directory)?;
-        let _lease = parakeet_infrastructure::native::claim_desktop(directory)?
+        let _lease = jesinia_infrastructure::native::claim_desktop(directory)?
             .context("Another window is changing the login preference")?;
         if requested {
             let target = LibraryTarget::select(root)?;
@@ -388,18 +388,18 @@ async fn setup(
     if answer.await != Ok(1) {
         return Ok(false);
     }
-    let database = root.join("parakeet.db");
+    let database = root.join("jesinia.db");
     runtime
         .spawn(async move {
             if let Some(selected) = selected {
                 selected.check()?;
             }
             if create {
-                parakeet_database::create_empty(&database)
+                jesinia_database::create_empty(&database)
                     .await
                     .map_err(anyhow::Error::from_boxed)?;
             }
-            parakeet_database::migrate(&database)
+            jesinia_database::migrate(&database)
                 .await
                 .map_err(anyhow::Error::from_boxed)
         })
@@ -410,7 +410,7 @@ async fn setup(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parakeet_application::CapabilityError;
+    use jesinia_application::CapabilityError;
     use std::sync::Mutex;
 
     struct SimulatedLogin {
@@ -440,7 +440,7 @@ mod tests {
         let root = tmp.path().join("selected library");
         let fallback = tmp.path().join("unused");
         fs::create_dir(&root).unwrap();
-        fs::write(root.join("parakeet.db"), "identity fixture").unwrap();
+        fs::write(root.join("jesinia.db"), "identity fixture").unwrap();
         let settings_path = tmp.path().join("preferences/login.json");
         let item = Arc::new(SimulatedLogin {
             status: Mutex::new(LoginRegistration::NotRegistered),
@@ -528,7 +528,7 @@ mod tests {
         assert!(resolve().is_err());
         fs::remove_file(&root).unwrap();
         fs::create_dir(&root).unwrap();
-        fs::write(root.join("parakeet.db"), "replacement").unwrap();
+        fs::write(root.join("jesinia.db"), "replacement").unwrap();
         assert!(resolve().is_err());
         fs::write(&settings_path, b"corrupt preference").unwrap();
         assert!(resolve().is_err());
@@ -540,15 +540,15 @@ mod tests {
         use tokio::sync::oneshot::error::TryRecvError;
 
         let tmp = tempfile::tempdir().unwrap();
-        let database = tmp.path().join("parakeet.db");
+        let database = tmp.path().join("jesinia.db");
         let runtime = Runtime::new().unwrap();
         runtime
-            .block_on(parakeet_database::create_empty(&database))
+            .block_on(jesinia_database::create_empty(&database))
             .unwrap();
         let original = fs::read(&database).unwrap();
         let probe = || {
             runtime
-                .block_on(parakeet_database::library_schema(&database))
+                .block_on(jesinia_database::library_schema(&database))
                 .map_err(Into::into)
         };
 

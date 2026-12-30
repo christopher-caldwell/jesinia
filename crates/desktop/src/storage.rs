@@ -22,8 +22,8 @@ impl ContentStorage {
         self.view.sync_fields(window, cx);
     }
 }
-use parakeet_application::storage::StorageArea;
-use parakeet_domain::storage::{RetentionPolicy, StorageProtection};
+use jesinia_application::storage::StorageArea;
+use jesinia_domain::storage::{RetentionPolicy, StorageProtection};
 fn size_label(bytes: u64) -> String {
     if bytes >= 1024 * 1024 * 1024 {
         format!("{:.2} GiB", bytes as f64 / (1024. * 1024. * 1024.))
@@ -77,9 +77,9 @@ fn reason_label(reason: StorageProtection) -> &'static str {
     }
 }
 pub(super) fn cleanup_state_label(
-    state: parakeet_application::cleanup::CleanupState,
+    state: jesinia_application::cleanup::CleanupState,
 ) -> &'static str {
-    use parakeet_application::cleanup::CleanupState::*;
+    use jesinia_application::cleanup::CleanupState::*;
     match state {
         Reviewed => "Ready to stage",
         Applying => "Moving to recovery",
@@ -271,7 +271,7 @@ impl Workbench {
                             async move {
                                 Ok(Update::StoragePolicySaved(
                                     service
-                                        .save_policy(parakeet_application::storage::SaveRetentionPolicyInput{policy,expected_revision:revision})
+                                        .save_policy(jesinia_application::storage::SaveRetentionPolicyInput{policy,expected_revision:revision})
                                         .await
                                         .map_err(|e| e.to_string()),
                                 ))
@@ -444,7 +444,7 @@ impl Workbench {
                 let result = async {
                     let review = if let Some(digest) = digest {
                         service
-                            .apply(parakeet_application::cleanup::ApplyCleanupInput {
+                            .apply(jesinia_application::cleanup::ApplyCleanupInput {
                                 id: id.to_string(),
                                 review_digest: digest.to_string(),
                                 confirmed: true,
@@ -466,7 +466,7 @@ impl Workbench {
         );
     }
     fn cleanup_panel(&self, cx: &mut Context<Self>) -> Div {
-        use parakeet_application::cleanup::CleanupState;
+        use jesinia_application::cleanup::CleanupState;
         let mut view = settings_panel();
         let policy = self
             .storage_preview
@@ -488,7 +488,7 @@ impl Workbench {
                         async move {
                             let result = async {
                                 let review = service
-                                    .review(parakeet_application::cleanup::ReviewCleanupInput {
+                                    .review(jesinia_application::cleanup::ReviewCleanupInput {
                                         policy,
                                         limit: 40,
                                     })

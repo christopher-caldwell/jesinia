@@ -15,7 +15,7 @@ import tempfile
 import meeteval
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--cli", type=Path, default=Path("target/debug/parakeet"))
+parser.add_argument("--cli", type=Path, default=Path("target/debug/jesinia"))
 parser.add_argument("--output", type=Path, required=True)
 args = parser.parse_args()
 version = importlib.metadata.version("meeteval")
@@ -31,7 +31,7 @@ for _ in range(250):
             for i in range(randomizer.randrange(6))
         ])
     cases.append(case)
-with tempfile.TemporaryDirectory(prefix="parakeet-cpwer-") as directory:
+with tempfile.TemporaryDirectory(prefix="jesinia-cpwer-") as directory:
     root = Path(directory)
     for number, (reference, prediction) in enumerate(cases):
         for name, streams in [("reference", reference), ("prediction", prediction)]:

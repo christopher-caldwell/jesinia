@@ -1,6 +1,6 @@
 use super::*;
 use async_trait::async_trait;
-use parakeet_application::meeting::{
+use jesinia_application::meeting::{
     MeetingFinalization, MeetingFinalizationWrites,
     worker::{MEETING_DISCOVERY_PAGE_SIZE, MeetingDiscoveryCandidate, MeetingDiscoveryQueries},
 };

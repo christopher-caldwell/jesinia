@@ -1,5 +1,5 @@
 use super::*;
-use parakeet_application::{LibraryQueries, storage::content::removal::*};
+use jesinia_application::{LibraryQueries, storage::content::removal::*};
 
 fn service(
     library: &Library,
@@ -430,7 +430,7 @@ impl AudioRemovalPlanWrites for ChangeBeforeInsert {
     async fn insert_audio_removal_plan(
         &self,
         plan: &AudioRemovalPlan,
-    ) -> Result<InsertAudioRemovalPlan, parakeet_application::PersistenceError> {
+    ) -> Result<InsertAudioRemovalPlan, jesinia_application::PersistenceError> {
         let settings = ContentRetentionService::new(self.0.clone(), self.0.clone());
         settings
             .save_policy(SaveContentRetentionPolicyInput {
@@ -446,7 +446,7 @@ impl AudioRemovalPlanWrites for ChangeBeforeInsert {
         &self,
         id: &str,
         at_ms: i64,
-    ) -> Result<Option<AudioRemovalPlan>, parakeet_application::PersistenceError> {
+    ) -> Result<Option<AudioRemovalPlan>, jesinia_application::PersistenceError> {
         self.0.cancel_audio_removal_plan(id, at_ms).await
     }
 }

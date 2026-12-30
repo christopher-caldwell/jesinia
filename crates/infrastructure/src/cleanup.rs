@@ -4,14 +4,14 @@ use crate::{
     storage::LocalStorageInspection,
 };
 use async_trait::async_trait;
-use parakeet_application::{
+use jesinia_application::{
     audio_locations::AudioLocationWrites,
     cleanup::*,
     jobs::{ProcessingLease, ProcessingOwnership},
     storage::*,
     *,
 };
-use parakeet_domain::{AudioTrack, ImportBundle};
+use jesinia_domain::{AudioTrack, ImportBundle};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::CString,

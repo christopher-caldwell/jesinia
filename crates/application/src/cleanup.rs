@@ -1,6 +1,6 @@
 use super::*;
 use crate::storage::*;
-use parakeet_domain::storage::{RetentionPolicy, StorageProtection};
+use jesinia_domain::storage::{RetentionPolicy, StorageProtection};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 

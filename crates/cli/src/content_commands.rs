@@ -1,10 +1,10 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use clap::Subcommand;
 use hmac::{Hmac, Mac};
-use parakeet_application::storage::content::{audio::*, evidence::*, preview::*, *};
-use parakeet_database::SqliteStore;
-use parakeet_domain::storage::content::ContentRetentionPolicy;
-use parakeet_infrastructure::storage::{LocalContentActivity, LocalStorageInspection};
+use jesinia_application::storage::content::{audio::*, evidence::*, preview::*, *};
+use jesinia_database::SqliteStore;
+use jesinia_domain::storage::content::ContentRetentionPolicy;
+use jesinia_infrastructure::storage::{LocalContentActivity, LocalStorageInspection};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -161,9 +161,9 @@ pub(super) async fn open(
     writable: bool,
 ) -> Result<Arc<SqliteStore>, ContentFailure> {
     let result = if writable {
-        parakeet_database::open_existing(database).await
+        jesinia_database::open_existing(database).await
     } else {
-        parakeet_database::open_read_only(database).await
+        jesinia_database::open_read_only(database).await
     };
     let pool = result.map_err(|_| ContentFailure {
         kind: "persistence",

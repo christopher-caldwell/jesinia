@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use parakeet_domain::TranscriptSegment;
+use jesinia_domain::TranscriptSegment;
 use serde::{Deserialize, Serialize};
 
 use crate::{PersistenceError, processing::RunProcessingInput};

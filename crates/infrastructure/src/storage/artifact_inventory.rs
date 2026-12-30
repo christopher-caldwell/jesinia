@@ -12,7 +12,7 @@ use crate::{
     jobs::FileProcessingOwnership,
     models::MODEL_ACCESS_LOCK,
 };
-use parakeet_application::{
+use jesinia_application::{
     CapabilityError,
     cleanup::CleanupState,
     storage::content::{
@@ -427,7 +427,7 @@ impl Anchors {
             LedgerPhase::Settled
         } else if journal.restoring_at_ms.is_some() {
             LedgerPhase::Restoring
-        } else if journal.entries.iter().any(|entry| entry.state == parakeet_application::storage::content::removal::AudioRecoveryState::NeedsAttention) {
+        } else if journal.entries.iter().any(|entry| entry.state == jesinia_application::storage::content::removal::AudioRecoveryState::NeedsAttention) {
             LedgerPhase::NeedsAttention
         } else {
             LedgerPhase::Live

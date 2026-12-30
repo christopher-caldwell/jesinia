@@ -4,7 +4,7 @@ use super::{
     owned_audio_settlement::{locking, staging_path},
     *,
 };
-use parakeet_application::storage::content::{
+use jesinia_application::storage::content::{
     artifact_inventory::{ArtifactNameState, LedgerNamePair, LedgerPhase},
     capture_inventory::{CaptureArtifactKind, CaptureArtifactReview, CaptureInventoryStatus},
     exact_files::*,
@@ -14,7 +14,7 @@ use parakeet_application::storage::content::{
         AudioRemovalJournal, AudioRestorationService, OwnedAudioScope, OwnedAudioScopeInspection,
     },
 };
-use parakeet_infrastructure::{cleanup::StorageGate, storage::LocalExactOwnedFileInspection};
+use jesinia_infrastructure::{cleanup::StorageGate, storage::LocalExactOwnedFileInspection};
 use sqlx::Row;
 use std::{
     io::{Seek, SeekFrom, Write},
@@ -393,7 +393,7 @@ async fn historical_and_malformed_claims_withhold_proof_without_adopting_transie
         &library,
         super::recovery_artifact_inventory::review_id(909),
         vec![payload],
-        parakeet_application::cleanup::CleanupState::Reviewed,
+        jesinia_application::cleanup::CleanupState::Reviewed,
     )
     .await;
     let reviewed = exact
@@ -413,7 +413,7 @@ async fn historical_and_malformed_claims_withhold_proof_without_adopting_transie
 async fn exact_managed_media_is_streamed_and_preserved_in_transcript_scope() {
     let library = Library::new().await;
     let source_key = "youtube:synthetic_video";
-    let recording = parakeet_domain::stable_id("recording", source_key);
+    let recording = jesinia_domain::stable_id("recording", source_key);
     let path = library.root.join("media/synthetic_video/source.m4a");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::File::create(&path).unwrap().set_len(LARGE).unwrap();
@@ -879,10 +879,10 @@ async fn interleaved_name_and_unversioned_database_changes_invalidate_the_review
 struct ParkPayload(PathBuf);
 
 #[async_trait::async_trait]
-impl parakeet_application::storage::content::removal::AudioPayloadReleaseAction for ParkPayload {
+impl jesinia_application::storage::content::removal::AudioPayloadReleaseAction for ParkPayload {
     async fn release(
         &self,
-        access: parakeet_application::storage::content::removal::AudioPayloadReleaseAccess<'_>,
+        access: jesinia_application::storage::content::removal::AudioPayloadReleaseAccess<'_>,
     ) -> Result<(), CapabilityError> {
         fs::rename(
             self.0.join(&access.staged_entry().staging_relative_path),
@@ -894,7 +894,7 @@ impl parakeet_application::storage::content::removal::AudioPayloadReleaseAction 
 
 #[tokio::test]
 async fn settled_large_payload_and_released_parent_binding_survive_cleared_locators() {
-    use parakeet_application::storage::content::removal::AudioPayloadReleaseService;
+    use jesinia_application::storage::content::removal::AudioPayloadReleaseService;
     let library = Library::new().await;
     let seed = library.seed_audio(A, None, &TEXT, Some(LARGE)).await;
     captured_sidecars(&library, &seed, A);

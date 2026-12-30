@@ -1,5 +1,5 @@
 use clap::{Args, Subcommand};
-use parakeet_application::transcripts::*;
+use jesinia_application::transcripts::*;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 

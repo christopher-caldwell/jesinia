@@ -1,4 +1,4 @@
-use parakeet_application::{
+use jesinia_application::{
     LibraryWrites,
     capture::CaptureSessionId,
     jobs::OWNERSHIP_PROTOCOL,
@@ -11,8 +11,8 @@ use parakeet_application::{
         TranscriptCandidateWrites, TranscriptDecisionService, TranscriptSelectionQueries,
     },
 };
-use parakeet_database::{SqliteStore, create_empty, migrate, open_existing, open_read_only};
-use parakeet_domain::{
+use jesinia_database::{SqliteStore, create_empty, migrate, open_existing, open_read_only};
+use jesinia_domain::{
     AudioTrack, Correction, ImportBundle, ProcessingRun, Recording, SpeakerProfile, TrackKind,
     TranscriptSegment, VoiceExample,
 };

@@ -1,6 +1,6 @@
 //! Display-only formatting. Keep stored titles, identifiers and CLI receipts intact.
 use chrono::{DateTime, Local, NaiveDate};
-use parakeet_domain::Recording;
+use jesinia_domain::Recording;
 
 pub fn when(raw: &str) -> String {
     let (day, time) = day_time(raw);

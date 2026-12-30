@@ -1,5 +1,5 @@
 use super::*;
-use parakeet_application::storage::content::{
+use jesinia_application::storage::content::{
     audio::*,
     evidence::{ContentFactsRevision, MAX_CONTENT_FACTS_PAGE},
 };

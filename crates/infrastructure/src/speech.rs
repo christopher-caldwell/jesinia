@@ -6,10 +6,10 @@ use crate::{
     priority::{ModelTurn, PriorityReservation},
 };
 use async_trait::async_trait;
-use parakeet_application::processing_control::*;
-use parakeet_application::speakers::REDIMNET2_B2;
-use parakeet_application::{processing::*, *};
-use parakeet_domain::*;
+use jesinia_application::processing_control::*;
+use jesinia_application::speakers::REDIMNET2_B2;
+use jesinia_application::{processing::*, *};
+use jesinia_domain::*;
 use parakeet_rs::{TimestampMode, Transcriber};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Instant};
@@ -620,7 +620,7 @@ mod embedding_tests {
     #[test]
     fn dictation_goes_before_the_next_window_whenever_it_claims() {
         use crate::priority::select_reservation;
-        use parakeet_application::reservation::ReservationGuard;
+        use jesinia_application::reservation::ReservationGuard;
         use std::sync::Mutex;
         // Claimed while the model is prepared for window 1, or while window 0 is inferring.
         for during_preparation in [true, false] {

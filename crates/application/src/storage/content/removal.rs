@@ -2,7 +2,7 @@
 use super::{audio::*, evidence::*, preview::*};
 use crate::{CapabilityError, PersistenceError, new_id};
 use async_trait::async_trait;
-use parakeet_domain::ValidationError;
+use jesinia_domain::ValidationError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, sync::Arc};

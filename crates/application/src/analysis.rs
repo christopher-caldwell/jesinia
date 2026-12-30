@@ -9,7 +9,7 @@ use crate::{
     },
     speakers::{EnrollmentCandidate, SpeakerService, SuggestSpeakerInput},
 };
-use parakeet_domain::recognition::MatchPolicy;
+use jesinia_domain::recognition::MatchPolicy;
 use std::collections::BTreeMap;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AnalysisModel {

@@ -1,11 +1,11 @@
 use anyhow::Context as _;
 use clap::{Args, Parser, Subcommand};
-use parakeet_application::meeting_assistance::*;
-use parakeet_application::{capture::*, processing::*, settings::*, speakers::*, *};
-use parakeet_database::SqliteStore;
-use parakeet_domain::meeting_assistance::*;
-use parakeet_domain::{gestures::Shortcut, recognition::MatchPolicy, *};
-use parakeet_infrastructure::{
+use jesinia_application::meeting_assistance::*;
+use jesinia_application::{capture::*, processing::*, settings::*, speakers::*, *};
+use jesinia_database::SqliteStore;
+use jesinia_domain::meeting_assistance::*;
+use jesinia_domain::{gestures::Shortcut, recognition::MatchPolicy, *};
+use jesinia_infrastructure::{
     artifacts::MacParakeetArtifacts,
     executables::{media_tool, native_helper},
     media::YouTubeMedia,
@@ -22,7 +22,7 @@ mod content_commands;
 mod transcript_commands;
 mod transcript_deletion;
 use content_commands::ContentCommand;
-use parakeet_application::transcripts::TranscriptDecisionService;
+use jesinia_application::transcripts::TranscriptDecisionService;
 use transcript_commands::{TranscriptCommand, add_publication};
 
 #[derive(Parser)]
@@ -765,7 +765,7 @@ fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 fn data_root() -> PathBuf {
-    home().join("Library/Application Support/ParakeetLocal")
+    home().join("Library/Application Support/Jesinia")
 }
 fn selected(selection: ModelSelection) -> anyhow::Result<Value> {
     let meeting = selection.meeting_asr_id().to_owned();
@@ -890,10 +890,10 @@ fn value<T: serde::Serialize>(v: T) -> anyhow::Result<Value> {
 fn engine_reservation(
     root: &std::path::Path,
 ) -> Result<
-    std::sync::Arc<dyn parakeet_infrastructure::priority::PriorityReservation>,
-    parakeet_infrastructure::priority::ReservationSettingsError,
+    std::sync::Arc<dyn jesinia_infrastructure::priority::PriorityReservation>,
+    jesinia_infrastructure::priority::ReservationSettingsError,
 > {
-    use parakeet_infrastructure::priority::{ADAPTER_SETTING, FAULTS_SETTING, select_reservation};
+    use jesinia_infrastructure::priority::{ADAPTER_SETTING, FAULTS_SETTING, select_reservation};
     let setting =
         |name: &str| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
     select_reservation(
@@ -908,7 +908,7 @@ async fn execute(
     #[cfg(test)] speech: Option<Arc<dyn SpeechProcessing>>,
 ) -> anyhow::Result<Value> {
     let root = cli.data_root.unwrap_or_else(data_root);
-    let database = cli.database.unwrap_or_else(|| root.join("parakeet.db"));
+    let database = cli.database.unwrap_or_else(|| root.join("jesinia.db"));
     if let Command::Storage {
         command: Storage::Content { command },
     } = cli.command
@@ -921,7 +921,7 @@ async fn execute(
     {
         return command.execute(&root, &database).await;
     }
-    use parakeet_application::storage::content::inventory::ContentInventoryScope;
+    use jesinia_application::storage::content::inventory::ContentInventoryScope;
     match cli.command {
         Command::Storage {
             command: Storage::DeleteTranscript { command },
@@ -942,9 +942,9 @@ async fn execute(
     let writable = writes(&cli.command);
     let open_library = || async {
         let pool = if writable {
-            parakeet_database::open_existing(&database).await
+            jesinia_database::open_existing(&database).await
         } else {
-            parakeet_database::open_read_only(&database).await
+            jesinia_database::open_read_only(&database).await
         };
         pool.with_context(|| {
             format!(
@@ -967,12 +967,12 @@ async fn execute(
     let models = Arc::new(ModelFiles::new(root.join("models")));
     let reservation = engine_reservation(&root)?;
     let source = Arc::new(MacParakeetArtifacts);
-    let native = Arc::new(parakeet_infrastructure::native::NativeBridge::new(
-        native_helper("parakeet-bridge", "PARAKEET_NATIVE_BRIDGE"),
+    let native = Arc::new(jesinia_infrastructure::native::NativeBridge::new(
+        native_helper("jesinia-bridge", "JESINIA_NATIVE_BRIDGE"),
         root.clone(),
     ));
     let media = Arc::new(YouTubeMedia {
-        executable: parakeet_infrastructure::executables::youtube_downloader(),
+        executable: jesinia_infrastructure::executables::youtube_downloader(),
         root: root.join("media"),
     });
     match &cli.command {
@@ -980,7 +980,7 @@ async fn execute(
             command: Dictation::RecoverClipboard,
         } => {
             return value(
-                parakeet_application::dictation::InsertionRecoveryService::new(native.clone())
+                jesinia_application::dictation::InsertionRecoveryService::new(native.clone())
                     .recover()
                     .await?,
             );
@@ -1001,14 +1001,14 @@ async fn execute(
         }
         Command::Doctor => {
             let database_status = if database.exists() {
-                match parakeet_database::verify(&database).await {
+                match jesinia_database::verify(&database).await {
                     Ok(v) => v,
                     Err(e) => json!({"error":e.to_string()}),
                 }
             } else {
                 json!({"initialized":false})
             };
-            let ffmpeg = tokio::process::Command::new(media_tool("ffmpeg", "PARAKEET_FFMPEG"))
+            let ffmpeg = tokio::process::Command::new(media_tool("ffmpeg", "JESINIA_FFMPEG"))
                 .arg("-version")
                 .output()
                 .await
@@ -1021,14 +1021,14 @@ async fn execute(
         }
         Command::Db { command } => {
             match command {
-                Db::Create => parakeet_database::create_empty(&database)
+                Db::Create => jesinia_database::create_empty(&database)
                     .await
                     .map_err(anyhow::Error::from_boxed)?,
-                Db::Migrate => parakeet_database::migrate(&database)
+                Db::Migrate => jesinia_database::migrate(&database)
                     .await
                     .map_err(anyhow::Error::from_boxed)?,
                 Db::Verify => {
-                    return parakeet_database::verify(&database)
+                    return jesinia_database::verify(&database)
                         .await
                         .map_err(anyhow::Error::from_boxed);
                 }
@@ -1127,12 +1127,12 @@ async fn execute(
                         prediction,
                         normalization,
                     } => value(
-                        parakeet_application::scoring::ScoringService::new(Arc::new(
-                            parakeet_infrastructure::evaluation::EvaluationFiles {
+                        jesinia_application::scoring::ScoringService::new(Arc::new(
+                            jesinia_infrastructure::evaluation::EvaluationFiles {
                                 root: root.join("evaluations"),
                             },
                         ))
-                        .speaker_words(parakeet_application::scoring::ScoreSpeakerWordsInput {
+                        .speaker_words(jesinia_application::scoring::ScoreSpeakerWordsInput {
                             reference: reference.clone(),
                             prediction: prediction.clone(),
                             normalization: normalization.clone(),
@@ -1145,12 +1145,12 @@ async fn execute(
                         collar_ms,
                         ignore_overlap,
                     } => value(
-                        parakeet_application::scoring::ScoringService::new(Arc::new(
-                            parakeet_infrastructure::evaluation::EvaluationFiles {
+                        jesinia_application::scoring::ScoringService::new(Arc::new(
+                            jesinia_infrastructure::evaluation::EvaluationFiles {
                                 root: root.join("evaluations"),
                             },
                         ))
-                        .diarization(parakeet_application::scoring::ScoreDiarizationInput {
+                        .diarization(jesinia_application::scoring::ScoreDiarizationInput {
                             reference: reference.clone(),
                             prediction: prediction.clone(),
                             collar_ms: *collar_ms,
@@ -1171,8 +1171,8 @@ async fn execute(
     // Connections are opened only for actual database consumers. Read commands use mode=ro.
     let pool = open_library().await?;
     let store = Arc::new(SqliteStore::new(pool.clone()));
-    let guarded_audio = Arc::new(parakeet_infrastructure::cleanup::GuardedAudioWrites {
-        gate: parakeet_infrastructure::cleanup::StorageGate::for_database(&database)?,
+    let guarded_audio = Arc::new(jesinia_infrastructure::cleanup::GuardedAudioWrites {
+        gate: jesinia_infrastructure::cleanup::StorageGate::for_database(&database)?,
         library: store.clone(),
         locations: store.clone(),
     });
@@ -1223,10 +1223,10 @@ async fn execute(
             _ => unreachable!("Clap requires a recovery target"),
         };
     }
-    let cleanup = parakeet_application::cleanup::CleanupService::new(
+    let cleanup = jesinia_application::cleanup::CleanupService::new(
         store.clone(),
         store.clone(),
-        Arc::new(parakeet_infrastructure::cleanup::LocalCleanupFiles::new(
+        Arc::new(jesinia_infrastructure::cleanup::LocalCleanupFiles::new(
             root.clone(),
             database.clone(),
             models.clone(),
@@ -1234,9 +1234,9 @@ async fn execute(
     );
     let playback = PlaybackService::new(
         store.clone(),
-        Arc::new(parakeet_infrastructure::audio::LocalPlayback::new(
+        Arc::new(jesinia_infrastructure::audio::LocalPlayback::new(
             root.join("playback"),
-            native_helper("parakeet-bridge", "PARAKEET_NATIVE_BRIDGE"),
+            native_helper("jesinia-bridge", "JESINIA_NATIVE_BRIDGE"),
         )),
     );
     let library = Arc::new(LibraryService::new(
@@ -1246,12 +1246,12 @@ async fn execute(
     ));
     let engine = Arc::new(LocalSpeech::new(
         models.clone(),
-        native_helper("parakeet-model-runtime", "PARAKEET_MODEL_RUNTIME"),
+        native_helper("jesinia-model-runtime", "JESINIA_MODEL_RUNTIME"),
         reservation.clone(),
     ));
     let ownership =
-        Arc::new(parakeet_infrastructure::jobs::FileProcessingOwnership::for_database(&database)?);
-    let recovery = parakeet_application::jobs::ProcessingRecoveryService::new(
+        Arc::new(jesinia_infrastructure::jobs::FileProcessingOwnership::for_database(&database)?);
+    let recovery = jesinia_application::jobs::ProcessingRecoveryService::new(
         store.clone(),
         store.clone(),
         ownership.clone(),
@@ -1270,7 +1270,7 @@ async fn execute(
         store.clone(),
     ));
     let recording_work = Arc::new(
-        parakeet_infrastructure::recording_work::LocalRecordingWorkOwnership::new(&database),
+        jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(&database),
     );
     let speakers = Arc::new(SpeakerService::new(
         store.clone(),
@@ -1286,18 +1286,18 @@ async fn execute(
         store.clone(),
         Arc::new(AuthorizedCli),
     ));
-    let locations = parakeet_application::audio_locations::AudioLocationService::new(
+    let locations = jesinia_application::audio_locations::AudioLocationService::new(
         store.clone(),
         guarded_audio.clone(),
-        Arc::new(parakeet_infrastructure::audio::LocalAudioIdentity),
+        Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
     );
-    let analysis = Arc::new(parakeet_application::analysis::MeetingAnalysisService::new(
+    let analysis = Arc::new(jesinia_application::analysis::MeetingAnalysisService::new(
         store.clone(),
         store.clone(),
         processing.clone(),
         speakers.clone(),
         models.clone(),
-        Arc::new(parakeet_infrastructure::audio::LocalAudioIdentity),
+        Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
         ownership.clone(),
     ));
     let capture = Arc::new(CaptureService::new(native.clone(), guarded_audio.clone()));
@@ -1306,10 +1306,10 @@ async fn execute(
         store.clone(),
         store.clone(),
         store.clone(),
-        Arc::new(parakeet_infrastructure::meeting_cli::InstalledMeetingCli::new(&root)),
+        Arc::new(jesinia_infrastructure::meeting_cli::InstalledMeetingCli::new(&root)),
         recording_work.clone(),
     ));
-    let meeting = parakeet_application::meeting::MeetingService::new(
+    let meeting = jesinia_application::meeting::MeetingService::new(
         capture.clone(),
         store.clone(),
         store.clone(),
@@ -1319,10 +1319,10 @@ async fn execute(
     )
     .with_analysis(analysis.clone())
     .with_assistance(assistance.clone());
-    let storage = parakeet_application::storage::StorageService::new(
+    let storage = jesinia_application::storage::StorageService::new(
         store.clone(),
         store.clone(),
-        Arc::new(parakeet_infrastructure::storage::LocalStorageInspection {
+        Arc::new(jesinia_infrastructure::storage::LocalStorageInspection {
             root: root.clone(),
             database: database.clone(),
         }),
@@ -1341,7 +1341,7 @@ async fn execute(
                     completed_scratch_days,
                     limit,
                 } => value(
-                    serde_json::json!({"review":cleanup.review(parakeet_application::cleanup::ReviewCleanupInput{policy:completed_scratch_days.map(|days| parakeet_domain::storage::RetentionPolicy {completed_scratch_after_days:Some(days)}),limit}).await?,"reclaimed_bytes":0}),
+                    serde_json::json!({"review":cleanup.review(jesinia_application::cleanup::ReviewCleanupInput{policy:completed_scratch_days.map(|days| jesinia_domain::storage::RetentionPolicy {completed_scratch_after_days:Some(days)}),limit}).await?,"reclaimed_bytes":0}),
                 ),
                 Cleanup::List => value(cleanup.list().await?),
                 Cleanup::Show { id } => value(cleanup.show(&id).await?),
@@ -1351,7 +1351,7 @@ async fn execute(
                     confirm,
                 } => cleanup_value(
                     cleanup
-                        .apply(parakeet_application::cleanup::ApplyCleanupInput {
+                        .apply(jesinia_application::cleanup::ApplyCleanupInput {
                             id: id.to_string(),
                             review_digest: review_digest.to_string(),
                             confirmed: confirm,
@@ -1368,7 +1368,7 @@ async fn execute(
             } => value(
                 storage
                     .preview(if keep_all || completed_scratch_days.is_some() {
-                        Some(parakeet_domain::storage::RetentionPolicy {
+                        Some(jesinia_domain::storage::RetentionPolicy {
                             completed_scratch_after_days: completed_scratch_days,
                         })
                     } else {
@@ -1382,8 +1382,8 @@ async fn execute(
                 expected_revision,
             } => value(
                 storage
-                    .save_policy(parakeet_application::storage::SaveRetentionPolicyInput {
-                        policy: parakeet_domain::storage::RetentionPolicy {
+                    .save_policy(jesinia_application::storage::SaveRetentionPolicyInput {
+                        policy: jesinia_domain::storage::RetentionPolicy {
                             completed_scratch_after_days: completed_scratch_days,
                         },
                         expected_revision,
@@ -1393,7 +1393,7 @@ async fn execute(
         },
         Command::Jobs { command } => match command {
             Jobs::Show { id } => value(
-                parakeet_application::processing_control::ProcessingControlService::new(
+                jesinia_application::processing_control::ProcessingControlService::new(
                     store.clone(),
                     store.clone(),
                 )
@@ -1401,7 +1401,7 @@ async fn execute(
                 .await?,
             ),
             Jobs::Cancel { id } => value(
-                parakeet_application::processing_control::ProcessingControlService::new(
+                jesinia_application::processing_control::ProcessingControlService::new(
                     store.clone(),
                     store.clone(),
                 )
@@ -1493,10 +1493,10 @@ async fn execute(
                 new_run,
             } => {
                 let plan = analysis
-                    .analyze(parakeet_application::analysis::AnalyzeMeetingInput {
+                    .analyze(jesinia_application::analysis::AnalyzeMeetingInput {
                         recording_id: id,
                         matching_policy: minimum_score.map(|minimum_score| {
-                            parakeet_domain::recognition::MatchPolicy {
+                            jesinia_domain::recognition::MatchPolicy {
                                 minimum_score,
                                 minimum_margin: minimum_margin.expect("clap checked"),
                                 minimum_examples: minimum_examples.expect("clap checked"),
@@ -1517,7 +1517,7 @@ async fn execute(
             }
             Meetings::Finalize { id, model } => {
                 let plan = meeting
-                    .finalize(parakeet_application::meeting::FinalizeMeetingInput {
+                    .finalize(jesinia_application::meeting::FinalizeMeetingInput {
                         id: id.to_string(),
                         model: model.as_deref().map(str::to_owned),
                     })
@@ -1539,7 +1539,7 @@ async fn execute(
             Meetings::Fingerprint { id, track } => value(
                 locations
                     .fingerprint(
-                        parakeet_application::audio_locations::FingerprintAudioInput {
+                        jesinia_application::audio_locations::FingerprintAudioInput {
                             recording_id: id,
                             track_id: track,
                         },
@@ -1553,7 +1553,7 @@ async fn execute(
                 dry_run,
             } => value(
                 locations
-                    .relink(parakeet_application::audio_locations::RelinkAudioInput {
+                    .relink(jesinia_application::audio_locations::RelinkAudioInput {
                         recording_id: id,
                         track_id: track,
                         path,
@@ -1563,7 +1563,7 @@ async fn execute(
             ),
             Meetings::ImportSourceDb { path, dry_run } => value(
                 LegacyImportService::new(
-                    Arc::new(parakeet_database::MacParakeetCatalog),
+                    Arc::new(jesinia_database::MacParakeetCatalog),
                     source.clone(),
                     guarded_audio.clone(),
                 )
@@ -1582,7 +1582,7 @@ async fn execute(
                     .await?,
             ),
             Meetings::List { search } => value(library.list(search.as_deref()).await?),
-            Meetings::Recent => value(parakeet_presentation::recent_meetings(
+            Meetings::Recent => value(jesinia_presentation::recent_meetings(
                 library.list(None).await?,
             )),
             Meetings::Reader {
@@ -1591,7 +1591,7 @@ async fn execute(
                 offset,
                 limit,
             } => {
-                let document = parakeet_presentation::Document::new(library.show(&id).await?);
+                let document = jesinia_presentation::Document::new(library.show(&id).await?);
                 let matches = document.matching(&search);
                 let rows: Vec<_> = matches.iter().skip(offset).take(limit as usize).map(|&i| {
                     let segment = &document.segments[i];
@@ -1625,7 +1625,7 @@ async fn execute(
                 to_end,
                 duration_ms,
             } => {
-                use parakeet_application::playback::{ConversationStart, PlayConversationInput};
+                use jesinia_application::playback::{ConversationStart, PlayConversationInput};
                 if plan {
                     value(playback.conversation_plan(&id).await?)
                 } else if let Some(track) = track {
@@ -1694,14 +1694,14 @@ async fn execute(
         Command::Dictation {
             command: Dictation::History,
         } => value(
-            parakeet_application::dictation::DictationHistoryService::new(store.clone())
+            jesinia_application::dictation::DictationHistoryService::new(store.clone())
                 .list()
                 .await?,
         ),
         Command::Dictation {
             command: Dictation::Show { id },
         } => value(
-            parakeet_application::dictation::DictationHistoryService::new(store.clone())
+            jesinia_application::dictation::DictationHistoryService::new(store.clone())
                 .show(&id)
                 .await?,
         ),
@@ -1739,7 +1739,7 @@ async fn execute(
                     .microphone_uid
                     .ok_or_else(|| ValidationError("Choose a microphone first".into()))?,
             };
-            let dictation = Arc::new(parakeet_application::dictation::DictationService::new(
+            let dictation = Arc::new(jesinia_application::dictation::DictationService::new(
                 capture,
                 processing.clone(),
                 settings.clone(),
@@ -1747,11 +1747,11 @@ async fn execute(
                 store.clone(),
                 reservation,
             ));
-            let listener = parakeet_application::dictation::DictationListener::new(
+            let listener = jesinia_application::dictation::DictationListener::new(
                 native,
                 settings.clone(),
                 dictation,
-                Arc::new(parakeet_infrastructure::native::StderrDictationObserver),
+                Arc::new(jesinia_infrastructure::native::StderrDictationObserver),
             );
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let signal = stop.clone();
@@ -1845,7 +1845,7 @@ async fn execute(
                 } else {
                     Value::Null
                 };
-                parakeet_presentation::saved_meeting(
+                jesinia_presentation::saved_meeting(
                     &preferences,
                     &devices,
                     title,
@@ -1859,7 +1859,7 @@ async fn execute(
                         microphone_uid,
                         system_audio: system,
                         title,
-                        duration: parakeet_application::capture::CaptureDuration::Timed {
+                        duration: jesinia_application::capture::CaptureDuration::Timed {
                             maximum_seconds: seconds,
                         },
                         app_fallback_title: false,
@@ -1909,12 +1909,12 @@ async fn execute(
                 track,
                 run,
             } => value(
-                parakeet_application::cluster_edits::ClusterEditingService::new(
+                jesinia_application::cluster_edits::ClusterEditingService::new(
                     store.clone(),
                     store.clone(),
                     ownership.clone(),
                 )
-                .inspect(parakeet_application::cluster_edits::InspectClustersInput {
+                .inspect(jesinia_application::cluster_edits::InspectClustersInput {
                     recording_id: recording,
                     track_id: track,
                     run_id: run,
@@ -2049,18 +2049,15 @@ async fn execute(
                 speaker,
                 at_ms,
             } => value(
-                parakeet_application::cluster_edits::ClusterEditingService::new(
+                jesinia_application::cluster_edits::ClusterEditingService::new(
                     store.clone(),
                     store.clone(),
                     ownership.clone(),
                 )
-                .edit(parakeet_application::cluster_edits::EditClustersInput {
+                .edit(jesinia_application::cluster_edits::EditClustersInput {
                     recording_id: recording,
                     run_id: run,
-                    edit: parakeet_application::cluster_edits::ClusterEdit::Split {
-                        speaker,
-                        at_ms,
-                    },
+                    edit: jesinia_application::cluster_edits::ClusterEdit::Split { speaker, at_ms },
                 })
                 .await?,
             ),
@@ -2069,28 +2066,28 @@ async fn execute(
                 run,
                 speakers,
             } => value(
-                parakeet_application::cluster_edits::ClusterEditingService::new(
+                jesinia_application::cluster_edits::ClusterEditingService::new(
                     store.clone(),
                     store.clone(),
                     ownership.clone(),
                 )
-                .edit(parakeet_application::cluster_edits::EditClustersInput {
+                .edit(jesinia_application::cluster_edits::EditClustersInput {
                     recording_id: recording,
                     run_id: run,
-                    edit: parakeet_application::cluster_edits::ClusterEdit::Merge { speakers },
+                    edit: jesinia_application::cluster_edits::ClusterEdit::Merge { speakers },
                 })
                 .await?,
             ),
             Speakers::UndoClusterEdit { recording, run } => value(
-                parakeet_application::cluster_edits::ClusterEditingService::new(
+                jesinia_application::cluster_edits::ClusterEditingService::new(
                     store.clone(),
                     store.clone(),
                     ownership.clone(),
                 )
-                .edit(parakeet_application::cluster_edits::EditClustersInput {
+                .edit(jesinia_application::cluster_edits::EditClustersInput {
                     recording_id: recording,
                     run_id: run,
-                    edit: parakeet_application::cluster_edits::ClusterEdit::Undo,
+                    edit: jesinia_application::cluster_edits::ClusterEdit::Undo,
                 })
                 .await?,
             ),
@@ -2179,8 +2176,8 @@ async fn execute(
         }
         Command::Benchmark {
             command: Benchmark::Run { suite },
-        } => Ok(parakeet_application::evaluation::EvaluationService::new(
-            Arc::new(parakeet_infrastructure::evaluation::EvaluationFiles {
+        } => Ok(jesinia_application::evaluation::EvaluationService::new(
+            Arc::new(jesinia_infrastructure::evaluation::EvaluationFiles {
                 root: root.join("evaluations"),
             }),
             source,
@@ -2226,29 +2223,29 @@ fn kind(error: &anyhow::Error) -> &'static str {
         }
         macro_rules! classify {($($type:ty),*)=>{$(if let Some(error)=cause.downcast_ref::<$type>(){let kind=error.kind();if kind!="nested"{return kind;}})*};}
         classify!(
-            parakeet_application::cleanup::ListCleanupReviewsError,
-            parakeet_application::cleanup::ShowCleanupReviewError,
-            parakeet_application::cleanup::ReviewCleanupError,
-            parakeet_application::cleanup::ApplyCleanupError,
-            parakeet_application::cleanup::RestoreCleanupError,
-            parakeet_application::storage::InspectStorageError,
-            parakeet_application::storage::ReadRetentionPolicyError,
-            parakeet_application::storage::SaveRetentionPolicyError,
-            parakeet_application::storage::PreviewRetentionError,
+            jesinia_application::cleanup::ListCleanupReviewsError,
+            jesinia_application::cleanup::ShowCleanupReviewError,
+            jesinia_application::cleanup::ReviewCleanupError,
+            jesinia_application::cleanup::ApplyCleanupError,
+            jesinia_application::cleanup::RestoreCleanupError,
+            jesinia_application::storage::InspectStorageError,
+            jesinia_application::storage::ReadRetentionPolicyError,
+            jesinia_application::storage::SaveRetentionPolicyError,
+            jesinia_application::storage::PreviewRetentionError,
             ImportRecordingsError,
-            parakeet_application::analysis::AnalyzeMeetingError,
-            parakeet_application::analysis::ShowMeetingAnalysisError,
+            jesinia_application::analysis::AnalyzeMeetingError,
+            jesinia_application::analysis::ShowMeetingAnalysisError,
             InspectMediaError,
-            parakeet_application::meeting::ListPendingMeetingsError,
+            jesinia_application::meeting::ListPendingMeetingsError,
             MeetingAssistanceSettingsError,
             MeetingConnectionError,
             MeetingNotesHistoryError,
             SaveMeetingTemplateError,
             MeetingGenerationError,
-            parakeet_application::scoring::ScoreDiarizationError,
-            parakeet_application::scoring::ScoreSpeakerWordsError,
-            parakeet_application::audio_locations::FingerprintAudioError,
-            parakeet_application::audio_locations::RelinkAudioError,
+            jesinia_application::scoring::ScoreDiarizationError,
+            jesinia_application::scoring::ScoreSpeakerWordsError,
+            jesinia_application::audio_locations::FingerprintAudioError,
+            jesinia_application::audio_locations::RelinkAudioError,
             ListRecordingsError,
             ShowRecordingError,
             RenameRecordingError,
@@ -2274,13 +2271,13 @@ fn kind(error: &anyhow::Error) -> &'static str {
             SelectedModelsError,
             TranscribeRecordingError,
             RetryProcessingError,
-            parakeet_application::jobs::ListProcessingJobsError,
-            parakeet_application::jobs::RecoverProcessingJobsError,
+            jesinia_application::jobs::ListProcessingJobsError,
+            jesinia_application::jobs::RecoverProcessingJobsError,
             ListSpeakersError,
             ListSuggestionsError,
             ReviewSuggestionError,
-            parakeet_application::cluster_edits::InspectClustersError,
-            parakeet_application::cluster_edits::EditClustersError,
+            jesinia_application::cluster_edits::InspectClustersError,
+            jesinia_application::cluster_edits::EditClustersError,
             ResolveSuggestionError,
             ListVoiceExamplesError,
             CreateSpeakerError,
@@ -2308,28 +2305,28 @@ fn kind(error: &anyhow::Error) -> &'static str {
             ListRecoverableCapturesError,
             InspectInterruptedCaptureError,
             SetCaptureDismissalError,
-            parakeet_application::dictation::DictateSpeechError,
-            parakeet_application::dictation::RecoverInsertionError,
-            parakeet_application::dictation::ListDictationsError,
-            parakeet_application::dictation::ShowDictationError,
-            parakeet_application::dictation::ListenForDictationError,
-            parakeet_application::evaluation::RunEvaluationError,
-            parakeet_application::evaluation::ReadEvaluationReportError
+            jesinia_application::dictation::DictateSpeechError,
+            jesinia_application::dictation::RecoverInsertionError,
+            jesinia_application::dictation::ListDictationsError,
+            jesinia_application::dictation::ShowDictationError,
+            jesinia_application::dictation::ListenForDictationError,
+            jesinia_application::evaluation::RunEvaluationError,
+            jesinia_application::evaluation::ReadEvaluationReportError
         );
-        if let Some(e) = cause.downcast_ref::<parakeet_application::meeting::RecordMeetingError>() {
+        if let Some(e) = cause.downcast_ref::<jesinia_application::meeting::RecordMeetingError>() {
             return e.kind();
         }
-        if let Some(e) = cause.downcast_ref::<parakeet_application::meeting::FinalizeMeetingError>()
+        if let Some(e) = cause.downcast_ref::<jesinia_application::meeting::FinalizeMeetingError>()
         {
             return e.kind();
         }
         if let Some(e) =
-            cause.downcast_ref::<parakeet_application::processing_control::ShowProcessingRunError>()
+            cause.downcast_ref::<jesinia_application::processing_control::ShowProcessingRunError>()
         {
             return e.kind();
         }
         if let Some(e) = cause
-            .downcast_ref::<parakeet_application::processing_control::CancelProcessingRunError>()
+            .downcast_ref::<jesinia_application::processing_control::CancelProcessingRunError>()
         {
             return e.kind();
         }
@@ -2390,17 +2387,28 @@ async fn main() {
                         .downcast_ref::<IncompleteCleanup>()
                         .map(|e| json!(e.0))
                 })
-                .or_else(|| error.chain().find_map(|e|e.downcast_ref::<parakeet_application::processing::TranscribeRecordingError>().and_then(|e|e.retained())))
-                .or_else(|| error.chain().find_map(|e|e.downcast_ref::<parakeet_application::analysis::AnalyzeMeetingError>().and_then(|e|e.retained())))
                 .or_else(|| {
                     error.chain().find_map(|e| {
-                        e.downcast_ref::<parakeet_application::meeting::FinalizeMeetingError>()
+                        e.downcast_ref::<jesinia_application::processing::TranscribeRecordingError>(
+                        )
+                        .and_then(|e| e.retained())
+                    })
+                })
+                .or_else(|| {
+                    error.chain().find_map(|e| {
+                        e.downcast_ref::<jesinia_application::analysis::AnalyzeMeetingError>()
                             .and_then(|e| e.retained())
                     })
                 })
                 .or_else(|| {
                     error.chain().find_map(|e| {
-                        e.downcast_ref::<parakeet_application::meeting::RecordMeetingError>()
+                        e.downcast_ref::<jesinia_application::meeting::FinalizeMeetingError>()
+                            .and_then(|e| e.retained())
+                    })
+                })
+                .or_else(|| {
+                    error.chain().find_map(|e| {
+                        e.downcast_ref::<jesinia_application::meeting::RecordMeetingError>()
                             .and_then(|e| e.retained_recording_id())
                             .map(|id| json!({"recording_id":id}))
                     })
@@ -2433,7 +2441,7 @@ async fn main() {
 }
 
 #[derive(Debug)]
-struct IncompleteCleanup(parakeet_application::cleanup::CleanupReview);
+struct IncompleteCleanup(jesinia_application::cleanup::CleanupReview);
 impl std::fmt::Display for IncompleteCleanup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -2445,9 +2453,9 @@ impl std::fmt::Display for IncompleteCleanup {
 }
 impl std::error::Error for IncompleteCleanup {}
 fn cleanup_value(
-    review: parakeet_application::cleanup::CleanupReview,
+    review: jesinia_application::cleanup::CleanupReview,
 ) -> anyhow::Result<serde_json::Value> {
-    if review.state == parakeet_application::cleanup::CleanupState::NeedsAttention {
+    if review.state == jesinia_application::cleanup::CleanupState::NeedsAttention {
         return Err(IncompleteCleanup(review).into());
     }
     value(review)

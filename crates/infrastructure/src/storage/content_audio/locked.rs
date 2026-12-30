@@ -5,7 +5,7 @@ use crate::{
     models::MODEL_ACCESS_LOCK,
     storage::content_activity::{PLAYBACK_ACCESS_LOCK, validate_marker},
 };
-use parakeet_application::storage::content::{
+use jesinia_application::storage::content::{
     preview::MAX_PREVIEW_PROCESSING_RUNS,
     removal::{
         AcquireAudioRemovalLocksError, AudioPayloadReleaseAccess, AudioPayloadReleaseAction,

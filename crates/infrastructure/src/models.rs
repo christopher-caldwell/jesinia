@@ -1,6 +1,6 @@
 use async_trait::async_trait;
-use parakeet_application::speakers::REDIMNET2_B2;
-use parakeet_application::{
+use jesinia_application::speakers::REDIMNET2_B2;
+use jesinia_application::{
     CapabilityError, DictationResidency, LocalModels, ModelDownloadProgress, ModelInfo,
     ModelSelection,
 };
@@ -224,9 +224,9 @@ impl ModelFiles {
                 }
             }
             if verified {
-                let cache = json!({"revision":revision,"files":fingerprints,"verified_at":parakeet_application::now()});
+                let cache = json!({"revision":revision,"files":fingerprints,"verified_at":jesinia_application::now()});
                 let temporary =
-                    directory.join(format!(".verified-{}", parakeet_application::new_id()));
+                    directory.join(format!(".verified-{}", jesinia_application::new_id()));
                 std::fs::write(
                     &temporary,
                     serde_json::to_vec(&cache).map_err(CapabilityError::new)?,
@@ -492,14 +492,14 @@ impl LocalModels for ModelFiles {
         let directory = self.directory(id)?;
         let stage = self
             .root
-            .join(format!(".install-{}", parakeet_application::new_id()));
+            .join(format!(".install-{}", jesinia_application::new_id()));
         std::fs::create_dir(&stage).map_err(CapabilityError::new)?;
         let mut manifest = InstalledManifest {
             id: id.into(),
             revision: revision.into(),
             files: BTreeMap::new(),
             bytes: 0,
-            installed_at: parakeet_application::now(),
+            installed_at: jesinia_application::now(),
             upstream: json!({"repository":repo,"revision":revision,"category":category}),
         };
         for (index, relative) in files.iter().enumerate() {

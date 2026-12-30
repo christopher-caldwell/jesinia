@@ -1,14 +1,14 @@
-use parakeet_application::{
+use jesinia_application::{
     LibraryWrites, audio_locations::AudioFileIdentityReader, capture::CaptureSessionId,
     jobs::OWNERSHIP_PROTOCOL, processing::RunProcessingInput, processing_control::CONTROL_PROTOCOL,
     speakers::SpeakerWrites, transcripts::*,
 };
-use parakeet_database::SqliteStore;
-use parakeet_domain::{
+use jesinia_database::SqliteStore;
+use jesinia_domain::{
     AudioTrack, ImportBundle, ProcessingRun, Recording, SpeakerProfile, TrackKind,
     TranscriptSegment, VoiceExample, storage::content::*,
 };
-use parakeet_infrastructure::audio::LocalAudioIdentity;
+use jesinia_infrastructure::audio::LocalAudioIdentity;
 use serde_json::json;
 use std::{
     fs,
@@ -91,7 +91,7 @@ pub(crate) async fn seed(
         duration_ms: None,
         word_timestamps: false,
     };
-    let run_id = parakeet_application::new_id();
+    let run_id = jesinia_application::new_id();
     let mut run = store
         .start_candidate_run(
             &owner,

@@ -22,8 +22,8 @@ use super::{
     validate_recording_id,
 };
 use crate::{CapabilityError, PersistenceError};
+use jesinia_domain::ValidationError;
 use manifest::ManifestNames;
-use parakeet_domain::ValidationError;
 use serde::Serialize;
 use std::{future::Future, pin::Pin, sync::Arc};
 

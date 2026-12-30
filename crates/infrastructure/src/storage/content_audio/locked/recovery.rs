@@ -1,11 +1,11 @@
 //! Inspect, restore and release recovery names under the anchored root and held leases.
 use super::*;
 use crate::cleanup::components;
-use parakeet_application::storage::content::removal::{
+use jesinia_application::storage::content::removal::{
     AudioRecoveryName, AudioRecoveryPayloadIssue, AudioRecoveryTrackObservation,
     ReviewedOwnedAudioTrack,
 };
-use parakeet_application::storage::content::{
+use jesinia_application::storage::content::{
     artifact_inventory::ArtifactNameState,
     exact_files::{AbsentOwnedName, ExactFilePass, ExactNameObservation, VerifiedOwnedName},
 };
@@ -576,9 +576,9 @@ fn act_on_names(
     track: &ReviewedOwnedAudioTrack,
     staging: &str,
     stamp: i128,
-    action: parakeet_application::storage::content::removal::AudioRecoveryFileAction,
+    action: jesinia_application::storage::content::removal::AudioRecoveryFileAction,
 ) -> Result<i128, CapabilityError> {
-    use parakeet_application::storage::content::removal::AudioRecoveryFileAction::*;
+    use jesinia_application::storage::content::removal::AudioRecoveryFileAction::*;
     ensure_scope(held)?;
     let original = Path::new(&track.saved_path)
         .strip_prefix(&held.anchored.canonical)
@@ -821,8 +821,7 @@ pub(super) async fn release(
     let intent = access.intent();
     let track = access.track();
     if evidence.scope != held.scope
-        || entry.state
-            != parakeet_application::storage::content::removal::AudioRecoveryState::Staged
+        || entry.state != jesinia_application::storage::content::removal::AudioRecoveryState::Staged
         || entry.ordinal != intent.ordinal
         || entry.track_id != track.track_id
         || intent.completion.is_some()

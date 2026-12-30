@@ -1,6 +1,6 @@
-use parakeet_application::{LocalModels, RecordingSource, processing::*};
-use parakeet_domain::ProcessingRun;
-use parakeet_infrastructure::{
+use jesinia_application::{LocalModels, RecordingSource, processing::*};
+use jesinia_domain::ProcessingRun;
+use jesinia_infrastructure::{
     artifacts::MacParakeetArtifacts, models::ModelFiles, speech::LocalSpeech,
 };
 use serde_json::json;
@@ -11,10 +11,10 @@ use std::{path::PathBuf, sync::Arc};
 #[ignore = "requires explicit local model probe root and public audio; includes 75s idle expiry"]
 async fn real_model_reuse_verification_and_idle_expiry() {
     let root = PathBuf::from(
-        std::env::var_os("PARAKEET_MODEL_PROBE_ROOT").expect("explicit model copies root"),
+        std::env::var_os("JESINIA_MODEL_PROBE_ROOT").expect("explicit model copies root"),
     );
     let audio = PathBuf::from(
-        std::env::var_os("PARAKEET_MODEL_PROBE_AUDIO").expect("explicit public audio"),
+        std::env::var_os("JESINIA_MODEL_PROBE_AUDIO").expect("explicit public audio"),
     );
     let models = Arc::new(ModelFiles::new(root.clone()));
     assert!(models.verify("whisper-base.en").await.unwrap().verified);
@@ -83,7 +83,7 @@ async fn real_model_reuse_verification_and_idle_expiry() {
     let ewarm = engine.embed(&embedding).await.unwrap();
     assert_eq!(ecold.metrics["model_context_reused"], false);
     assert_eq!(ewarm.metrics["model_context_reused"], true);
-    assert!(parakeet_domain::recognition::cosine(&ecold.vector, &ewarm.vector).unwrap() > 0.999999);
+    assert!(jesinia_domain::recognition::cosine(&ecold.vector, &ewarm.vector).unwrap() > 0.999999);
     let receipt = root.join("whisper-base.en/verified.json");
     let saved = std::fs::read(&receipt).unwrap();
     std::fs::remove_file(&receipt).unwrap();
@@ -105,7 +105,7 @@ async fn probe(
     audio: &std::path::Path,
 ) -> (
     LocalSpeech,
-    parakeet_domain::AudioTrack,
+    jesinia_domain::AudioTrack,
     RunProcessingInput,
     ProcessingRun,
 ) {
@@ -113,7 +113,7 @@ async fn probe(
     let bundle = MacParakeetArtifacts.import_file(audio).await.unwrap();
     let track = &bundle.tracks[0];
     let reservation =
-        parakeet_infrastructure::priority::select_reservation(None, None, false, root).unwrap();
+        jesinia_infrastructure::priority::select_reservation(None, None, false, root).unwrap();
     let engine = LocalSpeech::new(
         models.clone(),
         PathBuf::from("unused-native-helper"),
@@ -128,13 +128,13 @@ async fn probe(
         word_timestamps: false,
     };
     let run = ProcessingRun {
-        id: parakeet_application::new_id(),
+        id: jesinia_application::new_id(),
         recording_id: request.recording_id.clone(),
         kind: "transcription".into(),
         model: request.model.clone(),
         model_revision: "probe".into(),
         status: "running".into(),
-        started_at: parakeet_application::now(),
+        started_at: jesinia_application::now(),
         completed_at: None,
         configuration: json!({}),
         result: json!({}),
@@ -147,8 +147,8 @@ async fn probe(
 #[tokio::test]
 #[ignore = "requires an already verified Whisper Base model and explicit local audio"]
 async fn dictation_latency() {
-    let root = PathBuf::from(std::env::var_os("PARAKEET_MODEL_PROBE_ROOT").unwrap());
-    let audio = PathBuf::from(std::env::var_os("PARAKEET_MODEL_PROBE_AUDIO").unwrap());
+    let root = PathBuf::from(std::env::var_os("JESINIA_MODEL_PROBE_ROOT").unwrap());
+    let audio = PathBuf::from(std::env::var_os("JESINIA_MODEL_PROBE_AUDIO").unwrap());
     let models = Arc::new(ModelFiles::new(root));
     let (mut engine, track, request, run) = probe(models.clone(), &audio).await;
     let mut reference = None;
@@ -207,9 +207,9 @@ async fn dictation_footprint() {
             info.assume_init().ri_phys_footprint
         }
     }
-    let root = PathBuf::from(std::env::var_os("PARAKEET_MODEL_PROBE_ROOT").unwrap());
+    let root = PathBuf::from(std::env::var_os("JESINIA_MODEL_PROBE_ROOT").unwrap());
     let reservation =
-        parakeet_infrastructure::priority::select_reservation(None, None, false, &root).unwrap();
+        jesinia_infrastructure::priority::select_reservation(None, None, false, &root).unwrap();
     let engine = LocalSpeech::new(
         Arc::new(ModelFiles::new(root)),
         "unused-native-helper".into(),
@@ -249,7 +249,7 @@ async fn preload_reports_contention_and_never_installs_missing_weights() {
     let root = tmp.path();
     let models = Arc::new(ModelFiles::new(root.join("models")));
     let reservation =
-        parakeet_infrastructure::priority::select_reservation(None, None, false, root).unwrap();
+        jesinia_infrastructure::priority::select_reservation(None, None, false, root).unwrap();
     let engine = LocalSpeech::new(models.clone(), "unused".into(), reservation.clone());
     let warm = || engine.warm_dictation("whisper-base.en");
     assert_eq!(
@@ -278,9 +278,9 @@ async fn preload_reports_contention_and_never_installs_missing_weights() {
 #[tokio::test]
 #[ignore = "requires verified Whisper Base (selected) and Small, plus explicit speech audio"]
 async fn meeting_context_leaves_dictation_warm() {
-    use parakeet_application::processing_control::{ModelPriority, ProcessingControl};
-    let root = PathBuf::from(std::env::var_os("PARAKEET_MODEL_PROBE_ROOT").unwrap());
-    let audio = PathBuf::from(std::env::var_os("PARAKEET_MODEL_PROBE_AUDIO").unwrap());
+    use jesinia_application::processing_control::{ModelPriority, ProcessingControl};
+    let root = PathBuf::from(std::env::var_os("JESINIA_MODEL_PROBE_ROOT").unwrap());
+    let audio = PathBuf::from(std::env::var_os("JESINIA_MODEL_PROBE_AUDIO").unwrap());
     let models = Arc::new(ModelFiles::new(root));
     let (engine, track, mut request, mut run) = probe(models.clone(), &audio).await;
     assert_eq!(models.selection().await.unwrap().asr, request.model);
@@ -296,7 +296,7 @@ async fn meeting_context_leaves_dictation_warm() {
     ] {
         request.model = model.into();
         run.model = model.into();
-        run.id = parakeet_application::new_id();
+        run.id = jesinia_application::new_id();
         let control = ProcessingControl::for_meeting(ModelPriority::Background);
         let output = engine
             .process_controlled(&request, &track, &run, control)

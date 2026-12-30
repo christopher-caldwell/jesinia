@@ -1,5 +1,5 @@
 use super::*;
-use parakeet_application::{cleanup::CleanupReview, storage::content::exact_files::*};
+use jesinia_application::{cleanup::CleanupReview, storage::content::exact_files::*};
 use std::path::Path;
 
 pub(super) async fn read(

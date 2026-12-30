@@ -19,7 +19,7 @@ fn run(root: &Path, args: &[&str]) -> (i32, Value) {
 
 #[test]
 fn capture_record_keeps_synchronous_json_and_retains_audio_if_finalization_fails() {
-    use parakeet_infrastructure::models::WHISPER_REV;
+    use jesinia_infrastructure::models::WHISPER_REV;
     use std::{os::unix::fs::PermissionsExt, time::UNIX_EPOCH};
 
     let tmp = tempfile::tempdir().unwrap();
@@ -36,8 +36,8 @@ fn capture_record_keeps_synchronous_json_and_retains_audio_if_finalization_fails
             .arg(&root)
             .args(["capture", "record", "--system", "--seconds", "1"])
             .args(additional)
-            .env("PARAKEET_NATIVE_BRIDGE", &bridge)
-            .env("PARAKEET_FIXTURE_TIMED_CAPTURE", "1")
+            .env("JESINIA_NATIVE_BRIDGE", &bridge)
+            .env("JESINIA_FIXTURE_TIMED_CAPTURE", "1")
             .output()
             .unwrap();
         let result: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -82,8 +82,8 @@ fn capture_record_keeps_synchronous_json_and_retains_audio_if_finalization_fails
         .arg("--data-root")
         .arg(&root)
         .args(["capture", "record", "--saved", "--seconds", "7"])
-        .env("PARAKEET_NATIVE_BRIDGE", &bridge)
-        .env("PARAKEET_FIXTURE_TIMED_CAPTURE", "1")
+        .env("JESINIA_NATIVE_BRIDGE", &bridge)
+        .env("JESINIA_FIXTURE_TIMED_CAPTURE", "1")
         .output()
         .unwrap();
     assert!(saved.status.success());
@@ -245,21 +245,21 @@ fn json_errors_idempotency_and_durable_title_override() {
     // Open the same library independently, as the desktop reader does.
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         use std::sync::Arc;
-        let pool = parakeet_database::open_existing(&root.join("parakeet.db"))
+        let pool = jesinia_database::open_existing(&root.join("jesinia.db"))
             .await
             .unwrap();
-        let store = Arc::new(parakeet_database::SqliteStore::new(pool.clone()));
-        let library = parakeet_application::LibraryService::new(
+        let store = Arc::new(jesinia_database::SqliteStore::new(pool.clone()));
+        let library = jesinia_application::LibraryService::new(
             store.clone(),
             store,
-            Arc::new(parakeet_infrastructure::artifacts::MacParakeetArtifacts),
+            Arc::new(jesinia_infrastructure::artifacts::MacParakeetArtifacts),
         );
-        let document = parakeet_presentation::Document::new(library.show(id).await.unwrap());
+        let document = jesinia_presentation::Document::new(library.show(id).await.unwrap());
         let index = document.matching("corrected")[0];
         assert_eq!(document.text(index), row["text"]);
         assert_eq!(document.segments[index].id, segment);
         library
-            .rename(parakeet_application::RenameRecordingInput {
+            .rename(jesinia_application::RenameRecordingInput {
                 id: id.into(),
                 title: "Changed in second client".into(),
             })
@@ -390,7 +390,7 @@ fn pending_jobs_are_read_only_and_recovery_does_not_initialize_storage() {
     run(&root, &["db", "create"]);
     run(&root, &["db", "migrate"]);
     assert_eq!(run(&root, &["jobs", "pending"]).1["data"], json!([]));
-    assert!(!root.join("parakeet.db.processing-leases").exists());
+    assert!(!root.join("jesinia.db.processing-leases").exists());
     let (code, r) = run(&root, &["jobs", "recover"]);
     assert_eq!(code, 0);
     assert_eq!(r["data"]["interrupted"], json!([]));
@@ -470,7 +470,7 @@ fn meeting_finalization_commands_keep_provisioning_and_consent_explicit() {
     let (code, pending) = run(&root, &["meetings", "pending-transcriptions"]);
     assert_eq!(code, 0);
     assert_eq!(pending["data"], json!([]));
-    assert!(!root.join("parakeet.db.processing-leases").exists());
+    assert!(!root.join("jesinia.db.processing-leases").exists());
     let (code, missing) = run(&root, &["meetings", "finalize", "missing"]);
     assert_eq!(code, 3);
     assert_eq!(missing["error"]["kind"], "not_found");
@@ -515,7 +515,7 @@ fn job_inspection_and_control_keep_read_only_and_mutating_commands_distinct() {
     assert_eq!(code, 3);
     assert_eq!(data["error"]["kind"], "not_found");
     assert_eq!(run(&root, &["jobs", "cancel", "missing"]).0, 3);
-    assert!(!root.join("parakeet.db.processing-leases").exists());
+    assert!(!root.join("jesinia.db.processing-leases").exists());
 }
 
 #[test]
@@ -614,8 +614,8 @@ fn storage_inspection_is_read_only_and_policy_saves_require_an_explicit_revision
 
 #[test]
 fn cleanup_review_is_explicit_bounded_and_read_only_queries_do_not_initialize() {
-    use parakeet_application::{LibraryWrites, processing::RunWrites};
-    use parakeet_domain::*;
+    use jesinia_application::{LibraryWrites, processing::RunWrites};
+    use jesinia_domain::*;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("app");
     for args in [
@@ -634,14 +634,14 @@ fn cleanup_review_is_explicit_bounded_and_read_only_queries_do_not_initialize() 
             .is_empty()
     );
     assert!(!root.join("models").exists());
-    assert!(!root.join("parakeet.db.storage-access.lock").exists());
+    assert!(!root.join("jesinia.db.storage-access.lock").exists());
     let job = "11111111-1111-4111-8111-111111111111";
     let relative = format!("models/work/{job}/request.json");
     std::fs::create_dir_all(root.join(&relative).parent().unwrap()).unwrap();
     std::fs::write(root.join(&relative), b"CLI scratch fixture").unwrap();
     tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let store = parakeet_database::SqliteStore::new(
-            parakeet_database::open_existing(&root.join("parakeet.db"))
+        let store = jesinia_database::SqliteStore::new(
+            jesinia_database::open_existing(&root.join("jesinia.db"))
                 .await
                 .unwrap(),
         );
@@ -787,9 +787,8 @@ fn benchmark_import_respects_the_same_exclusive_storage_gate_as_library_import()
     let suite = tmp.path().join("suite.json");
     std::fs::write(&suite,json!({"id":"gate-regression","dataset":"synthetic","split":"test","labels":"synthetic","entries":[{"id":"silence","audio":audio}],"models":["whisper-base.en"],"collar_ms":0,"score_overlap":true}).to_string()).unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let gate =
-        parakeet_infrastructure::cleanup::StorageGate::for_database(&root.join("parakeet.db"))
-            .unwrap();
+    let gate = jesinia_infrastructure::cleanup::StorageGate::for_database(&root.join("jesinia.db"))
+        .unwrap();
     let guard = runtime.block_on(gate.acquire(true)).unwrap();
     assert_ne!(
         run(&root, &["benchmark", "run", suite.to_str().unwrap()]).0,
@@ -889,11 +888,11 @@ fn saved_capture_uses_shared_settings_and_requires_explicit_sources() {
         let settings = run(root, &["capture", "settings"]).1;
         assert_eq!(settings["data"]["meeting_audio_sources"], sources);
         let preferences = serde_json::from_value(settings["data"].clone()).unwrap();
-        let request = parakeet_presentation::saved_meeting(
+        let request = jesinia_presentation::saved_meeting(
             &preferences,
             &serde_json::json!({"devices":[{"uid":"fixture"}]}),
             "Test".into(),
-            parakeet_application::capture::CaptureDuration::Timed {
+            jesinia_application::capture::CaptureDuration::Timed {
                 maximum_seconds: 30,
             },
         )
@@ -1200,8 +1199,8 @@ mod interrupted_capture_fixture {
 
 #[test]
 fn capture_session_commands_report_busy_and_idempotent_recovery() {
-    use parakeet_application::capture::CaptureRecoveryFiles;
-    use parakeet_infrastructure::native::NativeBridge;
+    use jesinia_application::capture::CaptureRecoveryFiles;
+    use jesinia_infrastructure::native::NativeBridge;
 
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
@@ -1326,7 +1325,7 @@ fn capture_session_commands_report_busy_and_idempotent_recovery() {
         detail["data"]["recording"]["metadata"]["state"],
         "recovered_partial"
     );
-    let plan: parakeet_application::meeting::MeetingFinalization = serde_json::from_value(
+    let plan: jesinia_application::meeting::MeetingFinalization = serde_json::from_value(
         detail["data"]["recording"]["metadata"]["meeting_finalization"].clone(),
     )
     .unwrap();
@@ -1335,7 +1334,7 @@ fn capture_session_commands_report_busy_and_idempotent_recovery() {
     assert_eq!(plan.model_revision, "pinned-revision");
     // Simulate the deliberate-removal transaction on this disposable library.
     let retired = std::process::Command::new("/usr/bin/sqlite3")
-        .arg(root.join("parakeet.db"))
+        .arg(root.join("jesinia.db"))
         .arg(format!(
             "BEGIN; INSERT INTO capture_recovery_exclusions VALUES ('{recording_id}', 'removed'); DELETE FROM recordings WHERE id = '{recording_id}'; COMMIT;"
         ))
@@ -1358,12 +1357,12 @@ fn capture_session_commands_report_busy_and_idempotent_recovery() {
 
 mod transcript_contract {
     use super::*;
-    use parakeet_application::{
+    use jesinia_application::{
         LibraryQueries, LibraryWrites, RecordingListEntryQueries, jobs::OWNERSHIP_PROTOCOL,
         processing_control::CONTROL_PROTOCOL, transcripts::*,
     };
-    use parakeet_database::{SqliteStore, open_existing, open_read_only};
-    use parakeet_domain::*;
+    use jesinia_database::{SqliteStore, open_existing, open_read_only};
+    use jesinia_domain::*;
 
     const RECORDING: &str = "decision-fixture";
 
@@ -1427,7 +1426,7 @@ mod transcript_contract {
     async fn import(root: &Path, original: bool) -> SqliteStore {
         assert_eq!(run(root, &["db", "create"]).0, 0);
         assert_eq!(run(root, &["db", "migrate"]).0, 0);
-        let store = SqliteStore::new(open_existing(&root.join("parakeet.db")).await.unwrap());
+        let store = SqliteStore::new(open_existing(&root.join("jesinia.db")).await.unwrap());
         let segments = if original {
             vec![segment(
                 &format!("import:{RECORDING}"),
@@ -1729,7 +1728,7 @@ mod transcript_contract {
         );
         assert_eq!(inspect()["restore"], "already_selected");
 
-        let reopened = SqliteStore::new(open_read_only(&root.join("parakeet.db")).await.unwrap());
+        let reopened = SqliteStore::new(open_read_only(&root.join("jesinia.db")).await.unwrap());
         let current = reopened.detail(RECORDING).await.unwrap().unwrap();
         assert_eq!(current.segments[0].id, original_id);
         assert_eq!(current.corrections.len(), 3);
@@ -1843,15 +1842,15 @@ mod content_retention;
 
 #[tokio::test]
 async fn speaker_enrollment_respects_recording_ownership_before_source_lookup() {
-    use parakeet_application::recording_work::{RecordingWorkAccess, RecordingWorkOwnership};
-    use parakeet_infrastructure::recording_work::LocalRecordingWorkOwnership;
+    use jesinia_application::recording_work::{RecordingWorkAccess, RecordingWorkOwnership};
+    use jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership;
 
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     assert_eq!(run(root, &["db", "create"]).0, 0);
     assert_eq!(run(root, &["db", "migrate"]).0, 0);
 
-    let ownership = LocalRecordingWorkOwnership::new(&root.join("parakeet.db"));
+    let ownership = LocalRecordingWorkOwnership::new(&root.join("jesinia.db"));
     let guard = ownership
         .try_acquire("fixture-recording", RecordingWorkAccess::Exclusive)
         .await
@@ -1895,7 +1894,7 @@ mod recording_audio_fixture;
 
 #[tokio::test]
 async fn recording_audio_commands_remove_only_owned_audio_and_recover_after_reopen() {
-    use parakeet_application::{
+    use jesinia_application::{
         LibraryQueries, storage::content::audio_workflow::AudioReviewSelection,
     };
     use recording_audio_fixture::{WORDS, seed, stop_after_first_move};
@@ -1906,8 +1905,8 @@ async fn recording_audio_commands_remove_only_owned_audio_and_recover_after_reop
     let foreign = scratch.path().join("fixture-external.caf");
     assert_eq!(run(&root, &["db", "create"]).0, 0);
     assert_eq!(run(&root, &["db", "migrate"]).0, 0);
-    let store = Arc::new(parakeet_database::SqliteStore::new(
-        parakeet_database::open_existing(&root.join("parakeet.db"))
+    let store = Arc::new(jesinia_database::SqliteStore::new(
+        jesinia_database::open_existing(&root.join("jesinia.db"))
             .await
             .unwrap(),
     ));
@@ -2017,15 +2016,15 @@ async fn recording_audio_commands_remove_only_owned_audio_and_recover_after_reop
     assert_eq!(status["operation"]["can_resume"], true);
     // Simulate disconnect after committing locator settlement. Changing
     // protection now must leave the still-staged payload on disk.
-    use parakeet_application::storage::content::removal::{
+    use jesinia_application::storage::content::removal::{
         ApprovedAudioRemoval, AudioLocatorSettlementService,
     };
-    use parakeet_infrastructure::storage::LocalAudioRemovalLocking;
+    use jesinia_infrastructure::storage::LocalAudioRemovalLocking;
     AudioLocatorSettlementService::new(
         store.clone(),
         Arc::new(LocalAudioRemovalLocking::new(
             root.clone(),
-            root.join("parakeet.db"),
+            root.join("jesinia.db"),
         )),
     )
     .settle(
@@ -2153,8 +2152,8 @@ async fn conversation_playback_imports_read_only_and_sends_aligned_audio_offline
     };
     assert_eq!(import_legacy()["imported"], 2);
     assert_eq!(import_legacy()["existing"], 2);
-    let imported = parakeet_domain::stable_id("recording", "macparakeet:meeting:text-id-is-16xxx");
-    let missing = parakeet_domain::stable_id("recording", "macparakeet:meeting:missing-recording");
+    let imported = jesinia_domain::stable_id("recording", "macparakeet:meeting:text-id-is-16xxx");
+    let missing = jesinia_domain::stable_id("recording", "macparakeet:meeting:missing-recording");
     let reader = || ok(run(&root, &["meetings", "reader", &imported]));
     let rows = reader();
     assert_eq!(
@@ -2171,22 +2170,22 @@ async fn conversation_playback_imports_read_only_and_sends_aligned_audio_offline
     );
     assert_eq!(rows["rows"][1]["timing_confidence"], "unavailable");
     let segment = rows["rows"][0]["segment"]["id"].as_str().unwrap();
-    let store = parakeet_database::SqliteStore::new(
-        parakeet_database::open_existing(&root.join("parakeet.db"))
+    let store = jesinia_database::SqliteStore::new(
+        jesinia_database::open_existing(&root.join("jesinia.db"))
             .await
             .unwrap(),
     );
-    use parakeet_application::speakers::{SpeakerQueries, SpeakerWrites};
+    use jesinia_application::speakers::{SpeakerQueries, SpeakerWrites};
     assert!(
         store
             .correct(
-                &parakeet_domain::Correction {
+                &jesinia_domain::Correction {
                     id: "manual-unknown-import".into(),
                     segment_id: segment.into(),
                     profile_id: None,
                     replacement_text: None,
                     action: "unknown".into(),
-                    created_at: parakeet_application::now(),
+                    created_at: jesinia_application::now(),
                 },
                 0
             )
@@ -2216,7 +2215,7 @@ async fn conversation_playback_imports_read_only_and_sends_aligned_audio_offline
                 id,
             ])
             .args(args)
-            .env("PARAKEET_NATIVE_BRIDGE", &helper)
+            .env("JESINIA_NATIVE_BRIDGE", &helper)
             .output()
             .unwrap();
         ok((
@@ -2244,7 +2243,7 @@ async fn conversation_playback_imports_read_only_and_sends_aligned_audio_offline
     assert_eq!(import_sidecars()["imported"], 1);
     assert_eq!(import_sidecars()["existing"], 1);
     assert_eq!(std::fs::read(&manifest).unwrap(), saved_manifest);
-    let legacy_sources = parakeet_domain::stable_id(
+    let legacy_sources = jesinia_domain::stable_id(
         "recording",
         &format!(
             "macparakeet:meeting:{}",
@@ -2376,14 +2375,14 @@ async fn conversation_playback_imports_read_only_and_sends_aligned_audio_offline
 #[tokio::test]
 async fn delete_transcript_cli_keeps_playable_native_audio_and_replays_receipt() {
     use conversation_playback_fixture::{load_native, native_folder, sink};
-    use parakeet_application::LibraryWrites;
+    use jesinia_application::LibraryWrites;
 
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     assert_eq!(run(&root, &["db", "create"]).0, 0);
     assert_eq!(run(&root, &["db", "migrate"]).0, 0);
-    let store = parakeet_database::SqliteStore::new(
-        parakeet_database::open_existing(&root.join("parakeet.db"))
+    let store = jesinia_database::SqliteStore::new(
+        jesinia_database::open_existing(&root.join("jesinia.db"))
             .await
             .unwrap(),
     );
@@ -2462,7 +2461,7 @@ async fn delete_transcript_cli_keeps_playable_native_audio_and_replays_receipt()
         .arg("--data-root")
         .arg(&root)
         .args(["meetings", "play", id])
-        .env("PARAKEET_NATIVE_BRIDGE", helper)
+        .env("JESINIA_NATIVE_BRIDGE", helper)
         .output()
         .unwrap();
     assert!(
@@ -2486,15 +2485,15 @@ async fn delete_transcript_cli_keeps_playable_native_audio_and_replays_receipt()
 
 #[tokio::test]
 async fn delete_recording_cli_retires_both_orders_of_individual_removal() {
-    use parakeet_application::LibraryQueries;
+    use jesinia_application::LibraryQueries;
     use recording_audio_fixture::seed;
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     assert_eq!(run(&root, &["db", "create"]).0, 0);
     assert_eq!(run(&root, &["db", "migrate"]).0, 0);
-    let database = root.join("parakeet.db");
-    let store = parakeet_database::SqliteStore::new(
-        parakeet_database::open_existing(&database).await.unwrap(),
+    let database = root.join("jesinia.db");
+    let store = jesinia_database::SqliteStore::new(
+        jesinia_database::open_existing(&database).await.unwrap(),
     );
     std::fs::write(root.join("capture.lock"), []).unwrap();
     let meeting = seed(&store, &root, "meeting", false, None).await;
@@ -2657,7 +2656,7 @@ async fn delete_recording_cli_retires_both_orders_of_individual_removal() {
 #[tokio::test]
 async fn automatic_retention_cli_requires_opt_in_and_retires_only_due_content() {
     use conversation_playback_fixture::sink;
-    use parakeet_application::storage::content::audio_workflow::AudioReviewSelection;
+    use jesinia_application::storage::content::audio_workflow::AudioReviewSelection;
     use recording_audio_fixture::{WORDS, seed_retention, stop_after_first_move};
     use std::sync::Arc;
 
@@ -2665,9 +2664,9 @@ async fn automatic_retention_cli_requires_opt_in_and_retires_only_due_content() 
     let root = fixture.path().canonicalize().unwrap();
     assert_eq!(run(&root, &["db", "create"]).0, 0);
     assert_eq!(run(&root, &["db", "migrate"]).0, 0);
-    let database = root.join("parakeet.db");
-    let store = Arc::new(parakeet_database::SqliteStore::new(
-        parakeet_database::open_existing(&database).await.unwrap(),
+    let database = root.join("jesinia.db");
+    let store = Arc::new(jesinia_database::SqliteStore::new(
+        jesinia_database::open_existing(&database).await.unwrap(),
     ));
     std::fs::write(root.join("capture.lock"), []).unwrap();
     let meeting = seed_retention(&store, &root, "meeting").await;
@@ -2797,7 +2796,7 @@ async fn automatic_retention_cli_requires_opt_in_and_retires_only_due_content() 
             "--duration-ms",
             "500",
         ])
-        .env("PARAKEET_NATIVE_BRIDGE", bridge)
+        .env("JESINIA_NATIVE_BRIDGE", bridge)
         .output()
         .unwrap();
     assert!(

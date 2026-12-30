@@ -1,4 +1,4 @@
-use parakeet_application::{
+use jesinia_application::{
     LibraryQueries, LibraryWrites,
     speakers::SpeakerWrites,
     storage::{
@@ -6,11 +6,11 @@ use parakeet_application::{
         content::{audio::ContentAudioQueries, *},
     },
 };
-use parakeet_database::{
+use jesinia_database::{
     LibrarySchema, SqliteStore, create_empty, library_schema, migrate, open_existing,
     open_read_only,
 };
-use parakeet_domain::{
+use jesinia_domain::{
     AudioTrack, Correction, ImportBundle, Recording, TrackKind, TranscriptSegment,
     storage::{RetentionPolicy, content::*},
 };
@@ -169,7 +169,7 @@ async fn populated_schema_13_changes_only_through_explicit_additive_migration() 
     ));
     assert!(service(pool.clone()).policy().await.is_err());
     assert_eq!(
-        parakeet_database::verify(&path).await.unwrap()["schema_version"],
+        jesinia_database::verify(&path).await.unwrap()["schema_version"],
         13
     );
     pool.close().await;
@@ -204,7 +204,7 @@ async fn populated_schema_13_changes_only_through_explicit_additive_migration() 
                 revision: 0,
             }
         );
-        let verified = parakeet_database::verify(&path).await.unwrap();
+        let verified = jesinia_database::verify(&path).await.unwrap();
         assert_eq!(verified["schema_version"], 28);
         assert_eq!(verified["integrity"], "ok");
         pool.close().await;
@@ -377,7 +377,7 @@ async fn preview_cursor_key_is_installed_explicitly_without_changing_content_rev
     let store = SqliteStore::new(read_only.clone());
     assert!(store.content_preview_cursor_key().await.is_err());
     assert_eq!(
-        parakeet_database::verify(&path).await.unwrap()["schema_version"],
+        jesinia_database::verify(&path).await.unwrap()["schema_version"],
         16
     );
     read_only.close().await;

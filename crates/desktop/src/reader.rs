@@ -1,5 +1,5 @@
 use super::*;
-pub(super) use parakeet_presentation::Document;
+pub(super) use jesinia_presentation::Document;
 impl Workbench {
     pub(super) fn refresh_reader_matches(&mut self) {
         self.reader_matches = self
@@ -87,7 +87,7 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn evidence_indices_keep_source_order_and_bounds_without_losing_raw_words() {
-        use parakeet_domain::{reconciliation::SegmentAttribution, word_timing::*};
+        use jesinia_domain::{reconciliation::SegmentAttribution, word_timing::*};
         let mut raw = detail();
         let attribution = |id: &str| SegmentAttribution {
             segment_id: id.into(),

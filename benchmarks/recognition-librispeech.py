@@ -11,8 +11,8 @@ fixtures=prepare_librispeech(root);out=root/f'recognition-{args.backend}';out.mk
 # Independent APFS model clones keep benchmark selection out of personal settings.
 runtime=out/'runtime';models=runtime/'models';models.mkdir(parents=True,exist_ok=True)
 model_id='speakrs-community-1-'+args.backend
-if not (models/model_id).exists():subprocess.run(['/bin/cp','-cRp',str(pathlib.Path('.local/app/models')/model_id),str(models/model_id)],check=True)
-db=out/'app.db';base=['target/debug/parakeet','--data-root',str(runtime),'--database',str(db)]
+if not (models/model_id).exists():subprocess.run(['/bin/cp','-cRp',str(pathlib.Path('.local/jesinia/models')/model_id),str(models/model_id)],check=True)
+db=out/'app.db';base=['target/debug/jesinia','--data-root',str(runtime),'--database',str(db)]
 def run(*cmd):
  proc=subprocess.run([*base,*cmd],capture_output=True);result=json.loads(proc.stdout)
  if proc.returncode:raise RuntimeError(result['error'])

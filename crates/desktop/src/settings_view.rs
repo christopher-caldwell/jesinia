@@ -276,7 +276,7 @@ impl Workbench {
 
     fn save_listener_startup(
         &mut self,
-        preferences: parakeet_application::settings::ListenerStartupPreferences,
+        preferences: jesinia_application::settings::ListenerStartupPreferences,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.listener_preferences == preferences {
@@ -332,8 +332,7 @@ impl Workbench {
                             requested_root: Err(anyhow::anyhow!(
                                 "Could not read login preferences"
                             )),
-                            registration:
-                                parakeet_application::settings::LoginRegistration::Unknown,
+                            registration: jesinia_application::settings::LoginRegistration::Unknown,
                         },
                         Err(format!("Could not check login registration. {error}")),
                     ),
@@ -345,7 +344,7 @@ impl Workbench {
     }
 
     fn startup_settings(&self, cx: &mut Context<Self>) -> Div {
-        use parakeet_application::settings::LoginRegistration;
+        use jesinia_application::settings::LoginRegistration;
         let stack = stacked(self.group_width);
         let restore = self.listener_preferences.restore_listener;
         let requested = self.listener_preferences.listener_requested;

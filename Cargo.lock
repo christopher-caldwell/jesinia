@@ -4564,12 +4564,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "parakeet-application"
+name = "jesinia-application"
 version = "0.0.2"
 dependencies = [
  "async-trait",
  "chrono",
- "parakeet-domain",
+ "jesinia-domain",
  "serde",
  "serde_json",
  "sha2",
@@ -4579,7 +4579,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "parakeet-cli"
+name = "jesinia-cli"
 version = "0.0.2"
 dependencies = [
  "anyhow",
@@ -4588,11 +4588,11 @@ dependencies = [
  "chrono",
  "clap",
  "hmac",
- "parakeet-application",
- "parakeet-database",
- "parakeet-domain",
- "parakeet-infrastructure",
- "parakeet-presentation",
+ "jesinia-application",
+ "jesinia-database",
+ "jesinia-domain",
+ "jesinia-infrastructure",
+ "jesinia-presentation",
  "serde",
  "serde_json",
  "sha2",
@@ -4602,14 +4602,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "parakeet-database"
+name = "jesinia-database"
 version = "0.0.2"
 dependencies = [
  "async-trait",
  "futures-util",
- "parakeet-application",
- "parakeet-domain",
- "parakeet-infrastructure",
+ "jesinia-application",
+ "jesinia-domain",
+ "jesinia-infrastructure",
  "serde",
  "serde_json",
  "sha2",
@@ -4620,7 +4620,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "parakeet-desktop"
+name = "jesinia-desktop"
 version = "0.0.2"
 dependencies = [
  "anyhow",
@@ -4634,11 +4634,11 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
- "parakeet-application",
- "parakeet-database",
- "parakeet-domain",
- "parakeet-infrastructure",
- "parakeet-presentation",
+ "jesinia-application",
+ "jesinia-database",
+ "jesinia-domain",
+ "jesinia-infrastructure",
+ "jesinia-presentation",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -4650,7 +4650,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "parakeet-domain"
+name = "jesinia-domain"
 version = "0.0.2"
 dependencies = [
  "serde",
@@ -4660,7 +4660,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "parakeet-infrastructure"
+name = "jesinia-infrastructure"
 version = "0.0.2"
 dependencies = [
  "async-trait",
@@ -4670,8 +4670,8 @@ dependencies = [
  "hound",
  "libc",
  "objc2 0.6.5",
- "parakeet-application",
- "parakeet-domain",
+ "jesinia-application",
+ "jesinia-domain",
  "parakeet-rs",
  "rustix",
  "serde",
@@ -4687,12 +4687,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "parakeet-presentation"
+name = "jesinia-presentation"
 version = "0.0.2"
 dependencies = [
  "chrono",
- "parakeet-application",
- "parakeet-domain",
+ "jesinia-application",
+ "jesinia-domain",
  "serde_json",
 ]
 
