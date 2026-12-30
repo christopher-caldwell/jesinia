@@ -3210,6 +3210,139 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
+name = "jesinia-application"
+version = "0.0.3"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "jesinia-domain",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "jesinia-cli"
+version = "0.0.3"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "hmac",
+ "jesinia-application",
+ "jesinia-database",
+ "jesinia-domain",
+ "jesinia-infrastructure",
+ "jesinia-presentation",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "jesinia-database"
+version = "0.0.3"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "jesinia-application",
+ "jesinia-domain",
+ "jesinia-infrastructure",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "jesinia-desktop"
+version = "0.0.3"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "gpui-base",
+ "gpui-pre",
+ "gpui-pre-apple",
+ "gpui-pre-platform",
+ "gpui-updater-core",
+ "jesinia-application",
+ "jesinia-database",
+ "jesinia-domain",
+ "jesinia-infrastructure",
+ "jesinia-presentation",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "ureq",
+ "uuid",
+]
+
+[[package]]
+name = "jesinia-domain"
+version = "0.0.3"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
+name = "jesinia-infrastructure"
+version = "0.0.3"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "fs2",
+ "hex",
+ "hound",
+ "jesinia-application",
+ "jesinia-domain",
+ "libc",
+ "objc2 0.6.5",
+ "parakeet-rs",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "speakrs",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+ "uuid",
+ "whisper-rs",
+]
+
+[[package]]
+name = "jesinia-presentation"
+version = "0.0.3"
+dependencies = [
+ "chrono",
+ "jesinia-application",
+ "jesinia-domain",
+ "serde_json",
+]
+
+[[package]]
 name = "jni"
 version = "0.22.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4561,139 +4694,6 @@ dependencies = [
  "hmac-sha256",
  "lzma-rust2",
  "ureq",
-]
-
-[[package]]
-name = "jesinia-application"
-version = "0.0.2"
-dependencies = [
- "async-trait",
- "chrono",
- "jesinia-domain",
- "serde",
- "serde_json",
- "sha2",
- "thiserror 2.0.21",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "jesinia-cli"
-version = "0.0.2"
-dependencies = [
- "anyhow",
- "async-trait",
- "base64 0.22.1",
- "chrono",
- "clap",
- "hmac",
- "jesinia-application",
- "jesinia-database",
- "jesinia-domain",
- "jesinia-infrastructure",
- "jesinia-presentation",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "jesinia-database"
-version = "0.0.2"
-dependencies = [
- "async-trait",
- "futures-util",
- "jesinia-application",
- "jesinia-domain",
- "jesinia-infrastructure",
- "serde",
- "serde_json",
- "sha2",
- "sqlx",
- "tempfile",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "jesinia-desktop"
-version = "0.0.2"
-dependencies = [
- "anyhow",
- "async-trait",
- "chrono",
- "gpui-base",
- "gpui-pre",
- "gpui-pre-apple",
- "gpui-pre-platform",
- "gpui-updater-core",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "jesinia-application",
- "jesinia-database",
- "jesinia-domain",
- "jesinia-infrastructure",
- "jesinia-presentation",
- "raw-window-handle",
- "serde",
- "serde_json",
- "sqlx",
- "tempfile",
- "tokio",
- "ureq",
- "uuid",
-]
-
-[[package]]
-name = "jesinia-domain"
-version = "0.0.2"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "uuid",
-]
-
-[[package]]
-name = "jesinia-infrastructure"
-version = "0.0.2"
-dependencies = [
- "async-trait",
- "chrono",
- "fs2",
- "hex",
- "hound",
- "libc",
- "objc2 0.6.5",
- "jesinia-application",
- "jesinia-domain",
- "parakeet-rs",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
- "speakrs",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "url",
- "uuid",
- "whisper-rs",
-]
-
-[[package]]
-name = "jesinia-presentation"
-version = "0.0.2"
-dependencies = [
- "chrono",
- "jesinia-application",
- "jesinia-domain",
- "serde_json",
 ]
 
 [[package]]
