@@ -466,8 +466,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Div {
         let plan = &detail.recording.metadata["meeting_finalization"];
-        let running =
-            track.is_none() && self.meeting_running(&detail.recording.id, plan["id"].as_str());
+        let running = self.recording_work(&detail.recording.id).is_some();
         let pinned = plan["model"].as_str();
         let selected = if track.is_none() || uses_meeting_asr(&detail.recording) {
             "selected_for_meetings"
@@ -562,6 +561,7 @@ impl Workbench {
         let models = self.models.clone();
         let processing = self.processing.clone();
         let library = self.library.clone();
+        let downloading = download.then(|| model.clone());
         let status = if download {
             "Downloading a local model, then transcribing"
         } else if verify {
@@ -569,8 +569,10 @@ impl Workbench {
         } else {
             "Transcribing on this Mac"
         };
-        self.task(
+        self.processing_task(
+            id.clone(),
             status,
+            downloading,
             async move {
                 let result = async {
                     if download {
@@ -1621,10 +1623,66 @@ impl Workbench {
         if self.show_timing_details && !detail.word_attributions.is_empty() {
             rows = rows.child(caption("Original estimated word timing is separate from your corrections. Unknown words remain unattributed.").px_5().py_3());
         }
+        let work = self.recording_work(&detail.recording.id);
+        // A rerun keeps the current transcript readable and says what is happening.
+        if let Some(work) = &work
+            && !detail.segments.is_empty()
+        {
+            rows = rows.child(
+                div()
+                    .debug_selector(|| "reader-processing-banner".into())
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .px_5()
+                    .py_2()
+                    .child(status_tag(work.stage.clone(), ACCENT))
+                    .child(caption("The current transcript stays available.").flex_1())
+                    .child(
+                        quiet("reader-processing-details", "Processing details").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.recording_tab = RecordingTab::Processing;
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            );
+        }
         if !segments.is_empty() {
             rows = rows.child(content);
         }
-        if detail.segments.is_empty() {
+        if detail.segments.is_empty()
+            && let Some(work) = &work
+        {
+            // Running work replaces the empty state and its Transcribe action.
+            rows = rows.child(
+                div()
+                    .debug_selector(|| "reader-processing".into())
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .map(|card| {
+                        if self.short_window {
+                            card.p_3()
+                        } else {
+                            card.p_5()
+                        }
+                    })
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Processing this recording"),
+                    )
+                    .when(work.runs.is_empty(), |card| {
+                        card.child(status_tag(work.stage.clone(), ACCENT))
+                    })
+                    .children(work.runs.iter().map(|run| self.processing_job(run, cx))),
+            );
+        } else if detail.segments.is_empty() {
             let mut available = detail
                 .tracks
                 .iter()
@@ -1646,10 +1704,13 @@ impl Workbench {
                     })
                 })
                 .or(first);
-            let processed = detail
-                .runs
-                .iter()
-                .any(|run| run.kind == "transcription" && run.status == "completed");
+            // The newest attempt decides between failed, cancelled and empty.
+            let unfinished = crate::processing_activity::unfinished_transcription(&detail.runs);
+            let processed = unfinished.is_none()
+                && detail
+                    .runs
+                    .iter()
+                    .any(|run| run.kind == "transcription" && run.status == "completed");
             let mut next = div()
                 .flex_shrink_0()
                 .map(|card| {
@@ -1668,11 +1729,11 @@ impl Workbench {
                     div()
                         .text_size(px(18.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(if processed {
+                        .child(unfinished.unwrap_or(if processed {
                             "Transcription returned no text"
                         } else {
                             "No transcript yet"
-                        }),
+                        })),
                 );
             if first.is_none() || (processed && multiple) {
                 next = next
@@ -1690,7 +1751,9 @@ impl Workbench {
                             })),
                     );
             } else {
-                let description = if processed {
+                let description = if unfinished.is_some() {
+                    "The saved audio is retained. You can try again."
+                } else if processed {
                     "Check the sound in Audio & sources. You can transcribe the available audio again."
                 } else if whole_recording {
                     "Turn the saved audio sources into a transcript on this Mac."
@@ -1702,7 +1765,9 @@ impl Workbench {
                     .child(self.transcription_action(
                         detail,
                         if whole_recording { None } else { track },
-                        if processed {
+                        if unfinished.is_some() {
+                            "Try again"
+                        } else if processed {
                             "Transcribe again"
                         } else {
                             "Transcribe"
@@ -2394,8 +2459,10 @@ impl Workbench {
                                         let library = this.library.clone();
                                         let id = id.clone();
                                         let recording_id = recording_id.clone();
-                                        this.task(
+                                        this.processing_task(
+                                            recording_id.clone(),
                                             "Retrying retained audio",
+                                            None,
                                             async move {
                                                 let result = service.retry(&id).await;
                                                 if transcription {

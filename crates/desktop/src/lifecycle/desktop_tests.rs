@@ -475,9 +475,23 @@ fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
         );
     }
 
+    cx.update(|cx| owner.update(cx, |view, cx| view.navigate(Area::Capture, cx)));
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("recording-health").is_some());
+    assert!(visual.debug_bounds("saving-notice").is_none());
     fs::write(root.join("force-stop"), []).unwrap();
     until(&cx, |state| state.meeting == MeetingStatus::Saving);
     assert!(!read(&cx).stop_meeting);
+    // Saving explains itself and leaves no empty bordered health panel.
+    cx.update(|cx| owner.update(cx, |_, cx| cx.notify()));
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("saving-notice").is_some());
+    assert!(visual.debug_bounds("recording-health").is_none());
+    cx.update(|cx| {
+        let view = owner.read(cx);
+        assert_eq!(view.activity_count(), 1);
+        assert_eq!(view.processing_summary(), None);
+    });
     assert!(read(&cx).needs_attention());
     let finalizing =
         cx.update(|cx| capture_health::live_warnings(&owner.read(cx).meeting_health()));
@@ -917,6 +931,27 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
                 && view.pending_jobs.iter().any(|r| r.id == a.id)
         })
     });
+    // The first meeting is processing: the reader says so instead of offering
+    // Transcribe, and the run and its worker count as one activity.
+    cx.update(|cx| {
+        owner.update(cx, |view, cx| {
+            view.navigate(Area::Library, cx);
+            view.recording_tab = RecordingTab::Transcript;
+            cx.notify();
+        })
+    });
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("reader-processing").is_some());
+    cx.update(|cx| {
+        let view = owner.read(cx);
+        assert_eq!(view.activity_count(), 1);
+        assert!(
+            view.processing_summary()
+                .unwrap()
+                .starts_with("Processing ")
+        );
+        assert_eq!(view.recording_work(&a.recording_id).unwrap().runs.len(), 1);
+    });
 
     visual.update(|window, cx| {
         owner.update(cx, |view, cx| {
@@ -938,6 +973,7 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
         state.meeting == MeetingStatus::Recording && state.stop_meeting
     });
     assert_eq!(run(&a.id).status, "running");
+    cx.update(|cx| assert_eq!(owner.read(cx).activity_count(), 2));
 
     // Keep A's title draft across both B's delayed save and A's terminal event.
     cx.update(|cx| {
@@ -1036,6 +1072,16 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
         owner.update(cx, |view, cx| {
             view.last_error = None;
             view.resume_meeting(a.recording_id.clone(), cx);
+            // B is still running: A is queued, and each keeps its own status.
+            assert_eq!(view.activity_count(), 2);
+            assert_eq!(
+                view.recording_work(&a.recording_id).unwrap().stage,
+                "Waiting to start"
+            );
+            assert_eq!(
+                view.processing_summary().as_deref(),
+                Some("Processing 2 recordings")
+            );
         })
     });
     speech.release.add_permits(1);
@@ -1163,6 +1209,11 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
         assert!(!view.job_monitor_running);
     });
     assert_eq!(run(&c_run.id).status, "completed");
+    reopened.update(|cx| {
+        let view = cx.global::<Desktop>().view.read(cx);
+        assert_eq!(view.activity_count(), 0);
+        assert_eq!(view.processing_summary(), None);
+    });
     assert!(started.try_recv().is_err());
     assert!(!root.join("unexpected-assistance-dispatch").exists());
 }

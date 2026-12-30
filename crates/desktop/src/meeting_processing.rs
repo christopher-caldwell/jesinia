@@ -11,6 +11,8 @@ pub(super) struct MeetingWork {
     #[cfg(target_os = "macos")]
     restart_waiter: Option<tokio::sync::oneshot::Sender<()>>,
     pub(super) active: Option<String>,
+    /// The one explicit Resume the worker has accepted but not yet dispatched.
+    pub(super) queued: Option<String>,
     pub(super) reader_dirty: bool,
     pub(super) reader_revision: u64,
     reading_detail: bool,
@@ -29,6 +31,7 @@ impl MeetingWork {
             #[cfg(target_os = "macos")]
             restart_waiter: None,
             active: None,
+            queued: None,
             reader_dirty: false,
             reader_revision: 0,
             reading_detail: false,
@@ -74,6 +77,7 @@ impl Workbench {
             let _ = view.update(cx, |this, cx| {
                 this.meeting_work.open = false;
                 this.meeting_work.active = None;
+                this.meeting_work.queued = None;
                 #[cfg(target_os = "macos")]
                 if let Some(done) = this.meeting_work.restart_waiter.take() {
                     let _ = done.send(());
@@ -100,8 +104,11 @@ impl Workbench {
             return;
         }
         if let Some(worker) = &self.meeting_work.worker {
-            match worker.try_resume(id) {
-                Ok(()) => self.status = "Meeting transcription queued".into(),
+            match worker.try_resume(id.clone()) {
+                Ok(()) => {
+                    self.meeting_work.queued = Some(id);
+                    self.status = "Meeting transcription queued".into();
+                }
                 Err(error) => self.last_error = Some(error.to_string()),
             }
             cx.notify();
@@ -114,6 +121,9 @@ impl Workbench {
                 self.last_error = Some(format!("Couldn’t check saved meeting work. {error}"));
             }
             MeetingProcessingEvent::Dispatching { recording_id } => {
+                if self.meeting_work.queued.as_ref() == Some(&recording_id) {
+                    self.meeting_work.queued = None;
+                }
                 self.meeting_work.active = Some(recording_id);
                 self.monitor_jobs(cx);
             }
@@ -123,6 +133,12 @@ impl Workbench {
             } => {
                 if self.meeting_work.active.as_ref() == Some(&recording_id) {
                     self.meeting_work.active = None;
+                }
+                if self.meeting_work.queued.as_ref() == Some(&recording_id) {
+                    self.meeting_work.queued = None;
+                }
+                if self.status == "Meeting transcription queued" {
+                    self.status = "Ready".into();
                 }
                 if self.quit.draining() || self.update_installing {
                     return;

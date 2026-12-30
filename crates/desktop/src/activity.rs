@@ -29,11 +29,10 @@ impl Workbench {
                     }
                     // Idle dictation updates its overlay independently. The catalog
                     // only needs periodic repaints while a download is progressing.
-                    let refresh = if this.area == Area::Settings(SettingsTab::Models) {
-                        this.models.download_progress().is_some()
-                    } else {
-                        this.dictation_stop.is_some()
-                    };
+                    let models = this.area == Area::Settings(SettingsTab::Models);
+                    let refresh = ((models || !this.window_processing.is_empty())
+                        && this.models.download_progress().is_some())
+                        || (!models && this.dictation_stop.is_some());
                     if this.capture_stop.is_some() || refresh {
                         cx.notify();
                     }

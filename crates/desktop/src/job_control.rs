@@ -149,9 +149,9 @@ impl Workbench {
         let p = &run.result["progress"];
         let requested = run.configuration["cancellation_requested_at"].is_string();
         let stage = if requested {
-            "Cancellation requested · waiting for the worker to stop"
+            "Cancellation requested · waiting for the worker to stop".to_owned()
         } else {
-            p["stage"].as_str().unwrap_or("preparing")
+            display::label(p["stage"].as_str().unwrap_or("preparing"))
         };
         let id = run.id.clone();
         let recording_id = run.recording_id.clone();
@@ -187,7 +187,7 @@ impl Workbench {
                     .child(cancel),
             )
             .child(status_tag(
-                format!("{} · {}", display::label(stage), model_name(&run.model)),
+                format!("{stage} · {}", model_name(&run.model)),
                 if requested { WARNING } else { ACCENT },
             ))
             .child(supporting(format!(
@@ -305,16 +305,6 @@ impl Workbench {
         );
     }
 
-    pub(super) fn meeting_running(&self, recording_id: &str, plan_id: Option<&str>) -> bool {
-        self.meeting_work.active.as_deref() == Some(recording_id)
-            || self.pending_jobs.iter().any(|run| {
-                run.recording_id == recording_id
-                    && run.status == "running"
-                    && plan_id.is_some()
-                    && run.configuration["meeting_finalization_id"].as_str() == plan_id
-            })
-    }
-
     pub(super) fn meeting_card(
         &self,
         recording: &Recording,
@@ -325,7 +315,7 @@ impl Workbench {
         let id = &recording.id;
         let dismissed = plan.dismissed_at.is_some();
         let unfinished = plan.needs_attention(recording);
-        let running = self.meeting_running(id, Some(&plan.id));
+        let running = self.recording_work(id).is_some();
         let missing = missing_capture(recording, plan);
         let mut card = settings_panel()
             .gap_2()

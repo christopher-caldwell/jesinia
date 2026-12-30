@@ -257,11 +257,8 @@ impl Workbench {
     }
     pub(super) fn status_bar(&self, cx: &mut Context<Self>) -> Div {
         let activity = self.activity();
-        let processing_meeting = self.meeting_work.active.is_some();
-        let jobs = self
-            .pending
-            .saturating_sub(usize::from(self.dictation_stop.is_some()))
-            + usize::from(processing_meeting);
+        let processing = self.processing_summary();
+        let jobs = self.activity_count();
         let working = jobs > 0;
         let color =
             if (activity.capture_attention || activity.recovery_attention) && !activity.failed {
@@ -285,12 +282,23 @@ impl Workbench {
             "Review interrupted captures".to_owned()
         } else if activity.needs_attention() {
             "Needs attention".to_owned()
-        } else if processing_meeting {
-            "Processing meeting transcript".to_owned()
+        } else if matches!(
+            activity.dictation,
+            crate::activity::DictationStatus::Recording | crate::activity::DictationStatus::Saving
+        ) {
+            activity.dictation.label().to_owned()
+        } else if let Some(processing) = &processing {
+            processing.clone()
         } else if !working && activity.has_listener {
             activity.dictation.label().to_owned()
         } else if working && self.status == "Ready" {
             "Working in the background".to_owned()
+        } else {
+            self.status.clone()
+        };
+        // Details never add an idle claim or an unrelated task label to live work.
+        let detail_status = if processing.is_some() || activity.meeting.active() {
+            message.clone()
         } else {
             self.status.clone()
         };
@@ -383,7 +391,11 @@ impl Workbench {
                         )
                     })
                     .when(working, |row| {
-                        row.child(pill(format!("{} active", jobs), ACCENT))
+                        row.child(
+                            div()
+                                .debug_selector(move || format!("activity-count-{jobs}"))
+                                .child(pill(format!("{jobs} active"), ACCENT)),
+                        )
                     })
                     .child(
                         quiet(
@@ -417,10 +429,17 @@ impl Workbench {
                     })
                     .flex()
                     .flex_col()
-                    .child(caption(format!(
-                        "{} background tasks · render peak {:.2} ms · heartbeat max {:.0} ms",
-                        self.pending, self.render_peak_ms, self.heartbeat_max_ms
-                    )))
+                    // Developer measurements appear only when diagnostics were requested.
+                    .when(self.metrics_path.is_some(), |body| {
+                        body.child(caption(format!(
+                            "{} background tasks · render peak {:.2} ms · heartbeat max {:.0} ms",
+                            self.pending, self.render_peak_ms, self.heartbeat_max_ms
+                        )))
+                    })
+                    .children(self.processing_recordings().into_iter().filter_map(|id| {
+                        let stage = self.recording_work(id)?.stage;
+                        Some(caption(format!("{} · {stage}", self.recording_title(id))))
+                    }))
                     .children(
                         jesinia_presentation::capture_health::live_warnings(&self.meeting_health())
                             .into_iter()
@@ -435,11 +454,7 @@ impl Workbench {
                                 })
                         },
                     )
-                    .child(
-                        self.last_error
-                            .clone()
-                            .unwrap_or_else(|| self.status.clone()),
-                    ),
+                    .child(self.last_error.clone().unwrap_or(detail_status)),
             );
         }
         status

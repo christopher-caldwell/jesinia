@@ -100,8 +100,10 @@ impl Workbench {
         };
         let service = self.analysis.clone();
         let library = self.library.clone();
-        self.task(
-            "Analyzing meeting locally; source audio and corrections retained",
+        self.processing_task(
+            recording_id.clone(),
+            "Analyzing the meeting on this Mac",
+            None,
             async move {
                 let warning = service
                     .analyze(AnalyzeMeetingInput {

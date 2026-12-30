@@ -741,83 +741,92 @@ impl Workbench {
                     .into_iter()
                     .map(|warning| supporting(warning).text_color(rgb(WARNING))),
             )
-            // Nothing to report yet means no empty surface.
-            .when(!health.is_null(), |view| {
-                view.child(settings_panel().child(self.recording_health(health)))
+            .when(self.meeting_status() == MeetingStatus::Saving, |view| {
+                view.child(
+                    div()
+                        .debug_selector(|| "saving-notice".into())
+                        .child(supporting(
+                            "Saving the recorded audio. The recording opens in Library when it is saved.",
+                        )),
+                )
+            })
+            // Nothing to report means no empty surface.
+            .when_some(self.recording_health(health), |view, rows| {
+                view.child(
+                    div()
+                        .debug_selector(|| "recording-health".into())
+                        .child(settings_panel().child(rows)),
+                )
             })
     }
 
-    fn recording_health(&self, health: &Value) -> Div {
+    fn recording_health(&self, health: &Value) -> Option<Div> {
         let complete = capture_health::native_finishing(health);
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .when(self.show_status_details, |view| {
-                view.when_some(health["effective_microphone_uid"].as_str(), |view, uid| {
-                    view.child(caption(format!("Actual input UID: {uid}")))
-                })
+        let uid = health["effective_microphone_uid"]
+            .as_str()
+            .filter(|_| self.show_status_details)
+            .map(|uid| caption(format!("Actual input UID: {uid}")));
+        let rows: Vec<_> = [("microphone", "Microphone"), ("system", "System audio")]
+            .into_iter()
+            .filter_map(|(source, label)| {
+                let h = &health[source];
+                let requested = if source == "microphone" {
+                    !health["requested_microphone_uid"].is_null()
+                } else {
+                    health["requested_system_audio"] == true
+                };
+                let stopped = capture_health::terminal_code(health, source).is_some();
+                if !requested || (complete && !self.show_status_details) {
+                    return None;
+                }
+                let (status, color) = if complete {
+                    ("Finished", MUTED)
+                } else if stopped {
+                    ("Source stopped", WARNING)
+                } else if h["is_receiving"] == true {
+                    ("Recording audio", SUCCESS)
+                } else if h["first_buffer_ready"] == true {
+                    ("Audio interrupted", WARNING)
+                } else {
+                    ("Waiting for audio", MUTED)
+                };
+                let name = if source == "microphone" {
+                    health["effective_microphone_name"].as_str().or_else(|| {
+                        let uid = health["requested_microphone_uid"].as_str()?;
+                        self.recording_devices()
+                            .iter()
+                            .find(|device| device["uid"].as_str() == Some(uid))?["name"]
+                            .as_str()
+                    })
+                } else {
+                    None
+                };
+                let label =
+                    name.map_or_else(|| label.to_owned(), |name| format!("{label} ({name})"));
+                let seconds = h["written_frames"]
+                    .as_f64()
+                    .zip(h["sample_rate"].as_f64())
+                    .filter(|(frames, rate)| *frames > 0. && *rate > 0.)
+                    .map(|(frames, rate)| frames / rate);
+                let summary = seconds.map_or_else(
+                    || format!("{label} · {status}"),
+                    |seconds| format!("{label} · {status} · {seconds:.0}s captured"),
+                );
+                Some(div().child(caption(summary).text_color(rgb(color))).when(
+                    self.show_status_details,
+                    |view| {
+                        view.child(caption(format!(
+                            "{} frames · {} Hz · peak {:.3}",
+                            h["written_frames"],
+                            h["sample_rate"],
+                            h["peak_amplitude"].as_f64().unwrap_or(0.),
+                        )))
+                    },
+                ))
             })
-            .children(
-                [("microphone", "Microphone"), ("system", "System audio")]
-                    .into_iter()
-                    .filter_map(|(source, label)| {
-                        let h = &health[source];
-                        let requested = if source == "microphone" {
-                            !health["requested_microphone_uid"].is_null()
-                        } else {
-                            health["requested_system_audio"] == true
-                        };
-                        let stopped = capture_health::terminal_code(health, source).is_some();
-                        if !requested || (complete && !self.show_status_details) {
-                            return None;
-                        }
-                        let (status, color) = if complete {
-                            ("Finished", MUTED)
-                        } else if stopped {
-                            ("Source stopped", WARNING)
-                        } else if h["is_receiving"] == true {
-                            ("Recording audio", SUCCESS)
-                        } else if h["first_buffer_ready"] == true {
-                            ("Audio interrupted", WARNING)
-                        } else {
-                            ("Waiting for audio", MUTED)
-                        };
-                        let name = if source == "microphone" {
-                            health["effective_microphone_name"].as_str().or_else(|| {
-                                let uid = health["requested_microphone_uid"].as_str()?;
-                                self.recording_devices()
-                                    .iter()
-                                    .find(|device| device["uid"].as_str() == Some(uid))?["name"]
-                                    .as_str()
-                            })
-                        } else {
-                            None
-                        };
-                        let label = name
-                            .map_or_else(|| label.to_owned(), |name| format!("{label} ({name})"));
-                        let seconds = h["written_frames"]
-                            .as_f64()
-                            .zip(h["sample_rate"].as_f64())
-                            .filter(|(frames, rate)| *frames > 0. && *rate > 0.)
-                            .map(|(frames, rate)| frames / rate);
-                        let summary = seconds.map_or_else(
-                            || format!("{label} · {status}"),
-                            |seconds| format!("{label} · {status} · {seconds:.0}s captured"),
-                        );
-                        Some(div().child(caption(summary).text_color(rgb(color))).when(
-                            self.show_status_details,
-                            |view| {
-                                view.child(caption(format!(
-                                    "{} frames · {} Hz · peak {:.3}",
-                                    h["written_frames"],
-                                    h["sample_rate"],
-                                    h["peak_amplitude"].as_f64().unwrap_or(0.),
-                                )))
-                            },
-                        ))
-                    }),
-            )
+            .collect();
+        (uid.is_some() || !rows.is_empty())
+            .then(|| div().flex().flex_col().gap_1().children(uid).children(rows))
     }
 }
 

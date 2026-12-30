@@ -17,6 +17,7 @@ mod native_lifecycle;
 mod native_popup;
 #[cfg(feature = "performance")]
 mod performance;
+mod processing_activity;
 mod reader;
 mod recording_audio;
 mod retained_edits;
@@ -151,6 +152,8 @@ struct Workbench {
     analysis: Arc<jesinia_application::analysis::MeetingAnalysisService>,
     recovery: Arc<jesinia_application::jobs::ProcessingRecoveryService>,
     pending_jobs: Vec<ProcessingRun>,
+    window_processing: Vec<processing_activity::WindowProcessing>,
+    window_processing_token: u64,
     capture_recovery: capture_recovery::CaptureRecoveryView,
     storage: Arc<jesinia_application::storage::StorageService>,
     content_storage: storage::ContentStorage,
@@ -376,6 +379,7 @@ enum WorkKind {
     Playback,
     Capture,
     Dictation,
+    Processing(u64),
 }
 
 impl Workbench {
@@ -490,6 +494,7 @@ impl Workbench {
                         this.refresh_dictation_overlay(cx);
                         this.dictation_capture_listener_stopped(cx);
                     }
+                    WorkKind::Processing(token) => this.processing_task_settled(token),
                     WorkKind::Ordinary | WorkKind::Playback => {}
                 }
 
@@ -910,8 +915,14 @@ impl Workbench {
             duration_ms: None,
             word_timestamps,
         };
-        self.task(
-            "Processing locally; navigation remains available",
+        self.processing_task(
+            id.clone(),
+            if diarize {
+                "Detecting speakers"
+            } else {
+                "Transcribing on this Mac"
+            },
+            None,
             async move {
                 let result = service.run(request).await;
                 if diarize {
@@ -2186,6 +2197,8 @@ fn prepare_desktop(
                             analysis,
                             recovery,
                             pending_jobs: vec![],
+                            window_processing: vec![],
+                            window_processing_token: 0,
                             capture_recovery: capture_recovery::CaptureRecoveryView::new(
                                 capture_recovery,
                                 capture_discovery_priority,
