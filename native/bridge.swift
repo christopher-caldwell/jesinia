@@ -275,10 +275,13 @@ func readInsertionField(_ element: AXUIElement, pid: pid_t, token: String) -> Fi
     return readFieldState(element)
 }
 func stringProperty(_ device: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> String {
+    readStringProperty(device, selector).value ?? ""
+}
+func readStringProperty(_ device: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> (value: String?, status: OSStatus) {
     var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
     var result: CFString = "" as CFString; var size = UInt32(MemoryLayout<CFString>.size)
-    guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &result) == noErr else { return "" }
-    return result as String
+    let status = AudioObjectGetPropertyData(device, &address, 0, nil, &size, &result)
+    return (status == noErr ? result as String : nil, status)
 }
 func inputDevices() throws -> [[String: Any]] {
     var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
@@ -559,16 +562,20 @@ final class TrackWriter: @unchecked Sendable {
         }
     }
     // With `keepWriting`, audio that arrives later is still saved on the failed track.
-    func markFailure(_ reason: String, keepWriting: Bool = false, code: String = "source_failed") {
+    func markFailure(_ reason: String, keepWriting: Bool = false, code: String = "source_failed", details: [String: Any] = [:]) {
         if !keepWriting && !seal(code) { return }
+        var context = details
+        context["elapsed_ms"] = Int((monotonic() - origin) * 1000)
+        context["frames_at_failure"] = snapshot().frames
+        let eventDetails = context
         queue.async { [self] in
             if !keepWriting { failed = true }
-            note(code, reason)
+            note(code, reason, details: eventDetails)
         }
     }
-    private func note(_ code: String, _ message: String) {
+    private func note(_ code: String, _ message: String, details: [String: Any] = [:]) {
         if !errors.contains(message) && errors.count < 32 { errors.append(message) }
-        issues.issue(code, source: source, message: message)
+        issues.issue(code, source: source, message: message, details: details)
     }
     private func terminate(_ code: String, _ message: String) {
         _ = seal(code)
@@ -742,7 +749,13 @@ final class CaptureSessionMicrophone: NSObject, AVCaptureAudioDataOutputSampleBu
             forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil
         ) { [weak self] notification in
             let error = notification.userInfo?[AVCaptureSessionErrorKey] as? NSError
-            self?.writer.markFailure(error?.localizedDescription ?? "Microphone capture session failed", code: "disconnected")
+            var details: [String: Any] = ["trigger": "capture_session_runtime_error", "backend": "av_capture_session"]
+            if let error {
+                details["error_domain"] = error.domain
+                details["error_code"] = error.code
+            }
+            self?.writer.markFailure(error?.localizedDescription ?? "Microphone capture session failed",
+                                     code: "disconnected", details: details)
         }
     }
 
@@ -785,18 +798,36 @@ enum LiveMicrophone {
     case engine(AVAudioEngine)
     case captureSession(CaptureSessionMicrophone)
 
-    func currentUID() -> String? {
+    var backend: String {
+        switch self {
+        case .engine: return "av_audio_engine"
+        case .captureSession: return "av_capture_session"
+        }
+    }
+
+    func currentRoute() -> (uid: String?, details: [String: Any]) {
         switch self {
         case .engine(let engine):
-            guard let unit = engine.inputNode.audioUnit else { return nil }
+            var details: [String: Any] = ["engine_running": engine.isRunning]
+            guard let unit = engine.inputNode.audioUnit else {
+                details["route_read"] = "audio_unit_unavailable"
+                return (nil, details)
+            }
             var device = AudioDeviceID(0)
             var size = UInt32(MemoryLayout<AudioDeviceID>.size)
             let status = AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice,
                 kAudioUnitScope_Global, 0, &device, &size)
-            return status == noErr ? stringProperty(device, kAudioDevicePropertyDeviceUID) : nil
+            details["current_device_status"] = status
+            guard status == noErr else { return (nil, details) }
+            let uid = readStringProperty(device, kAudioDevicePropertyDeviceUID)
+            details["observed_device_id"] = device
+            details["device_uid_status"] = uid.status
+            return (uid.value, details)
         case .captureSession(let microphone):
-            return microphone.session.isRunning && microphone.device.isConnected
-                ? microphone.device.uniqueID : nil
+            let running = microphone.session.isRunning
+            let connected = microphone.device.isConnected
+            return (running && connected ? microphone.device.uniqueID : nil,
+                    ["session_running": running, "device_connected": connected])
         }
     }
 
@@ -813,14 +844,34 @@ enum LiveMicrophone {
 
 func startMicrophone(_ uid:String?,_ mic:TrackWriter) async -> (LiveMicrophone?,String?,String?) {
     if let uid=uid {
+        var stage = "enumerate_inputs"
+        var details: [String: Any] = [
+            "source": "microphone", "requested_microphone_uid": uid, "bridge_pid": getpid()
+        ]
         do {
             let devices=try inputDevices();guard let device=devices.first(where: { ($0["uid"] as? String)==uid }), var deviceID=device["device_id"] as? AudioDeviceID else { throw failure("Selected microphone is unavailable; no silent default fallback") }
+            details["requested_device_id"] = deviceID
+            stage = "microphone_permission"
             let permission=await AVCaptureDevice.requestAccess(for:.audio);guard permission else { throw failure("Microphone permission denied") }
+            stage = "bind_audio_unit"
             let e=AVAudioEngine();let node=e.inputNode;guard let unit=node.audioUnit else {throw failure("Microphone AudioUnit unavailable")}
-            let status=AudioUnitSetProperty(unit,kAudioOutputUnitProperty_CurrentDevice,kAudioUnitScope_Global,0,&deviceID,UInt32(MemoryLayout<AudioDeviceID>.size));guard status==noErr else{throw failure("Cannot select microphone: OSStatus \(status)")}
-            var actual=AudioDeviceID(0);var size=UInt32(MemoryLayout<AudioDeviceID>.size);guard AudioUnitGetProperty(unit,kAudioOutputUnitProperty_CurrentDevice,kAudioUnitScope_Global,0,&actual,&size)==noErr, actual==deviceID else{throw failure("Effective microphone differs from selected input")};let effectiveUID=stringProperty(actual,kAudioDevicePropertyDeviceUID)
+            let status=AudioUnitSetProperty(unit,kAudioOutputUnitProperty_CurrentDevice,kAudioUnitScope_Global,0,&deviceID,UInt32(MemoryLayout<AudioDeviceID>.size))
+            details["set_device_status"] = status
+            guard status==noErr else{throw failure("Cannot select microphone: OSStatus \(status)")}
+            stage = "verify_audio_unit_device"
+            var actual=AudioDeviceID(0);var size=UInt32(MemoryLayout<AudioDeviceID>.size)
+            let readStatus = AudioUnitGetProperty(unit,kAudioOutputUnitProperty_CurrentDevice,kAudioUnitScope_Global,0,&actual,&size)
+            details["current_device_status"] = readStatus
+            if readStatus == noErr { details["observed_device_id"] = actual }
+            guard readStatus == noErr, actual == deviceID else { throw failure("Effective microphone differs from selected input") }
+            let effectiveUID=stringProperty(actual,kAudioDevicePropertyDeviceUID)
+            var selected = details
+            selected["event"] = "microphone_device_bound"
+            selected["observed_microphone_uid"] = effectiveUID
+            emit(selected)
             node.installTap(onBus:0,bufferSize:4096,format:nil){buffer,time in if mic.isAccepting(), let copy=copyBuffer(buffer){mic.enqueue(copy,hostSeconds:time.isHostTimeValid ? AVAudioTime.seconds(forHostTime:time.hostTime):nil)} }
             e.prepare()
+            stage = "start_audio_engine"
             do {
                 try e.start()
                 return (.engine(e), effectiveUID, nil)
@@ -829,12 +880,24 @@ func startMicrophone(_ uid:String?,_ mic:TrackWriter) async -> (LiveMicrophone?,
                 node.removeTap(onBus: 0)
                 guard error.code == Int(kAudioUnitErr_FormatNotSupported),
                       mic.snapshot().frames == 0 else { throw error }
+                details["engine_error_domain"] = error.domain
+                details["engine_error_code"] = error.code
+                stage = "start_audio_capture_session"
                 let retry = try CaptureSessionMicrophone(uid: uid, writer: mic)
                 try retry.start()
-                emit(["event": "microphone_format_recovered", "source": "microphone"])
+                details["event"] = "microphone_format_recovered"
+                emit(details)
                 return (.captureSession(retry), uid, nil)
             }
-        }catch{emit(["event":"source_failed","source":"microphone","message":error.localizedDescription]);return (nil,nil,"microphone: "+error.localizedDescription)}
+        } catch let error as NSError {
+            details["event"] = "source_failed"
+            details["stage"] = stage
+            details["error_domain"] = error.domain
+            details["error_code"] = error.code
+            details["message"] = error.localizedDescription
+            emit(details)
+            return (nil, nil, "microphone: " + error.localizedDescription)
+        }
     }
     return (nil,nil,nil)
 }
@@ -952,13 +1015,17 @@ func record(_ o: [String: Any]) async throws -> [String: Any] {
     let configurationObserver: NSObjectProtocol?
     if case .engine(let active)? = engine {
         configurationObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: active, queue: nil) { _ in
-            mic.markFailure("Microphone engine reconfigured; retained audio from the selected input", code: "disconnected")
+            mic.markFailure("Microphone engine reconfigured; retained audio from the selected input",
+                            code: "disconnected", details: ["trigger": "engine_configuration_change", "backend": "av_audio_engine"])
         }
     } else { configurationObserver = nil }
     defer { if let observer = configurationObserver { NotificationCenter.default.removeObserver(observer) } }
     emit(["event": "capture_started", "requested_microphone_uid": requestedUID as Any? ?? NSNull(),
           "effective_microphone_uid": effectiveUID as Any? ?? NSNull(),
           "effective_microphone_name": effectiveName as Any? ?? NSNull(),
+          "microphone_backend": engine?.backend as Any? ?? NSNull(),
+          "bridge_pid": getpid(), "unix_time_ms": Int(Date().timeIntervalSince1970 * 1000),
+          "elapsed_ms": Int((monotonic() - origin) * 1000),
           "duration_mode": durationMode])
 
     let sources = [engine == nil ? nil : mic, stream == nil ? nil : system].compactMap { $0 }
@@ -966,7 +1033,15 @@ func record(_ o: [String: Any]) async throws -> [String: Any] {
     var nextHealth = policy.started
     func checkDevice() {
         guard let active = engine, let requested = requestedUID, mic.snapshot().terminal == nil else { return }
-        if active.currentUID() != requested { mic.markFailure("Selected microphone disconnected or effective device changed; no fallback accepted", code: "disconnected") }
+        let route = active.currentRoute()
+        guard route.uid != requested else { return }
+        var details = route.details
+        details["trigger"] = "device_readback"
+        details["backend"] = active.backend
+        details["requested_microphone_uid"] = requested
+        details["observed_microphone_uid"] = route.uid as Any? ?? NSNull()
+        mic.markFailure("Selected microphone disconnected or effective device changed; no fallback accepted",
+                        code: "disconnected", details: details)
     }
     var reason = initialSpaceStop
     while reason == nil {
@@ -1171,8 +1246,11 @@ func captureHealthSelfTest(_ directory: URL) throws -> [String: Any] {
 
     let disconnected = try writer("microphone", "disconnect")
     disconnected.enqueue(pcm, hostSeconds: now)
-    // This uses the same failure path as the ScreenCaptureKit delegate and microphone reconfiguration.
-    disconnected.markFailure("fixture disconnect", code: "disconnected")
+    _ = try disconnected.report()
+    disconnected.markFailure("fixture route change", code: "disconnected", details: [
+        "trigger": "device_readback", "requested_microphone_uid": "input",
+        "observed_microphone_uid": "aggregate", "current_device_status": noErr
+    ])
     disconnected.enqueue(pcm, hostSeconds: now + 0.1)
     let disconnectedReport = try disconnected.report()
     remaining.enqueue(pcm, hostSeconds: now)
@@ -1182,6 +1260,17 @@ func captureHealthSelfTest(_ directory: URL) throws -> [String: Any] {
           remainingReport["writtenFrameCount"] as? Int64 == 3200,
           policy.sourceStopReason([disconnected, remaining]) == nil else {
         throw failure("disconnect suppressed remaining audio")
+    }
+    let healthData = try JSONSerialization.data(withJSONObject: issues.report())
+    let healthEvents = try JSONSerialization.jsonObject(with: healthData) as? [[String: Any]]
+    guard let event = healthEvents?.first(where: { $0["code"] as? String == "disconnected" }),
+          event["trigger"] as? String == "device_readback",
+          event["requested_microphone_uid"] as? String == "input",
+          event["observed_microphone_uid"] as? String == "aggregate",
+          event["current_device_status"] as? Int == 0,
+          event["frames_at_failure"] as? Int == 1600,
+          (event["elapsed_ms"] as? Int ?? -1) >= 0 else {
+        throw failure("The capture health report lost microphone route evidence")
     }
     policy.retireStalled(remaining, at: now + 15)
     guard policy.sourceStopReason([disconnected, remaining]) == "sources_unavailable",
