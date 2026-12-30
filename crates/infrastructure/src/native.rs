@@ -783,6 +783,17 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn main_app_login_status_allows_first_launch_without_a_service_record() {
+        use jesinia_application::settings::LoginRegistration::*;
+        assert_eq!(main_app_registration(3), NotRegistered);
+        assert_eq!(main_app_registration(0), NotRegistered);
+        assert_eq!(main_app_registration(1), Enabled);
+        assert_eq!(main_app_registration(2), RequiresApproval);
+        assert_eq!(main_app_registration(4), Unknown);
+    }
+
     #[test]
     fn watchdog_tracks_startup_heartbeats_and_both_stop_paths() {
         let start = Instant::now();
@@ -1134,6 +1145,19 @@ pub struct MainAppLoginItem;
 #[link(name = "ServiceManagement", kind = "framework")]
 unsafe extern "C" {}
 
+#[cfg(target_os = "macos")]
+fn main_app_registration(status: isize) -> jesinia_application::settings::LoginRegistration {
+    use jesinia_application::settings::LoginRegistration::*;
+    match status {
+        // A fresh main app can have no login service record yet (SMAppServiceStatusNotFound).
+        // Treat it as unregistered so Finder can show setup and the user can opt in later.
+        0 | 3 => NotRegistered,
+        1 => Enabled,
+        2 => RequiresApproval,
+        _ => Unknown,
+    }
+}
+
 impl jesinia_application::settings::LoginItem for MainAppLoginItem {
     fn status(&self) -> jesinia_application::settings::LoginRegistration {
         use jesinia_application::settings::LoginRegistration::*;
@@ -1146,12 +1170,7 @@ impl jesinia_application::settings::LoginItem for MainAppLoginItem {
                     return Unknown;
                 };
                 let status: isize = unsafe { objc2::msg_send![&*service, status] };
-                match status {
-                    0 => NotRegistered,
-                    1 => Enabled,
-                    2 => RequiresApproval,
-                    _ => Unknown,
-                }
+                main_app_registration(status)
             })
         }
         #[cfg(not(target_os = "macos"))]
