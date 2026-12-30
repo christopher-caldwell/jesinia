@@ -310,6 +310,13 @@ enum SaveError {
 }
 
 impl Workbench {
+    fn content_request_blocker(&self) -> Option<Blocker> {
+        self.content_storage
+            .view
+            .pending
+            .then_some(Blocker::ContentSettingsBusy)
+    }
+
     pub(crate) fn subscribe_content_fields(&mut self, cx: &mut Context<Self>) {
         let mut reports = self.content_storage.view.services.report.clone();
         cx.spawn(async move |view, cx| {
@@ -690,7 +697,7 @@ impl Workbench {
         }
 
         let Some(saved) = &view.saved else {
-            return body.child(content_control(
+            return body.child(gated(
                 "reload-content-policy",
                 button(
                     "reload-content-policy",
@@ -700,15 +707,18 @@ impl Workbench {
                         "Read saved settings"
                     },
                 )
-                .disabled(view.pending)
                 .on_click(cx.listener(|this, _, _, cx| this.load_content_policy(cx))),
+                self.content_request_blocker(),
             ));
         };
 
         let draft = view.draft(cx);
         let changed = draft.as_ref() != Ok(&saved.policy);
+        let blocked = self.content_request_blocker();
+        let preview_blocked =
+            blocked.or_else(|| draft.is_err().then_some(Blocker::InvalidRetentionAge));
         let actions = toolbar()
-            .child(content_control(
+            .child(gated(
                 "preview-content-policy",
                 primary(
                     "preview-content-policy",
@@ -719,15 +729,16 @@ impl Workbench {
                     },
                 )
                 .track_focus(&view.preview_focus)
-                .disabled(view.pending || draft.is_err())
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.begin_content_preview(cx);
                     if this.content_storage.view.previewing {
                         window.focus(&this.content_storage.view.back_focus, cx);
                     }
                 })),
+                preview_blocked,
             ))
-            .child(
+            .child(gated(
+                "reload-content-policy",
                 quiet(
                     "reload-content-policy",
                     if view.pending {
@@ -736,22 +747,24 @@ impl Workbench {
                         "Refresh saved"
                     },
                 )
-                .disabled(view.pending)
                 .on_click(cx.listener(|this, _, _, cx| this.load_content_policy(cx))),
-            )
+                blocked,
+            ))
             .when(changed, |actions| {
-                actions.child(
-                    quiet("reset-content-draft", "Use saved settings")
-                        .disabled(view.pending)
-                        .on_click(cx.listener(|this, _, window, cx| {
+                actions.child(gated(
+                    "reset-content-draft",
+                    quiet("reset-content-draft", "Use saved settings").on_click(cx.listener(
+                        |this, _, window, cx| {
                             let view = &mut this.content_storage.view;
                             view.close_preview();
                             view.edited = false;
                             view.reset_fields = true;
                             view.sync_fields(window, cx);
                             cx.notify();
-                        })),
-                )
+                        },
+                    )),
+                    blocked,
+                ))
             });
         let scope = toolbar().children(
             [Scope::Defaults, Scope::Meeting, Scope::Dictation]
@@ -808,13 +821,14 @@ impl Workbench {
         if enabled {
             area = area.child(
                 toolbar()
-                    .child(content_control(
+                    .child(gated(
                         "disable-auto-retention",
-                        quiet("disable-auto-retention", "Disable automatic retention")
-                            .disabled(view.pending)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        quiet("disable-auto-retention", "Disable automatic retention").on_click(
+                            cx.listener(|this, _, _, cx| {
                                 this.change_automatic_retention(false, cx)
-                            })),
+                            }),
+                        ),
+                        self.content_request_blocker(),
                     ))
                     .child(content_control(
                         "run-auto-retention",

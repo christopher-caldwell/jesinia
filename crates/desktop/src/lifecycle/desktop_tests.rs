@@ -1,5 +1,5 @@
 #[path = "availability_checks.rs"]
-mod availability_checks;
+pub(crate) mod availability_checks;
 #[path = "reader_benchmark.rs"]
 mod reader_benchmark;
 #[path = "reader_checks.rs"]
@@ -2386,9 +2386,50 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
 #[path = "../../../../scripts/fixtures/recording_audio.rs"]
 pub(crate) mod recording_audio_fixture;
 
+/// While the audio panel works, each control keeps its place, says why and
+/// ignores clicks. The busy state is set directly, so nothing is running.
+#[track_caller]
+fn check_audio_busy(
+    cx: &TestAppContext,
+    view: &gpui::Entity<Workbench>,
+    visual: &mut VisualTestContext,
+    controls: &[(&'static str, &'static str)],
+) {
+    use availability_checks::{hover_explains, shown};
+    use transcript_review_checks::{bounds, click};
+
+    let busy = |busy: bool| {
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.recording_audio.set_busy(busy);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+    };
+    let idle: Vec<_> = controls
+        .iter()
+        .map(|(control, _)| bounds(visual, control))
+        .collect();
+    busy(true);
+    for ((control, blocked), idle) in controls.iter().zip(idle) {
+        assert_eq!(bounds(visual, control), idle, "{control}");
+        assert!(shown(visual, blocked), "{control}");
+        hover_explains(visual, control, "reason:RecordingAudioBusy");
+        click(visual, control);
+    }
+    cx.run_until_parked();
+    assert!(cx.update(|cx| !view.read(cx).busy()), "nothing started");
+    busy(false);
+    for (control, blocked) in controls {
+        assert!(!shown(visual, blocked), "{control}");
+    }
+}
+
 #[test]
 fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_after_reopen() {
     use crate::recording_audio;
+    use availability_checks::{hover_explains, shown};
     use jesinia_application::{
         LibraryQueries, storage::content::audio_workflow::RecordingAudioReview,
     };
@@ -2480,6 +2521,22 @@ fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_aft
     click(&mut visual, "recording-actions");
     click(&mut visual, "recording-audio-actions");
     wait();
+    check_audio_busy(
+        &cx,
+        &view,
+        &mut visual,
+        &[
+            ("protect-recording-audio", "blocked:protect-recording-audio"),
+            ("review-recording-audio", "blocked:review-recording-audio"),
+            (
+                "open-transcript-deletion",
+                "blocked:open-transcript-deletion",
+            ),
+            ("open-recording-deletion", "blocked:open-recording-deletion"),
+            ("refresh-recording-audio", "blocked:refresh-recording-audio"),
+        ],
+    );
+    assert!(!shown(&mut visual, "review-transcript-deletion"));
     click(&mut visual, "protect-recording-audio");
     wait();
 
@@ -2495,9 +2552,46 @@ fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_aft
     wait();
     click(&mut visual, "review-recording-audio");
     wait();
+    // Deleting waits for the open review.
+    for control in ["open-transcript-deletion", "open-recording-deletion"] {
+        hover_explains(&mut visual, control, "reason:AudioReviewOpen");
+        click(&mut visual, control);
+        cx.run_until_parked();
+        assert!(!shown(&mut visual, "review-transcript-deletion"));
+    }
+    check_audio_busy(
+        &cx,
+        &view,
+        &mut visual,
+        &[
+            (
+                "cancel-recording-audio-review",
+                "blocked:cancel-recording-audio-review",
+            ),
+            ("confirm-recording-audio", "blocked:confirm-recording-audio"),
+        ],
+    );
+    assert!(meeting.files[0].is_file());
     click(&mut visual, "cancel-recording-audio-review");
     wait();
     assert!(meeting.files[0].is_file());
+    assert!(!shown(&mut visual, "blocked:open-transcript-deletion"));
+
+    // A review blocked by real playback use is closed by Refresh.
+    std::fs::create_dir_all(root.join("playback")).unwrap();
+    let playback = std::fs::File::create(root.join("playback/.source-use.lock")).unwrap();
+    playback.lock_shared().unwrap();
+    click(&mut visual, "review-recording-audio");
+    wait();
+    hover_explains(
+        &mut visual,
+        "open-recording-deletion",
+        "reason:AudioReviewBlocked",
+    );
+    drop(playback);
+    click(&mut visual, "refresh-recording-audio");
+    wait();
+    assert!(!shown(&mut visual, "blocked:open-recording-deletion"));
     click(&mut visual, "review-recording-audio");
     wait();
     click(&mut visual, "confirm-recording-audio");
@@ -2512,6 +2606,15 @@ fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_aft
     });
     click(&mut visual, "dictation-audio-actions-0");
     wait();
+    check_audio_busy(
+        &cx,
+        &view,
+        &mut visual,
+        &[
+            ("restore-recording-audio", "blocked:restore-recording-audio"),
+            ("resume-recording-audio", "blocked:resume-recording-audio"),
+        ],
+    );
     click(&mut visual, "resume-recording-audio");
     wait();
 
@@ -2791,8 +2894,32 @@ fn desktop_delete_recording_and_transcript_for_meeting_and_dictation() {
     wait();
     click(&mut visual, "open-transcript-deletion");
     wait();
+    check_audio_busy(
+        &cx,
+        &view,
+        &mut visual,
+        &[(
+            "review-transcript-deletion",
+            "blocked:review-transcript-deletion",
+        )],
+    );
     click(&mut visual, "review-transcript-deletion");
     wait();
+    check_audio_busy(
+        &cx,
+        &view,
+        &mut visual,
+        &[
+            (
+                "confirm-transcript-deletion",
+                "blocked:confirm-transcript-deletion",
+            ),
+            (
+                "cancel-transcript-deletion",
+                "blocked:cancel-transcript-deletion",
+            ),
+        ],
+    );
     click(&mut visual, "cancel-transcript-deletion");
     wait();
     let detail = runtime

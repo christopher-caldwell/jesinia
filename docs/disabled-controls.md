@@ -9,7 +9,7 @@ A disabled GPUI button ignores input, so a transparent layer above it receives t
 sizing and alignment on the wrapper that `gated` returns, not on the control. A disabled control
 is not a keyboard stop, so keyboard-only users do not see the hover text.
 
-## Migrated (parts 7a and 7b)
+## Migrated (parts 7a, 7b and 7c)
 
 | Where | Controls |
 |---|---|
@@ -22,6 +22,9 @@ is not a keyboard stop, so keyboard-only users do not see the hover text.
 | Analysis and speakers | Prepared voices, analysis runs, pilot settings, rebuild and save voice example, inspect, split, merge and undo clusters |
 | Processing | Cancel, resume, dismiss and restore |
 | Confirmation dialog | The confirm button, for every action it confirms |
+| Recording audio and deletion | Protect, review, cancel, remove, resume, restore, refresh, delete transcript or recording, and the deletion review, confirm and cancel |
+| Processing scratch | Refresh usage, previews, save policy, review files, saved reviews, move to recovery, restore |
+| Content retention | Read and refresh saved settings, preview, use saved settings, save, enable and disable automatic deletion, first and next page |
 
 The application menu and native pop-up menus have no disabled items.
 
@@ -38,15 +41,27 @@ Handler refusals in this scope:
 - Enrollment `Play clip`, `Play source` and the sliders only appear with available audio. The
   conversation seek bar and `Play conversation` report a playback error if audio can't be read.
 
+Recording audio controls wait while the panel is working. Delete transcript and Delete
+recording also wait for an open removal review; a blocked review has no Cancel button, so the
+reason points to Refresh. Scratch review needs a current measurement, which saving the policy
+discards. Preview content retention needs every After age value to be valid.
+
+While an update installs, the window shows only its progress message, so these screens have no
+installing reason. Page buttons that lead nowhere are hidden. Out-of-date previews are closed
+with a message and nothing is left disabled.
+
+Left as they were:
+
+- `Preview by age` checks its number on click and answers with a message.
+- `Check due recordings` stays enabled. It does nothing until a maintenance report shows enabled,
+  expiring rules.
+
 ## Remaining
 
 Sites still using a bare `.disabled(...)` with no explanation.
 
 | Part | File | Controls | Current condition |
 |---|---|---|---|
-| 7c | `recording_audio.rs` | Protect, review, restore, resume, cancel, confirm, delete and refresh audio or transcript actions | panel busy; a review is open |
-| 7c | `storage.rs` | Usage, preview, policy, cleanup and restore actions | storage busy; no policy |
-| 7c | `storage/content.rs`, `storage/content/report.rs` | Content retention load, preview, reset, save, enable, disable and paging | pending; invalid draft |
 | 7d | `local_models.rs` | Model pickers; download, use for detection or matching, check, remove | busy, platform, no checked model |
 | 7d | `meeting_assistance.rs` | Sharing, automatic titles, provider and model pickers, test connection, allow sharing, generate title and notes, save template | settings busy, invalid draft, incompatible CLI, already generating, no transcript |
 | 7d | `main.rs` | Fallback picker without a native menu | always |

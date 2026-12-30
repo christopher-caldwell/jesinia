@@ -1426,3 +1426,11 @@ Library, reader, transcript review, speaker, analysis and processing controls no
 Synthetic GPUI desktop tests hover and click representative controls: a line without timing, then missing, removed and unaligned audio; nothing to undo, other work, then a real correction and undo; a missing source for speaker detection; pending cancellation; cluster selection and other work; a stale preview, first and last preview pages and a loading transcript. The enabled hint on Reload saved transcript still appears and gives way to the reason while blocked. Saved-edit paging, teach voice, model pilot settings, retry and the confirmation button have no dedicated hover test. The workspace suite passed 524 tests with 8 ignored with three test threads, and Clippy passed with warnings denied. The default thread count can exhaust a 256 open-file limit across the parallel desktop tests.
 
 Not exercised: the running app, a physical pointer or keyboard, VoiceOver or a real library.
+
+### Disabled controls, part 7c, December 30, 2026
+
+Recording audio, deletion, processing scratch and content retention controls now explain themselves. Eligibility and confirmation steps are unchanged. Saving the scratch preview policy also gained the busy guard its neighbours already had.
+
+Synthetic GPUI desktop tests hover, click and re-enable: the audio panel and deletion dialog while working, an open and a playback-blocked removal review, a scratch preview that is missing or busy, saved cleanup reviews, loading content settings, an invalid age, and pending preview, reset, save, enable, disable and paging. They check that blocked clicks change nothing and that bounds or sizes hold. Busy and pending states are set directly rather than caught mid-request, and the cleanup reviews are constructed with no files, so no scratch file is moved. An existing test still moves focus by keyboard to Save and applies it. The workspace suite passed 525 tests with 8 ignored with three test threads, and Clippy passed with warnings denied.
+
+Not exercised: the running app, a physical pointer or keyboard, VoiceOver, a real library or real audio.

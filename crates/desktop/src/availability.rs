@@ -58,6 +58,12 @@ pub(super) enum Blocker {
     LastPage,
     CancellationPending,
     StorageBusy,
+    StorageNotMeasured,
+    RecordingAudioBusy,
+    AudioReviewOpen,
+    AudioReviewBlocked,
+    ContentSettingsBusy,
+    InvalidRetentionAge,
 }
 
 impl Blocker {
@@ -115,6 +121,12 @@ impl Blocker {
             Self::LastPage => "This is the last page.",
             Self::CancellationPending => "Cancellation was already requested.",
             Self::StorageBusy => "Storage is finishing another action.",
+            Self::StorageNotMeasured => "Storage usage hasn’t been measured.",
+            Self::RecordingAudioBusy => "This recording’s audio and text are being worked on.",
+            Self::AudioReviewOpen => "An audio removal review is open.",
+            Self::AudioReviewBlocked => "The blocked audio removal review is still shown.",
+            Self::ContentSettingsBusy => "Content retention is finishing another request.",
+            Self::InvalidRetentionAge => "A retention age isn’t a whole number from 1 to 3650.",
         }
     }
 
@@ -173,6 +185,13 @@ impl Blocker {
             Self::LastPage => "Use Previous to go back.",
             Self::CancellationPending => "Wait for processing to stop.",
             Self::StorageBusy => "Try again in a moment.",
+            Self::StorageNotMeasured => "Choose Refresh storage usage first.",
+            Self::RecordingAudioBusy | Self::ContentSettingsBusy => "Wait for it to finish.",
+            Self::AudioReviewOpen => "Cancel it or remove the audio first.",
+            Self::AudioReviewBlocked => "Choose Refresh to close it.",
+            Self::InvalidRetentionAge => {
+                "Check each After age rule under App defaults, Meetings and Dictation."
+            }
         }
     }
 
@@ -696,6 +715,12 @@ mod tests {
             LastPage,
             CancellationPending,
             StorageBusy,
+            StorageNotMeasured,
+            RecordingAudioBusy,
+            AudioReviewOpen,
+            AudioReviewBlocked,
+            ContentSettingsBusy,
+            InvalidRetentionAge,
         ] {
             assert!(blocker.reason().ends_with('.'), "{blocker:?}");
             assert!(blocker.remedy().ends_with('.'), "{blocker:?}");

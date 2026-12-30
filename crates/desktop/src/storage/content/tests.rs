@@ -2,6 +2,7 @@ use super::*;
 use crate::lifecycle::{
     Desktop,
     desktop_tests::{
+        availability_checks::{hover_explains, shown},
         transcript_review_checks::{bounds, capture, click, compact, context, press},
         until,
     },
@@ -43,6 +44,16 @@ fn reveal(visual: &mut VisualTestContext, selector: &'static str) {
             ..Default::default()
         });
     }
+}
+
+fn set_pending(cx: &TestAppContext, workbench: &Entity<Workbench>, pending: bool) {
+    cx.update(|cx| {
+        workbench.update(cx, |this, cx| {
+            this.content_storage.view.pending = pending;
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
 }
 
 fn cli(root: &Path, args: &[&str]) -> Option<Value> {
@@ -152,6 +163,23 @@ fn desktop_content_retention_reviews_current_evidence_and_preserves_draft() {
         None,
     );
 
+    // Before the saved settings arrive, the only control waits for them.
+    let loaded =
+        cx.update(|cx| workbench.update(cx, |this, _| this.content_storage.view.saved.take()));
+    set_pending(&cx, &workbench, true);
+    hover_explains(
+        &mut visual,
+        "reload-content-policy",
+        "reason:ContentSettingsBusy",
+    );
+    cx.update(|cx| {
+        workbench.update(cx, |this, _| {
+            this.content_storage.view.saved = loaded.clone()
+        })
+    });
+    set_pending(&cx, &workbench, false);
+    assert!(!shown(&mut visual, "blocked:reload-content-policy"));
+
     click(&mut visual, "preview-content-policy");
     settled(&cx, &workbench);
     let saved = page(&cx, &workbench);
@@ -172,8 +200,35 @@ fn desktop_content_retention_reviews_current_evidence_and_preserves_draft() {
         let state = &workbench.read(cx).content_storage.view;
         !state.pending && state.draft(cx).is_err()
     }));
+    reveal(&mut visual, "preview-content-policy");
+    hover_explains(
+        &mut visual,
+        "preview-content-policy",
+        "reason:InvalidRetentionAge",
+    );
+    click(&mut visual, "preview-content-policy");
+    assert!(cx.update(|cx| !workbench.read(cx).content_storage.view.previewing));
+    reveal(&mut visual, "content-text-days");
+    click(&mut visual, "content-text-days");
     visual.simulate_keystrokes("cmd-a");
     visual.simulate_input("1");
+    assert!(!shown(&mut visual, "blocked:preview-content-policy"));
+    reveal(&mut visual, "preview-content-policy");
+    set_pending(&cx, &workbench, true);
+    for control in [
+        "preview-content-policy",
+        "reload-content-policy",
+        "reset-content-draft",
+    ] {
+        hover_explains(&mut visual, control, "reason:ContentSettingsBusy");
+        click(&mut visual, control);
+    }
+    assert!(cx.update(|cx| {
+        let view = &workbench.read(cx).content_storage.view;
+        !view.previewing && view.edited
+    }));
+    set_pending(&cx, &workbench, false);
+    assert!(!shown(&mut visual, "blocked:reset-content-draft"));
 
     reveal(&mut visual, "content-meeting");
     click(&mut visual, "content-meeting");
@@ -265,6 +320,23 @@ fn desktop_content_retention_reviews_current_evidence_and_preserves_draft() {
             None,
         );
     }
+    // Paging and saving wait for the request in flight.
+    reveal(&mut visual, "next-content-page");
+    let next = bounds(&mut visual, "next-content-page");
+    set_pending(&cx, &workbench, true);
+    for control in ["save-content-policy", "next-content-page"] {
+        hover_explains(&mut visual, control, "reason:ContentSettingsBusy");
+        click(&mut visual, control);
+    }
+    assert_eq!(page(&cx, &workbench).evaluated_at_ms, first.evaluated_at_ms);
+    assert_eq!(
+        cx.update(|cx| workbench.read(cx).content_storage.view.page_number),
+        1
+    );
+    set_pending(&cx, &workbench, false);
+    assert!(!shown(&mut visual, "blocked:next-content-page"));
+    assert_eq!(bounds(&mut visual, "next-content-page"), next);
+
     click(&mut visual, "next-content-page");
     settled(&cx, &workbench);
     let last = page(&cx, &workbench);
@@ -278,6 +350,15 @@ fn desktop_content_retention_reviews_current_evidence_and_preserves_draft() {
     if let Some(cursor) = cursor.as_deref() {
         compare_page(&root, &last, Some(cursor));
     }
+    set_pending(&cx, &workbench, true);
+    hover_explains(
+        &mut visual,
+        "first-content-page",
+        "reason:ContentSettingsBusy",
+    );
+    click(&mut visual, "first-content-page");
+    assert_eq!(page(&cx, &workbench).recordings[0].recording_id, alias.id);
+    set_pending(&cx, &workbench, false);
     click(&mut visual, "first-content-page");
     settled(&cx, &workbench);
     assert_eq!(page(&cx, &workbench).evaluated_at_ms, first.evaluated_at_ms);
@@ -503,6 +584,20 @@ fn desktop_automatic_retention_upgrades_preview_only_then_enables_from_saved_pre
     click(&mut visual, "preview-content-policy");
     settled(&cx, &workbench);
     reveal(&mut visual, "enable-auto-retention");
+    set_pending(&cx, &workbench, true);
+    hover_explains(
+        &mut visual,
+        "enable-auto-retention",
+        "reason:ContentSettingsBusy",
+    );
+    click(&mut visual, "enable-auto-retention");
+    set_pending(&cx, &workbench, false);
+    assert!(
+        runtime
+            .block_on(store.enabled_retention_token())
+            .unwrap()
+            .is_none()
+    );
     click(&mut visual, "enable-auto-retention");
     settled(&cx, &workbench);
     until(&cx, |_| {
@@ -515,6 +610,20 @@ fn desktop_automatic_retention_upgrades_preview_only_then_enables_from_saved_pre
     });
     assert!(source.files[0].exists());
     reveal(&mut visual, "disable-auto-retention");
+    set_pending(&cx, &workbench, true);
+    hover_explains(
+        &mut visual,
+        "disable-auto-retention",
+        "reason:ContentSettingsBusy",
+    );
+    click(&mut visual, "disable-auto-retention");
+    set_pending(&cx, &workbench, false);
+    assert!(
+        runtime
+            .block_on(store.enabled_retention_token())
+            .unwrap()
+            .is_some()
+    );
     click(&mut visual, "disable-auto-retention");
     settled(&cx, &workbench);
     assert!(

@@ -7,13 +7,13 @@ use crate::settings_view::SettingsTab;
 use gpui::{Modifiers, point, px};
 
 /// Draws, then returns whether the selector is on screen.
-pub(super) fn shown(visual: &mut VisualTestContext, selector: &'static str) -> bool {
+pub(crate) fn shown(visual: &mut VisualTestContext, selector: &'static str) -> bool {
     visual.update(|window, cx| window.draw(cx).clear(cx));
     visual.debug_bounds(selector).is_some()
 }
 
 #[track_caller]
-pub(super) fn hover_explains(
+pub(crate) fn hover_explains(
     visual: &mut VisualTestContext,
     control: &'static str,
     reason: &'static str,
@@ -445,4 +445,169 @@ fn library_speaker_and_processing_controls_say_why_they_are_disabled() {
     click(&mut visual, "undo-cluster-edit");
     assert_eq!(cx.update(|cx| view.read(cx).status.clone()), status);
     change(&cx, &|view, _| view.pending -= 1);
+}
+
+#[test]
+fn processing_scratch_controls_say_why_they_are_disabled() {
+    use jesinia_application::cleanup::{CleanupReview, CleanupScope, CleanupState};
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let bridge = helper(&root);
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    fixture_library(&root, &runtime);
+    let reservation =
+        jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, &root)
+            .unwrap();
+    let (_events, launch) = prepare_desktop(
+        root.clone(),
+        runtime.clone(),
+        reservation,
+        #[cfg(feature = "performance")]
+        None,
+        #[cfg(not(feature = "performance"))]
+        (),
+        bridge.into(),
+        None,
+        true,
+    )
+    .unwrap();
+    let cx = context();
+    cx.update(|cx| launch(cx, false));
+    let (window, view) = cx.update(|cx| {
+        let desktop = cx.global::<Desktop>();
+        (desktop.window, desktop.view.clone())
+    });
+    let mut visual = VisualTestContext::from_window(window, &cx);
+    // Tall enough that no scratch control needs scrolling into view.
+    visual.simulate_resize(gpui::size(px(1100.), px(2400.)));
+    let change = |cx: &TestAppContext, edit: &dyn Fn(&mut Workbench)| {
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                edit(view);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+    };
+    let measured = |cx: &TestAppContext| {
+        until(cx, |_| {
+            cx.update(|cx| {
+                let view = view.read(cx);
+                view.storage_preview.is_some() && !view.storage_busy && !view.busy()
+            })
+        })
+    };
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.navigate(Area::Settings(SettingsTab::Storage), cx)
+        })
+    });
+    cx.run_until_parked();
+    click(&mut visual, "storage-scratch");
+    measured(&cx);
+    // A hypothetical preview offers to save its policy.
+    click(&mut visual, "preview-storage-age");
+    until(&cx, |_| {
+        cx.update(|cx| {
+            let view = view.read(cx);
+            view.storage_preview
+                .as_ref()
+                .is_some_and(|preview| preview.hypothetical)
+                && !view.storage_busy
+        })
+    });
+
+    // Without a measurement there is nothing to review.
+    let preview = cx.update(|cx| view.read(cx).storage_preview.clone().unwrap());
+    let review = bounds(&mut visual, "review-cleanup");
+    change(&cx, &|view| view.storage_preview = None);
+    hover_explains(&mut visual, "review-cleanup", "reason:StorageNotMeasured");
+    click(&mut visual, "review-cleanup");
+    cx.run_until_parked();
+    assert!(!cx.update(|cx| view.read(cx).storage_busy));
+    let restored = preview.clone();
+    change(&cx, &move |view| {
+        view.storage_preview = Some(restored.clone());
+    });
+    assert!(!shown(&mut visual, "blocked:review-cleanup"));
+    assert_eq!(bounds(&mut visual, "review-cleanup").size, review.size);
+
+    // Synthetic saved reviews, so their controls exist without moving files.
+    let synthetic = |state| CleanupReview {
+        id: "synthetic".into(),
+        scope: CleanupScope {
+            root: root.display().to_string(),
+            database: root.join("jesinia.db").display().to_string(),
+            device: 0,
+            inode: 0,
+        },
+        saved_policy: preview.saved_policy.clone(),
+        effective_policy: preview.effective_policy.clone(),
+        files: vec![],
+        reviewed_at: "2026-01-01T00:00:00Z".into(),
+        digest: "synthetic".into(),
+        state,
+        updated_at: "2026-01-01T00:00:00Z".into(),
+        errors: vec![],
+        reclaimed_bytes: 0,
+    };
+    let ready = synthetic(CleanupState::Reviewed);
+    change(&cx, &move |view| {
+        view.cleanup_reviews = vec![ready.clone()];
+        view.cleanup_selected = Some(ready.clone());
+    });
+    let controls = [
+        ("refresh-storage", "blocked:refresh-storage"),
+        ("preview-keep-all", "blocked:preview-keep-all"),
+        ("preview-storage-age", "blocked:preview-storage-age"),
+        ("save-retention-policy", "blocked:save-retention-policy"),
+        ("review-cleanup", "blocked:review-cleanup"),
+        ("cleanup-synthetic", "blocked:cleanup-synthetic"),
+        ("stage-cleanup", "blocked:stage-cleanup"),
+    ];
+    let revision = preview.saved_policy.revision;
+    let check = |visual: &mut VisualTestContext, controls: &[(&'static str, &'static str)]| {
+        let idle: Vec<_> = controls
+            .iter()
+            .map(|(control, _)| bounds(visual, control))
+            .collect();
+        change(&cx, &|view| view.storage_busy = true);
+        for ((control, blocked), idle) in controls.iter().zip(&idle) {
+            // Only the Usage help text may change, never a control's size.
+            assert_eq!(bounds(visual, control).size, idle.size, "{control}");
+            assert!(shown(visual, blocked), "{control}");
+            hover_explains(visual, control, "reason:StorageBusy");
+            click(visual, control);
+        }
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let view = view.read(cx);
+            assert!(view.confirm_action.is_none());
+            assert_eq!(view.storage_policy.as_ref().unwrap().revision, revision);
+            assert!(view.storage_preview.as_ref().unwrap().hypothetical);
+        });
+        change(&cx, &|view| view.storage_busy = false);
+        for (control, blocked) in controls {
+            assert!(!shown(visual, blocked), "{control}");
+        }
+    };
+    check(&mut visual, &controls);
+
+    // Enabled, moving files still only asks for confirmation.
+    click(&mut visual, "stage-cleanup");
+    cx.run_until_parked();
+    assert!(cx.update(|cx| matches!(
+        view.read(cx).confirm_action,
+        Some(crate::shell::ConfirmAction::StageCleanup { .. })
+    )));
+    change(&cx, &|view| view.confirm_action = None);
+
+    let retained = synthetic(CleanupState::NeedsAttention);
+    change(&cx, &move |view| {
+        view.cleanup_selected = Some(retained.clone());
+    });
+    check(
+        &mut visual,
+        &[("restore-cleanup", "blocked:restore-cleanup")],
+    );
 }
