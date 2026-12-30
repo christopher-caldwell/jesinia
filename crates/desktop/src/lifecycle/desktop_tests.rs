@@ -1,3 +1,5 @@
+#[path = "title_edit_checks.rs"]
+mod title_edit_checks;
 #[path = "transcript_review_checks.rs"]
 pub(crate) mod transcript_review_checks;
 

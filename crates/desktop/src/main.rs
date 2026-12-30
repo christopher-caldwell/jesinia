@@ -221,6 +221,8 @@ struct Workbench {
     library_filter: library::LibraryFilter,
     recording_tab: library::RecordingTab,
     editing_title: bool,
+    /// Keyboard focus returns to Rename when a title edit ends.
+    rename_focus: FocusHandle,
     editing_segment: Option<String>,
     transcript_find: Entity<InputState>,
     transcript_query: String,
@@ -620,7 +622,7 @@ impl Workbench {
                                 this.read_meeting_rows(cx);
                             },
                             Update::TitleSaved(d) => {if let Some(row)=this.records.iter_mut().find(|r|r.id==d.recording.id){*row=d.recording.clone();}
-                                if this.requested_recording.as_deref()==Some(d.recording.id.as_str()){this.editing_title=false;this.receive_detail(d);}},
+                                if this.requested_recording.as_deref()==Some(d.recording.id.as_str()){this.restore_rename_focus(cx);this.editing_title=false;this.receive_detail(d);}},
                             Update::Imported(report, previous) => {
                                 this.finish_audio_import(report, previous, cx);
                                 return;
@@ -1161,6 +1163,9 @@ impl Render for Workbench {
                     cx.notify();
                     return;
                 }
+                if this.editing_title && this.title.focus_handle(cx).is_focused(window) {
+                    this.rename_focus.focus(window, cx);
+                }
                 this.editing_title = false;
                 this.editing_segment = None;
                 this.reset_reader_rows(false);
@@ -1231,6 +1236,16 @@ impl Render for Workbench {
                     .child(self.status_bar(cx)),
             )
     }
+}
+/// Without a style the input paints selection in the palette's accent, which
+/// is nearly the field's own gray.
+fn show_title_selection(title: &Entity<InputState>, cx: &mut App) {
+    title.update(cx, |input, _| {
+        input.set_editor_style(gpui_base::input::InputEditorStyle {
+            selection: rgb(ui::TEXT_SELECTION).into(),
+            ..Default::default()
+        });
+    });
 }
 fn input(window: &mut Window, cx: &mut App, value: &str, placeholder: &str) -> Entity<InputState> {
     cx.new(|cx| {
@@ -2138,6 +2153,7 @@ fn prepare_desktop(
                             input(window, cx, "", "Search recent dictations or apps");
                         let transcript_find = input(window, cx, "", "Search transcript");
                         let title = input(window, cx, "", "Recording title");
+                        show_title_selection(&title, cx);
                         let person_name = input(window, cx, "", "Person's name");
                         let start = input(window, cx, "0", "Start in seconds");
                         let end = input(window, cx, "10", "End in seconds");
@@ -2282,6 +2298,7 @@ fn prepare_desktop(
                             library_filter: library::LibraryFilter::All,
                             recording_tab: library::RecordingTab::Transcript,
                             editing_title: false,
+                            rename_focus: cx.focus_handle(),
                             editing_segment: None,
                             transcript_find,
                             transcript_query: String::new(),

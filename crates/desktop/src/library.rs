@@ -625,6 +625,28 @@ impl Workbench {
             cx,
         );
     }
+    /// Selects the whole title once, on entering; later renders leave it alone.
+    fn begin_title_edit(&mut self, title: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_title = true;
+        self.title.update(cx, |input, cx| {
+            input.set_value(title, window, cx);
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        cx.notify();
+    }
+    /// Only moves focus that is still in the field being closed.
+    pub(super) fn restore_rename_focus(&mut self, cx: &mut Context<Self>) {
+        if !self.editing_title {
+            return;
+        }
+        let (title, rename) = (self.title.focus_handle(cx), self.rename_focus.clone());
+        let _ = cx.update_window(self.main_window, |_, window, cx| {
+            if title.is_focused(window) {
+                rename.focus(window, cx);
+            }
+        });
+    }
     pub(super) fn save_title(&mut self, cx: &mut Context<Self>) {
         let Some(detail) = &self.detail else { return };
         let id = detail.recording.id.clone();
@@ -1255,18 +1277,27 @@ impl Workbench {
                     .items_center()
                     .gap_2()
                     .when(back, |row| row.child(self.back_to_library("‹ Back", cx)))
-                    .child(field(&self.title).flex_1().min_w_0())
+                    .child(
+                        div()
+                            .debug_selector(|| "title-field".into())
+                            .flex_1()
+                            .min_w_0()
+                            .child(field(&self.title).border_color(rgb(ACCENT))),
+                    )
                     .child(
                         primary("save-title", "Save title")
                             .disabled(self.busy())
                             .on_click(cx.listener(|this, _, _, cx| this.save_title(cx))),
                     )
-                    .child(quiet("cancel-title", "Cancel").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.editing_title = false;
-                            cx.notify();
-                        },
-                    ))),
+                    .child(div().debug_selector(|| "cancel-title".into()).child(
+                        quiet("cancel-title", "Cancel").on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.editing_title = false;
+                                this.rename_focus.focus(window, cx);
+                                cx.notify();
+                            },
+                        )),
+                    )),
             );
         } else {
             let title = display::title(&detail.recording);
@@ -1289,15 +1320,15 @@ impl Workbench {
                             .tooltip(text_tooltip(title.clone()))
                             .child(title),
                     )
-                    .child(quiet("rename-recording", "Rename").on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            this.editing_title = true;
-                            this.title
-                                .update(cx, |input, cx| input.set_value(copy.clone(), window, cx));
-                            this.title.focus_handle(cx).focus(window, cx);
-                            cx.notify();
-                        },
-                    )))
+                    .child(
+                        div().debug_selector(|| "rename-recording".into()).child(
+                            quiet("rename-recording", "Rename")
+                                .track_focus(&self.rename_focus)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.begin_title_edit(copy.clone(), window, cx);
+                                })),
+                        ),
+                    )
                     .when(!detail.segments.is_empty(), |row| {
                         row.child(popup_menu(
                             quiet("export-transcript", "Export")

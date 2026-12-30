@@ -10,6 +10,8 @@ pub const TEXT: u32 = 0xeeeef2;
 pub const MUTED: u32 = 0xa5abb7;
 pub const ACCENT: u32 = 0x91b6ff;
 pub const SELECTED: u32 = 0x293b59;
+/// Behind selected text in a field: 3:1 against the field, 4.5:1 under `TEXT`.
+pub const TEXT_SELECTION: u32 = 0x3a68bc;
 pub const SUCCESS: u32 = 0x90d0b1;
 pub const WARNING: u32 = 0xe5bc7c;
 pub const DANGER: u32 = 0xf1a4ab;
