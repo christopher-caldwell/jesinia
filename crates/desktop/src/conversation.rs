@@ -191,12 +191,7 @@ impl Workbench {
         let Ok(found) = self.reader_matches.binary_search(&index) else {
             return;
         };
-        let page = found / 40;
-        if page != self.segment_page {
-            self.segment_page = page;
-            self.reset_reader_rows(true);
-        }
-        self.reader_list.scroll_to_reveal_item(found % 40);
+        self.show_reader_row(found);
     }
 
     pub(super) fn conversation_duration(&self) -> i64 {

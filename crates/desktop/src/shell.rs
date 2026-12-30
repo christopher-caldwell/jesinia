@@ -732,12 +732,12 @@ impl Workbench {
         if let Some(row) = self.records.iter_mut().find(|r| r.id == d.recording.id) {
             *row = d.recording.clone();
         }
+        let row = self.reader_list.logical_scroll_top().item_ix;
+        let anchor = self.reader_anchor();
         self.reader_matches = d.matching(&self.transcript_query);
-        self.segment_page = self
-            .segment_page
-            .min(self.reader_matches.len().saturating_sub(1) / 40);
         self.detail = Some(d);
         self.reset_reader_rows(false);
+        self.restore_reader_anchor(anchor, row);
     }
     pub(super) fn subscribe_search(&mut self, cx: &mut Context<Self>) {
         cx.subscribe(&self.dictation_search, |this, _, event, cx| {
@@ -777,7 +777,7 @@ impl Workbench {
         .detach();
         cx.subscribe(&self.edit_text, |this, _, event, cx| {
             if matches!(event, InputEvent::Change) && this.editing_segment.is_some() {
-                this.reset_reader_rows(false);
+                this.remeasure_editing_row();
                 cx.notify();
             }
         })

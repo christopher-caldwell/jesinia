@@ -1,3 +1,7 @@
+#[path = "reader_benchmark.rs"]
+mod reader_benchmark;
+#[path = "reader_checks.rs"]
+mod reader_checks;
 #[path = "title_edit_checks.rs"]
 mod title_edit_checks;
 #[path = "transcript_review_checks.rs"]
@@ -1866,14 +1870,14 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
     capture(
         &mut visual,
         "06-current-b-560x420-nav76",
-        &["copy-transcript", "next-segments", "current-transcript-tab"],
+        &["copy-transcript", "current-transcript-tab"],
         Some(("current-reader-body", "current-segment-0")),
     );
-    click(&mut visual, "next-segments");
+    visual.update(|_, cx| view.update(cx, |view, _| view.show_reader_row(40)));
     capture(
         &mut visual,
-        "07-current-b-page2-560x420-nav76",
-        &["previous-segments", "next-segments"],
+        "07-current-b-row40-560x420-nav76",
+        &["copy-transcript", "current-transcript-tab"],
         Some(("current-reader-body", "current-segment-40")),
     );
     assert!(bounds(&mut visual, "current-segment-40").size.height > gpui::px(32.));
@@ -1883,11 +1887,11 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
         delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-780.))),
         ..Default::default()
     });
-    query(&|view| view.reader_list.logical_scroll_top().item_ix > 0);
+    query(&|view| view.reader_list.logical_scroll_top().item_ix > 40);
     capture(
         &mut visual,
         "07b-current-b-scrolled-560x420-nav76",
-        &["previous-segments", "next-segments"],
+        &["copy-transcript", "current-transcript-tab"],
         None,
     );
 
@@ -2594,9 +2598,14 @@ fn desktop_imports_and_follows_conversation_until_manual_scroll_and_stop() {
     compact(&mut visual, &view, 560., false, 76.);
     click(&mut visual, "play-conversation");
     query(&|view| view.conversation.progress.position_ms >= 3900);
-    assert_eq!(cx.update(|cx| view.read(cx).segment_page), 0);
+    let shows = |view: &crate::Workbench, row: usize| {
+        let viewport = view.reader_list.viewport_bounds();
+        view.reader_list.bounds_for_item(row).is_some_and(|bounds| {
+            bounds.top() < viewport.bottom() && bounds.bottom() > viewport.top()
+        })
+    };
     grant(192_000);
-    query(&|view| view.segment_page == 1 && view.conversation.active_row == Some(40));
+    query(&|view| view.conversation.active_row == Some(40) && shows(view, 40));
     let body = bounds(&mut visual, "current-reader-body");
     visual.simulate_event(gpui::ScrollWheelEvent {
         position: body.center(),
@@ -2604,12 +2613,22 @@ fn desktop_imports_and_follows_conversation_until_manual_scroll_and_stop() {
         ..Default::default()
     });
     query(&|view| !view.conversation.following());
-    click(&mut visual, "previous-segments");
+    cx.update(|cx| view.update(cx, |view, _| view.show_reader_row(0)));
     grant(244_000);
     query(&|view| view.conversation.progress.position_ms >= 5000);
-    assert_eq!(cx.update(|cx| view.read(cx).segment_page), 0);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(
+        cx.update(|cx| view.read(cx).reader_list.logical_scroll_top().item_ix),
+        0
+    );
     click(&mut visual, "playback-follow");
-    query(&|view| view.segment_page == 1 && view.conversation.following());
+    query(&|view| {
+        view.conversation.following()
+            && view
+                .conversation
+                .active_row
+                .is_some_and(|row| row > 40 && shows(view, row))
+    });
 
     grant(4096);
     let slider = bounds(&mut visual, "conversation-seek");

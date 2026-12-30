@@ -1248,7 +1248,21 @@ impl Workbench {
     }
 
     fn recording_reader(&self, back: bool, cx: &mut Context<Self>) -> Div {
-        let mut reader = div().flex_1().min_w_0().h_full().flex().flex_col();
+        let mut reader = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                // Fn stays allowed: Mac laptops type these keys with it.
+                let held = event.keystroke.modifiers;
+                if !(held.control || held.alt || held.shift || held.platform)
+                    && this.reader_key(&event.keystroke.key, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }));
         let Some(detail) = &self.detail else {
             let loading = self.requested_recording.is_some() && self.busy();
             return reader.items_center().justify_center().gap_3().p_8()
@@ -1521,9 +1535,6 @@ impl Workbench {
     }
     fn transcript_view(&self, detail: &reader::Document, cx: &mut Context<Self>) -> Div {
         let segments = &self.reader_matches;
-        let page = self.segment_page.min(segments.len().saturating_sub(1) / 40);
-        let begin = page * 40;
-        let end = (begin + 40).min(segments.len());
         let toolbar = div()
             .flex_shrink_0()
             .px_5()
@@ -1539,22 +1550,12 @@ impl Workbench {
             .items_center()
             .gap_2()
             .child(
-                caption(if segments.is_empty() {
-                    "No matching speech".into()
-                } else if segments.len() == 1 {
-                    "1 segment".into()
-                } else {
-                    format!(
-                        "{}–{} of {} {} · All sources",
-                        begin + 1,
-                        end,
-                        segments.len(),
-                        if segments.len() == 1 {
-                            "segment"
-                        } else {
-                            "segments"
-                        }
-                    )
+                caption(match (segments.len(), self.transcript_query.is_empty()) {
+                    (0, _) => "No matching speech".into(),
+                    (1, true) => "1 segment".into(),
+                    (count, true) => format!("{count} segments · All sources"),
+                    (1, false) => "1 matching segment".into(),
+                    (count, false) => format!("{count} matching segments"),
                 })
                 .flex_1(),
             )
@@ -1582,33 +1583,7 @@ impl Workbench {
                     )
                 },
             )
-            .children(self.follow_control(cx))
-            .when(segments.len() > 40, |row| {
-                row.child(transcript_review::transcript_control(
-                    "previous-segments",
-                    quiet("previous-segments", "Previous")
-                        .disabled(page == 0)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.suspend_playback_follow(cx);
-                            this.segment_page = this.segment_page.saturating_sub(1);
-                            this.reset_reader_rows(true);
-                            this.editing_segment = None;
-                            cx.notify();
-                        })),
-                ))
-                .child(transcript_review::transcript_control(
-                    "next-segments",
-                    quiet("next-segments", "Next")
-                        .disabled(end >= segments.len())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.suspend_playback_follow(cx);
-                            this.segment_page += 1;
-                            this.reset_reader_rows(true);
-                            this.editing_segment = None;
-                            cx.notify();
-                        })),
-                ))
-            });
+            .children(self.follow_control(cx));
         let indices = std::rc::Rc::clone(segments);
         let weak = cx.entity().downgrade();
         let recording_id = detail.recording.id.clone();
@@ -1621,7 +1596,7 @@ impl Workbench {
                 else {
                     return div().into_any_element();
                 };
-                let Some(index) = indices.get(begin + i) else {
+                let Some(index) = indices.get(i) else {
                     return div().into_any_element();
                 };
                 let Some(segment) = detail.segments.get(*index) else {
@@ -1842,6 +1817,8 @@ impl Workbench {
         index: usize,
         cx: &mut Context<Self>,
     ) -> Div {
+        #[cfg(test)]
+        self.rows_built.set(self.rows_built.get() + 1);
         let correction = &detail.row_corrections[index];
         let words = detail.text(index).to_owned();
         let attribution = detail.row_attributions[index].map(|i| &detail.attributions[i]);

@@ -1,5 +1,17 @@
 use super::*;
 pub(super) use jesinia_presentation::Document;
+
+/// Assumed height of a row not yet drawn. The list adds up row heights to
+/// scroll, and counts a row without one as zero.
+const ROW_HEIGHT_HINT: f32 = 96.;
+
+/// The segment at the top of the reader, to find again after its data changes.
+pub(super) struct ReaderAnchor {
+    recording: String,
+    segment: String,
+    offset: Pixels,
+}
+
 impl Workbench {
     pub(super) fn refresh_reader_matches(&mut self) {
         self.reader_matches = self
@@ -7,40 +19,120 @@ impl Workbench {
             .as_ref()
             .map(|d| d.matching(&self.transcript_query))
             .unwrap_or_default();
-        self.segment_page = 0;
         self.reset_reader_rows(true);
     }
-    /// Invalidate variable-height measurements after page/data/editor changes.
-    /// Preserve the logical top when only the row's content changed.
+    /// Where a segment sits among the rows the reader is showing.
+    pub(super) fn reader_row(&self, segment_id: &str) -> Option<usize> {
+        let detail = self.detail.as_ref()?;
+        let index = detail.segments.iter().position(|s| s.id == segment_id)?;
+        self.reader_matches.binary_search(&index).ok()
+    }
+
+    /// Invalidate every measurement after data, filter or presentation changes.
+    /// Preserve the logical top when only the rows' content changed.
     pub(super) fn reset_reader_rows(&self, from_top: bool) {
         let offset = self.reader_list.logical_scroll_top();
-        let count = self
-            .reader_matches
-            .len()
-            .saturating_sub(self.segment_page * 40)
-            .min(40);
-        self.reader_list.reset(0);
-        let start = self.segment_page * 40;
-        self.reader_list.splice_focusable(
-            0..0,
-            self.reader_matches
-                .iter()
-                .skip(start)
-                .take(count)
-                .map(|index| {
-                    let editing = self
-                        .detail
-                        .as_ref()
-                        .and_then(|d| d.segments.get(*index))
-                        .is_some_and(|segment| {
-                            self.editing_segment.as_deref() == Some(segment.id.as_str())
-                        });
-                    editing.then(|| self.reader_editor_focus.clone())
-                }),
-        );
+        self.reader_list
+            .reset_with_uniform_height(self.reader_matches.len(), px(ROW_HEIGHT_HINT));
+        // A focused editor stays rendered when it is scrolled away.
+        if let Some(row) = self
+            .editing_segment
+            .as_deref()
+            .and_then(|id| self.reader_row(id))
+        {
+            self.reader_list
+                .splice_focusable(row..row + 1, [Some(self.reader_editor_focus.clone())]);
+        }
         if !from_top {
             self.reader_list.scroll_to(offset);
         }
+    }
+
+    /// Typing changes one row's height; the others keep their measurements.
+    pub(super) fn remeasure_editing_row(&self) {
+        if let Some(row) = self
+            .editing_segment
+            .as_deref()
+            .and_then(|id| self.reader_row(id))
+        {
+            self.reader_list.remeasure_items(row..row + 1);
+        }
+    }
+
+    pub(super) fn reader_anchor(&self) -> Option<ReaderAnchor> {
+        let detail = self.detail.as_ref()?;
+        let top = self.reader_list.logical_scroll_top();
+        let segment = detail
+            .segments
+            .get(*self.reader_matches.get(top.item_ix)?)?;
+        Some(ReaderAnchor {
+            recording: detail.recording.id.clone(),
+            segment: segment.id.clone(),
+            offset: top.offset_in_item,
+        })
+    }
+
+    /// Put the anchored segment back at the top. If it is gone or filtered out,
+    /// the same row position is kept.
+    pub(super) fn restore_reader_anchor(&self, anchor: Option<ReaderAnchor>, row: usize) {
+        let Some(anchor) = anchor.filter(|anchor| {
+            self.detail
+                .as_ref()
+                .is_some_and(|detail| detail.recording.id == anchor.recording)
+        }) else {
+            return;
+        };
+        let (item_ix, offset_in_item) = match self.reader_row(&anchor.segment) {
+            Some(row) => (row, anchor.offset),
+            None => (row, px(0.)),
+        };
+        self.reader_list.scroll_to(ListOffset {
+            item_ix,
+            offset_in_item,
+        });
+    }
+
+    /// Bring a row into view. Revealing measures against the rows above, so it
+    /// is used only when the previous row is on screen; a far row goes to the top.
+    pub(super) fn show_reader_row(&mut self, row: usize) {
+        let viewport = self.reader_list.viewport_bounds();
+        let follows_on_screen = row
+            .checked_sub(1)
+            .filter(|previous| *previous >= self.reader_list.logical_scroll_top().item_ix)
+            .and_then(|previous| self.reader_list.bounds_for_item(previous))
+            .is_some_and(|bounds| bounds.top() < viewport.bottom());
+        if follows_on_screen {
+            self.reader_list.scroll_to_reveal_item(row);
+        } else {
+            self.reader_list.scroll_to(ListOffset {
+                item_ix: row,
+                offset_in_item: px(0.),
+            });
+        }
+    }
+
+    /// Page Up, Page Down, Home and End move through the transcript.
+    pub(super) fn reader_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        if self.recording_tab != library::RecordingTab::Transcript
+            || self.editing_segment.is_some()
+            || self.editing_title
+        {
+            return false;
+        }
+        let page = self.reader_list.viewport_bounds().size.height * 0.9;
+        match key {
+            "pageup" => self.reader_list.scroll_by(-page),
+            "pagedown" => self.reader_list.scroll_by(page),
+            "home" => self.reader_list.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            }),
+            "end" => self.reader_list.scroll_to_end(),
+            _ => return false,
+        }
+        self.suspend_playback_follow(cx);
+        cx.notify();
+        true
     }
 }
 

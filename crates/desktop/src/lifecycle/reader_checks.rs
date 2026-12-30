@@ -1,0 +1,221 @@
+//! The reader as one continuous list: scrolling, keys, jumps, anchors and an
+//! editor draft, over synthetic rows of differing heights.
+use super::reader_benchmark::transcript;
+use super::transcript_review_checks::{click, context, press};
+use super::*;
+use gpui::{Modifiers, ScrollDelta, ScrollWheelEvent, point, px};
+use jesinia_application::LibraryWrites;
+
+const ID: &str = "reader-checks";
+const ROWS: usize = 300;
+
+#[test]
+fn long_transcript_is_one_continuous_list_that_keeps_its_place() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let bridge = helper(root);
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    fixture_library(root, &runtime);
+    runtime.block_on(async {
+        let store = SqliteStore::new(open_existing(&root.join("jesinia.db")).await.unwrap());
+        store.import(&transcript(ID, ROWS)).await.unwrap();
+    });
+    let reservation =
+        jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, root)
+            .unwrap();
+    let (_events, launch) = prepare_desktop(
+        root.to_path_buf(),
+        runtime.clone(),
+        reservation,
+        #[cfg(feature = "performance")]
+        None,
+        #[cfg(not(feature = "performance"))]
+        (),
+        bridge.into(),
+        None,
+        false,
+    )
+    .unwrap();
+    let cx = context();
+    cx.update(|cx| launch(cx, false));
+    let (window, view) = cx.update(|cx| {
+        let desktop = cx.global::<Desktop>();
+        (desktop.window, desktop.view.clone())
+    });
+    let mut visual = VisualTestContext::from_window(window, &cx);
+    visual.simulate_resize(gpui::size(px(1100.), px(760.)));
+    cx.update(|cx| view.update(cx, |view, cx| view.open_recording(ID.into(), cx)));
+    until(&cx, |_| {
+        cx.update(|cx| {
+            let view = view.read(cx);
+            view.detail.is_some() && !view.busy()
+        })
+    });
+
+    let draw = |visual: &mut VisualTestContext| {
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    // The first row on screen and how far into it the viewport starts.
+    let top = |visual: &mut VisualTestContext| {
+        draw(visual);
+        visual.update(|_, cx| {
+            let top = view.read(cx).reader_list.logical_scroll_top();
+            (top.item_ix, top.offset_in_item)
+        })
+    };
+    let on_screen = |visual: &mut VisualTestContext, row: usize| {
+        draw(visual);
+        visual.update(|_, cx| {
+            let list = &view.read(cx).reader_list;
+            let viewport = list.viewport_bounds();
+            list.bounds_for_item(row).is_some_and(|bounds| {
+                bounds.top() < viewport.bottom() && bounds.bottom() > viewport.top()
+            })
+        })
+    };
+    let built =
+        |visual: &mut VisualTestContext| visual.update(|_, cx| view.read(cx).rows_built.get());
+    let wheel = |visual: &mut VisualTestContext, delta: f32| {
+        let body = visual.update(|_, cx| view.read(cx).reader_list.viewport_bounds());
+        visual.simulate_event(ScrollWheelEvent {
+            position: body.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+            modifiers: Modifiers::none(),
+            ..Default::default()
+        });
+    };
+
+    draw(&mut visual);
+    assert_eq!(
+        visual.update(|_, cx| view.read(cx).reader_list.item_count()),
+        ROWS
+    );
+    assert!(visual.debug_bounds("next-segments").is_none());
+
+    // Wheel scrolling runs straight through the old page boundary, one row
+    // after the next, building only rows near the viewport.
+    let mut previous = 0;
+    let mut seen = std::collections::BTreeSet::new();
+    while previous < 45 {
+        let before = built(&mut visual);
+        wheel(&mut visual, -60.);
+        let (row, _) = top(&mut visual);
+        assert!(
+            row >= previous && row <= previous + 1,
+            "{previous} to {row}"
+        );
+        assert!(built(&mut visual) - before < 60);
+        seen.insert(row);
+        previous = row;
+    }
+    assert!([39, 40, 41].iter().all(|row| seen.contains(row)));
+
+    // Keys reach both ends; upward movement stays near where it started even
+    // though most rows above have never been measured.
+    click(&mut visual, "current-transcript-tab");
+    press(&mut visual, "end");
+    assert!(on_screen(&mut visual, ROWS - 1));
+    let (end, _) = top(&mut visual);
+    press(&mut visual, "pageup");
+    let (paged, _) = top(&mut visual);
+    assert!(paged < end && paged > end - 20, "{end} to {paged}");
+    press(&mut visual, "pagedown");
+    assert!(on_screen(&mut visual, ROWS - 1));
+    wheel(&mut visual, 4000.);
+    let (flung, _) = top(&mut visual);
+    assert!(flung > ROWS / 2 && flung < end, "{flung}");
+    press(&mut visual, "home");
+    assert_eq!(top(&mut visual), (0, px(0.)));
+
+    // A far row goes to the top, following rows stay visible, and so does the last.
+    for row in [200, 201, 202, 203, 204, 205, ROWS - 1, 40, 41, 0] {
+        visual.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.show_reader_row(row);
+                cx.notify();
+            })
+        });
+        assert!(on_screen(&mut visual, row), "row {row}");
+    }
+
+    // A width change keeps the top row, and a large upward scroll afterwards
+    // travels its full distance, not only through the rows measured above.
+    visual.update(|_, cx| view.update(cx, |view, _| view.show_reader_row(150)));
+    draw(&mut visual);
+    wheel(&mut visual, -20.);
+    let anchored = top(&mut visual);
+    assert_eq!(anchored.0, 150);
+    visual.simulate_resize(gpui::size(px(900.), px(760.)));
+    assert_eq!(top(&mut visual).0, 150);
+    visual.simulate_resize(gpui::size(px(1100.), px(760.)));
+    assert_eq!(top(&mut visual).0, 150);
+    wheel(&mut visual, 1500.);
+    let (after_resize, _) = top(&mut visual);
+    assert!((100..142).contains(&after_resize), "{after_resize}");
+
+    // Refreshed data and a changed presentation keep the same segment on top.
+    visual.update(|_, cx| view.update(cx, |view, _| view.show_reader_row(150)));
+    draw(&mut visual);
+    wheel(&mut visual, -20.);
+    let anchored = top(&mut visual);
+    cx.update(|cx| view.update(cx, |view, cx| view.meeting_recording_changed(ID.into(), cx)));
+    until(&cx, |_| cx.update(|cx| !view.read(cx).busy()));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(top(&mut visual), anchored);
+    cx.update(|cx| view.update(cx, |view, _| view.reset_reader_rows(false)));
+    assert_eq!(top(&mut visual), anchored);
+
+    // A filter starts at its first match; clearing it restores every row.
+    let query = |visual: &mut VisualTestContext, text: &str| {
+        visual.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.transcript_query = text.into();
+                view.refresh_reader_matches();
+                cx.notify();
+            })
+        });
+        draw(visual);
+        visual.update(|_, cx| view.read(cx).reader_list.item_count())
+    };
+    assert_eq!(query(&mut visual, "needle"), 3);
+    assert!(on_screen(&mut visual, 0));
+    assert_eq!(query(&mut visual, ""), ROWS);
+    assert_eq!(top(&mut visual), (0, px(0.)));
+
+    // The editor keeps its draft and focus while scrolled far away, typing does
+    // not rebuild the transcript, and keys leave the reader where it is.
+    visual.update(|_, cx| view.update(cx, |view, _| view.show_reader_row(60)));
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editing_segment = Some("row-60".into());
+            view.edit_text
+                .update(cx, |input, cx| input.set_value("Draft", window, cx));
+            view.edit_text.focus_handle(cx).focus(window, cx);
+            view.reset_reader_rows(false);
+            cx.notify();
+        })
+    });
+    draw(&mut visual);
+    assert!(on_screen(&mut visual, 60));
+    let before = built(&mut visual);
+    visual.simulate_input(" kept");
+    draw(&mut visual);
+    assert!(built(&mut visual) - before < 200);
+    for _ in 0..12 {
+        wheel(&mut visual, -400.);
+        draw(&mut visual);
+    }
+    assert!(!on_screen(&mut visual, 60));
+    visual.simulate_input(" away");
+    let scrolled = top(&mut visual);
+    press(&mut visual, "home");
+    assert_eq!(top(&mut visual), scrolled);
+    visual.update(|window, cx| {
+        let view = view.read(cx);
+        assert!(view.edit_text.focus_handle(cx).is_focused(window));
+        assert_eq!(view.editing_segment.as_deref(), Some("row-60"));
+        assert_eq!(view.edit_text.read(cx).value().matches("away").count(), 1);
+        assert_eq!(view.edit_text.read(cx).value().matches("kept").count(), 1);
+    });
+}

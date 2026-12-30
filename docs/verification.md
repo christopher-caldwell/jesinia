@@ -1385,3 +1385,28 @@ Rename now copies the title into the field, focuses it and selects all of it onc
 A headless GPUI test opens a synthetic recording and uses the real Rename, Cancel, keyboard and pointer paths: full selection on entry, replacement, caret movement, Shift and Command-A selection, a drag, Escape, a background refresh and redraw that leave the edit and selection alone, and Unicode persistence through Enter. A second test renders the focused field with the Metal headless renderer and real text shaping. The highlight pixels were `#3a68bc` with text `#eeeef2`: 3.32:1 against the field and 4.67:1 under the text. Without the style the same pixels were `#1c1d20` on `#15171c`, about 1.07:1. Both rendered images were inspected.
 
 The workspace suite passed 517 tests with 7 ignored and Clippy passed with warnings denied. Not exercised: the running app on a display, a physical keyboard or mouse, VoiceOver, an input method composing text, or an inactive window (the input paints no selection there). The app has only the dark theme. The pixel test renders the field alone, without the Library's accent border. Other text fields still use the palette's faint highlight.
+
+### Continuous transcript scrolling, December 30, 2026
+
+The current transcript is one virtualized list with no 40-row pages. GPUI already built only the rows near the viewport; the reader now gives it every matching row. Rows not yet drawn carry a 96-point height estimate, because the list adds heights to scroll and counts a missing one as zero. A width change in vendored GPUI now keeps previous heights as estimates (`vendor/gpui/PATCHES.md`). A jump to a row that is not next to the screen puts it at the top. A data refresh keeps the same segment on top; a filter and its reset start at the first row, as before. Typing in the editor remeasures only its row. Page Up, Page Down, Home and End scroll the transcript.
+
+The headless GPUI reader test uses 300 synthetic rows of differing heights: row-by-row wheel scrolling across rows 39 to 41, both ends by key, jumps including the last row, resize, refresh, filter and reset, and an editor draft and focus kept while scrolled away. It fails without the height estimate and without the GPUI change. The playback follow test now crosses the old boundary inside one list, and suspends and resumes follow. The workspace suite passed 518 tests with 8 ignored and Clippy passed with warnings denied.
+
+Measurements are in `benchmarks/results/2026-12-30-reader-scrolling.json`: the same release-build workload on the previous and new reader, three runs each, alternated. Median milliseconds per operation and frame:
+
+| Operation | 845 before | 845 after | 10,000 before | 10,000 after |
+|---|---|---|---|---|
+| Open recording (one sample per run) | 23.2 | 12.1 | 52.1 | 51.3 |
+| Redraw, nothing changed | 1.28 | 1.25 | 1.29 | 1.26 |
+| Wheel step down | 2.60 | 2.85 | 2.62 | 2.87 |
+| Jump to a row | 3.33 | 3.03 | 3.47 | 2.99 |
+| Follow to the next row | 2.96 | 2.77 | 2.99 | 2.79 |
+| Filter / reset | 3.29 / 3.33 | 3.29 / 3.28 | 3.61 / 3.32 | 3.66 / 3.65 |
+| Editor keystroke | 3.50 | 2.57 | 3.03 | 2.58 |
+| Width change | 4.09 | 3.95 | 3.43 | 3.96 |
+
+No frame built more than 13 rows at either size. Process CPU for the whole workload was about 1.6 s before and 1.5 s after at 845, and 2.0 s for both at 10,000. Peak footprint was 22 to 28 MB before and 22 MB after at 845 (the old runs varied), and 52 and 54 MB at 10,000.
+
+Reading these: the old wheel steps stopped at the end of its 40-row page, so the two wheel figures do not cover the same rows. Open times at 845 varied from 12 to 38 ms on the old reader. The 10,000-row filter reset and width change are about 0.3 and 0.5 ms slower, since they now touch every row. Frames are drawn but not presented, so GPU time, display latency and dropped frames are not measured.
+
+Not exercised: the running app on a display, trackpad momentum, a physical keyboard, VoiceOver or a real transcript. The reader has no scroll bar, so reaching a far place takes scrolling, Home or End, or search. Page keys need keyboard focus somewhere in the recording view. Scrolling into rows never drawn uses estimates, so the distance covered is approximate. The separate preview of a new transcript still has its own 40-row pages.

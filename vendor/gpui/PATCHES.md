@@ -26,3 +26,10 @@ still used by outer draws. Regression tests compile the actual arena source;
 layout-context and shaped-line tests use the linked runtime dependencies.
 
 See `../../docs/gpui-kit-migration.md` for verification and memory observations.
+
+## Variable list height estimates
+
+`src/elements/list.rs`: a width change keeps each row's previous height as a size
+hint instead of discarding it. Scroll positions are computed from the sum of row
+heights, so discarded heights cut a large upward scroll after a resize short at the
+few rows measured above the viewport. The transcript reader's GPUI test covers this.

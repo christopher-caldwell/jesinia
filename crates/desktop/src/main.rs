@@ -228,6 +228,9 @@ struct Workbench {
     transcript_query: String,
     reader_list: ListState,
     reader_editor_focus: FocusHandle,
+    /// Transcript rows constructed, for virtualization checks.
+    #[cfg(test)]
+    rows_built: std::cell::Cell<usize>,
     reader_matches: std::rc::Rc<Vec<usize>>,
     search_generation: u64,
     show_media_import: bool,
@@ -290,7 +293,6 @@ struct Workbench {
     show_clip: bool,
     render_peak_ms: f64,
     render_count: u64,
-    segment_page: usize,
     requested_recording: Option<String>,
     navigation_generation: u64,
 }
@@ -821,7 +823,6 @@ impl Workbench {
         self.suggestion_review = None;
         self.candidates.clear();
         self.selected_track = None;
-        self.segment_page = 0;
         self.editing_title = false;
         self.editing_segment = None;
         self.recording_tab = library::RecordingTab::Transcript;
@@ -2306,6 +2307,8 @@ fn prepare_desktop(
                             // overscan only, keeping variable heights for wrapped segments.
                             reader_list: ListState::new(0, ListAlignment::Top, px(300.)),
                             reader_editor_focus,
+                            #[cfg(test)]
+                            rows_built: Default::default(),
                             reader_matches: Default::default(),
                             search_generation: 0,
                             show_media_import: false,
@@ -2367,7 +2370,6 @@ fn prepare_desktop(
                             show_clip: false,
                             render_peak_ms: 0.,
                             render_count: 0,
-                            segment_page: 0,
                             requested_recording: None,
                             navigation_generation: 0,
                         });
