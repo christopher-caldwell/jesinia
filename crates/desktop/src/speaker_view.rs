@@ -513,12 +513,8 @@ impl Workbench {
                             count.map_or(0, |c| c.recordings),
                         )
                     });
-                    let me = self.is_me(&p.id);
-                    let named = if me {
-                        format!("{}, marked as Me", p.name)
-                    } else {
-                        p.name.clone()
-                    };
+                    let me = self.marks_me(&p.id, &p.name);
+                    let named = me_view::spoken_name(&p.name, me);
                     let spoken = match &brief {
                         Some(brief) => format!("{named}, {brief}"),
                         None => named,
@@ -541,14 +537,9 @@ impl Workbench {
                                         .max_w_full()
                                         .child(div().min_w_0().truncate().child(p.name.clone()))
                                         .when(me, |line| {
-                                            line.child(
-                                                div()
-                                                    .debug_selector(move || {
-                                                        format!("person-row-me-{index}")
-                                                    })
-                                                    .flex_shrink_0()
-                                                    .child(pill("Me", MUTED)),
-                                            )
+                                            line.child(me_view::me_mark(format!(
+                                                "person-row-me-{index}"
+                                            )))
                                         }),
                                 )
                                 .when_some(brief, |column, brief| {
@@ -602,9 +593,14 @@ impl Workbench {
         if let Some(form @ PersonForm::Rename(_)) = &self.person_form {
             profile = profile.child(self.person_form_view(form, cx));
         }
+        profile = profile.child(self.me_panel(person, cx));
+        // On the Me page, adding your own voice comes before the saved examples.
+        let me = self.is_me(&person.id);
+        if me {
+            profile = profile.child(self.voice_clip(&person.name, cx));
+        }
         let evidence = VoiceEvidence::of(&self.examples);
         profile = profile
-            .child(self.me_panel(person, cx))
             .child(supporting(evidence.summary()).debug_selector(|| "evidence-summary".into()))
             .children(
                 evidence
@@ -623,7 +619,7 @@ impl Workbench {
             .flex_col()
             .gap_6()
             .child(profile)
-            .child(self.voice_clip(&person.name, cx))
+            .when(!me, |page| page.child(self.voice_clip(&person.name, cx)))
     }
 
     fn voice_clip(&self, name: &str, cx: &mut Context<Self>) -> Div {

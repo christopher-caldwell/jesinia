@@ -375,14 +375,15 @@ impl Workbench {
             })
             .filter_map(|review| {
                 let profile = review.suggestion.decision.suggested_profile.as_deref()?;
-                Some((review, person_name(&view.people, profile)))
+                Some((review, profile, person_name(&view.people, profile)))
             })
-            .flat_map(|(review, name)| {
+            .flat_map(|(review, profile, name)| {
                 review.eligible_segments.iter().map(move |segment| {
                     (
                         segment.id.clone(),
                         speaker_review::PendingSuggestion {
                             id: review.suggestion.id.clone(),
+                            profile: profile.to_owned(),
                             name: name.to_owned(),
                             segments: review.eligible_segments.len(),
                         },
@@ -810,7 +811,10 @@ impl Workbench {
                 .map_or("Source", |track| library::track_name(&track.kind));
             let proposed = suggestion.decision.suggested_profile.as_deref();
             let heading = match proposed {
-                Some(id) => format!("Possible match: {}", person_name(&view.people, id)),
+                Some(id) => format!(
+                    "Possible match: {}",
+                    self.named_with_me(id, person_name(&view.people, id))
+                ),
                 None => "No name suggested".into(),
             };
             let state = outcome_note(review, &view.people);

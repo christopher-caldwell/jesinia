@@ -1982,6 +1982,7 @@ impl Workbench {
                 detail.speaker_provenance(index),
                 jesinia_application::playback::ReaderSpeaker::AnonymousModel
             );
+        let me = self.row_marks_me(detail, index);
         let speaker = div()
             .flex()
             .flex_wrap()
@@ -1992,7 +1993,7 @@ impl Workbench {
                 div()
                     .id(format!("speaker-label-{}", segment.id))
                     .role(Role::Label)
-                    .aria_label(label.clone())
+                    .aria_label(me_view::spoken_name(&label, me))
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(color))
@@ -2002,6 +2003,9 @@ impl Workbench {
                     .debug_selector(move || format!("speaker-label-{index}"))
                     .child(label.clone()),
             )
+            .when(me, |row| {
+                row.child(me_view::me_mark(format!("segment-me-{index}")))
+            })
             .when(confirmed, |row| row.child(status_tag("Confirmed", SUCCESS)))
             .when(!names_source, |row| row.child(caption(source)));
         let local = detail.timing_confidence(index) == "source_local_only";
@@ -2366,12 +2370,17 @@ impl Workbench {
         for profile in &self.profiles {
             let profile_id = profile.id.clone();
             let segment_id = id.clone();
+            let me = self.marks_me(&profile.id, &profile.name);
+            let mark = me.then(|| me_view::me_mark(format!("assign-me-{}-{}", id, profile.id)));
             people = people.child(gated(
                 format!("assign-{}-{}", id, profile.id),
                 button(
                     format!("assign-{}-{}", id, profile.id),
                     profile.name.clone(),
                 )
+                .accessibility_label(me_view::spoken_name(&profile.name, me))
+                .gap_1()
+                .children(mark)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.assign_segment(segment_id.clone(), Some(profile_id.clone()), cx)
                 })),
