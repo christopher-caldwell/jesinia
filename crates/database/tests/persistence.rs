@@ -843,7 +843,9 @@ async fn suggestion_resolution_is_durable_atomic_and_never_enrolls_predictions()
         correction_id: None,
         created_at: "now".into(),
     };
-    assert!(!store.resolve_suggestion(&stale, 0, None, 0).await.unwrap());
+    let mut unit = store.begin_enrollment().await.unwrap();
+    assert!(!store.insert_resolution(&mut unit, &stale, 0).await.unwrap());
+    drop(unit);
     assert_eq!(
         store
             .suggestion(&s.id)

@@ -17,21 +17,41 @@ requires reopening the comparison. CLI callers obtain the revision from
 An accept also takes `--segment <id>`. A replacement additionally takes
 `--profile <id>`.
 
+## Writer check
+
+A decision takes the SQLite writer with `BEGIN IMMEDIATE`, then reads the
+comparison, its decision history, the recording's retained records and the
+speaker profiles on that connection. The application compares the revision and
+applies eligibility to those records, and the decision and any correction are
+saved before the writer is released. There is no earlier check at submit time,
+so nothing can change between the check and the save. A refusal or a failed
+insert drops the transaction and saves neither record. Decisions never add voice
+examples.
+
 ## Verification boundary
 
-Issue 19a checks the revision before dispatching the write. The existing
-transaction still compares the decision and correction counts. Issue 19b needs
-a writer-side snapshot and comparison for Current membership, retained runs,
-and source changes after preflight. The digest uses retained source metadata,
-so it provides no independent proof of file bytes. Run and correction history
-are included conservatively. Unrelated changes in the recording can require
-review again.
+The digest covers retained records. It does not read audio files, so a file
+removed or replaced on disk is not detected until the recording's retained
+records say so. A source changed and then restored to identical metadata yields
+the same revision. Profile names are not part of it, so a rename after review
+does not require another review. Run and correction history are included
+conservatively, and unrelated changes in the recording can require review again.
+The writer is held while the recording's records are read and hashed. That cost
+has not been measured on long recordings.
 
-The synthetic persistence test rejects a review after an Unknown decision is
-added and undone, after a new speaker run, and after a suggestion decision is
-accepted and undone. It also checks fresh acceptance, undo and rejection,
-partial-interval exclusion, and preservation of the existing voice examples.
+The synthetic race fixture pauses a decision before writer acquisition, for
+accept, replace, reject and undo. It then adds an Unknown or manual assignment,
+adds and undoes a decision, replaces and restores Current, publishes new or
+overlapping speaker evidence, changes timing, or marks the source unavailable.
+Each attempt is refused with the saved records unchanged. It also removes the
+replacement profile, checks that another writer waits while a checked decision
+is being saved, forces the correction insert to fail, and saves unchanged
+reviews.
 
-The final synthetic suites passed 77 application and persistence tests, 34 CLI
-tests with a simulated native bridge, and 58 desktop tests with 2 ignored.
-Scoped Clippy with warnings denied and formatting checks passed.
+```sh
+scripts/cargo test --offline -p jesinia-database --test content_preview suggestion_admission -- --test-threads=2
+```
+
+The final synthetic run of the application, database, CLI and desktop crates
+passed 438 tests with 3 ignored. The CLI tests used a simulated native bridge.
+Scoped Clippy with warnings denied, offline SQLx metadata and formatting passed.

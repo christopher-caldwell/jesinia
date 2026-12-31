@@ -4,6 +4,8 @@ use crate::processing::{EmbeddingRequest, VoiceEmbeddings};
 use crate::recording_work::{RecordingWorkAdmission, RecordingWorkError, RecordingWorkOwnership};
 mod enrollment;
 pub use enrollment::*;
+mod suggestion_decision;
+pub use suggestion_decision::SuggestionDecisionStore;
 
 use jesinia_domain::recognition::{
     IdentityDecision, MatchPolicy, ReferenceScoring, suggest_with_scoring,
@@ -58,13 +60,6 @@ pub trait SpeakerQueries: Send + Sync {
 pub trait SpeakerWrites: Send + Sync {
     async fn save_suggestion(&self, suggestion: &SpeakerSuggestion)
     -> Result<(), PersistenceError>;
-    async fn resolve_suggestion(
-        &self,
-        resolution: &SuggestionResolution,
-        expected_revision: usize,
-        correction: Option<&Correction>,
-        expected_correction_revision: usize,
-    ) -> Result<bool, PersistenceError>;
     async fn create_profile(&self, profile: &SpeakerProfile) -> Result<(), PersistenceError>;
     async fn rename_profile(&self, id: &str, name: &str) -> Result<bool, PersistenceError>;
     async fn delete_profile(&self, id: &str) -> Result<bool, PersistenceError>;
@@ -116,6 +111,7 @@ pub struct SpeakerService {
     engine: Arc<dyn VoiceEmbeddings>,
     models: Arc<dyn LocalModels>,
     enrollment: Arc<dyn enrollment::EnrollmentWriter>,
+    suggestions: Arc<dyn suggestion_decision::SuggestionWriter>,
     source_files: Arc<dyn AudioFileIdentityReader>,
     admission: RecordingWorkAdmission,
 }
@@ -135,6 +131,7 @@ impl SpeakerService {
     where
         E: enrollment::EnrollmentTransactions
             + enrollment::RecordingEnrollmentStore<E::Unit>
+            + SuggestionDecisionStore<E::Unit>
             + 'static,
     {
         let admission = RecordingWorkAdmission::new(ownership, enrollment.clone());
@@ -144,6 +141,7 @@ impl SpeakerService {
             library,
             engine,
             models,
+            suggestions: enrollment.clone(),
             enrollment,
             source_files,
             admission,
@@ -641,159 +639,6 @@ impl SpeakerService {
         if !["accept", "reject", "replace", "undo"].contains(&input.action.as_str()) {
             return Err(ValidationError("choose accept, reject, replace, or undo".into()).into());
         }
-        let suggestion = self
-            .queries
-            .suggestion(&input.id)
-            .await?
-            .ok_or_else(|| ResolveSuggestionError::NotFound(input.id.clone()))?;
-        let detail = self
-            .library
-            .detail(&suggestion.recording_id)
-            .await?
-            .ok_or_else(|| ResolveSuggestionError::NotFound(suggestion.recording_id.clone()))?;
-        if suggestion_review_revision(&suggestion, &detail)? != input.review_revision {
-            return Err(ResolveSuggestionError::Conflict(
-                "Comparison evidence changed. Reopen the comparison and review it again".into(),
-            ));
-        }
-        let latest = suggestion.resolutions.last();
-        if input.action != "undo" && latest.is_some_and(|r| r.action != "undo") {
-            return Err(ResolveSuggestionError::Conflict(
-                "suggestion is resolved; undo that decision before replacing it".into(),
-            ));
-        }
-        if input.action == "undo" && latest.is_none_or(|r| r.action == "undo") {
-            return Err(ResolveSuggestionError::Conflict(
-                "no active suggestion decision to undo".into(),
-            ));
-        }
-        let profile = if input.action == "accept" {
-            Some(
-                suggestion
-                    .decision
-                    .suggested_profile
-                    .clone()
-                    .ok_or_else(|| {
-                        ValidationError("Unknown has no predicted identity to accept".into())
-                    })?,
-            )
-        } else if input.action == "replace" {
-            Some(input.profile_id.clone().ok_or_else(|| {
-                ValidationError("replacement needs an explicitly chosen profile".into())
-            })?)
-        } else {
-            None
-        };
-        if let Some(id) = &profile
-            && !self.queries.profiles().await?.iter().any(|p| p.id == *id)
-        {
-            return Err(ResolveSuggestionError::NotFound(id.clone()));
-        }
-        let mut expected_correction = 0;
-        let mut correction = None;
-        if let Some(profile_id) = &profile {
-            let segment_id = input.segment_id.as_ref().ok_or_else(|| {
-                ValidationError(
-                    "acceptance requires an explicitly chosen transcript segment".into(),
-                )
-            })?;
-            let segment = detail
-                .segments
-                .iter()
-                .find(|segment| &segment.id == segment_id)
-                .ok_or_else(|| {
-                    ResolveSuggestionError::Conflict(
-                        "The selected segment is no longer Current".into(),
-                    )
-                })?;
-            if !suggestion_can_assign(segment, &detail, &suggestion) {
-                return Err(ValidationError(
-                    "Choose a covered Current segment without an existing speaker decision".into(),
-                )
-                .into());
-            }
-            let history: Vec<_> = detail
-                .corrections
-                .iter()
-                .filter(|correction| &correction.segment_id == segment_id)
-                .collect();
-            expected_correction = history.len();
-            correction = Some(Correction {
-                id: new_id(),
-                segment_id: segment_id.clone(),
-                profile_id: Some(profile_id.clone()),
-                replacement_text: history.last().and_then(|c| c.replacement_text.clone()),
-                action: "assign".into(),
-                created_at: now(),
-            });
-        }
-        if input.action == "undo" {
-            let latest = latest.expect("validated latest resolution");
-            if let (Some(correction_id), Some(segment_id)) =
-                (&latest.correction_id, &latest.segment_id)
-            {
-                if !detail.segments.iter().any(|segment| {
-                    &segment.id == segment_id
-                        && covered_by_suggestion(segment, &detail, &suggestion)
-                }) {
-                    return Err(ResolveSuggestionError::Conflict(
-                        "The comparison segment is no longer covered in Current".into(),
-                    ));
-                }
-                let history: Vec<_> = detail
-                    .corrections
-                    .iter()
-                    .filter(|correction| &correction.segment_id == segment_id)
-                    .collect();
-                if history.last().map(|c| &c.id) != Some(correction_id) {
-                    return Err(ResolveSuggestionError::Conflict(
-                        "newer transcript corrections exist; inspect and undo those first".into(),
-                    ));
-                }
-                expected_correction = history.len();
-                let mut active = Vec::new();
-                for event in &history {
-                    if event.action == "undo" {
-                        active.pop();
-                    } else {
-                        active.push(event);
-                    }
-                }
-                active.pop();
-                let prior = active.last();
-                correction = Some(Correction {
-                    id: new_id(),
-                    segment_id: segment_id.clone(),
-                    profile_id: prior.and_then(|c| c.profile_id.clone()),
-                    replacement_text: prior.and_then(|c| c.replacement_text.clone()),
-                    action: "undo".into(),
-                    created_at: now(),
-                });
-            }
-        }
-        let resolution = SuggestionResolution {
-            id: new_id(),
-            suggestion_id: input.id,
-            action: input.action,
-            profile_id: profile,
-            segment_id: correction.as_ref().map(|c| c.segment_id.clone()),
-            correction_id: correction.as_ref().map(|c| c.id.clone()),
-            created_at: now(),
-        };
-        if !self
-            .writes
-            .resolve_suggestion(
-                &resolution,
-                suggestion.resolutions.len(),
-                correction.as_ref(),
-                expected_correction,
-            )
-            .await?
-        {
-            return Err(ResolveSuggestionError::Conflict(
-                "suggestion or correction changed; inspect before resolving again".into(),
-            ));
-        }
-        Ok(resolution)
+        self.suggestions.resolve_checked(input).await
     }
 }

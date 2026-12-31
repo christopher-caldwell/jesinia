@@ -101,6 +101,52 @@ impl LocalModels for Probe {
 struct EnrollmentWrites {
     store: Arc<SqliteStore>,
     hold: Option<Arc<Probe>>,
+    /// Pauses after the writer has read its evidence and before it saves.
+    hold_checked: Option<Arc<Probe>>,
+}
+
+#[async_trait::async_trait]
+impl SuggestionDecisionStore<Unit> for EnrollmentWrites {
+    async fn held_suggestion(
+        &self,
+        unit: &mut Unit,
+        id: &str,
+    ) -> Result<Option<SpeakerSuggestion>, PersistenceError> {
+        self.store.held_suggestion(unit, id).await
+    }
+
+    async fn held_profiles(
+        &self,
+        unit: &mut Unit,
+    ) -> Result<Vec<SpeakerProfile>, PersistenceError> {
+        self.store.held_profiles(unit).await
+    }
+
+    async fn insert_resolution(
+        &self,
+        unit: &mut Unit,
+        resolution: &SuggestionResolution,
+        expected_revision: usize,
+    ) -> Result<bool, PersistenceError> {
+        if let Some(barrier) = &self.hold_checked {
+            barrier.entered.notify_one();
+            barrier.resume.notified().await;
+        }
+        self.store
+            .insert_resolution(unit, resolution, expected_revision)
+            .await
+    }
+
+    async fn insert_suggestion_correction(
+        &self,
+        unit: &mut Unit,
+        correction: &Correction,
+        expected_revision: usize,
+    ) -> Result<bool, PersistenceError> {
+        self.store
+            .insert_suggestion_correction(unit, correction, expected_revision)
+            .await
+    }
 }
 
 #[async_trait::async_trait]
@@ -161,6 +207,9 @@ impl RecordingEnrollmentStore<Unit> for EnrollmentWrites {
     }
 }
 
+#[path = "suggestion_admission.rs"]
+mod suggestion_admission;
+
 fn speakers(
     library: &Library,
     store: Arc<SqliteStore>,
@@ -176,6 +225,7 @@ fn speakers(
         Arc::new(EnrollmentWrites {
             store,
             hold: hold_save,
+            hold_checked: None,
         }),
         Arc::new(LocalRecordingWorkOwnership::new(&library.database)),
         Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
