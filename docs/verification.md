@@ -1651,3 +1651,5 @@ Application action only; see [teaching integrity](teaching-integrity.md#naming-s
 ## Examples resting on several turns (December 31, 2026)
 
 Storage and one checked write; see [teaching integrity](teaching-integrity.md#an-example-resting-on-several-turns). Schema 32 moves single-turn provenance into `voice_example_sources`; the SQLx metadata was regenerated. Six synthetic SQLite tests cover retirement by either contributor, text edits, reopening, duplicates, hand verification, rebuild, stale and failed writes, and an upgrade from schema 31. The database crate (450 passed, 1 ignored), the application crate and workspace Clippy with warnings denied passed. The full workspace and desktop suites were not run. No real library was upgraded, and no audio was combined.
+
+Follow-up: an ID held by different evidence is now a conflict, and whether an example was inserted comes from the insert itself rather than its timestamp, for this write and for turn teaching. Intervals past the source and removed sources are refused. Two more synthetic tests cover these. The database crate (452 passed, 1 ignored) and Clippy passed.

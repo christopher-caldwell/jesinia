@@ -1,9 +1,9 @@
 use super::*;
 use async_trait::async_trait;
 use jesinia_application::speakers::{
-    EnrollmentTransactions, EnrollmentUnit, ExampleSource, RecordingEnrollmentStore,
-    ReviewedCorrectionStore, SpeakerQueries, SpeakerSuggestion, SpeakerWrites,
-    SuggestionDecisionStore, SuggestionResolution, VoiceExampleCount,
+    EnrollmentTransactions, EnrollmentUnit, ExampleSource, RecordedExample,
+    RecordingEnrollmentStore, ReviewedCorrectionStore, SpeakerQueries, SpeakerSuggestion,
+    SpeakerWrites, SuggestionDecisionStore, SuggestionResolution, VoiceExampleCount,
 };
 mod rematch;
 
@@ -329,7 +329,7 @@ impl RecordingEnrollmentStore<SqliteEnrollmentUnit> for SqliteStore {
         unit: &mut SqliteEnrollmentUnit,
         example: &VoiceExample,
         sources: &[ExampleSource],
-    ) -> Result<VoiceExample, PersistenceError> {
+    ) -> Result<RecordedExample, PersistenceError> {
         if insert_example(&mut unit.transaction, example).await? {
             for source in sources {
                 sqlx::query_file!(
@@ -342,7 +342,10 @@ impl RecordingEnrollmentStore<SqliteEnrollmentUnit> for SqliteStore {
                 .await
                 .map_err(PersistenceError::new)?;
             }
-            return Ok(example.clone());
+            return Ok(RecordedExample {
+                example: example.clone(),
+                inserted: true,
+            });
         }
         if sources.is_empty() {
             sqlx::query_file!("src/speakers/detach_example_source.sql", example.id)
@@ -354,7 +357,10 @@ impl RecordingEnrollmentStore<SqliteEnrollmentUnit> for SqliteStore {
             .fetch_one(&mut *unit.transaction)
             .await
             .map_err(PersistenceError::new)?;
-        decode(&data)
+        Ok(RecordedExample {
+            example: decode(&data)?,
+            inserted: false,
+        })
     }
 }
 

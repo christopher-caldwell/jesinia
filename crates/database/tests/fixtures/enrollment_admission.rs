@@ -243,7 +243,7 @@ impl RecordingEnrollmentStore<Unit> for EnrollmentWrites {
         unit: &mut Unit,
         example: &VoiceExample,
         sources: &[ExampleSource],
-    ) -> Result<VoiceExample, PersistenceError> {
+    ) -> Result<RecordedExample, PersistenceError> {
         self.store
             .insert_recording_example(unit, example, sources)
             .await

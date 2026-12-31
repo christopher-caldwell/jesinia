@@ -42,7 +42,7 @@ Replacing or deleting a transcript is not a change of attribution and retires no
 
 `LinkedExampleWriter::save_linked_example` saves one already extracted example and two or more contributing turns in one transaction. Nothing calls it yet: choosing which short turns go together, extracting their audio and checking for other voices are later work. It is not safe to expose without those checks.
 
-It writes only if the source record and profile are unchanged, and every turn is Current on that source, still holds the given decision for that person, and lies inside the example's 3–30 second interval. It refuses audio that overlaps another person's example. If this person already has the same audio and model, that example is returned with its own basis untouched. It does not check the audio file, the audio between the turns or overlapping speech.
+It writes only if the source record and profile are unchanged, and every turn is Current on that source, still holds the given decision for that person, and lies inside the example's 3–30 second interval. It refuses a source removed on purpose, an interval past the source's known end, audio that overlaps another person's example, and an ID already naming a different person, audio or voice model. If this person already has the same audio and model, that example is returned with its own basis untouched. It does not check the audio file, the audio between the turns or overlapping speech.
 
 Changing any one contributor to anyone else, Unknown, rejected or undone removes the example, including each rebuilt vector. Verifying the same clip by hand clears all of its contributors.
 

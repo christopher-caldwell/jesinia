@@ -61,6 +61,11 @@ impl Scene {
         example.id
     }
 
+    /// Every saved example in full.
+    async fn records(&self) -> serde_json::Value {
+        json!(self.store.examples(None).await.unwrap())
+    }
+
     async fn refused(&self, write: &LinkedExample) -> LinkedExampleError {
         let before = self.saved().await;
         let error = self.store.save_linked_example(write).await.unwrap_err();
@@ -227,6 +232,77 @@ async fn stale_or_unsuitable_writes_save_nothing() {
         LinkedExampleError::Persistence(_)
     ));
     assert!(scene.saved().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_taken_id_is_a_conflict_unless_it_is_the_very_same_example() {
+    let scene = Scene::assigned().await;
+    let write = scene.joined(&BOTH).await;
+    scene.join().await;
+    let held = scene.records().await;
+    assert!(matches!(
+        scene.store.save_linked_example(&write).await.unwrap(),
+        LinkedSave::AlreadyPresent(found) if found.id == "joined"
+    ));
+
+    // Every other identity under the same ID, with the same timestamp.
+    let mut interval = write.clone();
+    interval.example.end_ms = 9800;
+    let mut model = write.clone();
+    model.example.model = "second".into();
+    let mut revision = write.clone();
+    revision.example.revision = "2".into();
+    for changed in [interval, model, revision] {
+        assert_eq!(changed.example.verified_at, "fixture");
+        assert!(matches!(
+            scene.refused(&changed).await,
+            LinkedExampleError::Conflict(_)
+        ));
+    }
+    assert_eq!(scene.records().await, held);
+    assert_eq!(scene.saved().await, rows("joined"));
+
+    // An unrelated clip holding the ID is neither reported nor linked.
+    let scene = Scene::assigned().await;
+    let mut unrelated = scene.joined(&[]).await.example;
+    unrelated.profile_id = scene.other.clone();
+    (unrelated.start_ms, unrelated.end_ms) = (0, 1000);
+    scene.store.enroll(&unrelated).await.unwrap();
+    assert!(matches!(
+        scene.refused(&scene.joined(&BOTH).await).await,
+        LinkedExampleError::Conflict(_)
+    ));
+    assert_eq!(scene.saved().await, [("joined".into(), None)]);
+    assert_eq!(scene.records().await, json!([unrelated]));
+}
+
+#[tokio::test]
+async fn audio_past_the_source_or_removed_on_purpose_is_refused() {
+    let scene = Scene::assigned().await;
+    // The source lasts 10 seconds.
+    let mut past = scene.joined(&BOTH).await;
+    past.example.end_ms = 10_001;
+    assert!(matches!(
+        scene.refused(&past).await,
+        LinkedExampleError::Conflict(_)
+    ));
+
+    let pool = open_existing(&scene.tmp.path().join("test.db"))
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE tracks SET data=json_set(data,'$.available',json('false'),'$.path','',\
+         '$.provenance.intentional_removal_plan_id','plan')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let removed = scene.joined(&BOTH).await;
+    assert_eq!(removed.track.intentional_removal_plan_id(), Some("plan"));
+    assert!(matches!(
+        scene.refused(&removed).await,
+        LinkedExampleError::Conflict(_)
+    ));
 }
 
 #[tokio::test]

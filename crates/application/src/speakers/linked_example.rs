@@ -36,6 +36,21 @@ fn changed() -> LinkedExampleError {
     LinkedExampleError::Conflict("A turn or its source changed. Review the turns again".into())
 }
 
+fn taken() -> LinkedExampleError {
+    LinkedExampleError::Conflict("Another voice example already has this ID".into())
+}
+
+/// The same person, audio and voice model.
+fn same_identity(saved: &VoiceExample, proposed: &VoiceExample) -> bool {
+    saved.profile_id == proposed.profile_id
+        && saved.recording_id == proposed.recording_id
+        && saved.track_id == proposed.track_id
+        && saved.start_ms == proposed.start_ms
+        && saved.end_ms == proposed.end_ms
+        && saved.model == proposed.model
+        && saved.revision == proposed.revision
+}
+
 fn check_shape(write: &LinkedExample) -> Result<(), LinkedExampleError> {
     let invalid = |reason: &str| Err(LinkedExampleError::InvalidInput(reason.into()));
     let example = &write.example;
@@ -108,6 +123,8 @@ where
             || track.id != example.track_id
             || track.recording_id != example.recording_id
             || !track.available
+            || track.path.is_empty()
+            || track.intentional_removal_plan_id().is_some()
             || track.kind == TrackKind::Playback
             || format!("{:?}", track.kind).to_lowercase() != example.capture_domain
         {
@@ -121,12 +138,27 @@ where
         {
             return Err(LinkedExampleError::NotFound(example.profile_id.clone()));
         }
+        if track
+            .duration_ms
+            .is_some_and(|duration| example.end_ms > duration)
+        {
+            return Err(LinkedExampleError::Conflict(
+                "The voice example runs past the end of its source".into(),
+            ));
+        }
         let detail = self
             .held_detail(&mut unit, &example.recording_id)
             .await?
             .ok_or_else(changed)?;
         check_turns(&detail, write)?;
         let examples = self.held_examples(&mut unit).await?;
+        // An ID that names other evidence is never treated as this example.
+        if examples
+            .iter()
+            .any(|saved| saved.id == example.id && !same_identity(saved, example))
+        {
+            return Err(taken());
+        }
         let mut same_audio = examples.iter().filter(|saved| {
             saved.recording_id == example.recording_id
                 && saved.track_id == example.track_id
@@ -141,22 +173,16 @@ where
                 "This audio is already a verified example of someone else".into(),
             ));
         }
-        if let Some(saved) = same_audio.find(|saved| {
-            saved.start_ms == example.start_ms
-                && saved.end_ms == example.end_ms
-                && saved.model == example.model
-                && saved.revision == example.revision
-        }) {
+        if let Some(saved) = same_audio.find(|saved| same_identity(saved, example)) {
             return Ok(LinkedSave::AlreadyPresent(saved.clone()));
         }
         let saved = self
             .insert_recording_example(&mut unit, example, turns)
             .await?;
-        // Another example already holds this id; it keeps its own basis.
-        if saved.verified_at != example.verified_at {
-            return Ok(LinkedSave::AlreadyPresent(saved));
+        if !saved.inserted {
+            return Err(taken());
         }
         unit.commit().await?;
-        Ok(LinkedSave::Saved(saved))
+        Ok(LinkedSave::Saved(saved.example))
     }
 }

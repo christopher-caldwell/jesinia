@@ -28,6 +28,14 @@ pub struct ExampleSource {
     pub decision_id: String,
 }
 
+/// The example now stored under the ID that was saved.
+#[derive(Debug, Clone)]
+pub struct RecordedExample {
+    pub example: VoiceExample,
+    /// False when that ID was already taken and nothing was inserted.
+    pub inserted: bool,
+}
+
 #[async_trait]
 pub trait RecordingEnrollmentStore<U: EnrollmentUnit>: RecordingWorkQueries {
     async fn enrollment_track(
@@ -72,7 +80,7 @@ pub trait RecordingEnrollmentStore<U: EnrollmentUnit>: RecordingWorkQueries {
         unit: &mut U,
         example: &VoiceExample,
         sources: &[ExampleSource],
-    ) -> Result<VoiceExample, PersistenceError>;
+    ) -> Result<RecordedExample, PersistenceError>;
 }
 
 pub(super) struct TeachingWrite<'a> {
@@ -110,7 +118,7 @@ pub(super) trait EnrollmentWriter: Send + Sync {
         teaching: Option<TeachingWrite<'_>>,
         rebuilt_from: Option<&str>,
         cancelled: &tokio::sync::oneshot::Sender<()>,
-    ) -> Result<VoiceExample, EnrollSpeakerError>;
+    ) -> Result<RecordedExample, EnrollSpeakerError>;
 }
 
 #[async_trait]
@@ -145,7 +153,7 @@ where
         teaching: Option<TeachingWrite<'_>>,
         rebuilt_from: Option<&str>,
         cancelled: &tokio::sync::oneshot::Sender<()>,
-    ) -> Result<VoiceExample, EnrollSpeakerError> {
+    ) -> Result<RecordedExample, EnrollSpeakerError> {
         let mut unit = self.begin_enrollment().await?;
         if expected_track.id != example.track_id
             || expected_track.recording_id != example.recording_id
@@ -1082,7 +1090,6 @@ impl SpeakerService {
             .save_checked(&example, &track, teaching, rebuilt_from, &cancelled)
             .await?;
         // Another writer may have saved this exact example first.
-        let existed = saved.verified_at != example.verified_at;
-        Ok((saved.into(), existed))
+        Ok((saved.example.into(), !saved.inserted))
     }
 }
