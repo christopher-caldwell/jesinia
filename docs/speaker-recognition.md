@@ -49,6 +49,8 @@ Each comparison carries an evidence ID that stays the same for the same audio in
 
 A saved pass holds one outcome for each segment: confirmed, suggested, unresolved or skipped, with evidence and scores but no voice vectors or transcript text. Counts are by segment and person. A suggestion is new when the previous saved pass did not suggest that person for that segment, so reprocessed segments count as new. `load` returns the latest and previous passes. Removing a person clears their name from saved passes. Deleting a transcript or recording removes its history.
 
+`RematchReviewService::candidates` lists the latest saved pass's suggestions that still stand: the turn is current and undecided, the same rules would compare the same audio with the same speaker detection, the file is unchanged, and the person still has a verified clip for that model and source. Each carries the turn's reviewed clip. Rejecting one saves the ordinary speaker correction, so the turn reads as Unknown, later passes skip it and nothing is taught. It does not record which name was rejected. `undo_rejection` takes it back only while it is the turn's newest edit; the turn can then be suggested again. Accepting and teaching are separate, and no screen or command calls this yet.
+
 Short turns are not yet joined. Speech leaking from a source that has no timing or speaker detection can't be noticed.
 
 ## ReDimNet2 pilot

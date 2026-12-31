@@ -1624,3 +1624,9 @@ Eight integration tests with SQLite and synthetic vectors passed. They cover a f
 Backend only: migration 0031, the checked save and load, with no screen, command or decision writes. Migration 0030 stores the Me designation.
 
 Seventeen focused integration tests passed with both migrations present. Synthetic SQLite fixtures covered repeated passes, reopening, retries, stale and failed saves, profile removal, transcript and recording deletion, and upgrades. Workspace Clippy and formatting passed. No personal recording or real model was used.
+
+## Rematch review, service slice (speaker review item 9, December 31, 2026)
+
+Backend only: listing open suggestions, rejecting and undoing. No new SQL or schema, and no accept, teaching or screen.
+
+Database tests with synthetic vectors are written for rejection across a reopen and rerun, undo, stale choices, later edits and changed support. They have only been formatted, not compiled or run.
