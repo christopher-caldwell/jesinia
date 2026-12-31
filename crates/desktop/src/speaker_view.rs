@@ -34,6 +34,106 @@ fn seconds(ms: i64) -> String {
 }
 
 impl Workbench {
+    /// Changes who is shown. The previous person's examples go at once, and any
+    /// examples still loading for them no longer apply.
+    fn select_person(&mut self, id: Option<String>) {
+        self.selected_profile = id;
+        self.examples.clear();
+        self.examples_generation += 1;
+    }
+
+    /// Keeps the selection while that person exists, otherwise takes the first.
+    fn show_people(&mut self, profiles: Vec<SpeakerProfile>) {
+        self.profiles = profiles;
+        let profiles = &self.profiles;
+        let gone = |id: &String| !profiles.iter().any(|person| person.id == *id);
+        if self.replacement_profile.as_ref().is_some_and(gone) {
+            self.replacement_profile = None;
+        }
+        if matches!(&self.person_form, Some(PersonForm::Rename(id)) if gone(id)) {
+            self.person_form = None;
+        }
+        let removed = self.selected_profile.as_ref().is_some_and(gone);
+        if removed || self.selected_profile.is_none() {
+            // A narrow window returns to the list, so someone else's actions
+            // never appear where the removed person's were.
+            self.speaker_list_only |= removed;
+            self.select_person(profiles.first().map(|person| person.id.clone()));
+        }
+    }
+
+    pub(super) fn refresh_profiles(&mut self, cx: &mut Context<Self>) {
+        self.profiles_generation += 1;
+        let generation = self.profiles_generation;
+        let service = self.speakers.clone();
+        self.task(
+            "Loading speaker profiles",
+            async move { Ok(Update::Profiles(generation, service.profiles().await?)) },
+            cx,
+        );
+    }
+
+    pub(super) fn receive_profiles(
+        &mut self,
+        generation: u64,
+        profiles: Vec<SpeakerProfile>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation == self.profiles_generation {
+            self.show_people(profiles);
+            self.load_examples(cx);
+        }
+    }
+
+    pub(super) fn people_changed(
+        &mut self,
+        added: Option<String>,
+        profiles: Vec<SpeakerProfile>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = added {
+            self.person_form = None;
+            self.replacement_profile = Some(id.clone());
+            self.select_person(Some(id));
+            self.speaker_list_only = false;
+        } else if matches!(self.person_form, Some(PersonForm::Rename(_))) {
+            self.person_form = None;
+        }
+        self.show_people(profiles);
+        // Another change may have finished first, so read the list once more.
+        self.refresh_profiles(cx);
+    }
+
+    pub(super) fn load_examples(&mut self, cx: &mut Context<Self>) {
+        let Some(profile_id) = self.selected_profile.clone() else {
+            return;
+        };
+        self.examples_generation += 1;
+        let generation = self.examples_generation;
+        let service = self.speakers.clone();
+        self.task(
+            "Loading verified examples",
+            async move {
+                let examples = service.examples(Some(&profile_id)).await?;
+                Ok(Update::Examples(generation, profile_id, examples))
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn receive_examples(
+        &mut self,
+        generation: u64,
+        profile_id: &str,
+        examples: Vec<VoiceExampleSummary>,
+    ) {
+        if generation == self.examples_generation
+            && self.selected_profile.as_deref() == Some(profile_id)
+        {
+            self.examples = examples;
+        }
+    }
+
     fn save_voice_example(&mut self, cx: &mut Context<Self>) {
         let (Some(d), Some(track), Some(profile)) = (
             &self.detail,
@@ -69,8 +169,7 @@ impl Workbench {
             "Extracting local verified embedding",
             async move {
                 service.enroll_reviewed(input, source).await?;
-                let examples = service.examples(Some(&profile_id)).await?;
-                Ok(Update::Examples(profile_id, examples))
+                Ok(Update::ExamplesChanged(profile_id))
             },
             cx,
         );
@@ -152,10 +251,7 @@ impl Workbench {
                                                 "Rebuilding verified voice example",
                                                 async move {
                                                     service.rebuild_example(&id).await?;
-                                                    Ok(Update::Examples(
-                                                        profile.clone(),
-                                                        service.examples(Some(&profile)).await?,
-                                                    ))
+                                                    Ok(Update::ExamplesChanged(profile))
                                                 },
                                                 cx,
                                             );
@@ -177,7 +273,12 @@ impl Workbench {
             });
         hairlines(div(), rows)
     }
-    fn edit_person(&mut self, form: PersonForm, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn edit_person(
+        &mut self,
+        form: PersonForm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let name = match &form {
             PersonForm::Add => String::new(),
             PersonForm::Rename(id) => self
@@ -194,7 +295,7 @@ impl Workbench {
         cx.notify();
     }
 
-    fn save_person(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn save_person(&mut self, cx: &mut Context<Self>) {
         let Some(form) = self.person_form.clone() else {
             return;
         };
@@ -208,19 +309,14 @@ impl Workbench {
         self.task(
             "Saving person",
             async move {
-                let id = match form {
-                    PersonForm::Add => service.create(&name).await?.id,
+                let added = match form {
+                    PersonForm::Add => Some(service.create(&name).await?.id),
                     PersonForm::Rename(id) => {
-                        service
-                            .rename(RenameSpeakerInput {
-                                id: id.clone(),
-                                name,
-                            })
-                            .await?;
-                        id
+                        service.rename(RenameSpeakerInput { id, name }).await?;
+                        None
                     }
                 };
-                Ok(Update::PersonSaved(id, service.profiles().await?))
+                Ok(Update::PeopleChanged(added, service.profiles().await?))
             },
             cx,
         );
@@ -368,21 +464,24 @@ impl Workbench {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .children(self.profiles.iter().map(|p| {
+                .children(self.profiles.iter().enumerate().map(|(index, p)| {
                     let id = p.id.clone();
-                    choice(id.clone(), "", self.selected_profile.as_ref() == Some(&id))
+                    let row = choice(id.clone(), "", self.selected_profile.as_ref() == Some(&id))
                         .accessibility_label(p.name.clone())
                         .w_full()
                         .justify_start()
                         .child(div().min_w_0().truncate().child(p.name.clone()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.person_form = None;
-                            this.selected_profile = Some(id.clone());
+                            this.replacement_profile = Some(id.clone());
+                            this.select_person(Some(id.clone()));
                             this.speaker_list_only = false;
-                            this.examples.clear();
-                            this.load_examples(id.clone(), cx);
+                            this.load_examples(cx);
                             cx.notify();
-                        }))
+                        }));
+                    div()
+                        .debug_selector(move || format!("person-row-{index}"))
+                        .child(row)
                 })),
         )
     }

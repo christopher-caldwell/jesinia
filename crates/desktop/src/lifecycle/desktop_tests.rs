@@ -4,6 +4,8 @@ pub(crate) mod availability_checks;
 mod dictation_setup_checks;
 #[path = "model_assistance_checks.rs"]
 mod model_assistance_checks;
+#[path = "people_checks.rs"]
+mod people_checks;
 #[path = "reader_benchmark.rs"]
 mod reader_benchmark;
 #[path = "reader_checks.rs"]

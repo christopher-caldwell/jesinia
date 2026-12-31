@@ -90,9 +90,12 @@ enum Update {
     SourceProcessingSettled(String, anyhow::Result<()>),
     Detail(reader::Document),
     OpenDetail(u64, Result<reader::Document, ShowRecordingError>),
-    Profiles(Vec<SpeakerProfile>),
-    PersonSaved(String, Vec<SpeakerProfile>),
-    Examples(String, Vec<VoiceExampleSummary>),
+    /// The request generation, so an older list cannot replace a newer one.
+    Profiles(u64, Vec<SpeakerProfile>),
+    /// The list after adding, renaming or deleting, and the person just added.
+    PeopleChanged(Option<String>, Vec<SpeakerProfile>),
+    Examples(u64, String, Vec<VoiceExampleSummary>),
+    ExamplesChanged(String),
     Candidates(String, Vec<EnrollmentCandidate>),
     SpeakerAssigned(u64, reader::Document),
     SegmentSaved(String),
@@ -260,6 +263,10 @@ struct Workbench {
     prompts: Vec<PromptProfile>,
     selected_track: Option<String>,
     selected_profile: Option<String>,
+    /// Compare voices only assigns someone the user picked, never a default.
+    replacement_profile: Option<String>,
+    profiles_generation: u64,
+    examples_generation: u64,
     /// Narrow Speakers shows the list or one person. Selection survives both.
     speaker_list_only: bool,
     sidebar_collapsed: bool,
@@ -528,9 +535,12 @@ impl Workbench {
                                     let library=this.library.clone();this.task("Reloading derived speaker attribution",async move{Ok(Update::detail(library.show(&id).await?))},cx);
                                 }
                             }
-                            Update::Examples(profile_id, examples) => {
-                                if this.selected_profile.as_deref() == Some(profile_id.as_str()) {
-                                    this.examples = examples;
+                            Update::Examples(generation, profile_id, examples) => {
+                                this.receive_examples(generation, &profile_id, examples)
+                            }
+                            Update::ExamplesChanged(profile_id) => {
+                                if this.selected_profile.as_ref() == Some(&profile_id) {
+                                    this.load_examples(cx);
                                 }
                             }
                             Update::Candidates(recording,c) => {if this.requested_recording.as_deref()==Some(recording.as_str()){this.candidates = c;}},
@@ -689,27 +699,11 @@ impl Workbench {
                                     }
                                 }
                             }
-                            Update::PersonSaved(id, profiles) => {
-                                this.person_form = None;
-                                this.profiles = profiles;
-                                this.selected_profile = Some(id.clone());
-                                this.speaker_list_only = false;
-                                this.examples.clear();
-                                this.load_examples(id, cx);
+                            Update::PeopleChanged(added, profiles) => {
+                                this.people_changed(added, profiles, cx)
                             }
-                            Update::Profiles(p) => {
-                                if this
-                                    .selected_profile
-                                    .as_ref()
-                                    .is_some_and(|id| !p.iter().any(|p| p.id == *id))
-                                {
-                                    this.selected_profile = None;
-                                    this.examples.clear();
-                                }
-                                this.profiles = p;
-                                if let Some(id) = this.selected_profile.clone() {
-                                    this.load_examples(id, cx);
-                                }
+                            Update::Profiles(generation, profiles) => {
+                                this.receive_profiles(generation, profiles, cx)
                             }
                             Update::Models(m) => this.model_list = m,
                             Update::Dictations(receipts) => this.dictations = receipts,
@@ -956,25 +950,6 @@ impl Workbench {
                     id,
                     result.map(|_| ()).map_err(Into::into),
                 ))
-            },
-            cx,
-        );
-    }
-    fn refresh_profiles(&mut self, cx: &mut Context<Self>) {
-        let service = self.speakers.clone();
-        self.task(
-            "Loading speaker profiles",
-            async move { Ok(Update::Profiles(service.profiles().await?)) },
-            cx,
-        );
-    }
-    fn load_examples(&mut self, profile_id: String, cx: &mut Context<Self>) {
-        let service = self.speakers.clone();
-        self.task(
-            "Loading verified examples",
-            async move {
-                let examples = service.examples(Some(&profile_id)).await?;
-                Ok(Update::Examples(profile_id, examples))
             },
             cx,
         );
@@ -2108,6 +2083,7 @@ fn prepare_desktop(
     let models = Arc::new(ModelService::new(models));
     let records = runtime.block_on(library.list(None))?;
     let profiles = runtime.block_on(speakers.profiles())?;
+    let selected_profile = profiles.first().map(|person| person.id.clone());
     let login_snapshot = login_settings
         .as_ref()
         .map(startup::LoginSettings::snapshot);
@@ -2358,7 +2334,10 @@ fn prepare_desktop(
                             shortcuts,
                             prompts: vec![],
                             selected_track: None,
-                            selected_profile: None,
+                            selected_profile,
+                            replacement_profile: None,
+                            profiles_generation: 0,
+                            examples_generation: 0,
                             speaker_list_only: true,
                             sidebar_collapsed: native_status && shell::saved_sidebar_state(),
                             group_width: px(0.),
@@ -2625,7 +2604,7 @@ impl Workbench {
             id: review.suggestion.id.clone(),
             action: action.into(),
             segment_id,
-            profile_id: self.selected_profile.clone(),
+            profile_id: self.replacement_profile.clone(),
         };
         let service = self.speakers.clone();
         self.task(
@@ -2653,12 +2632,12 @@ impl Workbench {
                     choice(
                         format!("comparison-person-{}", person.id),
                         person.name.clone(),
-                        self.selected_profile.as_ref() == Some(&person.id),
+                        self.replacement_profile.as_ref() == Some(&person.id),
                     )
                     .accessibility_label(format!("Replacement identity: {}", person.name))
                     .border_color(rgb(BORDER))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected_profile = Some(id.clone());
+                        this.replacement_profile = Some(id.clone());
                         cx.notify();
                     }))
                 }));
@@ -2941,13 +2920,13 @@ impl Workbench {
                     })),
                 );
             }
-            if self.selected_profile.is_some() {
+            if self.replacement_profile.is_some() {
                 row = row.child(
                     button(
                         format!("replace-comparison-{}", segment.id),
                         format!(
                             "I listened — assign {} to this speech",
-                            self.selected_profile
+                            self.replacement_profile
                                 .as_ref()
                                 .and_then(|id| self.profiles.iter().find(|p| &p.id == id))
                                 .map(|p| p.name.as_str())

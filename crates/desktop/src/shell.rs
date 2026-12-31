@@ -653,7 +653,7 @@ impl Workbench {
                                     "Deleting local voice profile",
                                     async move {
                                         service.delete(&id).await?;
-                                        Ok(Update::Profiles(service.profiles().await?))
+                                        Ok(Update::PeopleChanged(None, service.profiles().await?))
                                     },
                                     cx,
                                 );
@@ -664,10 +664,7 @@ impl Workbench {
                                     "Removing voice example",
                                     async move {
                                         service.remove_example(&id).await?;
-                                        Ok(Update::Examples(
-                                            profile.clone(),
-                                            service.examples(Some(&profile)).await?,
-                                        ))
+                                        Ok(Update::ExamplesChanged(profile))
                                     },
                                     cx,
                                 );
