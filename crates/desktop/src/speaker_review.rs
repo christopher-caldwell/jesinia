@@ -194,27 +194,28 @@ impl Workbench {
         self.speaker_review.selected_dropped += before - selected.len();
     }
 
+    /// A row that left takes its Stop control with it, so its playback stops.
+    fn stop_hidden_row_playback(&mut self, cx: &mut Context<Self>) {
+        if self
+            .playing_segment()
+            .is_some_and(|segment| self.review_row(segment).is_none())
+        {
+            self.stop_playback(cx);
+        }
+    }
+
     fn toggle_selected(&mut self, segment_id: &str, cx: &mut Context<Self>) {
         let Some(recording) = self.detail.as_ref().map(|d| d.recording.id.clone()) else {
             return;
         };
         let anchor = self.review_anchor();
-        let selected = self
-            .speaker_review
-            .selections
-            .entry(recording.clone())
-            .or_default();
+        let selected = self.speaker_review.selections.entry(recording).or_default();
         if !selected.remove(segment_id) {
             selected.insert(segment_id.to_owned());
         }
         self.speaker_review.selected_dropped = 0;
         self.refresh_review_rows(anchor);
-        // A row that left takes its Stop control with it.
-        if self.review_row(segment_id).is_none()
-            && self.segment_playback_label(&recording, segment_id) == "Stop"
-        {
-            self.stop_playback(cx);
-        }
+        self.stop_hidden_row_playback(cx);
         cx.notify();
     }
 
@@ -223,6 +224,7 @@ impl Workbench {
         self.speaker_review.selected_only = true;
         self.speaker_review.current = None;
         self.refresh_review_rows(None);
+        self.stop_hidden_row_playback(cx);
         self.suspend_playback_follow(cx);
         cx.notify();
     }
@@ -232,6 +234,7 @@ impl Workbench {
         self.speaker_review.current = None;
         let anchor = self.speaker_review.queue_place.take();
         self.refresh_review_rows(anchor);
+        self.stop_hidden_row_playback(cx);
         cx.notify();
     }
 
@@ -242,6 +245,7 @@ impl Workbench {
         }
         self.speaker_review.selected_dropped = 0;
         self.refresh_review_rows(anchor);
+        self.stop_hidden_row_playback(cx);
         cx.notify();
     }
 

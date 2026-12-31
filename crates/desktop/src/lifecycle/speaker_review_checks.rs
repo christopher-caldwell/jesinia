@@ -673,3 +673,97 @@ fn picked_segments_are_reviewed_on_their_own_without_losing_drafts_or_place() {
         assert!(detail.corrections.is_empty());
     });
 }
+
+#[test]
+fn playback_stops_only_when_a_selection_change_hides_the_playing_row() {
+    use jesinia_domain::{AudioTrack, TrackKind, TranscriptSegment};
+    let fixture = tempfile::tempdir().unwrap();
+    let paths = ["voice", "voice-2"].map(|id| fixture.path().join(format!("{id}.wav")));
+    let mut bundle = transcript(ID, 2);
+    bundle.tracks = ["voice", "voice-2"]
+        .into_iter()
+        .zip(&paths)
+        .map(|(id, path)| AudioTrack {
+            id: id.into(),
+            recording_id: ID.into(),
+            kind: TrackKind::System,
+            path: path.display().to_string(),
+            start_offset_ms: Some(0),
+            sample_rate: Some(16000),
+            duration_ms: Some(1000),
+            available: true,
+            size_bytes: None,
+            modified_unix_ms: None,
+            provenance: serde_json::json!({}),
+        })
+        .collect();
+    bundle.segments = bundle
+        .segments
+        .into_iter()
+        .enumerate()
+        .map(|(row, segment)| TranscriptSegment {
+            track_id: Some(if row == 0 { "voice" } else { "voice-2" }.into()),
+            speaker_claim: None,
+            start_ms: Some(row as i64 * 300),
+            end_ms: Some(row as i64 * 300 + 300),
+            evidence: serde_json::json!({}),
+            ..segment
+        })
+        .collect();
+    let ids: Vec<String> = bundle.segments.iter().map(|s| s.id.clone()).collect();
+    let mut app = open(fixture, bundle);
+    for path in &paths {
+        std::fs::copy(app.fixture.path().join("fixture.wav"), path).unwrap();
+    }
+    // The simulated helper keeps playing while this file exists.
+    let hold = app.fixture.path().join("hold-playback");
+    std::fs::write(&hold, "").unwrap();
+    let selector = |prefix: &str, row: usize| leak(format!("{prefix}-{}", ids[row]));
+    let playing = |app: &Opened| {
+        app.cx.update(|cx| {
+            let view = app.view.read(cx);
+            view.playing_segment().map(str::to_owned)
+        })
+    };
+    let play = |app: &mut Opened, row: usize| {
+        app.click(selector("review-play", row));
+        assert_eq!(playing(app), Some(ids[row].clone()));
+    };
+    app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
+    app.click("speaker-review-view");
+    app.click(selector("review-select", 0));
+
+    // Opening the selection hides an unselected playing row.
+    play(&mut app, 1);
+    app.click("review-selection");
+    assert_eq!(app.queue(), [0]);
+    assert_eq!(playing(&app), None);
+
+    // A row that stays keeps playing through all three transitions.
+    play(&mut app, 0);
+    for transition in [
+        "review-back-to-queue",
+        "review-selection",
+        "review-clear-selection",
+    ] {
+        app.click(transition);
+        assert_eq!(playing(&app), Some(ids[0].clone()), "{transition}");
+    }
+    app.click(selector("review-play", 0));
+    assert_eq!(playing(&app), None);
+
+    // Back and Clear hide a selected row that the queue's filter leaves out.
+    app.click(selector("review-select", 0));
+    app.click("review-source-2");
+    assert_eq!(app.queue(), [1]);
+    for transition in ["review-back-to-queue", "review-clear-selection"] {
+        app.click("review-selection");
+        assert_eq!(app.queue(), [0]);
+        play(&mut app, 0);
+        app.click(transition);
+        assert_eq!(app.queue(), [1], "{transition}");
+        assert_eq!(playing(&app), None, "{transition}");
+    }
+    std::fs::remove_file(hold).unwrap();
+    app.settle();
+}
