@@ -137,6 +137,13 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Div {
         let play = example.clone();
+        let show = example.clone();
+        let show_id = SharedString::from(format!("example-show-{index}"));
+        let note = self
+            .example_jump_note
+            .as_ref()
+            .filter(|(id, _)| *id == example.id)
+            .map(|(_, note)| note.clone());
         let remove = example.id.clone();
         let profile = example.profile_id.clone();
         let rebuild = example.id.clone();
@@ -170,7 +177,14 @@ impl Workbench {
                         clip_clock(example.end_ms - example.start_ms),
                         source_name(&example.capture_domain)
                     )))
-                    .child(caption(model_name(&example.model))),
+                    .child(caption(model_name(&example.model)))
+                    .when_some(note, |column, note| {
+                        column.child(
+                            supporting(note)
+                                .debug_selector(move || format!("example-note-{index}"))
+                                .whitespace_normal(),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -183,6 +197,13 @@ impl Workbench {
                         button(play_id, "Play").on_click(
                             cx.listener(move |this, _, _, cx| this.play_example(&play, cx)),
                         ),
+                        missing,
+                    ))
+                    .child(gated(
+                        show_id.clone(),
+                        quiet(show_id, "Show in transcript").on_click(cx.listener(
+                            move |this, _, _, cx| this.show_example_in_transcript(show.clone(), cx),
+                        )),
                         missing,
                     ))
                     .when(may_rebuild, |actions| {

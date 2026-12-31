@@ -7,6 +7,7 @@ mod conversation;
 mod dictation_setup;
 mod dictation_view;
 mod display;
+mod example_jump;
 mod job_control;
 mod library;
 mod lifecycle;
@@ -97,6 +98,10 @@ enum Update {
     PeopleChanged(Option<String>, Vec<SpeakerProfile>),
     Examples(u64, String, voice_examples::VoiceExamples),
     ExamplesChanged(String),
+    ExampleTranscript(
+        Box<example_jump::JumpRequest>,
+        Result<reader::Document, ShowRecordingError>,
+    ),
     Candidates(String, Vec<EnrollmentCandidate>),
     SpeakerAssigned(u64, reader::Document),
     SegmentSaved(String),
@@ -271,6 +276,11 @@ struct Workbench {
     /// The entered clip was prepared for someone who has since been removed.
     voice_clip_stale: bool,
     example_recordings: std::collections::HashMap<String, Recording>,
+    example_jump_generation: u64,
+    /// Why one example's line couldn't be shown, under that example.
+    example_jump_note: Option<(String, String)>,
+    /// The line an example led to, marked until the reader moves on.
+    revealed_segment: Option<String>,
     #[cfg(test)]
     example_plays: Vec<PlayAudioInput>,
     /// Narrow Speakers shows the list or one person. Selection survives both.
@@ -549,6 +559,9 @@ impl Workbench {
                                     this.load_examples(cx);
                                 }
                             }
+                            Update::ExampleTranscript(request, result) => {
+                                this.receive_example_transcript(*request, result, cx)
+                            }
                             Update::Candidates(recording,c) => {if this.requested_recording.as_deref()==Some(recording.as_str()){this.candidates = c;}},
                             Update::StoragePreview(result) => {this.storage_busy=false;match result {Ok((preview,reviews))=>{this.storage_policy=Some(preview.saved_policy.clone());this.storage_preview=Some(preview);if let Some(selected)=&this.cleanup_selected {this.cleanup_selected=reviews.iter().find(|r|r.id==selected.id).cloned();}this.cleanup_reviews=reviews;},Err(error)=>{this.last_error=Some(error);this.status="Storage inspection failed; no files changed".into();cx.notify();return;}}},
                             Update::CleanupReviews(result) => {this.storage_busy=false; match result {Ok((reviews,selected))=> {this.cleanup_reviews=reviews;this.cleanup_selected=selected;if let Some(r)=&this.cleanup_selected {this.status=format!("{} · {} files · no space reclaimed",storage::cleanup_state_label(r.state),r.files.len());if !r.errors.is_empty() {this.last_error=Some(r.errors.join("; "));}}else{this.status="No files qualified for this bounded review; no files moved".into();}},Err(error)=>{this.last_error=Some(error);this.status="Cleanup request failed; inspect saved reviews before retrying".into();}}cx.notify();return;},
@@ -813,6 +826,22 @@ impl Workbench {
         }
     }
     fn open_recording(&mut self, id: String, cx: &mut Context<Self>) {
+        self.begin_recording(id.clone(), cx);
+        let lib = self.library.clone();
+        let navigation = self.navigation_generation;
+        self.task(
+            "Opening recording",
+            async move {
+                Ok(Update::OpenDetail(
+                    navigation,
+                    lib.show(&id).await.map(reader::Document::new),
+                ))
+            },
+            cx,
+        );
+    }
+    /// Clears the reader for another recording. Its detail arrives separately.
+    fn begin_recording(&mut self, id: String, cx: &mut Context<Self>) {
         self.stop_playback(cx);
         self.conversation.reset_selection();
         let seek = self.conversation.seek.clone();
@@ -847,20 +876,9 @@ impl Workbench {
         self.recording_tab = library::RecordingTab::Transcript;
         self.transcript_query.clear();
         self.reset_reader_rows(true);
+        self.revealed_segment = None;
         self.requested_recording = Some(id.clone());
         self.refresh_transcript_review(&id, cx);
-        let lib = self.library.clone();
-        let navigation = self.navigation_generation;
-        self.task(
-            "Opening recording",
-            async move {
-                Ok(Update::OpenDetail(
-                    navigation,
-                    lib.show(&id).await.map(reader::Document::new),
-                ))
-            },
-            cx,
-        );
     }
     fn range(&self, cx: &App) -> Result<(i64, i64), String> {
         let a = speaker_view::parse_seconds(&self.start.read(cx).value())
@@ -2348,6 +2366,9 @@ fn prepare_desktop(
                             examples_generation: 0,
                             voice_clip_stale: false,
                             example_recordings: Default::default(),
+                            example_jump_generation: 0,
+                            example_jump_note: None,
+                            revealed_segment: None,
                             #[cfg(test)]
                             example_plays: vec![],
                             speaker_list_only,

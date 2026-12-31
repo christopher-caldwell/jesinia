@@ -43,3 +43,26 @@ Synthetic GPUI checks in a 640 px window cover grouping, identical long titles, 
 - The missing-recording case is injected by clearing the loaded recording list; no stored orphan example was created.
 - A missing or moved audio file is still reported when playback is attempted, not ahead of it.
 - Transcript navigation (14b) and editable times or wider timestamp changes (14c) are not included.
+
+## Example to transcript (issue 14b)
+
+### Behavior
+
+- Each verified example has **Show in transcript**. It loads that recording's Current transcript only when clicked, opens it and marks one line. Nothing plays and nothing is enrolled.
+- Only lines from the clip's own recording and audio source count. The clip's source-local times are moved onto the recording timeline by the source's authoritative offset, once. The line sharing the most time wins; ties go to the earliest.
+- If no line can be shown, People stays open and says why under the example: no transcript, source not lined up, no lines from the source, no line with a reliable time, no overlap, or a source no longer in the recording. A missing recording disables the button.
+- A transcript search that hides the line is cleared. In an already open recording, open edits are kept. Opening a different recording is refused while a transcript line, title or notes template is being edited.
+- A late answer is dropped after another click, a change of person, page or People tab, removal of the example or a pending confirmation. If the open recording was refreshed meanwhile, its newer transcript is used.
+
+### Evidence
+
+Synthetic GPUI checks cover a 640 px window, a ten-second source offset, a later row, another source speaking at the same time, a hidden line with an open edit, a different recording with an open edit, unavailable reasons and late answers. Unit checks cover selection and each timing reason. Disabling the late-answer guard or the refreshed-transcript guard makes its test fail.
+
+`scripts/cargo test --offline -p jesinia-desktop -- --test-threads=2` (after `ulimit -Sn 1024`): 70 unit/GPUI tests passed, 2 ignored, 3 startup tests passed. Scoped clippy with `-D warnings` passed.
+
+### Limitations
+
+- No live window or visual check of the row highlight; the tests check the marked line's ID and position.
+- Reasons appear after a click, since People does not load transcripts ahead of time.
+- The mark stays until you open another recording or change pages.
+- Editable times and wider timestamp changes (14c) are not included.

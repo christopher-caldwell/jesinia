@@ -3,16 +3,16 @@
 use super::transcript_review_checks::{bounds, click, context};
 use super::*;
 use crate::{
-    AudioTrack, ImportBundle, Recording, shell, speaker_view::PersonForm,
+    AudioTrack, ImportBundle, Recording, library::RecordingTab, shell, speaker_view::PersonForm,
     voice_examples::VoiceExamples,
 };
 use gpui::Focusable;
 use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
 use jesinia_application::{
-    LibraryWrites,
+    LibraryQueries, LibraryWrites,
     speakers::{EnrollmentCandidate, SpeakerQueries, SpeakerWrites, VoiceExampleSummary},
 };
-use jesinia_domain::{SpeakerProfile, TrackKind, VoiceExample};
+use jesinia_domain::{SpeakerProfile, TrackKind, TranscriptSegment, VoiceExample};
 
 const RECORDING: &str = "people-recording";
 const TRACK: &str = "people-track";
@@ -616,4 +616,273 @@ fn a_clip_without_its_recording_cannot_play() {
     click(&mut app.visual, "example-play-0");
     app.cx
         .update(|cx| assert!(app.view.read(cx).example_plays.is_empty()));
+    app.show("example-show-0");
+    assert_eq!(app.note(), None, "the button is off");
+}
+
+const OFFSET: i64 = 10_000;
+
+fn line(recording: &str, source: &str, ordinal: usize, start: i64) -> TranscriptSegment {
+    TranscriptSegment {
+        id: format!("{recording}-{source}-{ordinal}"),
+        recording_id: recording.into(),
+        run_id: format!("import:{recording}"),
+        track_id: Some(format!("{recording}-{source}")),
+        ordinal,
+        start_ms: Some(start),
+        end_ms: Some(start + 1_000),
+        text: format!("Synthetic {source} line {ordinal}"),
+        speaker_claim: None,
+        evidence: serde_json::json!({}),
+    }
+}
+
+/// Forty microphone lines a second apart from zero, system speech over the same
+/// times, and a microphone source that starts ten seconds into the recording.
+fn add_transcribed(app: &Fixture, id: &str) {
+    let track = |kind: TrackKind, name: &str, offset: Option<i64>| AudioTrack {
+        id: format!("{id}-{name}"),
+        recording_id: id.into(),
+        kind,
+        path: format!("/nonexistent/{id}-{name}.wav"),
+        start_offset_ms: offset,
+        sample_rate: Some(16000),
+        duration_ms: Some(120_000),
+        available: true,
+        size_bytes: None,
+        modified_unix_ms: None,
+        provenance: serde_json::json!({}),
+    };
+    let segments = (0..40)
+        .flat_map(|n| {
+            [
+                line(id, "microphone", n, n as i64 * 1_000),
+                line(id, "system", n, n as i64 * 1_000),
+            ]
+        })
+        .collect();
+    app.runtime
+        .block_on(app.store.import(&ImportBundle {
+            recording: Recording {
+                id: id.into(),
+                source_key: format!("fixture:{id}"),
+                source_kind: "meeting".into(),
+                source_title: "Synthetic".into(),
+                title_override: Some(format!("Synthetic {id}")),
+                generated_title: None,
+                created_at: "2026-03-01T10:00:00Z".into(),
+                duration_ms: Some(120_000),
+                metadata: serde_json::json!({}),
+            },
+            tracks: vec![
+                track(TrackKind::Microphone, "microphone", Some(OFFSET)),
+                track(TrackKind::System, "system", Some(0)),
+                track(TrackKind::File, "unaligned", None),
+            ],
+            segments,
+            original: serde_json::json!({}),
+            warnings: vec![],
+        }))
+        .unwrap();
+}
+
+impl Fixture {
+    /// The line marked in the reader, once it is drawn inside the reader.
+    fn revealed(&mut self) -> String {
+        let (id, index) = self.cx.update(|cx| {
+            let view = self.view.read(cx);
+            assert!(view.area == Area::Library);
+            assert!(view.recording_tab == RecordingTab::Transcript);
+            assert!(!view.library_list_only);
+            let id = view.revealed_segment.clone().expect("a revealed line");
+            let segments = &view.detail.as_ref().unwrap().segments;
+            let index = segments.iter().position(|s| s.id == id).unwrap();
+            (id, index)
+        });
+        let selector: &'static str = Box::leak(format!("current-segment-{index}").into());
+        let row = bounds(&mut self.visual, selector);
+        let body = bounds(&mut self.visual, "current-reader-body");
+        assert!(
+            row.top() >= body.top() && row.top() < body.bottom(),
+            "{id} at {row:?} is outside {body:?}"
+        );
+        id
+    }
+
+    fn note(&self) -> Option<String> {
+        self.cx.update(|cx| {
+            let note = self.view.read(cx).example_jump_note.clone();
+            note.map(|(_, note)| note)
+        })
+    }
+
+    fn show(&mut self, selector: &'static str) {
+        click(&mut self.visual, selector);
+        self.settle();
+    }
+}
+
+#[test]
+fn an_example_reveals_its_own_source_line_after_the_source_offset() {
+    let mut app = open(&["a"]);
+    add_transcribed(&app, "long");
+    // Twenty seconds into a source that started at ten: the line at thirty.
+    add_clip(&app, "target", "long", "microphone", 20_000, 20_900);
+    app.visual.simulate_resize(size(px(640.), px(700.)));
+    app.go(Area::Speakers);
+    app.show("example-show-0");
+    assert_eq!(app.revealed(), "long-microphone-30");
+    app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        assert!(view.playing_source.is_none(), "nothing plays");
+        assert!(view.example_plays.is_empty());
+        assert!(view.confirm_action.is_none());
+    });
+    assert_eq!(app.stored_examples(), 2);
+
+    // Already open, hidden by a search, with an edit in progress.
+    let view = app.view.clone();
+    app.visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.transcript_find
+                .update(cx, |input, cx| input.set_value("system line 3", window, cx));
+            view.transcript_query = "system line 3".into();
+            view.refresh_reader_matches();
+            view.editing_segment = Some("long-system-3".into());
+            view.edit_text
+                .update(cx, |input, cx| input.set_value("Unsaved words", window, cx));
+        })
+    });
+    app.go(Area::Speakers);
+    app.show("example-show-0");
+    assert_eq!(app.revealed(), "long-microphone-30");
+    app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        assert!(view.transcript_query.is_empty());
+        assert_eq!(view.editing_segment.as_deref(), Some("long-system-3"));
+        assert_eq!(view.edit_text.read(cx).value().as_ref(), "Unsaved words");
+    });
+}
+
+#[test]
+fn another_recording_never_discards_an_open_edit_and_reasons_stay_on_people() {
+    let mut app = open(&["a"]);
+    add_transcribed(&app, "long");
+    add_clip(&app, "past-end", "long", "microphone", 90_000, 90_900);
+    add_clip(&app, "unaligned", "long", "unaligned", 1_000, 2_000);
+    add_clip(&app, "target", "long", "system", 5_000, 5_900);
+    app.visual.simulate_resize(size(px(640.), px(1400.)));
+    app.go(Area::Speakers);
+
+    // Clips in time order, then the fixture's clip from a recording without text.
+    for (selector, expected) in [
+        ("example-show-0", "isn’t lined up"),
+        ("example-show-2", "overlaps its time"),
+        ("example-show-3", "no transcript"),
+    ] {
+        app.show(selector);
+        let note = app.note().expect(selector);
+        assert!(note.contains(expected), "{note}");
+        app.cx
+            .update(|cx| assert!(app.view.read(cx).area == Area::Speakers));
+    }
+    assert!(app.rendered("example-note-3"));
+
+    app.update(|view, cx| view.open_recording(RECORDING.into(), cx));
+    app.settle();
+    app.update(|view, cx| {
+        view.editing_segment = Some("draft".into());
+        view.navigate(Area::Speakers, cx);
+    });
+    app.settle();
+    app.show("example-show-1");
+    assert!(app.note().unwrap().contains("An edit is still open"));
+    app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        assert_eq!(view.requested_recording.as_deref(), Some(RECORDING));
+        assert_eq!(view.editing_segment.as_deref(), Some("draft"));
+    });
+    app.update(|view, _| view.editing_segment = None);
+    app.show("example-show-1");
+    assert_eq!(app.revealed(), "long-system-5");
+}
+
+#[test]
+fn a_late_transcript_does_not_pull_the_user_away() {
+    let mut app = open(&["a", "b"]);
+    add_transcribed(&app, "long");
+    add_clip(&app, "target", "long", "microphone", 1_000, 1_900);
+    app.visual.simulate_resize(size(px(1100.), px(900.)));
+    app.go(Area::Speakers);
+
+    // Each change is made in the same update as the request, so the transcript
+    // always arrives after it.
+    type Change = fn(&mut Workbench, &mut gpui::Context<Workbench>);
+    let changes: [Change; 5] = [
+        |view, _| view.select_person(Some("person-b".into())),
+        |view, cx| view.navigate(Area::Dictation, cx),
+        |view, _| view.speaker_mode = crate::SpeakerMode::Clusters,
+        |view, _| view.examples.clear(),
+        |view, _| {
+            view.confirm_action = Some(shell::ConfirmAction::DeleteProfile("person-a".into()))
+        },
+    ];
+    for change in changes {
+        app.update(|view, cx| {
+            view.speaker_mode = crate::SpeakerMode::Profiles;
+            view.confirm_action = None;
+            view.select_person(Some("person-a".into()));
+            view.navigate(Area::Speakers, cx);
+        });
+        app.settle();
+        let example = app.cx.update(|cx| {
+            let view = app.view.read(cx);
+            view.examples.iter().find(|e| e.id == "target").cloned()
+        });
+        app.update(|view, cx| {
+            view.show_example_in_transcript(example.unwrap(), cx);
+            change(view, cx);
+        });
+        app.settle();
+        app.cx.update(|cx| {
+            let view = app.view.read(cx);
+            assert!(view.area != Area::Library);
+            assert_eq!(view.requested_recording, None);
+            assert_eq!(view.revealed_segment, None);
+            assert_eq!(view.example_jump_note, None);
+        });
+    }
+}
+
+#[test]
+fn a_transcript_refreshed_while_one_is_loading_is_not_replaced_by_the_older_one() {
+    let mut app = open(&["a"]);
+    add_transcribed(&app, "long");
+    add_clip(&app, "target", "long", "microphone", 1_000, 1_900);
+    app.visual.simulate_resize(size(px(1100.), px(900.)));
+    app.update(|view, cx| view.open_recording("long".into(), cx));
+    app.settle();
+    app.go(Area::Speakers);
+    let example = app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        view.examples.iter().find(|e| e.id == "target").cloned()
+    });
+    let example = example.unwrap();
+    let mut newer = app
+        .runtime
+        .block_on(app.store.detail("long"))
+        .unwrap()
+        .unwrap();
+    newer.segments.clear();
+    app.update(|view, cx| {
+        view.show_example_in_transcript(example, cx);
+        view.receive_detail(crate::reader::Document::new(newer));
+    });
+    app.settle();
+    assert!(app.note().unwrap().contains("no transcript"));
+    app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        assert!(view.area == Area::Speakers);
+        assert!(view.detail.as_ref().unwrap().segments.is_empty());
+    });
 }

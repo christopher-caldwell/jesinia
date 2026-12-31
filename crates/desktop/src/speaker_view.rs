@@ -38,11 +38,12 @@ fn seconds(ms: i64) -> String {
 impl Workbench {
     /// Changes who is shown. The previous person's examples go at once, and any
     /// examples still loading for them no longer apply.
-    fn select_person(&mut self, id: Option<String>) {
+    pub(super) fn select_person(&mut self, id: Option<String>) {
         self.selected_profile = id;
         self.examples.clear();
         self.example_recordings.clear();
         self.examples_generation += 1;
+        self.cancel_example_jump();
     }
 
     /// Keeps the selection while that person exists, otherwise takes the first.
@@ -316,6 +317,7 @@ impl Workbench {
                 quiet("back-to-people", "‹ All people").on_click(cx.listener(|this, _, _, cx| {
                     this.speaker_list_only = true;
                     this.person_form = None;
+                    this.cancel_example_jump();
                     cx.notify();
                 }));
             return view

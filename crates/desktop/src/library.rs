@@ -2059,9 +2059,11 @@ impl Workbench {
             .border_b_1()
             .border_color(rgb(BORDER))
             .when(is_microphone, |row| row.bg(rgb(0x242932)))
-            .when(self.conversation.active_row == Some(index), |row| {
-                row.bg(rgb(0x23394A))
-            })
+            .when(
+                self.conversation.active_row == Some(index)
+                    || self.revealed_segment.as_ref() == Some(&segment.id),
+                |row| row.bg(rgb(0x23394A)),
+            )
             .child(
                 div()
                     .w(px(60.))
