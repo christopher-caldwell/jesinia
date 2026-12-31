@@ -1,5 +1,5 @@
 use super::*;
-use gpui_base::Tabs;
+use gpui_base::{Tabs, input::InputEvent};
 
 #[derive(Clone)]
 pub(super) enum PersonForm {
@@ -54,11 +54,32 @@ impl Workbench {
             self.person_form = None;
         }
         let removed = self.selected_profile.as_ref().is_some_and(gone);
+        self.voice_clip_stale |= removed;
+        if !removed && self.selected_profile.is_none() && profiles.len() == 1 {
+            self.speaker_list_only = false;
+        }
         if removed || self.selected_profile.is_none() {
             // A narrow window returns to the list, so someone else's actions
             // never appear where the removed person's were.
             self.speaker_list_only |= removed;
             self.select_person(profiles.first().map(|person| person.id.clone()));
+        }
+    }
+
+    /// Typing a time on People makes the clip a fresh choice. Filling the shared
+    /// fields from elsewhere emits no change.
+    pub(super) fn subscribe_voice_clip(&mut self, cx: &mut Context<Self>) {
+        for input in [self.start.clone(), self.end.clone()] {
+            cx.subscribe(&input, |this, _, event, cx| {
+                if matches!(event, InputEvent::Change)
+                    && this.area == Area::Speakers
+                    && this.speaker_mode == SpeakerMode::Profiles
+                {
+                    this.voice_clip_stale = false;
+                    cx.notify();
+                }
+            })
+            .detach();
         }
     }
 
@@ -135,6 +156,11 @@ impl Workbench {
     }
 
     fn save_voice_example(&mut self, cx: &mut Context<Self>) {
+        if self.voice_clip_stale {
+            self.status = Blocker::VoiceClipStale.explanation();
+            cx.notify();
+            return;
+        }
         let (Some(d), Some(track), Some(profile)) = (
             &self.detail,
             self.selected_track.clone(),
@@ -367,15 +393,18 @@ impl Workbench {
         let detail_only = !columns && person.is_some() && !self.speaker_list_only;
         if detail_only {
             let Some(person) = person else { return view };
+            let back =
+                quiet("back-to-people", "‹ All people").on_click(cx.listener(|this, _, _, cx| {
+                    this.speaker_list_only = true;
+                    this.person_form = None;
+                    cx.notify();
+                }));
             return view
                 .child(
-                    quiet("back-to-people", "‹ All people")
+                    div()
                         .self_start()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.speaker_list_only = true;
-                            this.person_form = None;
-                            cx.notify();
-                        })),
+                        .debug_selector(|| "back-to-people".into())
+                        .child(back),
                 )
                 .child(self.person_detail(person, cx));
         }
@@ -440,11 +469,11 @@ impl Workbench {
                 .on_click(cx.listener(|this, _, _, cx| this.refresh_profiles(cx))),
         );
         if self.person_form.is_none() {
-            actions = actions.child(primary("add-person", "Add person").on_click(cx.listener(
-                |this, _, window, cx| {
+            let add =
+                primary("add-person", "Add person").on_click(cx.listener(|this, _, window, cx| {
                     this.edit_person(PersonForm::Add, window, cx);
-                },
-            )));
+                }));
+            actions = actions.child(div().debug_selector(|| "add-person".into()).child(add));
         }
         let mut list = div()
             .flex()
@@ -564,7 +593,7 @@ impl Workbench {
                 .child(div().flex().flex_wrap().gap_2().children(
                     self.candidates.iter().enumerate().map(|(index, c)| {
                         let c = c.clone();
-                        button(
+                        let choose = button(
                             ("candidate", index),
                             format!(
                                 "{} · {}–{} s",
@@ -575,6 +604,7 @@ impl Workbench {
                         )
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
+                                this.voice_clip_stale = false;
                                 this.selected_track = Some(c.track_id.clone());
                                 this.start.update(cx, |s, cx| {
                                     s.set_value(seconds(c.local_start_ms), window, cx)
@@ -584,7 +614,10 @@ impl Workbench {
                                 });
                                 cx.notify();
                             },
-                        ))
+                        ));
+                        div()
+                            .debug_selector(move || format!("candidate-{index}"))
+                            .child(choose)
                     }),
                 ));
         }
@@ -603,16 +636,19 @@ impl Workbench {
                         .on_click(cx.listener(|this, _, _, cx| this.play(cx))),
                 ),
         )
-        .child(supporting(format!(
-            "Listen first. Only save a clip if you hear {} speaking alone.",
-            name
-        )))
+        .child(supporting(if self.voice_clip_stale {
+            Blocker::VoiceClipStale.explanation()
+        } else {
+            format!("Listen first. Only save a clip if you hear {name} speaking alone.")
+        }))
         .child(
             gated(
                 "enroll",
                 primary("enroll", "I verified this voice · Save example")
                     .on_click(cx.listener(|this, _, _, cx| this.save_voice_example(cx))),
-                self.busy_blocker(),
+                self.voice_clip_stale
+                    .then_some(Blocker::VoiceClipStale)
+                    .or_else(|| self.busy_blocker()),
             )
             .self_start(),
         )

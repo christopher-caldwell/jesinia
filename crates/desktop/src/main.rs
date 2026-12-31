@@ -267,6 +267,8 @@ struct Workbench {
     replacement_profile: Option<String>,
     profiles_generation: u64,
     examples_generation: u64,
+    /// The entered clip was prepared for someone who has since been removed.
+    voice_clip_stale: bool,
     /// Narrow Speakers shows the list or one person. Selection survives both.
     speaker_list_only: bool,
     sidebar_collapsed: bool,
@@ -2084,6 +2086,8 @@ fn prepare_desktop(
     let records = runtime.block_on(library.list(None))?;
     let profiles = runtime.block_on(speakers.profiles())?;
     let selected_profile = profiles.first().map(|person| person.id.clone());
+    // A sole person opens directly, even where only one column fits.
+    let speaker_list_only = profiles.len() != 1;
     let login_snapshot = login_settings
         .as_ref()
         .map(startup::LoginSettings::snapshot);
@@ -2338,7 +2342,8 @@ fn prepare_desktop(
                             replacement_profile: None,
                             profiles_generation: 0,
                             examples_generation: 0,
-                            speaker_list_only: true,
+                            voice_clip_stale: false,
+                            speaker_list_only,
                             sidebar_collapsed: native_status && shell::saved_sidebar_state(),
                             group_width: px(0.),
                             short_window: false,
@@ -2411,6 +2416,7 @@ fn prepare_desktop(
                             #[cfg(feature = "performance")]
                             this.start_performance_observer(window, cx);
                             this.subscribe_search(cx);
+                            this.subscribe_voice_clip(cx);
                             this.subscribe_conversation(cx);
                             this.subscribe_content_fields(cx);
                             this.subscribe_assistance_model(cx);

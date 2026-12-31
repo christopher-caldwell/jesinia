@@ -3,10 +3,11 @@
 use super::transcript_review_checks::{click, context};
 use super::*;
 use crate::{AudioTrack, ImportBundle, Recording, shell, speaker_view::PersonForm};
+use gpui::Focusable;
 use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
 use jesinia_application::{
     LibraryWrites,
-    speakers::{SpeakerQueries, SpeakerWrites, VoiceExampleSummary},
+    speakers::{EnrollmentCandidate, SpeakerQueries, SpeakerWrites, VoiceExampleSummary},
 };
 use jesinia_domain::{SpeakerProfile, TrackKind, VoiceExample};
 
@@ -319,4 +320,120 @@ fn late_responses_cannot_replace_a_newer_selection_or_list() {
     app.settle();
     assert_eq!(app.shown(), showing("a"));
     assert_eq!(app.stored_examples(), 2);
+}
+
+impl Fixture {
+    fn rendered(&mut self, selector: &'static str) -> bool {
+        self.visual.update(|window, cx| window.draw(cx).clear(cx));
+        self.visual.debug_bounds(selector).is_some()
+    }
+
+    fn narrow(&mut self) {
+        self.visual.simulate_resize(size(px(640.), px(900.)));
+    }
+
+    fn clip(&self) -> (bool, String, String) {
+        self.cx.update(|cx| {
+            let view = self.view.read(cx);
+            (
+                view.voice_clip_stale,
+                view.start.read(cx).value().to_string(),
+                view.end.read(cx).value().to_string(),
+            )
+        })
+    }
+}
+
+#[test]
+fn a_narrow_window_opens_the_sole_person_until_the_user_goes_back() {
+    let mut app = open(&["a"]);
+    app.narrow();
+    app.go(Area::Speakers);
+    assert!(app.rendered("back-to-people"), "detail is showing");
+    assert!(!app.rendered("person-row-0"));
+
+    click(&mut app.visual, "back-to-people");
+    assert!(app.rendered("person-row-0"));
+    app.update(|view, cx| view.refresh_profiles(cx));
+    app.settle();
+    app.go(Area::Library);
+    app.go(Area::Speakers);
+    assert!(app.rendered("person-row-0"), "Back survives a refresh");
+    assert!(!app.rendered("back-to-people"));
+    click(&mut app.visual, "add-person");
+    app.cx
+        .update(|cx| assert!(app.view.read(cx).person_form.is_some()));
+}
+
+#[test]
+fn a_clip_prepared_for_a_removed_person_needs_a_fresh_choice() {
+    let mut app = open(&["a", "b", "c", "d"]);
+    app.visual.simulate_resize(size(px(1100.), px(1400.)));
+    app.update(|view, cx| view.open_recording(RECORDING.into(), cx));
+    app.settle();
+    app.go(Area::Speakers);
+    app.update(|view, cx| {
+        view.selected_track = Some(TRACK.into());
+        view.candidates = vec![EnrollmentCandidate {
+            id: "candidate".into(),
+            recording_id: RECORDING.into(),
+            run_id: "run".into(),
+            note: String::new(),
+            track_id: TRACK.into(),
+            anonymous_speaker: "SPEAKER_00".into(),
+            local_start_ms: 0,
+            local_end_ms: 1000,
+        }];
+        cx.notify();
+    });
+    let view = app.view.clone();
+    let type_end = |app: &mut Fixture| {
+        app.visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            view.read(cx).end.focus_handle(cx).focus(window, cx);
+        });
+        app.visual.simulate_input("1");
+    };
+    type_end(&mut app);
+    let draft = app.clip();
+    assert!(!draft.0);
+
+    // Refreshing the same person leaves the draft alone.
+    app.update(|view, cx| view.refresh_profiles(cx));
+    app.settle();
+    assert_eq!(app.clip(), draft);
+
+    app.delete_selected();
+    assert_eq!(app.shown(), showing("b"));
+    assert_eq!(app.clip(), (true, draft.1.clone(), draft.2.clone()));
+    let examples = app.stored_examples();
+    click(&mut app.visual, "enroll");
+    app.settle();
+    app.cx
+        .update(|cx| assert_eq!(app.view.read(cx).last_error, None));
+    assert_eq!(app.stored_examples(), examples);
+    // Choosing another person does not make the old draft theirs.
+    click(&mut app.visual, "person-row-1");
+    app.settle();
+    assert!(app.clip().0);
+    app.cx.update(|cx| {
+        assert_eq!(
+            app.view.read(cx).replacement_profile,
+            Some("person-c".into())
+        )
+    });
+
+    click(&mut app.visual, "candidate-0");
+    assert!(!app.clip().0);
+    // The click now reaches enrollment, which stops at the absent voice model.
+    click(&mut app.visual, "enroll");
+    app.settle();
+    app.cx
+        .update(|cx| assert!(app.view.read(cx).last_error.is_some()));
+    assert_eq!(app.stored_examples(), examples);
+
+    app.delete_selected();
+    assert!(app.clip().0);
+    type_end(&mut app);
+    assert!(!app.clip().0);
 }
