@@ -20,9 +20,11 @@ mod review_comparison;
 pub use review_comparison::*;
 mod assign_teach;
 mod batch_teach;
+mod join_teach;
 mod suggestion_decision;
 pub use assign_teach::*;
 pub use batch_teach::*;
+pub use join_teach::JoinedTurns;
 pub use suggestion_decision::{ReviewedCorrectionStore, SuggestionDecisionStore};
 
 pub use jesinia_domain::recognition::REDIMNET2_B2;
@@ -192,6 +194,7 @@ pub struct SpeakerService {
     enrollment: Arc<dyn enrollment::EnrollmentWriter>,
     suggestions: Arc<dyn suggestion_decision::SuggestionWriter>,
     assignments: Arc<dyn assign_teach::AssignmentWriter>,
+    joins: Arc<dyn linked_example::JoinedWriter>,
     source_files: Arc<dyn AudioFileIdentityReader>,
     admission: RecordingWorkAdmission,
 }
@@ -224,6 +227,7 @@ impl SpeakerService {
             models,
             suggestions: enrollment.clone(),
             assignments: enrollment.clone(),
+            joins: enrollment.clone(),
             enrollment,
             source_files,
             admission,

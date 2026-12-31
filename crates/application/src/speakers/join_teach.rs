@@ -1,0 +1,429 @@
+//! Short turns a person named together can teach as one example when they are
+//! one uninterrupted stretch of that person alone on one original source.
+use super::linked_example::JoinGuard;
+use super::*;
+use crate::recording_work::{RecordingWorkLease, finish_recording_work};
+use crate::voice_review::{competing_speech, other_source_voices};
+use jesinia_domain::corrections::{resolve, speaker_decision};
+use jesinia_domain::reconciliation::{SpeakerEvidence, reconcile};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The longest silence between two turns that still counts as one stretch.
+const JOIN_MAX_GAP_MS: i64 = 1_000;
+
+/// One short turn and the decision that named it.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Member {
+    pub turn: ReviewedTurn,
+    pub decision_id: String,
+}
+
+/// Turns that were put together, so their shared example is counted once.
+#[derive(Debug, Clone)]
+pub struct JoinedTurns {
+    /// In transcript order.
+    pub segment_ids: Vec<String>,
+    /// Cancellation stopped this join before it saved anything.
+    pub stopped: bool,
+}
+
+struct Attempt {
+    outcome: TeachingOutcome,
+    stopped: bool,
+}
+
+/// The source and the interval on it, or why the turns can't teach as one.
+type Prepared = Result<(AudioTrack, i64, i64), TeachingSkip>;
+
+/// The source interval these turns cover, if they can teach as one. `TooShort`
+/// means nothing else is wrong yet and another turn could still be added.
+pub(super) fn joined_interval(
+    detail: &RecordingDetail,
+    members: &[Member],
+    profile_id: &str,
+    examples: &[VoiceExample],
+) -> Result<(i64, i64), TeachingSkip> {
+    let mut positions = Vec::with_capacity(members.len());
+    for member in members {
+        let id = member.turn.segment_id();
+        let position = detail
+            .segments
+            .iter()
+            .position(|segment| segment.id == id)
+            .ok_or(TeachingSkip::NotCurrent)?;
+        if speaker_decision(id, &detail.corrections).map(|c| &c.id) != Some(&member.decision_id)
+            || resolve(id, &detail.corrections).speaker
+                != Some(SpeakerOverride::Profile(profile_id.into()))
+        {
+            return Err(TeachingSkip::AssignmentChanged);
+        }
+        if !member.turn.still_shows(detail, &detail.segments[position]) {
+            return Err(TeachingSkip::TurnChanged);
+        }
+        positions.push(position);
+    }
+    if positions.windows(2).any(|pair| pair[0] + 1 != pair[1]) {
+        return Err(TeachingSkip::NotContiguous);
+    }
+    let turns: Vec<_> = positions.iter().map(|i| &detail.segments[*i]).collect();
+    let first = turns.first().ok_or(TeachingSkip::NotCurrent)?;
+    let track = detail
+        .tracks
+        .iter()
+        .find(|track| {
+            Some(&track.id) == first.track_id.as_ref()
+                && track.recording_id == detail.recording.id
+                && track.available
+                && !track.path.is_empty()
+                && track.kind != TrackKind::Playback
+        })
+        .ok_or(TeachingSkip::NoAudioSource)?;
+
+    let mut bounds: Option<(i64, i64)> = None;
+    for turn in &turns {
+        if turn.recording_id != detail.recording.id || turn.track_id != first.track_id {
+            return Err(TeachingSkip::NotContiguous);
+        }
+        let (start, end) =
+            crate::reliable_local_bounds(turn, track).ok_or(TeachingSkip::UnreliableTiming)?;
+        bounds = match bounds {
+            None => Some((start, end)),
+            Some((_, previous)) if start < previous => {
+                return Err(TeachingSkip::OverlappingSpeech);
+            }
+            Some((_, previous)) if start - previous > JOIN_MAX_GAP_MS => {
+                return Err(TeachingSkip::NotContiguous);
+            }
+            Some((from, _)) => Some((from, end)),
+        };
+    }
+    let (start_ms, end_ms) = bounds.ok_or(TeachingSkip::NotCurrent)?;
+    if end_ms - start_ms > 30_000 {
+        return Err(TeachingSkip::TooLong);
+    }
+
+    let offset = track
+        .meeting_offset_ms()
+        .ok_or(TeachingSkip::UnreliableTiming)?;
+    let span = (start_ms + offset, end_ms + offset);
+    let inside = |other: (i64, i64)| other.0 < span.1 && other.1 > span.0;
+    if detail.segments.iter().enumerate().any(|(index, other)| {
+        !positions.contains(&index) && other.start_ms.zip(other.end_ms).is_some_and(inside)
+    }) {
+        return Err(TeachingSkip::OverlappingSpeech);
+    }
+
+    // Unlike one turn, the silences here were never transcribed, so speaker
+    // detection has to show what is in them.
+    let selected = crate::current_speaker_runs(detail, None)
+        .remove(&track.id)
+        .filter(|selected| selected.full)
+        .ok_or(TeachingSkip::VoiceUnconfirmed)?;
+    let intervals = selected
+        .teaching_intervals(track)
+        .ok_or(TeachingSkip::DamagedDetection)?;
+    let mut voices = intervals
+        .iter()
+        .filter(|voice| inside((voice.start_ms, voice.end_ms)))
+        .map(|voice| &voice.speaker);
+    if let Some(voice) = voices.next()
+        && voices.any(|other| other != voice)
+    {
+        return Err(TeachingSkip::SeveralVoices);
+    }
+    for turn in &turns {
+        if reconcile(std::slice::from_ref(*turn), intervals)
+            .first()
+            .is_none_or(|found| found.speaker_evidence != SpeakerEvidence::OneVoice)
+        {
+            return Err(TeachingSkip::VoiceUnconfirmed);
+        }
+    }
+
+    let others = other_source_voices(detail, &track.id);
+    if others.spans.iter().any(|other| inside(*other))
+        || turns
+            .iter()
+            .any(|turn| competing_speech(detail, turn, &others.spans))
+    {
+        // Turns of one group don't overlap, so any competing speech is foreign.
+        return Err(TeachingSkip::OverlappingSpeech);
+    }
+    if others.unverifiable {
+        return Err(TeachingSkip::OtherSourceUnverifiable);
+    }
+    if examples.iter().any(|example| {
+        example.profile_id != profile_id
+            && example.recording_id == detail.recording.id
+            && example.track_id == track.id
+            && example.start_ms < end_ms
+            && example.end_ms > start_ms
+    }) {
+        return Err(TeachingSkip::VerifiedForSomeoneElse);
+    }
+    if members.len() < 2 || end_ms - start_ms < 3_000 {
+        return Err(TeachingSkip::TooShort);
+    }
+    Ok((start_ms, end_ms))
+}
+
+/// Split short turns into the longest usable stretches, in transcript order.
+fn joinable_groups(
+    detail: &RecordingDetail,
+    mut short: Vec<Member>,
+    profile_id: &str,
+    examples: &[VoiceExample],
+) -> Vec<Vec<Member>> {
+    short.sort_by_key(|member| {
+        detail
+            .segments
+            .iter()
+            .position(|segment| segment.id == member.turn.segment_id())
+    });
+    let usable =
+        |group: &[Member]| joined_interval(detail, group, profile_id, examples).map(|_| ());
+    let mut groups = vec![];
+    let mut group: Vec<Member> = vec![];
+    for member in short {
+        group.push(member);
+        if matches!(usable(&group), Ok(()) | Err(TeachingSkip::TooShort)) {
+            continue;
+        }
+        if let Some(member) = group.pop() {
+            let finished = std::mem::replace(&mut group, vec![member]);
+            if usable(&finished).is_ok() {
+                groups.push(finished);
+            }
+        }
+    }
+    if usable(&group).is_ok() {
+        groups.push(group);
+    }
+    groups
+}
+
+impl SpeakerService {
+    /// Teach whichever of these newly named short turns belong together, and
+    /// put the result on each of their rows. Rows that join nothing keep
+    /// `TooShort`.
+    pub(super) async fn join_short_turns(
+        &self,
+        rows: &mut [BatchTurn],
+        short: Vec<Member>,
+        profile_id: &str,
+        cancel: &Arc<AtomicBool>,
+    ) -> Vec<JoinedTurns> {
+        if short.len() < 2 {
+            return vec![];
+        }
+        let recording = short[0].turn.recording_id().to_owned();
+        // Without these records no group is known, so every row stays as it is.
+        let Ok(Some(detail)) = self.library.detail(&recording).await else {
+            return vec![];
+        };
+        let Ok(examples) = self.queries.examples(None).await else {
+            return vec![];
+        };
+        let mut joined = vec![];
+        for group in joinable_groups(&detail, short, profile_id, &examples) {
+            let segment_ids: Vec<String> = group
+                .iter()
+                .map(|member| member.turn.segment_id().to_owned())
+                .collect();
+            // One attempt speaks for the whole group.
+            let attempt = self
+                .teach_joined(&group, &group[0], profile_id, cancel.clone())
+                .await;
+            for row in rows.iter_mut() {
+                if let BatchTurnOutcome::Named(result) = &mut row.outcome
+                    && let Some(member) = group
+                        .iter()
+                        .find(|member| member.turn.segment_id() == row.segment_id)
+                {
+                    result.teaching = attempt.outcome.for_member(member);
+                }
+            }
+            joined.push(JoinedTurns {
+                segment_ids,
+                stopped: attempt.stopped,
+            });
+        }
+        joined
+    }
+
+    /// One extraction and one checked write for the whole group. `member` owns
+    /// the retry, if one is needed.
+    async fn teach_joined(
+        &self,
+        group: &[Member],
+        member: &Member,
+        profile_id: &str,
+        cancel: Arc<AtomicBool>,
+    ) -> Attempt {
+        let retry = TeachingRetry::joined(member, profile_id, group);
+        let failed = |reason: String, stopped: bool| Attempt {
+            outcome: TeachingOutcome::Retryable {
+                retry: Box::new(retry.clone()),
+                reason,
+            },
+            stopped,
+        };
+        if cancel.load(Ordering::SeqCst) {
+            return failed(STOPPED.into(), true);
+        }
+        let recording = member.turn.recording_id();
+        let lease = match self.admission.admit(recording).await {
+            Ok(lease) => lease,
+            Err(error) => return failed(error.to_string(), false),
+        };
+        let service = self.clone();
+        let members = group.to_vec();
+        let person = profile_id.to_owned();
+        let stop = cancel.clone();
+        let (cancelled, waiter) = tokio::sync::oneshot::channel::<()>();
+        let result = finish_recording_work(lease, move |lease| async move {
+            service
+                .extract_joined(members, person, lease, stop, cancelled)
+                .await
+        })
+        .await;
+        drop(waiter);
+        match result {
+            Ok(Ok(outcome)) => Attempt {
+                outcome,
+                stopped: false,
+            },
+            Ok(Err(reason)) => failed(reason, cancel.load(Ordering::SeqCst)),
+            Err(error) => failed(error.to_string(), false),
+        }
+    }
+
+    async fn prepare_joined(
+        &self,
+        members: &[Member],
+        profile_id: &str,
+    ) -> Result<Prepared, String> {
+        let recording = members[0].turn.recording_id();
+        let Some(detail) = self
+            .library
+            .detail(recording)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(Err(TeachingSkip::NotCurrent));
+        };
+        let examples = self
+            .queries
+            .examples(None)
+            .await
+            .map_err(|error| error.to_string())?;
+        let interval = joined_interval(&detail, members, profile_id, &examples);
+        Ok(interval.and_then(|(start_ms, end_ms)| {
+            members[0]
+                .turn
+                .source()
+                .filter(|track| track.duration_ms.is_none_or(|duration| end_ms <= duration))
+                .map(|track| (track.clone(), start_ms, end_ms))
+                .ok_or(TeachingSkip::UnreliableTiming)
+        }))
+    }
+
+    async fn extract_joined(
+        &self,
+        members: Vec<Member>,
+        profile_id: String,
+        lease: Arc<dyn RecordingWorkLease>,
+        cancel: Arc<AtomicBool>,
+        cancelled: tokio::sync::oneshot::Sender<()>,
+    ) -> Result<TeachingOutcome, String> {
+        let stopped = || cancel.load(Ordering::SeqCst) || cancelled.is_closed();
+        let text = |error: &dyn std::fmt::Display| error.to_string();
+        let (track, start_ms, end_ms) = match self.prepare_joined(&members, &profile_id).await? {
+            Ok(prepared) => prepared,
+            Err(skip) => return Ok(TeachingOutcome::Skipped(skip)),
+        };
+        let model = self
+            .models
+            .selection()
+            .await
+            .map_err(|e| text(&e))?
+            .embedding;
+        let heard = enrollment::source_file(self.source_files.as_ref(), &track)
+            .await
+            .map_err(|e| text(&e))?;
+        lease.verify().await.map_err(|e| text(&e))?;
+        if stopped() {
+            return Err(STOPPED.into());
+        }
+        let output = self
+            .engine
+            .embed(&EmbeddingRequest {
+                track: track.clone(),
+                start_ms,
+                end_ms,
+                model,
+                yields_to_dictation: false,
+            })
+            .await
+            .map_err(|e| text(&e))?;
+        if stopped() {
+            return Err(STOPPED.into());
+        }
+        lease.verify().await.map_err(|e| text(&e))?;
+        let recording_id = track.recording_id.clone();
+        let example = VoiceExample {
+            id: enrollment::example_id(
+                &profile_id,
+                &recording_id,
+                &track.id,
+                (start_ms, end_ms),
+                &output.model,
+                &output.revision,
+            ),
+            profile_id,
+            recording_id,
+            track_id: track.id.clone(),
+            start_ms,
+            end_ms,
+            model: output.model,
+            revision: output.revision,
+            capture_domain: format!("{:?}", track.kind).to_lowercase(),
+            vector: output.vector,
+            verified_at: now(),
+        };
+        let write = LinkedExample {
+            turns: members
+                .iter()
+                .map(|member| ExampleSource {
+                    segment_id: member.turn.segment_id().into(),
+                    decision_id: member.decision_id.clone(),
+                })
+                .collect(),
+            example,
+            track,
+        };
+        let guard = JoinGuard {
+            members: &members,
+            files: self.source_files.as_ref(),
+            sha256: &heard.sha256,
+            cancel: &cancel,
+            waiter: &cancelled,
+        };
+        match self.joins.save_joined(&write, &guard).await {
+            Ok(LinkedSave::Saved(example)) => Ok(TeachingOutcome::Saved(example.into())),
+            Ok(LinkedSave::AlreadyPresent(example)) => {
+                Ok(TeachingOutcome::AlreadyPresent(example.into()))
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    pub(super) async fn retry_joined(&self, retry: &TeachingRetry) -> TeachingOutcome {
+        let (group, member, profile_id) = retry.group();
+        self.teach_joined(group, member, profile_id, Arc::default())
+            .await
+            .outcome
+    }
+}
+
+const STOPPED: &str = "Stopped before the voice example was saved";

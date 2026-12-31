@@ -15,6 +15,17 @@ pub struct ReviewedTurn {
 }
 
 impl ReviewedTurn {
+    pub(super) fn source(&self) -> Option<&AudioTrack> {
+        self.source.as_ref()
+    }
+    /// The words, timing and source are as they were shown.
+    pub(super) fn still_shows(
+        &self,
+        detail: &RecordingDetail,
+        segment: &TranscriptSegment,
+    ) -> bool {
+        *segment == self.segment && source_of(detail, segment) == self.source.as_ref()
+    }
     pub fn recording_id(&self) -> &str {
         &self.segment.recording_id
     }
@@ -104,6 +115,10 @@ pub enum TeachingSkip {
     AssignmentChanged,
     /// The turn's words, timing or source changed after it was named.
     TurnChanged,
+    /// Turns taken together are not one uninterrupted stretch.
+    NotContiguous,
+    /// Speaker detection can't show one voice through turns taken together.
+    VoiceUnconfirmed,
 }
 
 impl TeachingSkip {
@@ -126,6 +141,10 @@ impl TeachingSkip {
             Self::NotCurrent => "This turn is no longer in the current transcript.",
             Self::AssignmentChanged => "The speaker of this turn changed.",
             Self::TurnChanged => "This turn or its audio source changed.",
+            Self::NotContiguous => "These turns are not one uninterrupted stretch of speech.",
+            Self::VoiceUnconfirmed => {
+                "Speaker detection doesn't show one voice through these turns."
+            }
         }
     }
 }
@@ -136,6 +155,55 @@ pub struct TeachingRetry {
     turn: ReviewedTurn,
     profile_id: String,
     decision_id: String,
+    /// Every turn of the join this one belongs to, or none.
+    group: Vec<join_teach::Member>,
+}
+
+impl TeachingRetry {
+    /// Whether retrying this example covers the given saved speaker decision.
+    pub fn covers_decision(&self, id: &str) -> bool {
+        self.decision_id == id || self.group.iter().any(|member| member.decision_id == id)
+    }
+
+    pub(super) fn joined(
+        member: &join_teach::Member,
+        profile_id: &str,
+        group: &[join_teach::Member],
+    ) -> Self {
+        Self {
+            turn: member.turn.clone(),
+            profile_id: profile_id.into(),
+            decision_id: member.decision_id.clone(),
+            group: group.to_vec(),
+        }
+    }
+
+    pub(super) fn group(&self) -> (&[join_teach::Member], &join_teach::Member, &str) {
+        let member = self
+            .group
+            .iter()
+            .find(|member| member.turn.segment_id() == self.turn.segment_id())
+            .unwrap_or(&self.group[0]);
+        (&self.group, member, &self.profile_id)
+    }
+}
+
+impl TeachingOutcome {
+    /// A join's outcome as reported on one of its turns: its retry is that
+    /// turn's own.
+    pub(super) fn for_member(&self, member: &join_teach::Member) -> Self {
+        match self {
+            Self::Retryable { retry, reason } => Self::Retryable {
+                retry: Box::new(TeachingRetry::joined(
+                    member,
+                    &retry.profile_id,
+                    &retry.group,
+                )),
+                reason: reason.clone(),
+            },
+            other => other.clone(),
+        }
+    }
 }
 
 operation_error!(AssignSpeakerError,sources{Persistence:PersistenceError=>"persistence"},values{NotFound=>"not_found",Conflict=>"conflict",ConfirmationRequired=>"confirmation_required"});
@@ -287,6 +355,7 @@ impl SpeakerService {
                 turn,
                 profile_id,
                 decision_id: decision_id.clone(),
+                group: vec![],
             })
             .await;
         AssignAndTeachResult {
@@ -298,6 +367,10 @@ impl SpeakerService {
     /// Teach from a turn already named, without naming it again. It applies only
     /// while that same decision stands and the turn and source are unchanged.
     pub async fn retry_teaching(&self, retry: &TeachingRetry) -> TeachingOutcome {
+        // A retry for joined turns tries the whole join again.
+        if !retry.group.is_empty() {
+            return self.retry_joined(retry).await;
+        }
         let failed = |reason: String| TeachingOutcome::Retryable {
             retry: Box::new(retry.clone()),
             reason,
@@ -318,9 +391,7 @@ impl SpeakerService {
         {
             return TeachingOutcome::Skipped(TeachingSkip::AssignmentChanged);
         }
-        if *segment != retry.turn.segment
-            || source_of(&detail, segment) != retry.turn.source.as_ref()
-        {
+        if !retry.turn.still_shows(&detail, segment) {
             return TeachingOutcome::Skipped(TeachingSkip::TurnChanged);
         }
         let clip = match detail.voice_clip(segment) {

@@ -19,14 +19,18 @@ pub struct AssignAndTeachBatchInput {
 #[derive(Debug)]
 pub struct AssignAndTeachBatchResult {
     pub rows: Vec<BatchTurn>,
+    /// Short turns taught together. Their rows report one shared outcome, so
+    /// count its example once.
+    pub joined: Vec<JoinedTurns>,
 }
 
 impl AssignAndTeachBatchResult {
-    /// Whether cancellation left any turn untouched.
+    /// Whether cancellation left any turn or join untouched.
     pub fn cancelled(&self) -> bool {
         self.rows
             .iter()
             .any(|row| matches!(row.outcome, BatchTurnOutcome::NotAttempted))
+            || self.joined.iter().any(|joined| joined.stopped)
     }
 }
 
@@ -84,6 +88,7 @@ impl SpeakerService {
             return Err(BatchAssignError::NotFound(input.profile_id));
         }
         let mut rows = Vec::with_capacity(input.turns.len());
+        let mut short = vec![];
         for turn in input.turns {
             let segment_id = turn.segment_id().to_owned();
             let outcome = if input.cancel.load(Ordering::SeqCst) {
@@ -91,13 +96,24 @@ impl SpeakerService {
             } else {
                 match self
                     .assign_and_teach(AssignAndTeachInput {
-                        turn,
+                        turn: turn.clone(),
                         profile_id: input.profile_id.clone(),
                         confirmed: true,
                     })
                     .await
                 {
-                    Ok(result) => BatchTurnOutcome::Named(Box::new(result)),
+                    Ok(result) => {
+                        if matches!(
+                            result.teaching,
+                            TeachingOutcome::Skipped(TeachingSkip::TooShort)
+                        ) {
+                            short.push(join_teach::Member {
+                                turn,
+                                decision_id: result.correction_id.clone(),
+                            });
+                        }
+                        BatchTurnOutcome::Named(Box::new(result))
+                    }
                     Err(error) => BatchTurnOutcome::NotSaved(error),
                 }
             };
@@ -106,6 +122,9 @@ impl SpeakerService {
                 outcome,
             });
         }
-        Ok(AssignAndTeachBatchResult { rows })
+        let joined = self
+            .join_short_turns(&mut rows, short, &input.profile_id, &input.cancel)
+            .await;
+        Ok(AssignAndTeachBatchResult { rows, joined })
     }
 }

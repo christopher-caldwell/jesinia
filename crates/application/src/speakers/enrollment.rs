@@ -275,6 +275,21 @@ fn audition_stale() -> EnrollSpeakerError {
     )
 }
 
+/// The same person, audio and voice model always name the same example.
+pub(super) fn example_id(
+    profile_id: &str,
+    recording_id: &str,
+    track_id: &str,
+    (start_ms, end_ms): (i64, i64),
+    model: &str,
+    revision: &str,
+) -> String {
+    stable_id(
+        "voice-example",
+        &format!("{profile_id}:{recording_id}:{track_id}:{start_ms}:{end_ms}:{model}:{revision}"),
+    )
+}
+
 fn source_changed() -> EnrollSpeakerError {
     EnrollSpeakerError::Conflict("The reviewed voice source is missing or changed".into())
 }
@@ -1043,18 +1058,13 @@ impl SpeakerService {
             return Ok((existing.clone().into(), true));
         }
         let new_id = || {
-            stable_id(
-                "voice-example",
-                &format!(
-                    "{}:{}:{}:{}:{}:{}:{}",
-                    input.profile_id,
-                    input.recording_id,
-                    input.track_id,
-                    input.start_ms,
-                    input.end_ms,
-                    output.model,
-                    output.revision
-                ),
+            example_id(
+                &input.profile_id,
+                &input.recording_id,
+                &input.track_id,
+                (input.start_ms, input.end_ms),
+                &output.model,
+                &output.revision,
             )
         };
         let example = VoiceExample {

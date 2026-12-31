@@ -40,9 +40,9 @@ Replacing or deleting a transcript is not a change of attribution and retires no
 
 ### An example resting on several turns
 
-`LinkedExampleWriter::save_linked_example` saves one already extracted example and two or more contributing turns in one transaction. Nothing calls it yet: choosing which short turns go together, extracting their audio and checking for other voices are later work. It is not safe to expose without those checks.
+`LinkedExampleWriter::save_linked_example` saves one already extracted example and two or more contributing turns in one transaction. Batch teaching uses the guarded writer, which also checks the audio fingerprint, cancellation and eligibility of the full interval before saving.
 
-It writes only if the source record and profile are unchanged, and every turn is Current on that source, still holds the given decision for that person, and lies inside the example's 3–30 second interval. It refuses a source removed on purpose, an interval past the source's known end, audio that overlaps another person's example, and an ID already naming a different person, audio or voice model. If this person already has the same audio and model, that example is returned with its own basis untouched. It does not check the audio file, the audio between the turns or overlapping speech.
+It writes only if the source record and profile are unchanged, and every turn is Current on that source, still holds the given decision for that person, and lies inside the example's 3–30 second interval. It refuses a source removed on purpose, an interval past the source's known end, audio that overlaps another person's example, and an ID already naming a different person, audio or voice model. If this person already has the same audio and model, that example is returned with its own basis untouched. The lower-level unguarded write alone does not validate the audio or detect overlapping speech.
 
 Changing any one contributor to anyone else, Unknown, rejected or undone removes the example, including each rebuilt vector. Verifying the same clip by hand clears all of its contributors.
 
@@ -61,7 +61,7 @@ Nobody has to listen on this path, so it is stricter than teaching from a review
 
 `SpeakerService::assign_and_teach_batch(AssignAndTeachBatchInput { turns, profile_id, confirmed, cancel })` runs the single-turn action over the `ReviewedTurn` values given, in order and one at a time. It never adds turns. An empty list, a repeated turn, turns from two recordings, an unknown profile or a missing confirmation reject the whole request before any write.
 
-Each row is `Named` with its own teaching result, `NotSaved` with its error, or `NotAttempted`. A failed or stale row does not stop or reverse the others. Setting `cancel` lets the current turn finish and starts no more. Each name is its own correction, so undo and retry work one turn at a time. Short turns keep their names and report `TooShort`; they are not combined.
+Each row is `Named` with its own teaching result, `NotSaved` with its error, or `NotAttempted`. A failed or stale row does not stop or reverse the others. Setting `cancel` lets the current turn finish and starts no more. Each name is its own correction. After naming, consecutive selected turns under three seconds can contribute one shared example lasting 3–30 seconds. They must share an original source with reliable timing and have no overlap or gap over one second. Full speaker detection must support one voice throughout the turns, with no competing speech in the intervening audio. Ineligible turns keep their names. Retrying a joined example from any contributor retries the whole group without renaming anyone. The desktop counts the example once.
 
 The desktop offers this only on the selection in Speaker review. The person picks one name, sees the count and the teaching effect, and commits. The turns are those shown when the name was picked; changing the picks, or a reload that changes one, drops the choice. Named turns leave the selection. Turns not saved or not attempted stay picked. Stop ends the run before the next turn, and unfinished teaching is retried from its row without naming it again.
 
