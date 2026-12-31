@@ -130,7 +130,7 @@ fn observe(
         return Err(AudioMissing);
     }
 
-    let unrecognized_entries = unrecognized(&folder).map_err(|_| UnsafeFolder)?;
+    let unrecognized_entries = other_entries(&folder).map_err(|_| UnsafeFolder)?.any();
     // The name must still lead to the directory that was read.
     let current = open(&["captures", target.session.as_str()])?
         .metadata()
@@ -166,22 +166,4 @@ fn owned_file(
         return Err(UnsafeFile);
     }
     Ok(Some(file))
-}
-
-/// Matches what removal review recognizes, so the flag predicts it.
-fn unrecognized(folder: &File) -> io::Result<bool> {
-    for (index, entry) in Dir::read_from(folder)?
-        .take(DIRECTORY_LOOKAHEAD)
-        .enumerate()
-    {
-        let entry = entry?;
-        let name = entry.file_name().to_bytes();
-        if index + 1 == DIRECTORY_LOOKAHEAD
-            || (!matches!(name, b"." | b"..")
-                && !KNOWN.iter().any(|(known, _)| known.as_bytes() == name))
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }

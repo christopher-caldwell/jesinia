@@ -470,16 +470,17 @@ async fn stale_selections_and_removal_are_refused() {
     );
 }
 
-/// A file Jesinia doesn't recognize, as Finder's `.DS_Store` would be.
 #[tokio::test]
-async fn unrecognized_entries_are_reported_and_left_alone() {
+async fn finder_metadata_is_ignored_and_other_names_are_reported() {
     let library = Library::new().await;
     let capture = library.capture(false).await;
+    let service = library.service();
     fs::write(capture.folder.join(".DS_Store"), b"view settings").unwrap();
-    let found = library.service().resolve(&capture.id).await.unwrap();
+    let before = tree(&library.root);
+    let found = service.resolve(&capture.id).await.unwrap();
+    assert!(!found.folder.unrecognized_entries);
+    assert_eq!(tree(&library.root), before);
+    fs::write(capture.folder.join("notes.txt"), b"unrelated").unwrap();
+    let found = service.resolve(&capture.id).await.unwrap();
     assert!(found.folder.unrecognized_entries);
-    assert_eq!(
-        fs::read(capture.folder.join(".DS_Store")).unwrap(),
-        b"view settings"
-    );
 }

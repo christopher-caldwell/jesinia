@@ -1466,3 +1466,11 @@ A read-only resolver for a recording's own capture folder, with [its rules and l
 Seven tests in `crates/database/tests/recording_folder.rs` use real folder import into disposable SQLite libraries with synthetic capture directories and silent CAF audio. They cover two and one native sources, unchanged library contents, a stale or deleted selection, a replaced directory, a locator changed during the check, a removal fence (simulated query), imported, outside, YouTube, mixed and relinked sources, removed and missing audio, a missing folder, unexpected names, symbolic and hard links, conflicting and absent identity, and an unrecognized `.DS_Store`. A compiled-CLI test shows that such a file currently blocks recording and transcript deletion review.
 
 Not exercised: Finder, a real capture, a real library, another user's files, another volume, a case-insensitive spelling change or a moved library.
+
+### Finder metadata in capture folders, issue 10b, December 30, 2026
+
+An ordinary `.DS_Store` no longer blocks deletion or counts as unknown in capture inventory and the folder resolver, under [these conditions](recording-folder.md#finder-metadata). No snapshot name is recognized and nothing writes into capture folders.
+
+Compiled-CLI tests on disposable native captures delete a transcript and, separately, a whole recording with the file present: its identity, size, link count, modification time and bytes are unchanged, transcript deletion keeps the audio, recording deletion removes it, and an unrelated capture is untouched. The blocked cases cover case variants, `._.DS_Store`, a trailing space, another unknown name alone or beside the file, symbolic, dangling and hard links, a directory and a named pipe, with the resolver and capture inventory agreeing. Late hard link, symbolic link, unknown name and first appearance each stop confirmation; a rewritten file does not. A unit test covers the listing limit and a mismatched device number.
+
+A real second volume, another account's file, Finder itself and a real library were not used.

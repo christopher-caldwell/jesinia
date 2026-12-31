@@ -151,24 +151,7 @@ impl Scan {
             return Ok(finished(Changed));
         }
 
-        let mut has_unattributed_entries = false;
-        let mut directory_limit = false;
-        for (index, entry) in Dir::read_from(&directory)?
-            .take(DIRECTORY_LOOKAHEAD)
-            .enumerate()
-        {
-            if index + 1 == DIRECTORY_LOOKAHEAD {
-                directory_limit = true;
-                break;
-            }
-            let entry = entry?;
-            let name = entry.file_name().to_bytes();
-            if !matches!(name, b"." | b"..")
-                && !KNOWN.iter().any(|(known, _)| known.as_bytes() == name)
-            {
-                has_unattributed_entries = true;
-            }
-        }
+        let others = other_entries(&directory)?;
 
         let mut remaining = SOURCE_HASH_BYTES;
         let session_path = root.join("captures").join(session.as_str());
@@ -200,8 +183,8 @@ impl Scan {
             locators,
             samples,
             truncated,
-            has_unattributed_entries,
-            directory_limit,
+            has_unattributed_entries: others.unrecognized,
+            directory_limit: others.limit,
             reference_uncertainty: false,
             external_references: false,
         })))
@@ -286,6 +269,14 @@ impl Scan {
     fn report(mut self) -> CaptureFilesystemEvidence {
         use CaptureArtifactState::*;
         if let Ok(current) = self.recheck_session() {
+            // A file can gain a link without its folder changing.
+            match other_entries(&current) {
+                Ok(others) => {
+                    self.has_unattributed_entries |= others.unrecognized;
+                    self.directory_limit |= others.limit;
+                }
+                Err(_) => self.has_unattributed_entries = true,
+            }
             for sample in &mut self.samples {
                 if !sample.still_observed(&current) {
                     sample.state = Changed;
@@ -673,15 +664,21 @@ pub(crate) fn inspect_exact_capture(
         return Ok(result);
     }
     let stamp = crate::cleanup::signature;
-    result.session_stamp = Sha256::digest(format!(
+    let unknown = other_entries(&folder).map_err(CapabilityError::new)?.any();
+    let mut session_stamp = Sha256::new();
+    session_stamp.update(format!(
         "{:?}{:?}",
         (captures_meta.dev(), captures_meta.ino()),
         stamp(&metadata)
-    ))
-    .into();
+    ));
+    // Unsafe evidence must also differ between the passes of one review,
+    // even when the folder itself didn't change.
+    if unknown {
+        session_stamp.update(b"unrecognized");
+    }
+    result.session_stamp = session_stamp.finalize().into();
     result.status = CaptureInventoryStatus::Observed;
-    result.incomplete = !input.audio.truncated_recordings.is_empty()
-        || exact_unknown_entries(&folder).map_err(CapabilityError::new)?;
+    result.incomplete = !input.audio.truncated_recordings.is_empty() || unknown;
     let mut native_identity = false;
     let mut anchor_conflict = false;
 
@@ -791,21 +788,58 @@ pub(crate) fn inspect_exact_capture(
     Ok(result)
 }
 
-fn exact_unknown_entries(folder: &File) -> io::Result<bool> {
+/// What a capture folder holds beyond the names Jesinia recognizes.
+#[derive(Default)]
+struct OtherEntries {
+    unrecognized: bool,
+    /// The listing was cut off, so nothing can be said about the rest.
+    limit: bool,
+}
+
+impl OtherEntries {
+    fn any(&self) -> bool {
+        self.unrecognized || self.limit
+    }
+}
+
+/// The one inventory of unknown names that capture inventory, removal review
+/// and the folder resolver share.
+fn other_entries(folder: &File) -> io::Result<OtherEntries> {
+    let device = folder.metadata()?.dev();
+    let mut found = OtherEntries::default();
     for (index, entry) in Dir::read_from(folder)?
         .take(DIRECTORY_LOOKAHEAD)
         .enumerate()
     {
+        if index + 1 == DIRECTORY_LOOKAHEAD {
+            found.limit = true;
+            break;
+        }
         let entry = entry?;
-        let name = entry.file_name().to_bytes();
-        if index + 1 == DIRECTORY_LOOKAHEAD
-            || (!matches!(name, b"." | b"..")
-                && !KNOWN.iter().any(|(known, _)| known.as_bytes() == name))
+        let name = entry.file_name();
+        if !matches!(name.to_bytes(), b"." | b"..")
+            && !KNOWN
+                .iter()
+                .any(|(known, _)| known.as_bytes() == name.to_bytes())
+            && !is_finder_metadata(folder, name, device)
         {
-            return Ok(true);
+            found.unrecognized = true;
         }
     }
-    Ok(false)
+    Ok(found)
+}
+
+/// Finder writes `.DS_Store` into folders it shows. That exact name is ignored
+/// while it is an ordinary file of ours with one link on the folder's volume.
+/// It is only examined by name: never opened, followed, moved or deleted.
+fn is_finder_metadata(folder: &File, name: &std::ffi::CStr, device: u64) -> bool {
+    name.to_bytes() == b".DS_Store"
+        && statat(folder, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|stat| {
+            FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+                && stat.st_nlink == 1
+                && stat.st_dev as u64 == device
+                && stat.st_uid == unsafe { libc::geteuid() }
+        })
 }
 
 fn exact_source_hash<'a>(
@@ -854,4 +888,32 @@ fn exact_source_hash<'a>(
         return Err(Changed);
     }
     Ok(hash)
+}
+
+#[cfg(test)]
+mod entry_tests {
+    use super::*;
+
+    #[test]
+    fn a_cut_off_listing_and_another_volume_are_never_ignored() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join(".DS_Store"), b"view settings").unwrap();
+        let folder = File::open(temp.path()).unwrap();
+        let device = folder.metadata().unwrap().dev();
+        assert!(is_finder_metadata(&folder, c".DS_Store", device));
+        // No second volume or account is available, so only the comparison.
+        assert!(!is_finder_metadata(&folder, c".DS_Store", device + 1));
+        assert!(!is_finder_metadata(&folder, c".ds_store", device));
+        assert!(!other_entries(&folder).unwrap().any());
+
+        for (name, _) in KNOWN {
+            std::fs::write(temp.path().join(name), []).unwrap();
+        }
+        assert!(!other_entries(&folder).unwrap().any());
+        for index in 0..DIRECTORY_LOOKAHEAD {
+            std::fs::write(temp.path().join(format!("extra-{index}")), []).unwrap();
+        }
+        let found = other_entries(&folder).unwrap();
+        assert!(found.limit && found.any());
+    }
 }

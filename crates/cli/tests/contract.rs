@@ -2483,51 +2483,291 @@ async fn delete_transcript_cli_keeps_playable_native_audio_and_replays_receipt()
     assert!(dictation.files[0].exists());
 }
 
-/// Records a current limit that Show in Finder has to deal with: Finder writes
-/// `.DS_Store`, and any unrecognized name keeps removal from covering a capture.
-#[tokio::test]
-async fn an_unrecognized_capture_entry_blocks_deletion_review() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
-    assert_eq!(run(&root, &["db", "create"]).0, 0);
-    assert_eq!(run(&root, &["db", "migrate"]).0, 0);
-    let database = root.join("jesinia.db");
-    let store = jesinia_database::SqliteStore::new(
-        jesinia_database::open_existing(&database).await.unwrap(),
-    );
-    std::fs::write(root.join("capture.lock"), []).unwrap();
-    let meeting = recording_audio_fixture::seed(&store, &root, "meeting", false, None).await;
-    let entry = meeting.files[0].parent().unwrap().join(".DS_Store");
-    std::fs::write(&entry, b"view settings").unwrap();
-    for kind in ["delete-recording", "delete-transcript"] {
-        let (code, envelope) = run(&root, &["storage", kind, "review", &meeting.recording]);
-        assert_eq!(code, 0, "{envelope}");
-        assert_eq!(envelope["data"]["status"], "blocked", "{envelope}");
+/// Disposable native captures for the Finder metadata checks.
+struct FinderLibrary {
+    _temp: tempfile::TempDir,
+    root: std::path::PathBuf,
+    store: std::sync::Arc<jesinia_database::SqliteStore>,
+}
+
+struct FinderCapture {
+    id: String,
+    folder: std::path::PathBuf,
+    audio: Vec<std::path::PathBuf>,
+}
+
+impl FinderLibrary {
+    async fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("library");
+        std::fs::create_dir(&root).unwrap();
+        assert_eq!(run(&root, &["db", "create"]).0, 0);
+        assert_eq!(run(&root, &["db", "migrate"]).0, 0);
+        std::fs::write(root.join("capture.lock"), []).unwrap();
+        let pool = jesinia_database::open_existing(&root.join("jesinia.db"))
+            .await
+            .unwrap();
+        Self {
+            _temp: temp,
+            root,
+            store: std::sync::Arc::new(jesinia_database::SqliteStore::new(pool)),
+        }
     }
-    // Without the entry the same reviews go through, so it was the reason.
-    std::fs::remove_file(&entry).unwrap();
-    for kind in ["delete-recording", "delete-transcript"] {
-        let (code, envelope) = run(&root, &["storage", kind, "review", &meeting.recording]);
+
+    async fn capture(&self, two_tracks: bool) -> FinderCapture {
+        let fixture =
+            recording_audio_fixture::seed(&self.store, &self.root, "meeting", two_tracks, None)
+                .await;
+        let folder = fixture.files[0].parent().unwrap().to_path_buf();
+        let session = folder.file_name().unwrap().to_str().unwrap();
+        let request = serde_json::json!({"id": session, "title": "Synthetic",
+            "created_at": "2026-01-01T00:00:00Z", "microphone_uid": "fixture-mic",
+            "system_audio": two_tracks, "dictation": false});
+        std::fs::write(folder.join("session.json"), request.to_string()).unwrap();
+        FinderCapture {
+            id: fixture.recording,
+            folder,
+            audio: fixture.files,
+        }
+    }
+
+    fn review(&self, kind: &str, id: &str) -> Value {
+        let (code, envelope) = run(&self.root, &["storage", kind, "review", id]);
         assert_eq!(code, 0, "{envelope}");
-        assert_eq!(envelope["data"]["status"], "reviewed", "{envelope}");
-        let review = &envelope["data"];
-        let (code, envelope) = run(
-            &root,
-            &[
-                "storage",
-                kind,
-                "cancel",
-                &meeting.recording,
-                "--review-id",
-                review["review"]["id"].as_str().unwrap(),
-                "--operation-id",
-                review["operation_id"].as_str().unwrap(),
-                "--expected-revision",
-                "0",
-            ],
+        envelope["data"].clone()
+    }
+
+    /// `confirm` or `cancel` an earlier review, returning the exit code.
+    fn decide(&self, kind: &str, verb: &str, id: &str, review: &Value) -> (i32, Value) {
+        let mut args = vec![
+            "storage",
+            kind,
+            verb,
+            id,
+            "--review-id",
+            review["review"]["id"].as_str().unwrap(),
+            "--operation-id",
+            review["operation_id"].as_str().unwrap(),
+            "--expected-revision",
+            "0",
+        ];
+        if verb == "confirm" {
+            args.push("--confirm");
+        }
+        run(&self.root, &args)
+    }
+
+    /// Whether the folder resolver and capture inventory see unknown names.
+    async fn unrecognized(&self, id: &str) -> (bool, bool) {
+        use jesinia_application::{
+            recording_folder::RecordingFolderService,
+            storage::content::{
+                capture_inventory::CaptureSourceInventoryService, inventory::ContentInventoryScope,
+            },
+        };
+        use jesinia_infrastructure::native::{LocalCaptureSourceInspection, LocalRecordingFolders};
+        let folders = RecordingFolderService::new(
+            self.store.clone(),
+            self.store.clone(),
+            self.store.clone(),
+            std::sync::Arc::new(LocalRecordingFolders::new(self.root.clone())),
         );
-        assert_eq!(code, 0, "{envelope}");
+        let inventory = CaptureSourceInventoryService::new(
+            self.store.clone(),
+            std::sync::Arc::new(LocalCaptureSourceInspection::new(self.root.clone())),
+        );
+        let resolved = folders.resolve(id).await.unwrap();
+        let inspected = inventory
+            .inspect(id, ContentInventoryScope::WholeRecording)
+            .await
+            .unwrap();
+        (
+            resolved.folder.unrecognized_entries,
+            inspected.capture.unattributed_entries,
+        )
     }
+}
+
+/// Identity, size, link count and modification time, without following links.
+fn file_stamp(path: &std::path::Path) -> (u64, u64, u64, i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    let info = std::fs::symlink_metadata(path).unwrap();
+    (
+        info.ino(),
+        info.len(),
+        info.nlink(),
+        info.mtime(),
+        info.mtime_nsec(),
+    )
+}
+
+#[tokio::test]
+async fn finder_metadata_survives_transcript_and_recording_deletion() {
+    use jesinia_application::LibraryQueries;
+    let library = FinderLibrary::new().await;
+    let words = library.capture(true).await;
+    let whole = library.capture(true).await;
+    let unrelated = library.capture(false).await;
+    for capture in [&words, &whole, &unrelated] {
+        std::fs::write(capture.folder.join(".DS_Store"), b"view settings").unwrap();
+    }
+
+    for (kind, capture) in [("delete-transcript", &words), ("delete-recording", &whole)] {
+        let metadata = capture.folder.join(".DS_Store");
+        let before = file_stamp(&metadata);
+        let review = library.review(kind, &capture.id);
+        assert_eq!(review["status"], "reviewed", "{review}");
+        let (code, receipt) = library.decide(kind, "confirm", &capture.id, &review);
+        assert_eq!(code, 0, "{receipt}");
+        assert_eq!(receipt["data"]["status"], "deleted", "{receipt}");
+        assert_eq!(file_stamp(&metadata), before, "{kind}");
+        assert_eq!(std::fs::read(&metadata).unwrap(), b"view settings");
+    }
+
+    // Deleting a transcript keeps its audio; deleting a recording removes it.
+    let kept = library.store.detail(&words.id).await.unwrap().unwrap();
+    assert!(kept.segments.is_empty());
+    assert!(words.audio.iter().all(|file| file.exists()));
+    // Both erase the reviewed capture sidecar; that is unchanged.
+    assert!(!words.folder.join("session.json").exists());
+    assert!(library.store.detail(&whole.id).await.unwrap().is_none());
+    assert!(whole.audio.iter().all(|file| !file.exists()));
+    assert!(!whole.folder.join("session.json").exists());
+    assert!(unrelated.audio.iter().all(|file| file.exists()));
+    assert!(unrelated.folder.join("session.json").exists());
+}
+
+#[tokio::test]
+async fn only_an_ordinary_exact_finder_file_is_ignored() {
+    use std::os::unix::fs::symlink;
+    let library = FinderLibrary::new().await;
+    let capture = library.capture(false).await;
+    let outside = library.root.parent().unwrap().join("outside");
+    std::fs::write(&outside, b"outside bytes").unwrap();
+    let at = |name: &str| capture.folder.join(name);
+    let clear = || {
+        for entry in std::fs::read_dir(&capture.folder).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            if name == "session.json" || name.ends_with(".caf") {
+                continue;
+            }
+            if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+                std::fs::remove_dir(path).unwrap();
+            } else {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+    };
+
+    for case in [
+        "ordinary",
+        ".ds_store",
+        ".DS_STORE",
+        "._.DS_Store",
+        ".DS_Store ",
+        "notes.txt",
+        "beside an unknown name",
+        "symbolic link",
+        "dangling link",
+        "hard link",
+        "directory",
+        "named pipe",
+    ] {
+        clear();
+        match case {
+            "ordinary" => std::fs::write(at(".DS_Store"), b"view settings").unwrap(),
+            "beside an unknown name" => {
+                std::fs::write(at(".DS_Store"), b"view settings").unwrap();
+                std::fs::write(at("notes.txt"), b"unknown").unwrap();
+            }
+            "symbolic link" => symlink(&outside, at(".DS_Store")).unwrap(),
+            "dangling link" => symlink(outside.with_extension("gone"), at(".DS_Store")).unwrap(),
+            "hard link" => std::fs::hard_link(&outside, at(".DS_Store")).unwrap(),
+            "directory" => std::fs::create_dir(at(".DS_Store")).unwrap(),
+            "named pipe" => assert!(
+                Command::new("/usr/bin/mkfifo")
+                    .arg(at(".DS_Store"))
+                    .status()
+                    .unwrap()
+                    .success()
+            ),
+            name => std::fs::write(at(name), b"unknown").unwrap(),
+        }
+        let inert = case == "ordinary";
+        assert_eq!(
+            library.unrecognized(&capture.id).await,
+            (!inert, !inert),
+            "{case}"
+        );
+        for kind in ["delete-transcript", "delete-recording"] {
+            let review = library.review(kind, &capture.id);
+            let expected = if inert { "reviewed" } else { "blocked" };
+            assert_eq!(review["status"], expected, "{case} {kind}: {review}");
+            if inert {
+                assert_eq!(library.decide(kind, "cancel", &capture.id, &review).0, 0);
+            }
+        }
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside bytes", "{case}");
+    }
+}
+
+#[tokio::test]
+async fn later_unsafe_changes_stop_a_reviewed_deletion() {
+    use jesinia_application::LibraryQueries;
+    use std::os::unix::fs::symlink;
+    let library = FinderLibrary::new().await;
+    for kind in ["delete-transcript", "delete-recording"] {
+        for change in [
+            // Leaves the folder's own times alone.
+            "gains a link",
+            "becomes a link",
+            "unknown name appears",
+            // Not unsafe, but the folder changed after the review.
+            "first appears",
+        ] {
+            let capture = library.capture(false).await;
+            let metadata = capture.folder.join(".DS_Store");
+            if change != "first appears" {
+                std::fs::write(&metadata, b"view settings").unwrap();
+            }
+            let review = library.review(kind, &capture.id);
+            assert_eq!(review["status"], "reviewed", "{change}: {review}");
+            let extra = library.root.parent().unwrap().join(&capture.id);
+            match change {
+                "gains a link" => std::fs::hard_link(&metadata, &extra).unwrap(),
+                "becomes a link" => {
+                    std::fs::write(&extra, b"outside").unwrap();
+                    std::fs::remove_file(&metadata).unwrap();
+                    symlink(&extra, &metadata).unwrap();
+                }
+                "unknown name appears" => {
+                    std::fs::write(capture.folder.join("notes.txt"), b"unknown").unwrap()
+                }
+                _ => std::fs::write(&metadata, b"view settings").unwrap(),
+            }
+            let (code, refused) = library.decide(kind, "confirm", &capture.id, &review);
+            let applied = code == 0 && refused["data"]["status"] == "deleted";
+            assert!(!applied, "{kind} {change}: {refused}");
+            let detail = library.store.detail(&capture.id).await.unwrap().unwrap();
+            assert_eq!(detail.tracks.len(), 1);
+            assert!(capture.audio[0].exists() && capture.folder.join("session.json").exists());
+            assert_eq!(library.decide(kind, "cancel", &capture.id, &review).0, 0);
+        }
+    }
+
+    // Finder rewriting its own file changes nothing that was reviewed.
+    let capture = library.capture(false).await;
+    let metadata = capture.folder.join(".DS_Store");
+    std::fs::write(&metadata, b"view settings").unwrap();
+    let review = library.review("delete-recording", &capture.id);
+    std::fs::write(&metadata, b"different view settings").unwrap();
+    let (code, receipt) = library.decide("delete-recording", "confirm", &capture.id, &review);
+    assert_eq!(code, 0, "{receipt}");
+    assert_eq!(
+        std::fs::read(&metadata).unwrap(),
+        b"different view settings"
+    );
 }
 
 #[tokio::test]
