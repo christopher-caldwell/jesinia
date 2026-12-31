@@ -258,6 +258,7 @@ struct Workbench {
     editing_title: bool,
     /// Keyboard focus returns to Rename when a title edit ends.
     rename_focus: FocusHandle,
+    person_rename_focus: FocusHandle,
     editing_segment: Option<String>,
     transcript_find: Entity<InputState>,
     transcript_query: String,
@@ -1255,6 +1256,7 @@ impl Render for Workbench {
                 {
                     return;
                 }
+                this.return_person_focus(window, cx);
                 this.person_form = None;
                 this.confirm_action = None;
                 if this.area == Area::Library
@@ -1356,13 +1358,16 @@ impl Render for Workbench {
 }
 /// Without a style the input paints selection in the palette's accent, which
 /// is nearly the field's own gray.
-fn show_title_selection(title: &Entity<InputState>, cx: &mut App) {
-    title.update(cx, |input, _| {
+/// A field for renaming. Its text starts selected, so the highlight must show.
+fn name_input(window: &mut Window, cx: &mut App, placeholder: &str) -> Entity<InputState> {
+    let name = input(window, cx, "", placeholder);
+    name.update(cx, |input, _| {
         input.set_editor_style(gpui_base::input::InputEditorStyle {
             selection: rgb(ui::TEXT_SELECTION).into(),
             ..Default::default()
         });
     });
+    name
 }
 fn input(window: &mut Window, cx: &mut App, value: &str, placeholder: &str) -> Entity<InputState> {
     cx.new(|cx| {
@@ -2306,9 +2311,8 @@ fn prepare_desktop(
                         let dictation_search =
                             input(window, cx, "", "Search recent dictations or apps");
                         let transcript_find = input(window, cx, "", "Search transcript");
-                        let title = input(window, cx, "", "Recording title");
-                        show_title_selection(&title, cx);
-                        let person_name = input(window, cx, "", "Person's name");
+                        let title = name_input(window, cx, "Recording title");
+                        let person_name = name_input(window, cx, "Person's name");
                         let start = input(window, cx, "0:00", "m:ss or seconds");
                         let end = input(window, cx, "0:10", "m:ss or seconds");
                         let edit_text = cx.new(|cx| {
@@ -2470,6 +2474,7 @@ fn prepare_desktop(
                             recording_tab: library::RecordingTab::Transcript,
                             editing_title: false,
                             rename_focus: cx.focus_handle(),
+                            person_rename_focus: cx.focus_handle(),
                             editing_segment: None,
                             transcript_find,
                             transcript_query: String::new(),

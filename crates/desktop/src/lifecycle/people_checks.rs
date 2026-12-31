@@ -1,6 +1,6 @@
 //! The People list always shows someone when anyone exists. Synthetic people
 //! and voice vectors only; no audio is read and no model runs.
-use super::transcript_review_checks::{bounds, click, context};
+use super::transcript_review_checks::{bounds, click, context, press};
 use super::*;
 use crate::{
     AudioTrack, ImportBundle, Recording, library::RecordingTab, shell, speaker_view::PersonForm,
@@ -1145,4 +1145,72 @@ fn audio_sources_wrap_to_the_reader_and_keep_the_selected_timeline_stable() {
             Some("layout-missing")
         );
     });
+}
+
+#[test]
+fn rename_selects_the_name_once_and_keeps_the_draft_until_cancelled() {
+    let mut app = open(&["a"]);
+    app.go(Area::Speakers);
+    let view = app.view.clone();
+    // Draft, selected text, and whether the field and Rename hold focus.
+    let state = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| {
+            let view = view.read(cx);
+            let input = view.person_name.read(cx);
+            let value = input.value().to_string();
+            (
+                value[input.selected_range()].to_owned(),
+                value,
+                view.person_name.focus_handle(cx).is_focused(window),
+                view.person_rename_focus.is_focused(window),
+            )
+        })
+    };
+    let editing = |selected: &str, value: &str| (selected.into(), value.into(), true, false);
+    let open_form = || app.cx.update(|cx| view.read(cx).person_form.is_some());
+
+    click(&mut app.visual, "rename-person");
+    assert_eq!(
+        state(&mut app.visual),
+        editing("Synthetic a", "Synthetic a")
+    );
+    // Typing replaces the whole name.
+    app.visual.simulate_input("Renée 名前");
+    assert_eq!(state(&mut app.visual), editing("", "Renée 名前"));
+
+    // Neither a redraw nor a refresh reselects or overwrites the draft.
+    press(&mut app.visual, "shift-left");
+    app.visual.update(|_, cx| {
+        view.update(cx, |view, cx| view.refresh_profiles(cx));
+    });
+    until(&app.cx, |_| !app.cx.update(|cx| view.read(cx).busy()));
+    app.cx.run_until_parked();
+    bounds(&mut app.visual, "cancel-person");
+    assert_eq!(state(&mut app.visual), editing("前", "Renée 名前"));
+
+    // Escape and Cancel discard the draft and return to Rename.
+    press(&mut app.visual, "escape");
+    bounds(&mut app.visual, "rename-person");
+    assert!(!open_form());
+    assert!(state(&mut app.visual).3);
+    press(&mut app.visual, "enter");
+    assert_eq!(
+        state(&mut app.visual),
+        editing("Synthetic a", "Synthetic a")
+    );
+    app.visual.simulate_input("Discarded");
+    click(&mut app.visual, "cancel-person");
+    bounds(&mut app.visual, "rename-person");
+    assert!(!open_form());
+    assert!(state(&mut app.visual).3);
+    assert_eq!(
+        app.runtime.block_on(app.store.profiles()).unwrap()[0].name,
+        "Synthetic a"
+    );
+
+    // Add starts empty, even after a rename left a draft behind.
+    click(&mut app.visual, "add-person");
+    assert_eq!(state(&mut app.visual), editing("", ""));
+    press(&mut app.visual, "escape");
+    assert!(!open_form());
 }

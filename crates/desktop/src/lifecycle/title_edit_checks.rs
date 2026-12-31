@@ -218,10 +218,14 @@ fn render_selected(configure: bool) -> Vec<[u8; 3]> {
     });
     let window = cx
         .open_window(gpui::size(px(320.), px(60.)), |window, cx| {
-            let input = crate::input(window, cx, "Selected title WWW", "Recording title");
-            if configure {
-                crate::show_title_selection(&input, cx);
-            }
+            let input = if configure {
+                crate::name_input(window, cx, "Recording title")
+            } else {
+                crate::input(window, cx, "", "Recording title")
+            };
+            input.update(cx, |input, cx| {
+                input.set_value("Selected title WWW", window, cx)
+            });
             gpui::AppContext::new(cx, |_| TitleField(input))
         })
         .unwrap();

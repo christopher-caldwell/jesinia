@@ -209,10 +209,19 @@ impl Workbench {
                 .unwrap_or_default(),
         };
         self.person_form = Some(form);
-        self.person_name
-            .update(cx, |input, cx| input.set_value(name, window, cx));
-        self.person_name.focus_handle(cx).focus(window, cx);
+        self.person_name.update(cx, |input, cx| {
+            input.set_value(name, window, cx);
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
         cx.notify();
+    }
+
+    /// Returns focus to Rename when a rename is abandoned.
+    pub(super) fn return_person_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.person_form, Some(PersonForm::Rename(_))) {
+            self.person_rename_focus.focus(window, cx);
+        }
     }
 
     pub(super) fn save_person(&mut self, cx: &mut Context<Self>) {
@@ -344,12 +353,15 @@ impl Workbench {
                         primary("save-person", title)
                             .on_click(cx.listener(|this, _, _, cx| this.save_person(cx))),
                     )
-                    .child(quiet("cancel-person", "Cancel").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.person_form = None;
-                            cx.notify();
-                        },
-                    ))),
+                    .child(div().debug_selector(|| "cancel-person".into()).child(
+                        quiet("cancel-person", "Cancel").on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.return_person_focus(window, cx);
+                                this.person_form = None;
+                                cx.notify();
+                            },
+                        )),
+                    )),
             )
     }
 
@@ -416,11 +428,15 @@ impl Workbench {
         let actions = div()
             .flex()
             .gap_1()
-            .child(quiet("rename-person", "Rename").on_click(cx.listener(
-                move |this, _, window, cx| {
-                    this.edit_person(PersonForm::Rename(rename.clone()), window, cx);
-                },
-            )))
+            .child(
+                div().debug_selector(|| "rename-person".into()).child(
+                    quiet("rename-person", "Rename")
+                        .track_focus(&self.person_rename_focus)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.edit_person(PersonForm::Rename(rename.clone()), window, cx);
+                        })),
+                ),
+            )
             .child(
                 quiet("delete-person", "Delete…")
                     .text_color(rgb(DANGER))
