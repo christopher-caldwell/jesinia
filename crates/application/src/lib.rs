@@ -276,9 +276,14 @@ pub(crate) fn covers_full_source(run: &ProcessingRun, runs: &[ProcessingRun]) ->
     }
     false
 }
-/// Derive anonymous attribution from retained intervals at read time. Nothing
-/// here is persisted, so original runs replay unchanged.
-fn attribute_speakers(d: &mut RecordingDetail) {
+/// The retained intervals that currently speak for each source.
+pub struct SpeakerIntervalSelection {
+    pub intervals: Vec<SpeakerInterval>,
+    /// Sources whose selected run covers the whole source.
+    pub analyzed_tracks: std::collections::BTreeSet<String>,
+}
+/// Choose intervals from completed runs, given in the order they were recorded.
+pub fn select_speaker_intervals(d: &RecordingDetail) -> SpeakerIntervalSelection {
     let mut latest = std::collections::BTreeMap::<String, (bool, Vec<SpeakerInterval>)>::new();
     for run in d
         .runs
@@ -307,7 +312,7 @@ fn attribute_speakers(d: &mut RecordingDetail) {
             latest.insert(track, (full, intervals));
         }
     }
-    let analyzed = latest
+    let analyzed_tracks = latest
         .iter()
         .filter(|(_, (full, _))| *full)
         .map(|(track, _)| track.clone())
@@ -316,6 +321,18 @@ fn attribute_speakers(d: &mut RecordingDetail) {
         .into_values()
         .flat_map(|(_, intervals)| intervals)
         .collect::<Vec<_>>();
+    SpeakerIntervalSelection {
+        intervals,
+        analyzed_tracks,
+    }
+}
+/// Derive anonymous attribution from retained intervals at read time. Nothing
+/// here is persisted, so original runs replay unchanged.
+pub fn attribute_speakers(d: &mut RecordingDetail) {
+    let SpeakerIntervalSelection {
+        intervals,
+        analyzed_tracks,
+    } = select_speaker_intervals(d);
     d.attributions = jesinia_domain::reconciliation::reconcile(&d.segments, &intervals);
     d.word_attributions = jesinia_domain::word_timing::reconcile_words(
         &d.segments,
@@ -326,7 +343,11 @@ fn attribute_speakers(d: &mut RecordingDetail) {
     let unanalyzed = d
         .segments
         .iter()
-        .filter(|s| s.track_id.as_ref().is_none_or(|t| !analyzed.contains(t)))
+        .filter(|s| {
+            s.track_id
+                .as_ref()
+                .is_none_or(|t| !analyzed_tracks.contains(t))
+        })
         .map(|s| s.id.as_str())
         .collect::<std::collections::BTreeSet<_>>();
     for attribution in &mut d.attributions {
