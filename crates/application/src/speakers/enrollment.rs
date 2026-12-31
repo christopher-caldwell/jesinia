@@ -222,6 +222,8 @@ fn recording_gone() -> EnrollSpeakerError {
 }
 
 /// Whether retained records still support teaching exactly what was reviewed.
+/// A correction saved on another turn does not change this turn's identity,
+/// timing, source or speaker analysis, so it does not invalidate the review.
 fn check_teaching_clip(
     detail: &RecordingDetail,
     input: &TeachSpeakerTurnInput,
@@ -248,7 +250,7 @@ fn check_teaching_clip(
             "The source interval changed. Listen again before teaching the voice".into(),
         ));
     }
-    if current != input.clip {
+    if !input.clip.evidence.still_matches(&current.evidence, detail) {
         return Err(EnrollSpeakerError::Conflict(
             "The transcript or speaker analysis changed. Review the turn and confirm the voice again"
                 .into(),
@@ -288,17 +290,83 @@ pub struct ReviewedVoiceClip {
     evidence: ReviewedEvidence,
 }
 
-/// The retained records a reviewer's decision rested on. Any difference needs a
-/// fresh review.
+/// The retained records a reviewer's decision rested on. A change to the turn,
+/// its assignment, source, speaker analysis or selected transcript run needs a
+/// fresh review. Corrections saved on other turns do not.
 #[derive(Debug, Clone, PartialEq)]
 struct ReviewedEvidence {
+    /// The revision when the turn was reviewed, alongside every correction then,
+    /// so appended edits elsewhere can be told from a selected-run change.
     transcript_revision: i64,
+    /// Append-only, so a changed and restored assignment still differs.
+    corrections: Vec<ReviewedCorrection>,
     /// Carries the transcription run, source and timing.
     segment: TranscriptSegment,
-    /// Append-only, so a changed and restored assignment still differs.
-    corrections: Vec<String>,
     /// The shown speaker run for this source, its coverage and its intervals.
     speaker_run: Option<(String, bool, Value)>,
+}
+
+/// The smallest correction record that can explain a transcript revision change.
+#[derive(Debug, Clone, PartialEq)]
+struct ReviewedCorrection {
+    id: String,
+    segment_id: String,
+    profile_id: Option<String>,
+}
+
+impl ReviewedEvidence {
+    fn segment_correction_ids(&self) -> Vec<&str> {
+        self.corrections
+            .iter()
+            .filter(|correction| correction.segment_id == self.segment.id)
+            .map(|correction| correction.id.as_str())
+            .collect()
+    }
+
+    /// Whether changes to the recording's transcript since this snapshot are
+    /// confined to appended corrections and correction profile reassignments.
+    /// The transcript revision adds one step for each of those, so any
+    /// unexplained step is a selected transcript change and still requires a
+    /// fresh review.
+    fn revision_unchanged(&self, detail: &RecordingDetail) -> bool {
+        use std::collections::BTreeMap;
+
+        let previous: BTreeMap<&str, &ReviewedCorrection> = self
+            .corrections
+            .iter()
+            .map(|correction| (correction.id.as_str(), correction))
+            .collect();
+        let mut found = 0i64;
+        let mut appended = 0i64;
+        let mut reassigned = 0i64;
+        for current in &detail.corrections {
+            match previous.get(current.id.as_str()) {
+                Some(before) => {
+                    if before.segment_id != current.segment_id {
+                        return false;
+                    }
+                    found += 1;
+                    if before.profile_id != current.profile_id {
+                        reassigned += 1;
+                    }
+                }
+                None => appended += 1,
+            }
+        }
+        if found != self.corrections.len() as i64 {
+            return false;
+        }
+        self.transcript_revision
+            .checked_add(appended + reassigned)
+            .is_some_and(|expected| detail.transcript_revision == expected)
+    }
+
+    fn still_matches(&self, current: &ReviewedEvidence, detail: &RecordingDetail) -> bool {
+        self.segment == current.segment
+            && self.speaker_run == current.speaker_run
+            && self.segment_correction_ids() == current.segment_correction_ids()
+            && self.revision_unchanged(detail)
+    }
 }
 
 impl RecordingDetail {
@@ -381,13 +449,16 @@ impl RecordingDetail {
         Ok(ReviewedVoiceClip {
             evidence: ReviewedEvidence {
                 transcript_revision: self.transcript_revision,
-                segment: segment.clone(),
                 corrections: self
                     .corrections
                     .iter()
-                    .filter(|correction| correction.segment_id == segment.id)
-                    .map(|correction| correction.id.clone())
+                    .map(|correction| ReviewedCorrection {
+                        id: correction.id.clone(),
+                        segment_id: correction.segment_id.clone(),
+                        profile_id: correction.profile_id.clone(),
+                    })
                     .collect(),
+                segment: segment.clone(),
                 speaker_run,
             },
             interval: PlayAudioInput {
