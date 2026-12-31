@@ -1291,7 +1291,7 @@ impl Workbench {
         let mut heading = div()
             .map(|heading| {
                 if short {
-                    heading.px_3().py_1().gap_1()
+                    heading.px_3().gap_0p5()
                 } else {
                     heading.px_5().pt_3().pb_2().gap_2()
                 }
@@ -1419,7 +1419,14 @@ impl Workbench {
             .items_center()
             .gap_2()
             .child(pill(recording_kind(&detail.recording), ACCENT))
-            .child(caption(date_label(&detail.recording.created_at)))
+            .child({
+                let recorded = display::recorded_at(&detail.recording.created_at);
+                let selector = format!("recorded-at:{recorded}");
+                div()
+                    .debug_selector(move || selector)
+                    .flex_shrink_0()
+                    .child(caption(recorded))
+            })
             .child(self.generated_title_control(detail, cx))
             .when(!detail.tracks.iter().any(|t| t.available), |row| {
                 let removed = !detail.tracks.is_empty()
@@ -1432,8 +1439,7 @@ impl Workbench {
                 } else {
                     pill("Source unavailable", WARNING)
                 })
-            })
-            .when(!reviewing_edits, |row| self.transcript_actions(row, cx));
+            });
         heading = heading.child(div().flex().items_center().gap_2().child(metadata).when(
             self.recording_tab == RecordingTab::Transcript
                 && !reviewing_edits
@@ -1450,6 +1456,8 @@ impl Workbench {
                 )
             },
         ));
+        // Its own row of fixed height, so opening actions moves nothing below.
+        heading = heading.child(self.transcript_actions(!reviewing_edits, cx));
         if !reviewing_edits {
             heading = heading.when_some(self.transcript_actions_feedback(), |heading, feedback| {
                 heading.child(feedback)
@@ -1462,7 +1470,7 @@ impl Workbench {
         let mut tabs = div()
             .map(|tabs| {
                 if short {
-                    tabs.px_3().pb_1()
+                    tabs.px_3()
                 } else {
                     tabs.px_5().pb_2()
                 }

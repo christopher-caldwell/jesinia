@@ -30,6 +30,17 @@ pub fn day_time(raw: &str) -> (String, String) {
     (day, local.format("%-I:%M %p").to_string())
 }
 
+/// When a recording was made, in full: it must stay readable beside any title.
+pub fn recorded_at(raw: &str) -> String {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|date| {
+            date.with_timezone(&Local)
+                .format("%b %-d, %Y at %-I:%M %p")
+                .to_string()
+        })
+        .unwrap_or_else(|_| day_time(raw).0)
+}
+
 pub fn generated_title(title: &str) -> Option<String> {
     let (kind, stamp) = title.split_once(' ')?;
     if !matches!(kind, "Meeting" | "Dictation") {

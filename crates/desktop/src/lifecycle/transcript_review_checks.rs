@@ -47,6 +47,16 @@ pub(crate) fn press(visual: &mut VisualTestContext, key: &str) {
     visual.simulate_event(gpui::KeyUpEvent { keystroke });
 }
 
+/// Opens the recording actions, and More when `control` didn't fit the row.
+#[track_caller]
+pub(crate) fn open_actions(visual: &mut VisualTestContext, control: &'static str) {
+    click(visual, "recording-actions");
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    if visual.debug_bounds(control).is_none() {
+        click(visual, "more-actions");
+    }
+}
+
 pub(crate) fn compact(
     visual: &mut VisualTestContext,
     view: &Entity<Workbench>,

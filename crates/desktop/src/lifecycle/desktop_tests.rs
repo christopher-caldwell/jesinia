@@ -2,6 +2,8 @@
 pub(crate) mod availability_checks;
 #[path = "dictation_setup_checks.rs"]
 mod dictation_setup_checks;
+#[path = "header_checks.rs"]
+mod header_checks;
 #[path = "model_assistance_checks.rs"]
 mod model_assistance_checks;
 #[path = "reader_benchmark.rs"]
@@ -1314,7 +1316,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
     }
 
     use transcript_review_checks::{
-        bounds, capture, click, compact, context, current_matches_cli, press,
+        bounds, capture, click, compact, context, current_matches_cli, open_actions, press,
     };
 
     const RECORDING: &str = "source-fixture";
@@ -1721,8 +1723,11 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
         &mut visual,
         "blocked:next-preview"
     ));
+    header_checks::actions_hold_still(&mut visual);
+    header_checks::restore_waits_for_preview(&cx, &view, &mut visual);
+    compact(&mut visual, &view, 560., false, 76.);
     // An enabled hint stays, and gives way to the reason while blocked.
-    click(&mut visual, "recording-actions");
+    open_actions(&mut visual, "refresh-transcript-options");
     availability_checks::hover_explains(&mut visual, "refresh-transcript-options", "text-tooltip");
     let loading = |loading| {
         cx.update(|cx| {
@@ -1746,7 +1751,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
         &mut visual,
         "blocked:accept-preview"
     ));
-    click(&mut visual, "recording-actions");
+    open_actions(&mut visual, "next-preview");
     click(&mut visual, "next-preview");
     query(&|view| {
         view.transcript_review
@@ -2034,7 +2039,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                         .any(|id| id == "model-b-1")
             })
     });
-    click(&mut visual, "recording-actions");
+    open_actions(&mut visual, "review-restore-edits");
     click(&mut visual, "review-restore-edits");
     compact(&mut visual, &view, 560., true, 44.);
     capture(
@@ -2115,7 +2120,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                 .proposed_transcript_decision(Decision::Restore)
                 .is_some()
     });
-    click(&mut visual, "recording-actions");
+    open_actions(&mut visual, "restore-original");
     click(&mut visual, "restore-original");
     capture(
         &mut visual,
@@ -2143,6 +2148,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
     });
 
     current_matches_cli(&mut visual, &view, root, RECORDING, false);
+    header_checks::actions_hold_still(&mut visual);
     compact(&mut visual, &view, 1240., false, 196.);
     let competing = stage("competing", 1);
     let before_competing = runtime
@@ -2341,7 +2347,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
         reopened.update(|cx| view.read(cx).assistance.notes_for_test().is_some())
     });
     current_matches_cli(&mut visual, &view, root, RECORDING, false);
-    click(&mut visual, "recording-actions");
+    open_actions(&mut visual, "review-retained-edits");
     click(&mut visual, "review-retained-edits");
     capture(
         &mut visual,
@@ -2446,7 +2452,7 @@ fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_aft
         LibraryQueries, storage::content::audio_workflow::RecordingAudioReview,
     };
     use recording_audio_fixture::{WORDS, seed, stop_after_first_move};
-    use transcript_review_checks::{click, compact, context, press};
+    use transcript_review_checks::{click, compact, context, open_actions, press};
 
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
@@ -2548,7 +2554,7 @@ fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_aft
         cx.update(|cx| view.read(cx).detail.is_some() && !view.read(cx).busy())
     });
     compact(&mut visual, &view, 560., false, 76.);
-    click(&mut visual, "recording-actions");
+    open_actions(&mut visual, "recording-audio-actions");
     click(&mut visual, "recording-audio-actions");
     wait();
     check_audio_busy(
@@ -2680,7 +2686,7 @@ fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_aft
         })
     });
     compact(&mut visual, &view, 560., true, 44.);
-    click(&mut visual, "recording-actions");
+    open_actions(&mut visual, "recording-audio-actions");
     click(&mut visual, "recording-audio-actions");
     until(&reopened, |_| reopened.update(|cx| !view.read(cx).busy()));
     let status = runtime
@@ -2861,7 +2867,7 @@ fn desktop_imports_and_follows_conversation_until_manual_scroll_and_stop() {
 fn desktop_delete_recording_and_transcript_for_meeting_and_dictation() {
     use jesinia_application::{LibraryQueries, dictation::DictationQueries};
     use recording_audio_fixture::{WORDS, seed};
-    use transcript_review_checks::{click, compact, context};
+    use transcript_review_checks::{click, compact, context, open_actions};
 
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
@@ -2929,7 +2935,7 @@ fn desktop_delete_recording_and_transcript_for_meeting_and_dictation() {
         cx.update(|cx| view.read(cx).detail.is_some() && !view.read(cx).busy())
     });
     compact(&mut visual, &view, 560., false, 76.);
-    click(&mut visual, "recording-actions");
+    open_actions(&mut visual, "recording-audio-actions");
     click(&mut visual, "recording-audio-actions");
     wait();
     click(&mut visual, "open-transcript-deletion");
@@ -2982,7 +2988,7 @@ fn desktop_delete_recording_and_transcript_for_meeting_and_dictation() {
     );
     assert!(meeting.files[0].exists());
     click(&mut visual, "close-transcript-deletion");
-    click(&mut visual, "recording-actions");
+    open_actions(&mut visual, "recording-audio-actions");
     click(&mut visual, "recording-audio-actions");
     wait();
     click(&mut visual, "open-recording-deletion");
@@ -3018,7 +3024,7 @@ fn desktop_delete_recording_and_transcript_for_meeting_and_dictation() {
                 && !view.read(cx).busy()
         })
     });
-    click(&mut visual, "recording-actions");
+    open_actions(&mut visual, "recording-audio-actions");
     click(&mut visual, "recording-audio-actions");
     wait();
     click(&mut visual, "open-transcript-deletion");
@@ -3042,7 +3048,7 @@ fn desktop_delete_recording_and_transcript_for_meeting_and_dictation() {
                 && receipt.status == "transcript_deleted")
     );
     click(&mut visual, "close-transcript-deletion");
-    click(&mut visual, "recording-actions");
+    open_actions(&mut visual, "recording-audio-actions");
     click(&mut visual, "recording-audio-actions");
     wait();
     click(&mut visual, "open-recording-deletion");
