@@ -12,6 +12,7 @@ pub use reading::{Paragraph, ReadingVoice};
 use std::{collections::HashMap, ops::Deref, rc::Rc};
 
 pub mod capture_health;
+pub mod people;
 mod speaker_evidence;
 
 pub struct Document {

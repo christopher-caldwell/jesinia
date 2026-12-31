@@ -1579,4 +1579,16 @@ The static local-processing footer is gone. Shared text and blocker tooltips wra
 
 Automated GPUI on synthetic fixtures, plus unit checks: tooltip width, wrapping and viewport bounds at 560 and 180 px wide, blocker tooltip bounds, repeated versus distinct diagnostics, dismissal, metrics-only Details, status-line hover and the dictation status colour. Desktop crate: 108 passed, 2 ignored, plus 3 startup tests. Workspace Clippy with `-D warnings` passed.
 
-Not exercised: a running signed app, native rendering by eye, VoiceOver, keyboard-only access to the full status line, or a person's review. A recovery line appears only for the storage inspection, cleanup and preview-policy failures, which record their own; other errors show their diagnostic alone. The counts above predate that change, whose regression test has not been compiled or run by its author.
+The four focused status checks passed again after recovery text was tied to the failure that produced it. They cover unrelated prior success messages, replacement and dismissal. The signed app, VoiceOver, keyboard-only access to the full status line and human visual review remain unverified.
+
+## Original-source segment playback (December 31, 2026)
+
+The synthetic Play, Stop and Replay check passed alongside the status checks on the merged branch. The native offline renderer started at frame 4,000 and rendered all 4,000 requested frames with zero outside the interval. This check needed macOS audio components outside the sandbox. Physical output, device changes, compressed-format timing and personal recordings remain unverified.
+
+## People evidence summaries and folded clips (December 31, 2026)
+
+People lists count verified examples and distinct recordings, profiles state readable evidence limits, grouped clips and model details are folded, and longer lists can be searched by name. Matching policy and enrollment are unchanged. The three-second reference minimum is now a named Domain constant.
+
+List counts come from a grouped query over person and distinct recording ID that decodes no voice vectors, refreshed with the list and after examples are saved or removed. A profile reads only its own examples.
+
+Passed on synthetic data: four Presentation tests, one Database count test, 22 desktop People tests (no, one and many recordings at 1100 and 640 points) and the voice-sample teaching test, plus workspace Clippy with warnings denied. The refresh after teaching a single transcript turn has no test. The full workspace suite, the native app, VoiceOver, a large library and human review were not exercised.

@@ -4192,3 +4192,53 @@ async fn detail_orders_tied_and_untimed_segments_after_streaming() {
         ["first", "a", "b", "later", "untimed"]
     );
 }
+
+#[tokio::test]
+async fn example_counts_group_by_person_and_distinct_recording() {
+    use jesinia_application::speakers::VoiceExampleCount;
+
+    let (_tmp, store) = database().await;
+    let example = |id: &str, person: &str, recording: &str| jesinia_domain::VoiceExample {
+        id: id.into(),
+        profile_id: person.into(),
+        recording_id: recording.into(),
+        track_id: "track".into(),
+        start_ms: 0,
+        end_ms: 4000,
+        model: "synthetic".into(),
+        revision: "1".into(),
+        capture_domain: "microphone".into(),
+        vector: vec![1.0],
+        verified_at: "2026-01-01".into(),
+    };
+    for person in ["a", "b", "nobody"] {
+        store
+            .create_profile(&jesinia_domain::SpeakerProfile {
+                id: person.into(),
+                name: person.into(),
+                created_at: "2026-01-01".into(),
+            })
+            .await
+            .unwrap();
+    }
+    for (id, person, recording) in [
+        ("1", "a", "one"),
+        ("2", "a", "one"),
+        ("3", "a", "two"),
+        ("4", "b", "one"),
+    ] {
+        store.enroll(&example(id, person, recording)).await.unwrap();
+    }
+    let counted = |person: &str, examples, recordings| VoiceExampleCount {
+        profile_id: person.into(),
+        examples,
+        recordings,
+    };
+    let mut counts = store.example_counts().await.unwrap();
+    counts.sort_by(|a, b| a.profile_id.cmp(&b.profile_id));
+    assert_eq!(counts, [counted("a", 3, 2), counted("b", 1, 1)]);
+
+    assert!(store.remove_example("3").await.unwrap());
+    assert!(store.remove_example("4").await.unwrap());
+    assert_eq!(store.example_counts().await.unwrap(), [counted("a", 2, 1)]);
+}

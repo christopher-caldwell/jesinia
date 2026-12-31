@@ -144,6 +144,8 @@ impl RecognitionConfig {
         }
     }
 }
+/// Shorter references are never compared.
+pub const MINIMUM_REFERENCE_MS: i64 = 3000;
 /// Whether a reference can count as evidence for this embedding space and domain.
 pub fn is_comparable(
     reference: &VoiceExample,
@@ -156,7 +158,7 @@ pub fn is_comparable(
         && reference.capture_domain == capture_domain
         && !reference.verified_at.is_empty()
         && reference.start_ms >= 0
-        && reference.end_ms - reference.start_ms >= 3000
+        && reference.end_ms - reference.start_ms >= MINIMUM_REFERENCE_MS
 }
 /// Suggestions never modify verified examples. Different model versions or capture domains are excluded.
 pub fn suggest(

@@ -740,7 +740,7 @@ impl Workbench {
                                     "Saving the verified voice example",
                                     async move {
                                         service.teach_turn(*input).await?;
-                                        Ok(Update::Message("Verified voice example saved".into()))
+                                        Ok(Update::VoiceTaught)
                                     },
                                     cx,
                                 );
