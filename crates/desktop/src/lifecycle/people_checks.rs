@@ -21,6 +21,8 @@ struct Fixture {
     cx: TestAppContext,
     view: Entity<Workbench>,
     visual: VisualTestContext,
+    /// Declared after the handles above, so it releases once they are gone.
+    _release: ReleaseOnDrop,
     store: SqliteStore,
     runtime: Arc<tokio::runtime::Runtime>,
     _root: tempfile::TempDir,
@@ -121,10 +123,12 @@ fn open(names: &[&str]) -> Fixture {
     });
     let visual = VisualTestContext::from_window(window, &cx);
     visual.simulate_resize(size(px(1100.), px(760.)));
+    let _release = release_on_drop(&cx);
     Fixture {
         cx,
         view,
         visual,
+        _release,
         store,
         runtime,
         _root: fixture,
