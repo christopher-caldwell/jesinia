@@ -1607,4 +1607,4 @@ Not exercised: real models, real recordings, a signed app, VoiceOver or a person
 
 Domain and Application only: no extraction, run storage, screen or command. The rules are described under [comparison for review](speaker-recognition.md#comparison-for-review).
 
-Written but **not compiled or run** by their author: domain tests `review_*` and `a_later_review_uses_newly_verified_and_cross_meeting_clips`, and the database test `review_comparison_reads_verified_clips_and_saves_nothing`. Vectors are synthetic. No model ran, and no accuracy claim follows.
+Written but **not compiled or run** by their author: domain tests `review_*` (including overlap, input order and source placement) and `a_later_review_uses_newly_verified_and_cross_meeting_clips`, and the database test `review_comparison_reads_verified_clips_and_saves_nothing`. Vectors are synthetic. No model ran, and no accuracy claim follows.

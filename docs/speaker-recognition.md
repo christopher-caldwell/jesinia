@@ -33,7 +33,7 @@ These are cautious engineering choices, not calibrated values or probabilities. 
 
 It uses the Cautious score, separation and lone-candidate guards. WeSpeaker accepts one recording, so the first meeting can use clips verified elsewhere in that meeting. ReDimNet2 keeps two recordings besides the one being reviewed. Several clips from one recording count once.
 
-Within the recording being reviewed, a clip is left out if it overlaps the speech in time, or sits on another source that can't be placed on the meeting clock. A vector identical to the candidate's is treated as the same audio. The same speech verified as two people counts for neither. The caller must ensure the candidate holds one voice; this comparison does not detect overlap inside it.
+Within the recording being reviewed, a clip is left out if it overlaps the speech in time, or sits on another source that can't be placed on the meeting clock. A vector identical to the candidate's is treated as the same audio. The same speech verified as two people counts for neither. One person's clips that overlap in time count once, keeping the longest and then the lowest ID. Different sources are compared only within the reviewed recording, where their meeting positions are known. A re-imported recording whose vectors differ is not recognized as a repeat. The caller must ensure the candidate holds one voice; this comparison does not detect overlap inside it.
 
 ## ReDimNet2 pilot
 

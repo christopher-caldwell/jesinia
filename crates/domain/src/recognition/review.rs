@@ -98,6 +98,25 @@ fn span(example: &VoiceExample) -> (&str, i64, i64) {
     (&example.track_id, example.start_ms, example.end_ms)
 }
 
+/// Whether two clips hold some of the same speech, as far as their own
+/// recording can show. The offsets place only the reviewed recording's sources,
+/// so elsewhere just one source's own times are compared.
+fn share_speech(
+    one: &VoiceExample,
+    other: &VoiceExample,
+    reviewed_recording: &str,
+    meeting_offsets: &BTreeMap<String, i64>,
+) -> bool {
+    let unplaced = BTreeMap::new();
+    let offsets = if one.recording_id == reviewed_recording {
+        meeting_offsets
+    } else {
+        &unplaced
+    };
+    one.recording_id == other.recording_id
+        && overlaps(span(one), span(other), offsets) == Some(true)
+}
+
 /// Compares without changing anything. `meeting_offsets` holds the meeting
 /// position of each source of the candidate's recording whose timing is known.
 pub fn compare_for_review(
@@ -142,7 +161,9 @@ pub fn compare_for_review(
             )
         })
         .collect();
-    compatible.sort_by(|a, b| a.id.cmp(&b.id));
+    // Longest first, as scoring does, so the same clips win in any input order.
+    let length = |e: &VoiceExample| e.end_ms.saturating_sub(e.start_ms);
+    compatible.sort_by(|a, b| length(b).cmp(&length(a)).then_with(|| a.id.cmp(&b.id)));
     // Speech that two people are said to have spoken is evidence for neither.
     let conflicting: BTreeSet<&str> = compatible
         .iter()
@@ -150,8 +171,7 @@ pub fn compare_for_review(
             compatible.iter().any(|other| {
                 one.profile_id != other.profile_id
                     && (one.vector == other.vector
-                        || (one.recording_id == other.recording_id
-                            && overlaps(span(one), span(other), meeting_offsets) == Some(true)))
+                        || share_speech(one, other, candidate.recording_id, meeting_offsets))
             })
         })
         .map(|example| example.id.as_str())
@@ -182,10 +202,11 @@ pub fn compare_for_review(
         }
         if conflicting.contains(example.id.as_str()) {
             excluded.conflicting += 1;
-        } else if usable
-            .iter()
-            .any(|kept| kept.profile_id == example.profile_id && kept.vector == example.vector)
-        {
+        } else if usable.iter().any(|kept| {
+            kept.profile_id == example.profile_id
+                && (kept.vector == example.vector
+                    || share_speech(example, kept, candidate.recording_id, meeting_offsets))
+        }) {
             excluded.duplicate += 1;
         } else {
             usable.push(example.clone());
@@ -308,6 +329,56 @@ mod tests {
         assert_eq!(result.policy.unwrap().minimum_examples, 1);
         // Identical vectors are one piece of evidence.
         assert_eq!(compare(voice(0.9, 0.), &clips).excluded.duplicate, 2);
+    }
+
+    fn perturbed(mut example: VoiceExample, id: &str, tilt: f32) -> VoiceExample {
+        example.id = id.into();
+        example.vector[3] = tilt;
+        example
+    }
+
+    #[test]
+    fn review_counts_overlapping_speech_once_in_any_input_order() {
+        let first = clip("alex", 0, "earlier", 0);
+        let distinct = perturbed(clip("alex", 0, "another", 0), "distinct", 0.4);
+        // The same interval embedded again, then a window that partly repeats it.
+        for start in [0, 2000] {
+            let again = perturbed(clip("alex", 0, "earlier", start), "zz-again", 0.9);
+            let without = compare(voice(0.9, 0.), &[first.clone(), distinct.clone()]);
+            for examples in [
+                [first.clone(), again.clone(), distinct.clone()],
+                [distinct.clone(), again.clone(), first.clone()],
+                [again.clone(), distinct.clone(), first.clone()],
+            ] {
+                let result = compare(voice(0.9, 0.), &examples);
+                assert_eq!(result.excluded.duplicate, 1);
+                assert_eq!(result.decision.candidates[0].examples, 2);
+                assert_eq!(
+                    result.decision.candidates[0].score,
+                    without.decision.candidates[0].score
+                );
+            }
+        }
+        // Clips that only touch are separate speech.
+        let next = perturbed(clip("alex", 0, "earlier", 4000), "next", 0.2);
+        let result = compare(voice(0.9, 0.), &[first, next]);
+        assert_eq!(result.excluded.duplicate, 0);
+    }
+
+    #[test]
+    fn review_places_sources_only_within_the_reviewed_meeting() {
+        let offsets = BTreeMap::from([("system".into(), 0), ("backup".into(), 1000)]);
+        let pair = |recording: &str, person: &str, axis| {
+            let first = clip("alex", 0, recording, 0);
+            let mut second = perturbed(clip(person, axis, recording, 0), "second", 0.3);
+            second.track_id = "backup".into();
+            compare_in(WESPEAKER_SPACE, voice(0.9, 0.), &offsets, &[first, second]).excluded
+        };
+        assert_eq!(pair("now", "alex", 0).duplicate, 1);
+        assert_eq!(pair("now", "sam", 1).conflicting, 2);
+        // Another recording's sources are not on this meeting's clock.
+        assert_eq!(pair("earlier", "alex", 0), ExcludedReferences::default());
+        assert_eq!(pair("earlier", "sam", 1), ExcludedReferences::default());
     }
 
     #[test]
