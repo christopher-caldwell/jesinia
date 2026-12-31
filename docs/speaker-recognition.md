@@ -27,6 +27,14 @@ These are cautious engineering choices, not calibrated values or probabilities. 
 
 **Custom** takes explicit values. Typed and saved values belong to the model and revision they were entered for, and return when that one is selected again.
 
+## Comparison for review
+
+`SpeakerService::compare_for_review` compares one candidate interval, with its embedding, against verified clips. It reads only: it saves no receipt, teaches nothing and changes no transcript. No screen or command calls it yet. It does not change automatic recognition or `speakers suggest`.
+
+It uses the Cautious score, separation and lone-candidate guards. WeSpeaker accepts one recording, so the first meeting can use clips verified elsewhere in that meeting. ReDimNet2 keeps two recordings besides the one being reviewed. Several clips from one recording count once.
+
+Within the recording being reviewed, a clip is left out if it overlaps the speech in time, or sits on another source that can't be placed on the meeting clock. A vector identical to the candidate's is treated as the same audio. The same speech verified as two people counts for neither. The caller must ensure the candidate holds one voice; this comparison does not detect overlap inside it.
+
 ## ReDimNet2 pilot
 
 In **Settings → Models → Voice matching**, download ReDimNet2 B2, expand its card and choose **Use for voice matching**. In **Speakers**, use **Use with ReDimNet2** beside a previously verified example to extract a new embedding from its exact source clip. Both vectors remain available for their respective models. Teaching a new example from the transcript uses the selected model. The same actions are available through `models install redimnet2-b2`, `models select-embedding redimnet2-b2`, and `speakers rebuild-example EXAMPLE_ID`.

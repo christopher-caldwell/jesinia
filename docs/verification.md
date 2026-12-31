@@ -1602,3 +1602,9 @@ Named choices show the recording count. Only Custom shows raw scores. The combin
 The reader checks also cover original-source playback, draft protection when opening a different row through Edit or Identify speaker, and a single percentage labeled as time overlap in Details. The CLI explanation is unchanged.
 
 Not exercised: real models, real recordings, a signed app, VoiceOver or a person's review. No accuracy claim follows from synthetic vectors.
+
+## Comparison for review, policy slice (speaker review item 9, December 31, 2026)
+
+Domain and Application only: no extraction, run storage, screen or command. The rules are described under [comparison for review](speaker-recognition.md#comparison-for-review).
+
+Written but **not compiled or run** by their author: domain tests `review_*` and `a_later_review_uses_newly_verified_and_cross_meeting_clips`, and the database test `review_comparison_reads_verified_clips_and_saves_nothing`. Vectors are synthetic. No model ran, and no accuracy claim follows.

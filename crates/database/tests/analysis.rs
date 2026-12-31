@@ -1058,6 +1058,78 @@ async fn after_stop_analysis_failure_can_resume_through_finalization() {
     );
 }
 #[tokio::test]
+async fn review_comparison_reads_verified_clips_and_saves_nothing() {
+    let f = Fixture::new(false, true).await;
+    let db = f.tmp.path().join("db");
+    let speakers = SpeakerService::new(
+        f.store.clone(),
+        f.store.clone(),
+        f.store.clone(),
+        f.engine.clone(),
+        f.models.clone(),
+        f.store.clone(),
+        Arc::new(jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(&db)),
+        Arc::new(LocalAudioIdentity),
+    );
+    f.store
+        .create_profile(&SpeakerProfile {
+            id: "fixture-person".into(),
+            name: "Synthetic identity".into(),
+            created_at: now(),
+        })
+        .await
+        .unwrap();
+    let mut reference = voice("first", "r", "system", [1., 0.]);
+    reference.track_id = "system".into();
+    reference.model = "wespeaker-voxceleb-resnet34".into();
+    f.store.enroll(&reference).await.unwrap();
+    let input = |start_ms: i64, track: &str| CompareForReviewInput {
+        recording_id: "r".into(),
+        track_id: track.into(),
+        start_ms,
+        end_ms: start_ms + 4000,
+        embedding: EmbeddingOutput {
+            model: "wespeaker-voxceleb-resnet34".into(),
+            revision: "1".into(),
+            vector: vec![0.8, 0.6],
+            metrics: json!({}),
+        },
+    };
+    let later = speakers
+        .compare_for_review(input(4000, "system"))
+        .await
+        .unwrap();
+    assert_eq!(later.unresolved, None);
+    assert_eq!(
+        later.decision.suggested_profile.as_deref(),
+        Some("fixture-person")
+    );
+    let same = speakers
+        .compare_for_review(input(0, "system"))
+        .await
+        .unwrap();
+    assert_eq!(same.unresolved, Some(ReviewUnresolved::ReferencesExcluded));
+    assert_eq!(
+        speakers
+            .compare_for_review(input(0, "absent"))
+            .await
+            .unwrap_err()
+            .kind(),
+        "not_found"
+    );
+    assert!(f.store.suggestions(None).await.unwrap().is_empty());
+    assert_eq!(f.store.examples(None).await.unwrap().len(), 1);
+    assert!(
+        f.store
+            .detail("r")
+            .await
+            .unwrap()
+            .unwrap()
+            .corrections
+            .is_empty()
+    );
+}
+#[tokio::test]
 async fn explicit_matching_can_suggest_fixture_identity_without_creating_more_examples() {
     let f = Fixture::new(false, true).await;
     f.store
