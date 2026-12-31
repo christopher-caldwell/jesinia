@@ -103,11 +103,22 @@ pub(super) fn date_label(raw: &str) -> String {
         })
         .unwrap_or_else(|_| display::when(raw))
 }
-fn voice_color(id: &str) -> u32 {
+pub(super) fn voice_color(id: &str) -> u32 {
     [0x91b6ff, 0xc4a7ec, 0x90d0b1, 0xe5bc7c, 0xefabab, 0x92cdd4][id
         .bytes()
         .fold(0usize, |sum, b| sum.wrapping_add(b as usize))
         % 6]
+}
+
+pub(super) fn speech_is_playable(detail: &reader::Document, index: usize) -> bool {
+    let segment = &detail.segments[index];
+    let recorded = jesinia_application::playback::recording_interval(segment).is_some();
+    let local = detail.timing_confidence(index) == "source_local_only";
+    detail.tracks.iter().any(|track| {
+        track.available
+            && ((recorded && track.meeting_offset_ms().is_some())
+                || (local && segment.track_id.as_ref() == Some(&track.id)))
+    })
 }
 
 impl Workbench {
@@ -746,7 +757,12 @@ impl Workbench {
             cx,
         );
     }
-    fn play_speech(&mut self, recording: String, segment: String, cx: &mut Context<Self>) {
+    pub(super) fn play_speech(
+        &mut self,
+        recording: String,
+        segment: String,
+        cx: &mut Context<Self>,
+    ) {
         if self.detail.as_ref().is_some_and(|detail| {
             detail
                 .tracks
@@ -1560,6 +1576,12 @@ impl Workbench {
     }
     fn transcript_view(&self, detail: &reader::Document, cx: &mut Context<Self>) -> Div {
         let segments = &self.reader_matches;
+        let reading = self.showing_reading();
+        let shown_matches = if reading {
+            &self.paragraph_matches
+        } else {
+            segments
+        };
         let toolbar = div()
             .flex_shrink_0()
             .px_5()
@@ -1574,22 +1596,34 @@ impl Workbench {
             .flex_wrap()
             .items_center()
             .gap_2()
+            .child(self.transcript_modes(cx))
             .child(
-                caption(match (segments.len(), self.transcript_query.is_empty()) {
-                    (0, _) => "No matching speech".into(),
-                    (1, true) => "1 segment".into(),
-                    (count, true) => format!("{count} segments · All sources"),
-                    (1, false) => "1 matching segment".into(),
-                    (count, false) => format!("{count} matching segments"),
+                caption(if reading {
+                    match (shown_matches.len(), self.transcript_query.is_empty()) {
+                        (0, _) => "No matching paragraphs".into(),
+                        (1, true) => "1 paragraph".into(),
+                        (count, true) => format!("{count} paragraphs · All sources"),
+                        (1, false) => "1 matching paragraph".into(),
+                        (count, false) => format!("{count} matching paragraphs"),
+                    }
+                } else {
+                    match (shown_matches.len(), self.transcript_query.is_empty()) {
+                        (0, _) => "No matching speech".into(),
+                        (1, true) => "1 segment".into(),
+                        (count, true) => format!("{count} segments · All sources"),
+                        (1, false) => "1 matching segment".into(),
+                        (count, false) => format!("{count} matching segments"),
+                    }
                 })
                 .flex_1(),
             )
             .when(
-                !detail.word_attributions.is_empty()
-                    || detail
-                        .attributions
-                        .iter()
-                        .any(|a| a.overlapping_source_audio),
+                !reading
+                    && (!detail.word_attributions.is_empty()
+                        || detail
+                            .attributions
+                            .iter()
+                            .any(|a| a.overlapping_source_audio)),
                 |row| {
                     row.child(
                         quiet(
@@ -1609,35 +1643,40 @@ impl Workbench {
                 },
             )
             .children(self.follow_control(cx));
-        let indices = std::rc::Rc::clone(segments);
-        let weak = cx.entity().downgrade();
-        let recording_id = detail.recording.id.clone();
-        let content = list(self.reader_list.clone(), move |i, _, cx| {
-            weak.update(cx, |this, cx| {
-                let Some(detail) = this
-                    .detail
-                    .as_ref()
-                    .filter(|d| d.recording.id == recording_id)
-                else {
-                    return div().into_any_element();
-                };
-                let Some(index) = indices.get(i) else {
-                    return div().into_any_element();
-                };
-                let Some(segment) = detail.segments.get(*index) else {
-                    return div().into_any_element();
-                };
-                div()
-                    .w_full()
-                    .px_5()
-                    .child(this.transcript_row(detail, segment, *index, cx))
-                    .into_any_element()
+        let content = if reading {
+            self.reading_content(detail, cx)
+        } else {
+            let indices = std::rc::Rc::clone(segments);
+            let weak = cx.entity().downgrade();
+            let recording_id = detail.recording.id.clone();
+            list(self.reader_list.clone(), move |i, _, cx| {
+                weak.update(cx, |this, cx| {
+                    let Some(detail) = this
+                        .detail
+                        .as_ref()
+                        .filter(|d| d.recording.id == recording_id)
+                    else {
+                        return div().into_any_element();
+                    };
+                    let Some(index) = indices.get(i) else {
+                        return div().into_any_element();
+                    };
+                    let Some(segment) = detail.segments.get(*index) else {
+                        return div().into_any_element();
+                    };
+                    div()
+                        .w_full()
+                        .px_5()
+                        .child(this.transcript_row(detail, segment, *index, cx))
+                        .into_any_element()
+                })
+                .unwrap_or_else(|_| div().into_any_element())
             })
-            .unwrap_or_else(|_| div().into_any_element())
-        })
-        .flex_1()
-        .min_h_0()
-        .pb_5();
+            .flex_1()
+            .min_h_0()
+            .pb_5()
+            .into_any_element()
+        };
         let mut rows = div()
             .id("transcript-reader")
             .debug_selector(|| "current-reader-body".into())
@@ -1652,7 +1691,7 @@ impl Workbench {
             .min_h_0()
             .flex()
             .flex_col();
-        if self.show_timing_details && !detail.word_attributions.is_empty() {
+        if !reading && self.show_timing_details && !detail.word_attributions.is_empty() {
             rows = rows.child(caption("Original estimated word timing is separate from your corrections. Unknown words remain unattributed.").px_5().py_3());
         }
         rows = rows.children(self.suggestion_summary(detail, cx));
@@ -1683,7 +1722,12 @@ impl Workbench {
                     ),
             );
         }
-        if !segments.is_empty() {
+        let has_matches = if reading {
+            !self.paragraph_matches.is_empty()
+        } else {
+            !segments.is_empty()
+        };
+        if has_matches {
             rows = rows.child(content);
         }
         if detail.segments.is_empty()
@@ -1813,7 +1857,7 @@ impl Workbench {
                     ));
             }
             rows = rows.child(next);
-        } else if segments.is_empty() {
+        } else if !has_matches {
             rows = rows.child(
                 div()
                     .py_8()
@@ -1928,13 +1972,8 @@ impl Workbench {
             )
             .when(confirmed, |row| row.child(status_tag("Confirmed", SUCCESS)))
             .when(!names_source, |row| row.child(caption(source)));
-        let recorded = jesinia_application::playback::recording_interval(segment).is_some();
         let local = detail.timing_confidence(index) == "source_local_only";
-        let can_play_speech = detail.tracks.iter().any(|track| {
-            track.available
-                && ((recorded && track.meeting_offset_ms().is_some())
-                    || (local && segment.track_id.as_ref() == Some(&track.id)))
-        });
+        let can_play_speech = speech_is_playable(detail, index);
         let time_text = if local {
             "Source only".into()
         } else {
@@ -2088,11 +2127,11 @@ impl Workbench {
             .py_3()
             .border_b_1()
             .border_color(rgb(BORDER))
-            .when(is_microphone, |row| row.bg(rgb(0x242932)))
+            .when(is_microphone, |row| row.bg(rgb(MICROPHONE_TINT)))
             .when(
                 self.conversation.active_row == Some(index)
                     || self.revealed_segment.as_ref() == Some(&segment.id),
-                |row| row.bg(rgb(0x23394A)),
+                |row| row.bg(rgb(PLAYING_TINT)),
             )
             .child(
                 div()

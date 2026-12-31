@@ -301,6 +301,9 @@ struct Workbench {
     transcript_find: Entity<InputState>,
     transcript_query: String,
     reader_list: ListState,
+    transcript_mode: reader::TranscriptMode,
+    paragraph_list: ListState,
+    paragraph_matches: std::rc::Rc<Vec<usize>>,
     reader_editor_focus: FocusHandle,
     /// Transcript rows constructed, for virtualization checks.
     #[cfg(test)]
@@ -1013,6 +1016,9 @@ impl Workbench {
         self.dismiss_transcript_overlay();
         self.reader_matches = Default::default();
         self.reader_list.reset(0);
+        self.paragraph_matches = Default::default();
+        self.paragraph_list.reset(0);
+        self.reset_paragraph_rows(true);
         self.cluster_review = None;
         self.selected_clusters.clear();
         self.suggestions.clear();
@@ -2652,6 +2658,9 @@ fn prepare_desktop(
                             // Find resets the list on every edit. Measure visible rows and
                             // overscan only, keeping variable heights for wrapped segments.
                             reader_list: ListState::new(0, ListAlignment::Top, px(300.)),
+                            transcript_mode: reader::TranscriptMode::Segments,
+                            paragraph_list: ListState::new(0, ListAlignment::Top, px(300.)),
+                            paragraph_matches: Default::default(),
                             reader_editor_focus,
                             #[cfg(test)]
                             rows_built: Default::default(),

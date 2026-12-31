@@ -222,6 +222,241 @@ fn long_transcript_is_one_continuous_list_that_keeps_its_place() {
 }
 
 #[test]
+fn reading_mode_groups_sources_and_keeps_shared_position() {
+    use jesinia_domain::{AudioTrack, SpeakerInterval, TrackKind, reconciliation::reconcile};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let bridge = helper(root);
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    fixture_library(root, &runtime);
+    runtime.block_on(async {
+        let store = SqliteStore::new(open_existing(&root.join("jesinia.db")).await.unwrap());
+        store.import(&transcript(ID, ROWS)).await.unwrap();
+    });
+    let reservation =
+        jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, root)
+            .unwrap();
+    let (_events, launch) = prepare_desktop(
+        root.to_path_buf(),
+        runtime.clone(),
+        reservation,
+        #[cfg(feature = "performance")]
+        None,
+        #[cfg(not(feature = "performance"))]
+        (),
+        bridge.into(),
+        None,
+        false,
+    )
+    .unwrap();
+    let cx = context();
+    let _release = crate::lifecycle::desktop_tests::release_on_drop(&cx);
+    cx.update(|cx| launch(cx, false));
+    let (window, view) = cx.update(|cx| {
+        let desktop = cx.global::<Desktop>();
+        (desktop.window, desktop.view.clone())
+    });
+    let mut visual = VisualTestContext::from_window(window, &cx);
+    visual.simulate_resize(gpui::size(px(1100.), px(760.)));
+    cx.update(|cx| view.update(cx, |view, cx| view.open_recording(ID.into(), cx)));
+    until(&cx, |_| {
+        cx.update(|cx| {
+            let view = view.read(cx);
+            view.detail.is_some() && !view.busy()
+        })
+    });
+
+    let mut detail = cx.update(|cx| (**view.read(cx).detail.as_ref().unwrap()).clone());
+    let track = |id: &str, kind: TrackKind| AudioTrack {
+        id: id.into(),
+        recording_id: ID.into(),
+        kind,
+        path: "fixture".into(),
+        start_offset_ms: Some(0),
+        sample_rate: Some(16000),
+        duration_ms: Some(ROWS as i64 * 2000),
+        available: true,
+        size_bytes: None,
+        modified_unix_ms: None,
+        provenance: serde_json::json!({}),
+    };
+    detail.tracks = vec![
+        track("system", TrackKind::System),
+        track("mic", TrackKind::Microphone),
+    ];
+    for (index, segment) in detail.segments.iter_mut().enumerate() {
+        segment.track_id = Some(
+            if (index / 2) % 2 == 0 {
+                "system"
+            } else {
+                "mic"
+            }
+            .into(),
+        );
+        segment.run_id = "run".into();
+        segment.speaker_claim = None;
+        segment.start_ms = Some(index as i64 * 2000);
+        segment.end_ms = Some(index as i64 * 2000 + 1800);
+        segment.text = format!("Row {index} words.");
+        segment.evidence = serde_json::json!({});
+    }
+    let intervals: Vec<_> = (0..ROWS / 2)
+        .filter(|pair| pair % 2 == 0)
+        .map(|pair| {
+            let first = pair * 2;
+            SpeakerInterval {
+                start_ms: first as i64 * 2000,
+                end_ms: (first + 1) as i64 * 2000 + 1800,
+                speaker: "system:SPEAKER_00".into(),
+                track_id: Some("system".into()),
+            }
+        })
+        .collect();
+    detail.attributions = reconcile(&detail.segments, &intervals);
+    detail.corrections.clear();
+    detail.word_attributions.clear();
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.detail = Some(crate::reader::Document::new(detail));
+            view.refresh_reader_matches();
+            cx.notify();
+        })
+    });
+    let draw = |visual: &mut VisualTestContext| {
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let query = |visual: &mut VisualTestContext, text: &str| {
+        visual.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.transcript_query = text.into();
+                view.refresh_reader_matches();
+                cx.notify();
+            })
+        });
+        draw(visual);
+    };
+
+    draw(&mut visual);
+    assert_eq!(cx.update(|cx| view.read(cx).reader_list.item_count()), ROWS);
+    assert_eq!(
+        cx.update(|cx| view.read(cx).paragraph_list.item_count()),
+        ROWS / 2
+    );
+
+    // Segments is the default; a segment inside a grouped paragraph maps to
+    // that paragraph when Reading opens.
+    visual.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.show_reader_row(125);
+            cx.notify();
+        })
+    });
+    draw(&mut visual);
+    assert_eq!(
+        cx.update(|cx| view.read(cx).reader_list.logical_scroll_top().item_ix),
+        125
+    );
+    click(&mut visual, "reading-view");
+    draw(&mut visual);
+    assert_eq!(
+        cx.update(|cx| view.read(cx).paragraph_list.logical_scroll_top().item_ix),
+        62
+    );
+    let paragraph = bounds(&mut visual, "reading-paragraph-62");
+    assert!(paragraph.top() >= px(0.));
+    bounds(&mut visual, "paragraph-text-62");
+    bounds(&mut visual, "play-paragraph-62");
+
+    // Search filters paragraphs through the same corrected text, and clearing
+    // it returns to the start of the Reading list.
+    query(&mut visual, "row 125 words");
+    assert_eq!(cx.update(|cx| view.read(cx).paragraph_list.item_count()), 1);
+    assert_eq!(
+        cx.update(|cx| view.read(cx).paragraph_matches.to_vec()),
+        vec![62]
+    );
+    bounds(&mut visual, "paragraph-text-62");
+    // The same search filter and its position carry across the mode switch.
+    click(&mut visual, "segments-view");
+    draw(&mut visual);
+    assert_eq!(cx.update(|cx| view.read(cx).reader_list.item_count()), 1);
+    assert_eq!(
+        cx.update(|cx| view.read(cx).reader_list.logical_scroll_top().item_ix),
+        0
+    );
+    click(&mut visual, "reading-view");
+    draw(&mut visual);
+    assert_eq!(cx.update(|cx| view.read(cx).paragraph_list.item_count()), 1);
+    assert_eq!(
+        cx.update(|cx| view.read(cx).paragraph_list.logical_scroll_top().item_ix),
+        0
+    );
+    bounds(&mut visual, "paragraph-text-62");
+    query(&mut visual, "not present");
+    assert_eq!(cx.update(|cx| view.read(cx).paragraph_list.item_count()), 0);
+    assert!(visual.debug_bounds("paragraph-text-62").is_none());
+    query(&mut visual, "");
+    assert_eq!(
+        cx.update(|cx| view.read(cx).paragraph_list.item_count()),
+        ROWS / 2
+    );
+    assert_eq!(
+        cx.update(|cx| view.read(cx).paragraph_list.logical_scroll_top().item_ix),
+        0
+    );
+
+    // A paragraph maps back to its first segment when Segments opens again.
+    visual.update(|_, cx| {
+        view.update(cx, |view, _| view.show_paragraph_row(62));
+    });
+    draw(&mut visual);
+    click(&mut visual, "segments-view");
+    draw(&mut visual);
+    assert_eq!(
+        cx.update(|cx| view.read(cx).reader_list.logical_scroll_top().item_ix),
+        124
+    );
+    click(&mut visual, "reading-view");
+    draw(&mut visual);
+    assert_eq!(
+        cx.update(|cx| view.read(cx).paragraph_list.logical_scroll_top().item_ix),
+        62
+    );
+
+    // Playback follow finds the paragraph containing the active segment.
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.conversation.active_row = Some(241);
+            view.reveal_playing_row();
+            cx.notify();
+        })
+    });
+    draw(&mut visual);
+    assert_eq!(
+        cx.update(|cx| view.read(cx).paragraph_list.logical_scroll_top().item_ix),
+        120
+    );
+
+    // Wheel scrolling in Reading suspends playback follow just as in Segments.
+    cx.update(|cx| {
+        view.update(cx, |view, _| {
+            view.conversation.running = true;
+        })
+    });
+    let body = cx.update(|cx| view.read(cx).paragraph_list.viewport_bounds());
+    visual.simulate_event(ScrollWheelEvent {
+        position: body.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-120.))),
+        modifiers: Modifiers::none(),
+        ..Default::default()
+    });
+    draw(&mut visual);
+    assert!(!cx.update(|cx| view.read(cx).conversation.following()));
+}
+
+#[test]
 fn source_qualified_speakers_and_reasons_fit_narrow_readers() {
     use jesinia_domain::{AudioTrack, SpeakerInterval, TrackKind, reconciliation::reconcile};
     let fixture = tempfile::tempdir().unwrap();
