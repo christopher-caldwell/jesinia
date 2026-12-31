@@ -55,11 +55,9 @@ While an update installs, the window shows only its progress message, so these s
 installing reason. Page buttons that lead nowhere are hidden. Out-of-date previews are closed
 with a message and nothing is left disabled.
 
-Left as they were:
-
-- `Preview by age` checks its number on click and answers with a message.
-- `Check due recordings` stays enabled. It does nothing until a maintenance report shows enabled,
-  expiring rules.
+`Check due recordings` becomes available when maintenance reports that automatic retention
+is enabled and has expiring rules. Until then, the tooltip explains whether to save an
+expiring rule or wait for maintenance to catch up.
 
 ## Exceptions
 
