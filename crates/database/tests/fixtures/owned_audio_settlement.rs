@@ -73,6 +73,7 @@ async fn exact_settlement_reopens_and_preserves_content_and_payloads() {
                 batch: None,
             },
             0,
+            None,
         )
         .await
         .unwrap();

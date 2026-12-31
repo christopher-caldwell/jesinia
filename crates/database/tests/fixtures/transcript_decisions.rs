@@ -56,7 +56,8 @@ async fn correction(
                     created_at: "fixture".into(),
                     batch: None,
                 },
-                revision
+                revision,
+                None
             )
             .await
             .unwrap()
@@ -121,17 +122,26 @@ async fn populated_0012_upgrade_then_discard_accept_restore_and_reopen() {
         .import(&available_bundle("saved", &["mic", "sys"], true))
         .await
         .unwrap();
-    correction(&store, "saved-import", 0, "text", Some("edited original")).await;
-    correction(
-        &store,
-        "saved-import",
-        1,
-        "unknown",
-        Some("edited original"),
-    )
-    .await;
-    correction(&store, "saved-import", 2, "text", Some("undo me")).await;
-    correction(&store, "saved-import", 3, "undo", Some("edited original")).await;
+    for (revision, action, text) in [
+        (0, "text", "edited original"),
+        (1, "unknown", "edited original"),
+        (2, "text", "undo me"),
+        (3, "undo", "edited original"),
+    ] {
+        seed_correction(
+            &pool,
+            &Correction {
+                id: format!("saved-import-correction-{revision}"),
+                segment_id: "saved-import".into(),
+                profile_id: None,
+                replacement_text: Some(text.into()),
+                action: action.into(),
+                created_at: "fixture".into(),
+                batch: None,
+            },
+        )
+        .await;
+    }
     let a = ready(
         &store,
         "saved",

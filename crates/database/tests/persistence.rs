@@ -119,6 +119,7 @@ async fn unmarked_completion_retains_evidence_without_replacing_import_or_correc
             batch: None,
         },
         0,
+        None,
     )
     .await
     .unwrap();
@@ -217,7 +218,7 @@ async fn concurrent_corrections_compare_and_append() {
     let mut other = c.clone();
     other.id = "b".into();
     other.replacement_text = Some("two".into());
-    let (a, b) = tokio::join!(store.correct(&c, 0), store.correct(&other, 0));
+    let (a, b) = tokio::join!(store.correct(&c, 0, None), store.correct(&other, 0, None));
     assert_ne!(a.unwrap(), b.unwrap());
     assert_eq!(store.corrections("segment").await.unwrap().len(), 1);
 }
@@ -386,7 +387,8 @@ async fn teaching_from_a_current_assigned_turn_requires_exact_reviewed_audio() {
         service.teach_turn(input).await,
         Err(TeachSpeakerTurnError::Conflict(_))
     ));
-    assert_eq!(service.examples(Some(&person.id)).await.unwrap().len(), 1);
+    // Undoing the assignment retires what was taught from it.
+    assert!(service.examples(Some(&person.id)).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -2974,6 +2976,7 @@ async fn storage_preview_only_admits_old_owned_completed_scratch_without_losing_
                         batch: None,
                     },
                     0,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -3547,6 +3550,7 @@ async fn regression_library_search_must_find_corrected_current_text() {
             batch: None,
         },
         0,
+        None,
     )
     .await
     .unwrap();
@@ -3966,6 +3970,7 @@ async fn coordinated_transcription_publishes_all_sources_together_and_search_ign
             batch: None,
         },
         0,
+        None,
     )
     .await
     .unwrap();
@@ -3981,6 +3986,7 @@ async fn coordinated_transcription_publishes_all_sources_together_and_search_ign
             batch: None,
         },
         1,
+        None,
     )
     .await
     .unwrap();
@@ -4242,3 +4248,6 @@ async fn example_counts_group_by_person_and_distinct_recording() {
     assert!(store.remove_example("4").await.unwrap());
     assert_eq!(store.example_counts().await.unwrap(), [counted("a", 2, 1)]);
 }
+
+#[path = "fixtures/example_sources.rs"]
+mod example_sources;

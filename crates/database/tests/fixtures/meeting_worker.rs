@@ -847,6 +847,7 @@ async fn first_publication_survives_checkpoint_loss_and_restarts_assistance_only
                         batch: None,
                     },
                     0,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -1314,6 +1315,7 @@ async fn correction_during_finalization_keeps_the_candidate_stale_and_provider_i
                 batch: None,
             },
             0,
+            None,
         )
         .await
         .unwrap();
@@ -1424,7 +1426,8 @@ async fn finalization_replays_exact_acceptance_after_edit_restore_or_supersessio
                                 created_at: jesinia_application::now(),
                                 batch: None,
                             },
-                            0
+                            0,
+                            None
                         )
                         .await
                         .unwrap()

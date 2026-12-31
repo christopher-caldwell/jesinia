@@ -1608,3 +1608,7 @@ Not exercised: real models, real recordings, a signed app, VoiceOver or a person
 Domain and Application only: no extraction, run storage, screen or command. The rules are described under [comparison for review](speaker-recognition.md#comparison-for-review).
 
 The integration run passed 22 recognition tests and three database tests. Synthetic vectors covered repeated and overlapping clips in different input orders, source alignment, self-matches, conflicting names, ties, a stranger and a later pass with new evidence. The database check found no new suggestion, correction or voice example after comparison. No real model or personal recording was used. Reimporting the same audio under another recording ID can still count as independent evidence if its vectors differ.
+
+## Taught evidence follows its speaker decision (December 31, 2026)
+
+Backend only; see [teaching integrity](teaching-integrity.md). Schema 29. Synthetic SQLite tests cover reopen, duplicates, hand verification, rebuild, reassign, unknown, reject, undo, source-label undo, comparison undo, unrelated and text edits, and stale and refused writes. The full workspace suite (770 passed, 9 ignored) and Clippy with warnings denied passed; CLI tests used a locally built native helper. No UI, native app, real model, real recording or upgrade of a real library was exercised.

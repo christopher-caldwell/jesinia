@@ -131,13 +131,14 @@ impl ReviewedCorrectionStore<Unit> for EnrollmentWrites {
         unit: &mut Unit,
         correction: &Correction,
         expected_revision: usize,
+        attributed: Option<&str>,
     ) -> Result<bool, PersistenceError> {
         if let Some(barrier) = &self.hold_correction {
             barrier.entered.notify_one();
             barrier.resume.notified().await;
         }
         self.store
-            .insert_held_correction(unit, correction, expected_revision)
+            .insert_held_correction(unit, correction, expected_revision, attributed)
             .await
     }
 }
@@ -229,12 +230,23 @@ impl RecordingEnrollmentStore<Unit> for EnrollmentWrites {
         self.store.held_examples(unit).await
     }
 
+    async fn held_example_source(
+        &self,
+        unit: &mut Unit,
+        id: &str,
+    ) -> Result<Option<Option<ExampleSource>>, PersistenceError> {
+        self.store.held_example_source(unit, id).await
+    }
+
     async fn insert_recording_example(
         &self,
         unit: &mut Unit,
         example: &VoiceExample,
+        source: Option<&ExampleSource>,
     ) -> Result<VoiceExample, PersistenceError> {
-        self.store.insert_recording_example(unit, example).await
+        self.store
+            .insert_recording_example(unit, example, source)
+            .await
     }
 }
 

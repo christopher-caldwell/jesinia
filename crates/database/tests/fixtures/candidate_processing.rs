@@ -129,6 +129,7 @@ async fn imported_retranscription_and_bounded_source_keep_title_corrections_sear
                 batch: None,
             },
             0,
+            None,
         )
         .await
         .unwrap();
@@ -296,6 +297,7 @@ async fn changed_selection_stages_late_output_and_invalid_preflight_leaves_slot_
                 batch: None,
             },
             0,
+            None,
         )
         .await
         .unwrap();

@@ -1,9 +1,9 @@
 use super::*;
 use async_trait::async_trait;
 use jesinia_application::speakers::{
-    EnrollmentTransactions, EnrollmentUnit, RecordingEnrollmentStore, ReviewedCorrectionStore,
-    SpeakerQueries, SpeakerSuggestion, SpeakerWrites, SuggestionDecisionStore,
-    SuggestionResolution, VoiceExampleCount,
+    EnrollmentTransactions, EnrollmentUnit, ExampleSource, RecordingEnrollmentStore,
+    ReviewedCorrectionStore, SpeakerQueries, SpeakerSuggestion, SpeakerWrites,
+    SuggestionDecisionStore, SuggestionResolution, VoiceExampleCount,
 };
 #[async_trait]
 impl SpeakerQueries for SqliteStore {
@@ -115,7 +115,7 @@ impl SpeakerWrites for SqliteStore {
     }
     async fn enroll(&self, e: &VoiceExample) -> Result<(), PersistenceError> {
         let mut db = self.pool.acquire().await.map_err(PersistenceError::new)?;
-        insert_example(&mut db, e).await.map(|_| ())
+        insert_example(&mut db, e, None).await.map(|_| ())
     }
     async fn remove_example(&self, id: &str) -> Result<bool, PersistenceError> {
         Ok(sqlx::query_file!("src/speakers/remove_example.sql", id)
@@ -129,21 +129,16 @@ impl SpeakerWrites for SqliteStore {
         &self,
         c: &Correction,
         expected_revision: usize,
+        attributed: Option<&str>,
     ) -> Result<bool, PersistenceError> {
-        let expected_revision = expected_revision as i64;
-        let data = encode(c)?;
-        let result = sqlx::query_file!(
-            "src/speakers/correct.sql",
-            c.id,
-            c.segment_id,
-            c.profile_id,
-            data,
-            expected_revision
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(PersistenceError::new)?;
-        Ok(result.rows_affected() > 0)
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(PersistenceError::new)?;
+        let saved = append_correction(&mut transaction, c, expected_revision, attributed).await?;
+        transaction.commit().await.map_err(PersistenceError::new)?;
+        Ok(saved)
     }
 }
 
@@ -282,13 +277,39 @@ impl RecordingEnrollmentStore<SqliteEnrollmentUnit> for SqliteStore {
         example_records(&mut unit.transaction, None).await
     }
 
+    async fn held_example_source(
+        &self,
+        unit: &mut SqliteEnrollmentUnit,
+        id: &str,
+    ) -> Result<Option<Option<ExampleSource>>, PersistenceError> {
+        Ok(sqlx::query_file!("src/speakers/example_source.sql", id)
+            .fetch_optional(&mut *unit.transaction)
+            .await
+            .map_err(PersistenceError::new)?
+            .map(|row| {
+                row.source_segment_id.zip(row.source_decision_id).map(
+                    |(segment_id, decision_id)| ExampleSource {
+                        segment_id,
+                        decision_id,
+                    },
+                )
+            }))
+    }
+
     async fn insert_recording_example(
         &self,
         unit: &mut SqliteEnrollmentUnit,
         example: &VoiceExample,
+        source: Option<&ExampleSource>,
     ) -> Result<VoiceExample, PersistenceError> {
-        if insert_example(&mut unit.transaction, example).await? {
+        if insert_example(&mut unit.transaction, example, source).await? {
             return Ok(example.clone());
+        }
+        if source.is_none() {
+            sqlx::query_file!("src/speakers/detach_example_source.sql", example.id)
+                .execute(&mut *unit.transaction)
+                .await
+                .map_err(PersistenceError::new)?;
         }
         let data = sqlx::query_file_scalar!("src/speakers/example_by_id.sql", example.id)
             .fetch_one(&mut *unit.transaction)
@@ -312,21 +333,9 @@ impl ReviewedCorrectionStore<SqliteEnrollmentUnit> for SqliteStore {
         unit: &mut SqliteEnrollmentUnit,
         c: &Correction,
         expected_revision: usize,
+        attributed: Option<&str>,
     ) -> Result<bool, PersistenceError> {
-        let data = encode(c)?;
-        let expected_revision = expected_revision as i64;
-        let result = sqlx::query_file!(
-            "src/speakers/correct.sql",
-            c.id,
-            c.segment_id,
-            c.profile_id,
-            data,
-            expected_revision
-        )
-        .execute(&mut *unit.transaction)
-        .await
-        .map_err(PersistenceError::new)?;
-        Ok(result.rows_affected() == 1)
+        append_correction(&mut unit.transaction, c, expected_revision, attributed).await
     }
 }
 
@@ -376,16 +385,56 @@ async fn enrollment_track(
         .transpose()
 }
 
+/// The caller's transaction keeps the appended correction and the evidence it
+/// retires together.
+async fn append_correction(
+    db: &mut sqlx::SqliteConnection,
+    c: &Correction,
+    expected_revision: usize,
+    attributed: Option<&str>,
+) -> Result<bool, PersistenceError> {
+    let data = encode(c)?;
+    let expected_revision = expected_revision as i64;
+    let result = sqlx::query_file!(
+        "src/speakers/correct.sql",
+        c.id,
+        c.segment_id,
+        c.profile_id,
+        data,
+        expected_revision
+    )
+    .execute(&mut *db)
+    .await
+    .map_err(PersistenceError::new)?;
+    if result.rows_affected() != 1 {
+        return Ok(false);
+    }
+    sqlx::query_file!(
+        "src/speakers/retire_linked_examples.sql",
+        c.segment_id,
+        attributed
+    )
+    .execute(db)
+    .await
+    .map_err(PersistenceError::new)?;
+    Ok(true)
+}
+
 async fn insert_example(
     db: &mut sqlx::SqliteConnection,
     example: &VoiceExample,
+    source: Option<&ExampleSource>,
 ) -> Result<bool, PersistenceError> {
     let data = encode(example)?;
+    let segment_id = source.map(|source| source.segment_id.as_str());
+    let decision_id = source.map(|source| source.decision_id.as_str());
     let result = sqlx::query_file!(
         "src/speakers/enroll.sql",
         example.id,
         example.profile_id,
-        data
+        data,
+        segment_id,
+        decision_id
     )
     .execute(db)
     .await
