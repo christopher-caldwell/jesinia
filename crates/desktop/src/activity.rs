@@ -244,7 +244,8 @@ impl Workbench {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    // A glob import would bring `gpui::test` through `main`, shadowing `#[test]`.
+    use super::{Activity, DictationStatus, MeetingStatus};
     use crate::ui::{MUTED, SUCCESS, WARNING};
 
     fn activity(dictation: DictationStatus, needs_setup: bool) -> Activity {
@@ -264,7 +265,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn incomplete_dictation_setup_is_yellow_and_ready_off_is_muted() {
         let incomplete = activity(DictationStatus::Off, true);
         assert_eq!(incomplete.dictation_status_color(), WARNING);

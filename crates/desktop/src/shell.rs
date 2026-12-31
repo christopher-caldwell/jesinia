@@ -325,6 +325,11 @@ impl Workbench {
             || recovery.is_some()
             || diagnostic.is_some()
             || status_line.is_some();
+        // The error banner already offers Details while this row is collapsed.
+        let offer_details = has_details
+            && (self.show_status_details
+                || activity.capture_attention
+                || (recovery.is_none() && diagnostic.is_none()));
         // A short window has one status row, so playback's stop action joins it.
         let short = self.short_window;
         let playing = self.playback_abort.is_some();
@@ -373,12 +378,16 @@ impl Workbench {
                     .gap_2()
                     .child(div().size(px(6.)).rounded_full().bg(rgb(color)))
                     .child(
+                        // The line truncates, so hovering gives the whole status.
                         div()
+                            .id("activity-message")
+                            .debug_selector(|| "activity-message".into())
                             .flex_1()
                             .min_w_0()
                             .text_size(px(11.))
                             .text_color(rgb(MUTED))
                             .truncate()
+                            .tooltip(text_tooltip(message.clone()))
                             .child(message),
                     )
                     .when(playing && short, |row| row.child(stop()))
@@ -420,7 +429,7 @@ impl Workbench {
                                 .child(pill(format!("{jobs} active"), ACCENT)),
                         )
                     })
-                    .when(has_details, |row| {
+                    .when(offer_details, |row| {
                         row.child(
                             quiet(
                                 "activity-details",

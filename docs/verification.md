@@ -1572,3 +1572,11 @@ A fully ready review offers **Delete N recordings** once. It passes the listed d
 The page then reports each recording as deleted, not deleted with a reason, unfinished or not started. An unfinished one offers its ordinary single-recording resume or cancel; nothing resumes by itself. Deleted recordings leave the list, dictation history and reader, and other selected rows stay selected. Closing an earlier review no longer writes over newer status text. There is no per-recording progress while the set runs.
 
 Automated GPUI on synthetic same-title recordings at 1240 and 560 px: Escape and navigation before the first deletion (held database writer), a pending search, late retirement, a partial stop from an injected database failure with explicit recovery, a successful two-recording run, and unrelated files and selection surviving. A blocked set has no delete button (12c1 test). Not driven on the desktop: stopping while a deletion is in flight (covered below the UI), a failed search, quitting mid-run, or a double click. Not checked by a person or with VoiceOver.
+
+## Status, tooltip and error feedback (speaker review items 1, 5, 7, 16, December 31, 2026)
+
+The static local-processing footer is gone. Shared text and blocker tooltips wrap at 200 logical pixels. Incomplete dictation setup is yellow on the Dictation page. Details appears only when it adds something to the banner or status line; an error offers one Details button until the panel is open. The truncated status line shows its full text on hover.
+
+Automated GPUI on synthetic fixtures, plus unit checks: tooltip width, wrapping and viewport bounds at 560 and 180 px wide, blocker tooltip bounds, repeated versus distinct diagnostics, dismissal, metrics-only Details, status-line hover and the dictation status colour. Desktop crate: 108 passed, 2 ignored, plus 3 startup tests. Workspace Clippy with `-D warnings` passed.
+
+Not exercised: a running signed app, native rendering by eye, VoiceOver, keyboard-only access to the full status line, or a person's review. The recovery line repeats whatever distinct status is current, which may not relate to the error.

@@ -1,7 +1,12 @@
 //! Shared status/tooltip presentation through synthetic GPUI visuals.
 use super::transcript_review_checks::{click, context};
 use super::*;
-use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, point, px, size};
+use crate::ui::text_tooltip;
+// Named imports only: a `gpui::*` glob would shadow `#[test]` with `gpui::test`.
+use gpui::{
+    Context, Entity, IntoElement, Modifiers, Render, TestAppContext, VisualTestContext, Window,
+    div, point, prelude::*, px, size,
+};
 use std::time::Duration;
 
 struct TooltipHarness(&'static str);
@@ -56,23 +61,25 @@ fn assert_tooltip_geometry(
         "{selector}: tooltip {tooltip:?} escaped viewport {viewport:?}"
     );
     assert!(
-        tooltip.size.height > px(20.),
+        tooltip.size.height > px(36.),
         "{selector}: long text should wrap onto more than one line: {tooltip:?}"
     );
 }
 
 #[test]
 fn long_shared_tooltips_wrap_and_stay_within_the_viewport() {
-    let mut cx = context();
     let long = "Saves a snapshot of Current in the recording folder. Anyone with folder access can read it. Later actions, deletion or retention can replace or remove it.";
-    let (_, visual) = cx.add_window_view(|_, _| TooltipHarness(long));
-    for (viewport, edge) in [
+    for (viewport, position) in [
+        (size(px(560.), px(420.)), point(px(40.), px(40.))),
         (size(px(560.), px(420.)), point(px(554.), px(414.))),
         (size(px(180.), px(240.)), point(px(176.), px(236.))),
     ] {
+        // A shown tooltip keeps its anchor, so each position needs a new window.
+        let mut cx = context();
+        let (_, visual) = cx.add_window_view(|_, _| TooltipHarness(long));
         visual.simulate_resize(viewport);
         visual.update(|window, cx| window.draw(cx).clear(cx));
-        for position in [point(px(40.), px(40.)), edge] {
+        for _ in 0..2 {
             visual.simulate_mouse_move(position, None, Modifiers::none());
             visual.executor().advance_clock(Duration::from_secs(1));
             visual.run_until_parked();
@@ -137,7 +144,7 @@ fn launch_status_fixture() -> (
         let desktop = cx.global::<Desktop>();
         (desktop.window, desktop.view.clone())
     });
-    let mut visual = VisualTestContext::from_window(window, &cx);
+    let visual = VisualTestContext::from_window(window, &cx);
     visual.simulate_resize(size(px(1100.), px(900.)));
     until(&cx, |_| cx.update(|cx| !view.read(cx).busy()));
     (cx, view, visual, fixture, release)
@@ -188,9 +195,16 @@ fn duplicate_error_details_are_hidden_but_distinct_recovery_stays_private_and_av
     let recovery = "Storage inspection failed; no files changed";
     set_error(&cx, &view, &mut visual, Some(private), recovery, false);
     assert!(visual.debug_bounds("error-details").is_some());
-    assert!(visual.debug_bounds("activity-details").is_some());
+    assert!(
+        visual.debug_bounds("activity-details").is_none(),
+        "the banner already offers Details"
+    );
     click(&mut visual, "error-details");
     visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        visual.debug_bounds("activity-details").is_some(),
+        "the status row offers Hide details"
+    );
     assert!(visual.debug_bounds("activity-detail-body").is_some());
     assert!(visual.debug_bounds("error-recovery").is_some());
     assert!(visual.debug_bounds("error-diagnostic").is_some());
@@ -214,4 +228,16 @@ fn duplicate_error_details_are_hidden_but_distinct_recovery_stays_private_and_av
     click(&mut visual, "activity-details");
     visual.update(|window, cx| window.draw(cx).clear(cx));
     assert!(visual.debug_bounds("activity-detail-body").is_some());
+
+    // The truncated status line stays readable on hover.
+    let line = visual
+        .debug_bounds("activity-message")
+        .expect("status line");
+    for _ in 0..2 {
+        visual.simulate_mouse_move(line.center(), None, Modifiers::none());
+        visual.executor().advance_clock(Duration::from_secs(1));
+        visual.run_until_parked();
+    }
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(visual.debug_bounds("text-tooltip").is_some());
 }
