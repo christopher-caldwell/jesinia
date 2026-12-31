@@ -2949,3 +2949,33 @@ async fn restart_refuses_a_meeting_that_did_not_opt_in() {
     ));
     assert_eq!(f.saved_state().await, state);
 }
+
+#[tokio::test]
+async fn restart_preserves_an_unfinished_job_and_its_analysis() {
+    use jesinia_application::processing::RunWrites;
+    let (f, stale) = stale_pinned_analysis().await;
+    let mut job = f
+        .store
+        .detail("r")
+        .await
+        .unwrap()
+        .unwrap()
+        .runs
+        .into_iter()
+        .find(|run| run.configuration["meeting_analysis_id"] == stale.id)
+        .unwrap();
+    job.id = jesinia_application::new_id();
+    job.status = "running".into();
+    job.completed_at = None;
+    job.result = json!({});
+    f.store.start(&job).await.unwrap();
+    let before = f.saved_state().await;
+    let error = f.restart(&stale.id).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("a job of this analysis is unfinished"),
+        "{error}"
+    );
+    assert_eq!(f.saved_state().await, before);
+}
