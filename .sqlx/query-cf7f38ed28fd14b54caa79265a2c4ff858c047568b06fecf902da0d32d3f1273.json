@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO me_designation(singleton,profile_id)\nSELECT 1,id FROM speaker_profiles WHERE id=?1\nON CONFLICT(singleton) DO UPDATE SET profile_id=excluded.profile_id\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "cf7f38ed28fd14b54caa79265a2c4ff858c047568b06fecf902da0d32d3f1273"
+}

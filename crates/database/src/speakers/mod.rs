@@ -34,6 +34,13 @@ impl SpeakerQueries for SqliteStore {
         let mut db = self.pool.acquire().await.map_err(PersistenceError::new)?;
         profile_records(&mut db).await
     }
+    async fn me(&self) -> Result<Option<String>, PersistenceError> {
+        Ok(sqlx::query_file!("src/speakers/me.sql")
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(PersistenceError::new)?
+            .map(|row| row.profile_id))
+    }
     async fn example_counts(&self) -> Result<Vec<VoiceExampleCount>, PersistenceError> {
         sqlx::query_file!("src/speakers/example_counts.sql")
             .fetch_all(&self.pool)
@@ -112,6 +119,21 @@ impl SpeakerWrites for SqliteStore {
             .map_err(PersistenceError::new)?
             .rows_affected()
             > 0)
+    }
+    async fn mark_me(&self, id: &str) -> Result<bool, PersistenceError> {
+        Ok(sqlx::query_file!("src/speakers/mark_me.sql", id)
+            .execute(&self.pool)
+            .await
+            .map_err(PersistenceError::new)?
+            .rows_affected()
+            > 0)
+    }
+    async fn clear_me(&self, id: &str) -> Result<(), PersistenceError> {
+        sqlx::query_file!("src/speakers/clear_me.sql", id)
+            .execute(&self.pool)
+            .await
+            .map_err(PersistenceError::new)?;
+        Ok(())
     }
     async fn enroll(&self, e: &VoiceExample) -> Result<(), PersistenceError> {
         let mut db = self.pool.acquire().await.map_err(PersistenceError::new)?;

@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT profile_id FROM me_designation WHERE singleton=1\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "profile_id",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d92e15bf962400336447dcee33b2c19d2d63cd1665bf4d5588908741b871d4c7"
+}
