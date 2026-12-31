@@ -173,6 +173,54 @@ pub(super) fn unsafe_to_teach(
         .then_some(TeachingSkip::VerifiedForSomeoneElse)
 }
 
+/// Checks and saves one assignment on a held unit. The caller commits.
+pub(super) async fn assign_held<E>(
+    store: &E,
+    unit: &mut E::Unit,
+    detail: &RecordingDetail,
+    turn: &ReviewedTurn,
+    profile_id: &str,
+) -> Result<String, AssignSpeakerError>
+where
+    E: EnrollmentTransactions + ReviewedCorrectionStore<E::Unit>,
+{
+    if detail.reviewed_turn(turn.segment_id()).as_ref() != Some(turn) {
+        return Err(turn_changed());
+    }
+    if !store
+        .held_profiles(unit)
+        .await?
+        .iter()
+        .any(|profile| profile.id == profile_id)
+    {
+        return Err(AssignSpeakerError::NotFound(profile_id.into()));
+    }
+    let previous = detail
+        .corrections
+        .iter()
+        .rfind(|correction| correction.segment_id == turn.segment_id());
+    let correction = Correction {
+        id: new_id(),
+        segment_id: turn.segment_id().into(),
+        profile_id: Some(profile_id.into()),
+        replacement_text: previous.and_then(|c| c.replacement_text.clone()),
+        action: "assign".into(),
+        created_at: now(),
+        batch: None,
+    };
+    if !store
+        .insert_held_correction(unit, &correction, turn.history.len(), Some(profile_id))
+        .await?
+    {
+        return Err(turn_changed());
+    }
+    Ok(correction.id)
+}
+
+fn turn_changed() -> AssignSpeakerError {
+    AssignSpeakerError::Conflict("This turn changed after it was shown. Review it again".into())
+}
+
 /// The assignment, checked and saved by one writer.
 #[async_trait]
 pub(super) trait AssignmentWriter: Send + Sync {
@@ -195,48 +243,14 @@ where
         turn: &ReviewedTurn,
         profile_id: &str,
     ) -> Result<String, AssignSpeakerError> {
-        let changed = || {
-            AssignSpeakerError::Conflict(
-                "This turn changed after it was shown. Review it again".into(),
-            )
-        };
         let mut unit = self.begin_enrollment().await?;
         let detail = self
             .held_detail(&mut unit, turn.recording_id())
             .await?
             .ok_or_else(|| AssignSpeakerError::NotFound(turn.recording_id().into()))?;
-        if detail.reviewed_turn(turn.segment_id()).as_ref() != Some(turn) {
-            return Err(changed());
-        }
-        if !self
-            .held_profiles(&mut unit)
-            .await?
-            .iter()
-            .any(|profile| profile.id == profile_id)
-        {
-            return Err(AssignSpeakerError::NotFound(profile_id.into()));
-        }
-        let previous = detail
-            .corrections
-            .iter()
-            .rfind(|correction| correction.segment_id == turn.segment_id());
-        let correction = Correction {
-            id: new_id(),
-            segment_id: turn.segment_id().into(),
-            profile_id: Some(profile_id.into()),
-            replacement_text: previous.and_then(|c| c.replacement_text.clone()),
-            action: "assign".into(),
-            created_at: now(),
-            batch: None,
-        };
-        if !self
-            .insert_held_correction(&mut unit, &correction, turn.history.len(), Some(profile_id))
-            .await?
-        {
-            return Err(changed());
-        }
+        let correction_id = assign_held(self, &mut unit, &detail, turn, profile_id).await?;
         unit.commit().await?;
-        Ok(correction.id)
+        Ok(correction_id)
     }
 }
 
@@ -256,17 +270,29 @@ impl SpeakerService {
             .assignments
             .assign_checked(&input.turn, &input.profile_id)
             .await?;
+        Ok(self
+            .teach_named(input.turn, input.profile_id, decision_id)
+            .await)
+    }
+
+    /// The first teaching attempt for an assignment that was just saved.
+    pub(super) async fn teach_named(
+        &self,
+        turn: ReviewedTurn,
+        profile_id: String,
+        decision_id: String,
+    ) -> AssignAndTeachResult {
         let teaching = self
             .retry_teaching(&TeachingRetry {
-                turn: input.turn,
-                profile_id: input.profile_id,
+                turn,
+                profile_id,
                 decision_id: decision_id.clone(),
             })
             .await;
-        Ok(AssignAndTeachResult {
+        AssignAndTeachResult {
             correction_id: decision_id,
             teaching,
-        })
+        }
     }
 
     /// Teach from a turn already named, without naming it again. It applies only

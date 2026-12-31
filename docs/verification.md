@@ -1636,3 +1636,10 @@ Follow-up: unusable speaker detection on another source now skips teaching, matc
 Backend only: listing open suggestions, rejecting and undoing. No new SQL or schema, and no accept, teaching or screen.
 
 Database tests with synthetic vectors are written for rejection across a reopen and rerun, undo, stale choices, later edits, changed support and an 845-turn meeting. Listing reads the retained records once and returns intervals without per-turn clip evidence; rejecting checks only the chosen turn and its source. The long meeting test asserts results, not time or memory, and neither has been measured. All 14 focused rematch tests passed, along with formatting and workspace Clippy.
+
+
+## Rematch confirmation, service slice (speaker review item 9, December 31, 2026)
+
+Application only: an explicit accept or different-person answer for one candidate, using the existing single-turn assignment and teaching. No batch, screen, schema or settings.
+
+Database tests with synthetic vectors are written for accepting, choosing someone else, repeats, a newer pass, changed audio, rejection and undo, and a teaching retry. They have only been formatted, not compiled or run.

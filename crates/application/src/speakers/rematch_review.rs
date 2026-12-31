@@ -2,6 +2,8 @@
 //! suggestion is shown only while the turn would still be compared and would
 //! be compared the same way. Rejecting one records the ordinary speaker
 //! correction, so it outlasts later passes and teaches nothing.
+use super::assign_teach::assign_held;
+use super::rematch_confirm::suggestion_changed;
 use super::*;
 use std::collections::BTreeMap;
 
@@ -79,6 +81,12 @@ trait RematchReviewer: Send + Sync {
         &self,
         rejection: &RematchRejection,
     ) -> Result<(), UndoRematchRejectionError>;
+    /// Checks the suggestion and names its turn in one unit.
+    async fn assign_suggestion(
+        &self,
+        reviewed: &RematchCandidate,
+        profile_id: &str,
+    ) -> Result<(ReviewedTurn, String), ConfirmRematchError>;
 }
 
 /// The latest pass's suggestions that the retained records still support.
@@ -272,6 +280,37 @@ where
         })
     }
 
+    async fn assign_suggestion(
+        &self,
+        reviewed: &RematchCandidate,
+        profile_id: &str,
+    ) -> Result<(ReviewedTurn, String), ConfirmRematchError> {
+        // Returning before commit drops the unit, which saves nothing.
+        let mut unit = self.begin_enrollment().await?;
+        let current = open_candidates(
+            self,
+            &mut unit,
+            &reviewed.recording_id,
+            Some(&reviewed.segment_id),
+        )
+        .await?;
+        if !current
+            .open
+            .iter()
+            .any(|current| current.same_review(reviewed))
+        {
+            return Err(suggestion_changed());
+        }
+        let turn = current
+            .detail
+            .reviewed_turn(&reviewed.segment_id)
+            .ok_or_else(suggestion_changed)?;
+        let correction_id =
+            assign_held(self, &mut unit, &current.detail, &turn, profile_id).await?;
+        unit.commit().await?;
+        Ok((turn, correction_id))
+    }
+
     async fn undo_checked(
         &self,
         rejection: &RematchRejection,
@@ -383,6 +422,27 @@ impl RematchReviewService {
             return Err(reread());
         }
         self.reviewer.reject_checked(&reviewed).await
+    }
+
+    /// Names the turn if the suggestion is still as reviewed. Teaches nothing.
+    pub(super) async fn assign_reviewed(
+        &self,
+        reviewed: &RematchCandidate,
+        profile_id: &str,
+    ) -> Result<(ReviewedTurn, String), ConfirmRematchError> {
+        let current = self
+            .reviewer
+            .read(&reviewed.recording_id, Some(&reviewed.segment_id))
+            .await?;
+        if !self
+            .with_unchanged_audio(current)
+            .await
+            .iter()
+            .any(|current| current.same_review(reviewed))
+        {
+            return Err(suggestion_changed());
+        }
+        self.reviewer.assign_suggestion(reviewed, profile_id).await
     }
 
     /// Takes back a rejection that is still the turn's newest edit.

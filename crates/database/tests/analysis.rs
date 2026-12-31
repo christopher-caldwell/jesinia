@@ -4397,3 +4397,185 @@ async fn rematch_review_lists_a_long_meeting_and_rejects_one_turn() {
     assert_eq!(remaining.len(), ids.len() - 1);
     assert!(remaining.iter().all(|c| c.segment_id != chosen.segment_id));
 }
+
+fn rematch_confirm(f: &Fixture) -> RematchConfirmService {
+    RematchConfirmService::new(rematch_review(f), rematch_speakers(f))
+}
+fn answer(candidate: &RematchCandidate, profile_id: &str) -> ConfirmRematchInput {
+    ConfirmRematchInput {
+        candidate: candidate.clone(),
+        profile_id: profile_id.into(),
+        confirmed: true,
+    }
+}
+async fn open_suggestions(f: &Fixture) -> Vec<RematchCandidate> {
+    rematch_review(f).candidates("r").await.unwrap()
+}
+async fn turn_decisions(f: &Fixture, segment: &str) -> Vec<(String, Option<String>)> {
+    f.store
+        .detail("r")
+        .await
+        .unwrap()
+        .unwrap()
+        .corrections
+        .into_iter()
+        .filter(|c| c.segment_id == segment)
+        .map(|c| (c.action, c.profile_id))
+        .collect()
+}
+/// Who each verified clip from this recording belongs to.
+async fn taught_here(f: &Fixture) -> Vec<String> {
+    f.store
+        .examples(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|example| example.recording_id == "r")
+        .map(|example| example.profile_id)
+        .collect()
+}
+fn assigned(profile: &str) -> Vec<(String, Option<String>)> {
+    vec![("assign".into(), Some(profile.into()))]
+}
+
+#[tokio::test]
+async fn rematch_confirm_names_and_teaches_the_suggested_or_a_chosen_person_once() {
+    let (f, _) = rematch_review_fixture().await;
+    f.store
+        .create_profile(&SpeakerProfile {
+            id: "other-person".into(),
+            name: "Another synthetic identity".into(),
+            created_at: now(),
+        })
+        .await
+        .unwrap();
+    let confirm = rematch_confirm(&f);
+    let listed = open_suggestions(&f).await;
+
+    let mut unconfirmed = answer(&listed[0], "fixture-person");
+    unconfirmed.confirmed = false;
+    let refused = confirm.confirm(unconfirmed).await.unwrap_err();
+    assert_eq!(refused.kind(), "confirmation_required");
+    assert!(matches!(
+        confirm.confirm(answer(&listed[0], "nobody")).await,
+        Err(ConfirmRematchError::Assignment(
+            AssignSpeakerError::NotFound(_)
+        ))
+    ));
+    assert!(turn_decisions(&f, "first").await.is_empty());
+    assert!(taught_here(&f).await.is_empty());
+
+    let accepted = confirm
+        .confirm(answer(&listed[0], "fixture-person"))
+        .await
+        .unwrap();
+    assert!(matches!(accepted.teaching, TeachingOutcome::Saved(_)));
+    let repeated = confirm
+        .confirm(answer(&listed[0], "fixture-person"))
+        .await
+        .unwrap_err();
+    assert_eq!(repeated.kind(), "conflict");
+    assert_eq!(
+        turn_decisions(&f, "first").await,
+        assigned("fixture-person")
+    );
+    assert_eq!(open_turns(&f).await, ["second"]);
+
+    // The reviewer hears someone else.
+    let corrected = confirm
+        .confirm(answer(&listed[1], "other-person"))
+        .await
+        .unwrap();
+    assert!(matches!(corrected.teaching, TeachingOutcome::Saved(_)));
+    assert_eq!(turn_decisions(&f, "second").await, assigned("other-person"));
+    let mut taught = taught_here(&f).await;
+    taught.sort();
+    assert_eq!(taught, ["fixture-person", "other-person"]);
+    assert!(open_turns(&f).await.is_empty());
+
+    // Ordinary undo removes the name and what it taught.
+    rematch_speakers(&f).undo("first").await.unwrap();
+    assert_eq!(taught_here(&f).await, ["other-person"]);
+}
+
+async fn refused_as_stale(f: &Fixture, candidate: &RematchCandidate) {
+    let error = rematch_confirm(f)
+        .confirm(answer(candidate, "fixture-person"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), "conflict");
+}
+
+#[tokio::test]
+async fn rematch_confirm_refuses_stale_passes_changed_audio_and_rejected_turns() {
+    let (f, voices) = rematch_review_fixture().await;
+    let listed = open_suggestions(&f).await;
+    saved_pass(&f, &voices).await;
+    refused_as_stale(&f, &listed[0]).await;
+
+    let listed = open_suggestions(&f).await;
+    let audio = f.tmp.path().join("system");
+    let original = std::fs::read(&audio).unwrap();
+    std::fs::write(&audio, b"different synthetic audio").unwrap();
+    refused_as_stale(&f, &listed[0]).await;
+    assert!(turn_decisions(&f, "first").await.is_empty());
+    // A source rewritten with the same bytes still has a new modified time.
+    std::fs::write(&audio, original).unwrap();
+    assert!(taught_here(&f).await.is_empty());
+
+    let (f, _) = rematch_review_fixture().await;
+    let listed = open_suggestions(&f).await;
+    let review = rematch_review(&f);
+    let rejection = review
+        .reject(RejectRematchInput {
+            candidate: listed[0].clone(),
+        })
+        .await
+        .unwrap();
+    let error = rematch_confirm(&f)
+        .confirm(answer(&listed[0], "fixture-person"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), "conflict");
+    review.undo_rejection(&rejection).await.unwrap();
+    // What was listed before the rejection stays stale after its undo.
+    let error = rematch_confirm(&f)
+        .confirm(answer(&listed[0], "fixture-person"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), "conflict");
+    let fresh = open_suggestions(&f).await;
+    let accepted = rematch_confirm(&f)
+        .confirm(answer(&fresh[0], "fixture-person"))
+        .await
+        .unwrap();
+    assert!(matches!(accepted.teaching, TeachingOutcome::Saved(_)));
+}
+
+#[tokio::test]
+async fn rematch_confirm_keeps_the_name_when_teaching_must_be_retried() {
+    let (f, _) = rematch_review_fixture().await;
+    let listed = open_suggestions(&f).await;
+    f.engine.fail_embedding.store(1, Ordering::SeqCst);
+    let result = rematch_confirm(&f)
+        .confirm(answer(&listed[0], "fixture-person"))
+        .await
+        .unwrap();
+    let TeachingOutcome::Retryable { retry, .. } = result.teaching else {
+        panic!("expected a retryable outcome: {:?}", result.teaching)
+    };
+    assert_eq!(
+        turn_decisions(&f, "first").await,
+        assigned("fixture-person")
+    );
+    assert!(taught_here(&f).await.is_empty());
+    assert!(matches!(
+        rematch_speakers(&f).retry_teaching(&retry).await,
+        TeachingOutcome::Saved(_)
+    ));
+    assert_eq!(
+        turn_decisions(&f, "first").await,
+        assigned("fixture-person")
+    );
+    assert_eq!(taught_here(&f).await, ["fixture-person"]);
+}
