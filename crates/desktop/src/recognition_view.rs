@@ -558,8 +558,14 @@ impl Workbench {
         saved: &RecognitionConfig,
         cx: &mut Context<Self>,
     ) -> Div {
-        let (_, name, consequence) =
-            describe(SuggestionStrictness::of(saved).map_or(Choice::Custom, Choice::Named));
+        let choice = SuggestionStrictness::of(saved).map_or(Choice::Custom, Choice::Named);
+        let (_, name, consequence) = describe(choice);
+        let needed = saved.policy.minimum_examples;
+        let recordings = if needed == 1 {
+            "recording"
+        } else {
+            "recordings"
+        };
         panel
             .child(supporting(format!(
                 "Voice model: {}",
@@ -567,10 +573,24 @@ impl Workbench {
             )))
             .child(label(name))
             .child(supporting(consequence))
-            .child(caption(values_text(
-                &saved.policy,
-                saved.single_candidate_minimum_score,
-            )))
+            .child(
+                div()
+                    .debug_selector(move || format!("recognition-needs-{needed}"))
+                    .child(supporting(format!(
+                        "A person’s name can be suggested only after you have verified their voice in at least {needed} different earlier {recordings}."
+                    ))),
+            )
+            // Raw scores belong to the setup the user tuned by number.
+            .when(choice == Choice::Custom, |panel| {
+                panel.child(
+                    div()
+                        .debug_selector(|| "recognition-values".into())
+                        .child(caption(values_text(
+                            &saved.policy,
+                            saved.single_candidate_minimum_score,
+                        ))),
+                )
+            })
             .when_some(self.saved_recognition_blocker(), |panel, blocker| {
                 panel
                     .child(status_tag(blocker.reason(), WARNING))
@@ -632,18 +652,21 @@ impl Workbench {
             .chain([Choice::Custom]);
         panel = panel
             .child(label("How often to suggest names"))
-            .child(div().flex().flex_wrap().gap_2().children(choices.map(|option| {
-                let (id, name, _) = describe(option);
-                choice(id, name, option == selected)
-                    .debug_selector(move || id.into())
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.choose_recognition(option, cx)),
-                    )
-            })))
-            .child(supporting(describe(selected).2))
-            .child(caption(
-                "Similarity is a model score, not a probability. No setting has been calibrated for your voices, so check every suggestion.",
-            ));
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(choices.map(|option| {
+                        let (id, name, _) = describe(option);
+                        choice(id, name, option == selected)
+                            .debug_selector(move || id.into())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.choose_recognition(option, cx)
+                            }))
+                    })),
+            )
+            .child(supporting(describe(selected).2));
         if selected == Choice::Custom {
             panel = self.custom_recognition_fields(panel, &model);
         }
@@ -677,6 +700,13 @@ impl Workbench {
         }
         // Flat rows inside the settings panel, without a card of their own.
         panel
+            .child(
+                div()
+                    .debug_selector(|| "recognition-score-note".into())
+                    .child(caption(
+                        "Similarity is a model score, not a probability. These numbers haven’t been calibrated for your voices.",
+                    )),
+            )
             .child(supporting(format!(
                 "Each recording counts once, and this model needs {fewest} per person."
             )))

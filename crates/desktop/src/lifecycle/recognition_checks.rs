@@ -430,8 +430,12 @@ fn one_action_opts_in_and_custom_values_survive_toggles() {
             assert!(!shown(visual, "recognition-problem"));
             // This model offers no more permissive choice.
             assert!(!shown(visual, "recognition-strictness-frequent"));
+            assert!(!shown(visual, "recognition-score-note"));
             press(cx, view, visual, "recognition-enable");
             named(SuggestionStrictness::Cautious);
+            // The enabled summary is plain: a recording count, no raw scores.
+            assert!(shown(visual, "recognition-needs-2"));
+            assert!(!shown(visual, "recognition-values"));
 
             press(cx, view, visual, "recognition-disable");
             assert_eq!(saved().meeting_recognition, None);
@@ -439,11 +443,13 @@ fn one_action_opts_in_and_custom_values_survive_toggles() {
             press(cx, view, visual, "recognition-strictness-balanced");
             press(cx, view, visual, "recognition-enable");
             named(SuggestionStrictness::Balanced);
+            assert!(!shown(visual, "recognition-values"));
             press(cx, view, visual, "recognition-disable");
 
             // Blank custom fields are refused.
             press(cx, view, visual, "recognition-strictness-custom");
             assert!(shown(visual, "recognition-problem"));
+            assert!(shown(visual, "recognition-score-note"));
             press(cx, view, visual, "recognition-enable");
             assert_eq!(saved().meeting_recognition, None);
             type_values(cx, view, visual, ["0.8", "0.1", "3", ""]);
@@ -452,10 +458,15 @@ fn one_action_opts_in_and_custom_values_survive_toggles() {
             assert_eq!(custom.policy.minimum_score, 0.8);
             assert_eq!(custom.policy.minimum_examples, 3);
             assert_eq!(custom.single_candidate_minimum_score, None);
+            assert!(shown(visual, "recognition-needs-3"));
+            assert!(shown(visual, "recognition-values"));
 
             // Off and on again gives back exactly those values.
             press(cx, view, visual, "recognition-disable");
-            assert_eq!(saved().custom_recognition, [custom.clone()]);
+            assert_eq!(
+                saved().custom_recognition.as_slice(),
+                std::slice::from_ref(&custom)
+            );
             assert!(shown(visual, "recognition-saved"));
             press(cx, view, visual, "recognition-enable");
             assert_eq!(saved().meeting_recognition, Some(custom.clone()));
@@ -466,7 +477,10 @@ fn one_action_opts_in_and_custom_values_survive_toggles() {
             press(cx, view, visual, "recognition-enable");
             named(SuggestionStrictness::Cautious);
             press(cx, view, visual, "recognition-disable");
-            assert_eq!(saved().custom_recognition, [custom.clone()]);
+            assert_eq!(
+                saved().custom_recognition.as_slice(),
+                std::slice::from_ref(&custom)
+            );
             press(cx, view, visual, "recognition-strictness-custom");
             press(cx, view, visual, "recognition-enable");
             assert_eq!(saved().meeting_recognition, Some(custom));
