@@ -7,20 +7,48 @@ use crate::{
         CheckpointAsr, CheckpointWorkflow, ProcessingError, ProcessingService, PublicationGroup,
         RunProcessingInput,
     },
-    speakers::{EnrollmentCandidate, SpeakerService, SuggestSpeakerInput},
+    speakers::{
+        EnrollmentCandidate, PinnedReceipt, SpeakerService, SuggestSpeakerInput, capture_domain,
+        reference_fingerprint,
+    },
 };
 use jesinia_domain::recognition::MatchPolicy;
-use std::collections::BTreeMap;
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct AnalysisModel {
-    pub id: String,
-    pub revision: String,
-}
+pub use jesinia_domain::recognition::{AnalysisModel, RecognitionConfig};
+use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AnalysisRecipe {
     pub asr: AnalysisModel,
     pub diarization: AnalysisModel,
     pub embedding: Option<AnalysisModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recognition: Option<RecognitionConfig>,
+}
+impl AnalysisRecipe {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if let Some(recognition) = &self.recognition {
+            recognition.validate()?;
+            if self.embedding.is_some() {
+                return Err(ValidationError(
+                    "recognition pins its own embedding model".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+    fn pinned_embedding(&self) -> Option<&AnalysisModel> {
+        self.recognition
+            .as_ref()
+            .map(|r| &r.embedding)
+            .or(self.embedding.as_ref())
+    }
+}
+/// The reference set every comparison of a pinned analysis must share.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReferenceEvidence {
+    /// Embedding vector space, which is distinct from the catalog model.
+    pub model: String,
+    pub revision: String,
+    pub sha256: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalysisSource {
@@ -40,6 +68,12 @@ pub struct MeetingAnalysis {
     pub diarization: AnalysisModel,
     pub embedding: Option<AnalysisModel>,
     pub matching_policy: Option<MatchPolicy>,
+    /// Present only for a plan that opted in; `embedding` and `matching_policy` mirror it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recognition: Option<RecognitionConfig>,
+    /// Saved before the first pinned comparison.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_evidence: Option<ReferenceEvidence>,
     pub sources: Vec<AnalysisSource>,
     pub publication_group: PublicationGroup,
     pub candidates: Vec<EnrollmentCandidate>,
@@ -66,6 +100,24 @@ impl MeetingAnalysis {
             if self.embedding.is_none() {
                 return Err(ValidationError(
                     "matching requires a pinned embedding model".into(),
+                ));
+            }
+        }
+        if self.reference_evidence.as_ref().is_some_and(|evidence| {
+            self.recognition.is_none()
+                || evidence.model.is_empty()
+                || evidence.revision.is_empty()
+                || evidence.sha256.len() != 64
+        }) {
+            return Err(ValidationError("invalid saved reference evidence".into()));
+        }
+        if let Some(recognition) = &self.recognition {
+            recognition.validate()?;
+            if self.embedding.as_ref() != Some(&recognition.embedding)
+                || self.matching_policy.as_ref() != Some(&recognition.policy)
+            {
+                return Err(ValidationError(
+                    "analysis differs from its pinned recognition configuration".into(),
                 ));
             }
         }
@@ -170,12 +222,25 @@ impl MeetingAnalysisService {
     ) -> Result<MeetingAnalysis, AnalyzeMeetingError> {
         self.analyze_pinned(input, None).await
     }
-    pub(crate) async fn prepare_recipe(&self) -> Result<AnalysisRecipe, AnalyzeMeetingError> {
+    pub(crate) async fn prepare_recipe(
+        &self,
+        recognition: Option<RecognitionConfig>,
+    ) -> Result<AnalysisRecipe, AnalyzeMeetingError> {
+        if let Some(config) = &recognition {
+            config.validate()?;
+            if self.pin(&config.embedding.id, "embedding").await? != config.embedding {
+                return Err(AnalyzeMeetingError::Conflict(
+                    "the voice model saved for recognition has changed; set up recognition again or turn it off"
+                        .into(),
+                ));
+            }
+        }
         let selected = self.models.selection().await?;
         Ok(AnalysisRecipe {
             asr: self.pin(selected.meeting_asr_id(), "asr").await?,
             diarization: self.pin(&selected.diarization, "diarization").await?,
             embedding: None,
+            recognition,
         })
     }
     pub(crate) async fn analyze_pinned(
@@ -192,9 +257,102 @@ impl MeetingAnalysisService {
             self.identity.clone(),
             self.ownership.clone(),
         );
-        tokio::spawn(async move { driver.drive(input, recipe).await })
+        tokio::spawn(async move { driver.drive(input, recipe, None).await })
             .await
             .map_err(CapabilityError::new)?
+    }
+    /// Replaces the unfinished analysis `expected_analysis_id` with a new one
+    /// under the same recipe. The caller owns the meeting's finalization.
+    pub(crate) async fn restart_pinned(
+        &self,
+        recording_id: String,
+        recipe: AnalysisRecipe,
+        expected_analysis_id: String,
+    ) -> Result<MeetingAnalysis, AnalyzeMeetingError> {
+        let driver = Self::new(
+            self.queries.clone(),
+            self.writes.clone(),
+            self.processing.clone(),
+            self.speakers.clone(),
+            self.models.clone(),
+            self.identity.clone(),
+            self.ownership.clone(),
+        );
+        let input = AnalyzeMeetingInput {
+            recording_id,
+            matching_policy: None,
+            new_run: true,
+        };
+        tokio::spawn(async move {
+            driver
+                .drive(input, Some(recipe), Some(expected_analysis_id))
+                .await
+        })
+        .await
+        .map_err(CapabilityError::new)?
+    }
+    /// Everything a restart needs to be true before it may write anything.
+    async fn check_restart(
+        &self,
+        detail: &RecordingDetail,
+        prior: Option<&MeetingAnalysis>,
+        recipe: &AnalysisRecipe,
+        expected_analysis_id: &str,
+    ) -> Result<(), AnalyzeMeetingError> {
+        let conflict = |message: &str| Err(AnalyzeMeetingError::Conflict(message.into()));
+        let Some(prior) = prior.filter(|p| p.id == expected_analysis_id) else {
+            return conflict("the saved analysis changed; reload before restarting recognition");
+        };
+        if prior.status == "completed" {
+            return conflict("this analysis already completed; there is nothing to restart");
+        }
+        if recipe.recognition.is_none()
+            || prior.recognition != recipe.recognition
+            || prior.asr != recipe.asr
+            || prior.diarization != recipe.diarization
+        {
+            return conflict(
+                "the saved analysis was not made with this meeting's recognition plan",
+            );
+        }
+        if detail
+            .runs
+            .iter()
+            .any(|r| r.status == "running" && r.configuration["meeting_analysis_id"] == prior.id)
+        {
+            return conflict("a job of this analysis is unfinished; recover it before restarting");
+        }
+        let tracks: Vec<_> = detail
+            .tracks
+            .iter()
+            .filter(|track| track.kind != TrackKind::Playback)
+            .collect();
+        if tracks.len() != prior.sources.len() {
+            return conflict("the recording's sources changed since this analysis");
+        }
+        for source in &prior.sources {
+            let Some(track) = tracks.iter().find(|t| t.id == source.track.id) else {
+                return conflict("the recording's sources changed since this analysis");
+            };
+            if !track.available
+                || json!(track) != json!(source.track)
+                || self.check_source(track).await? != source.sha256
+            {
+                return conflict("the recording's sources changed since this analysis");
+            }
+        }
+        for (model, category) in [
+            (Some(&prior.asr), "asr"),
+            (Some(&prior.diarization), "diarization"),
+            (prior.embedding.as_ref(), "embedding"),
+        ] {
+            if let Some(model) = model
+                && self.pin(&model.id, category).await? != *model
+            {
+                return conflict("a model pinned by this meeting changed; restore it to restart");
+            }
+        }
+        Ok(())
     }
     async fn save(
         &self,
@@ -232,6 +390,7 @@ impl MeetingAnalysisService {
         &self,
         input: AnalyzeMeetingInput,
         recipe: Option<AnalysisRecipe>,
+        restart_of: Option<String>,
     ) -> Result<MeetingAnalysis, AnalyzeMeetingError> {
         if let Some(p) = &input.matching_policy {
             p.validate()?;
@@ -246,6 +405,10 @@ impl MeetingAnalysisService {
             .await?
             .ok_or_else(|| AnalyzeMeetingError::NotFound(input.recording_id.clone()))?;
         let prior = read_plan(&d.recording)?;
+        if let (Some(expected), Some(recipe)) = (&restart_of, &recipe) {
+            self.check_restart(&d, prior.as_ref(), recipe, expected)
+                .await?;
+        }
         let mut plan = if let Some(plan) = prior.as_ref().filter(|_| !input.new_run) {
             if input
                 .matching_policy
@@ -260,7 +423,8 @@ impl MeetingAnalysisService {
             if recipe.as_ref().is_some_and(|r| {
                 r.asr != plan.asr
                     || r.diarization != plan.diarization
-                    || r.embedding != plan.embedding
+                    || r.pinned_embedding() != plan.embedding.as_ref()
+                    || r.recognition != plan.recognition
             }) {
                 return Err(AnalyzeMeetingError::Conflict("saved analysis differs from the after-stop recipe; inspect it before continuing".into()));
             }
@@ -279,13 +443,21 @@ impl MeetingAnalysisService {
                     } else {
                         None
                     },
+                    recognition: None,
                 }
             };
+            recipe.validate()?;
+            let embedding = recipe.pinned_embedding().cloned();
             let AnalysisRecipe {
                 asr,
                 diarization,
-                embedding,
+                recognition,
+                ..
             } = recipe;
+            let matching_policy = recognition
+                .as_ref()
+                .map(|r| r.policy.clone())
+                .or(input.matching_policy);
             let finalization = &d.recording.metadata["meeting_finalization"];
             let mut sources = vec![];
             for track in d.tracks.iter().filter(|t| t.kind != TrackKind::Playback) {
@@ -349,6 +521,11 @@ impl MeetingAnalysisService {
                     "recording already has a transcript candidate; resume its workflow or discard it explicitly".into(),
                 ));
             }
+            if let Some(replaced) = prior.as_ref().filter(|_| restart_of.is_some()) {
+                for source in &mut sources {
+                    source.diarization = reusable_diarization(&d, replaced, source);
+                }
+            }
             let id = new_id();
             let publication_group = PublicationGroup {
                 id: id.clone(),
@@ -367,7 +544,9 @@ impl MeetingAnalysisService {
                 asr,
                 diarization,
                 embedding,
-                matching_policy: input.matching_policy,
+                matching_policy,
+                recognition,
+                reference_evidence: None,
                 sources,
                 publication_group,
                 candidates: vec![],
@@ -520,6 +699,106 @@ impl MeetingAnalysisService {
             .await?
             .is_some())
     }
+    /// Compares every candidate with one reference set, and refuses to add to
+    /// an earlier attempt's results if that set has changed since.
+    async fn compare_pinned(
+        &self,
+        plan: &mut MeetingAnalysis,
+        recognition: &RecognitionConfig,
+        model: &AnalysisModel,
+    ) -> Result<(), AnalyzeMeetingError> {
+        let recording_id = plan.recording_id.clone();
+        let domains: BTreeSet<_> = plan
+            .sources
+            .iter()
+            .filter(|source| {
+                plan.candidates
+                    .iter()
+                    .any(|candidate| candidate.track_id == source.track.id)
+            })
+            .map(|source| capture_domain(&source.track))
+            .collect();
+        let references = self
+            .speakers
+            .reference_set()
+            .await
+            .map_err(CapabilityError::new)?;
+        let fingerprint = |space: &str, revision: &str| {
+            reference_fingerprint(&references, &recording_id, space, revision, &domains)
+        };
+        if let Some(evidence) = &plan.reference_evidence {
+            if fingerprint(&evidence.model, &evidence.revision)? != evidence.sha256 {
+                return Err(evidence_changed(&recording_id));
+            }
+        } else if !plan.suggestions.is_empty() {
+            return Err(evidence_changed(&recording_id));
+        }
+        for candidate in plan.candidates.clone() {
+            let id = suggestion_id(plan, &candidate);
+            let input = suggestion_input(plan, &candidate, &recognition.policy);
+            let saved = if let Some(evidence) = &plan.reference_evidence {
+                let pinned = PinnedReceipt {
+                    recognition,
+                    fingerprint: &evidence.sha256,
+                };
+                self.speakers
+                    .saved_analysis_suggestion(&input, model, Some(pinned), &id)
+                    .await
+                    .map_err(CapabilityError::new)?
+            } else {
+                None
+            };
+            let receipt = if let Some(saved) = saved {
+                saved
+            } else {
+                let sample = self
+                    .speakers
+                    .embed_for_analysis(&input, model)
+                    .await
+                    .map_err(CapabilityError::new)?;
+                let space = &sample.embedding.model;
+                let revision = &sample.embedding.revision;
+                let evidence = if let Some(evidence) = plan.reference_evidence.clone() {
+                    if evidence.model != *space || evidence.revision != *revision {
+                        return Err(AnalyzeMeetingError::Conflict(
+                            "the embedding space changed during analysis; start a new analysis"
+                                .into(),
+                        ));
+                    }
+                    evidence
+                } else {
+                    let evidence = ReferenceEvidence {
+                        model: space.clone(),
+                        revision: revision.clone(),
+                        sha256: fingerprint(space, revision)?,
+                    };
+                    let prior = plan.clone();
+                    plan.reference_evidence = Some(evidence.clone());
+                    self.save(Some(&prior), plan).await?;
+                    evidence
+                };
+                let pinned = PinnedReceipt {
+                    recognition,
+                    fingerprint: &evidence.sha256,
+                };
+                self.speakers
+                    .compare(
+                        input,
+                        sample,
+                        references.clone(),
+                        Some(model),
+                        Some(pinned),
+                        Some(&id),
+                    )
+                    .await
+                    .map_err(CapabilityError::new)?
+            };
+            let prior = plan.clone();
+            plan.suggestions.insert(candidate.id, receipt.id);
+            self.save(Some(&prior), plan).await?;
+        }
+        Ok(())
+    }
     async fn steps(&self, plan: &mut MeetingAnalysis) -> Result<(), AnalyzeMeetingError> {
         let prior = plan.clone();
         plan.stage = "transcribing".into();
@@ -626,34 +905,99 @@ impl MeetingAnalysisService {
         if let (Some(policy), Some(model)) = (&plan.matching_policy, &plan.embedding) {
             let policy = policy.clone();
             let model = model.clone();
-            for candidate in plan.candidates.clone() {
-                let id = stable_id(
-                    "analysis-suggestion",
-                    &format!("{}:{}", plan.id, candidate.id),
-                );
-                let receipt = self
-                    .speakers
-                    .suggest_for_analysis(
-                        SuggestSpeakerInput {
-                            recording_id: plan.recording_id.clone(),
-                            track_id: candidate.track_id.clone(),
-                            start_ms: candidate.local_start_ms,
-                            end_ms: candidate.local_end_ms,
-                            policy: policy.clone(),
-                        },
-                        &model,
-                        &id,
-                    )
-                    .await
-                    .map_err(CapabilityError::new)?;
-                let prior = plan.clone();
-                plan.suggestions.insert(candidate.id, receipt.id);
-                self.save(Some(&prior), plan).await?;
+            if let Some(recognition) = plan.recognition.clone() {
+                self.compare_pinned(plan, &recognition, &model).await?;
+            } else {
+                for candidate in plan.candidates.clone() {
+                    let id = suggestion_id(plan, &candidate);
+                    let input = suggestion_input(plan, &candidate, &policy);
+                    let saved = self
+                        .speakers
+                        .saved_analysis_suggestion(&input, &model, None, &id)
+                        .await
+                        .map_err(CapabilityError::new)?;
+                    let receipt = if let Some(saved) = saved {
+                        saved
+                    } else {
+                        let sample = self
+                            .speakers
+                            .embed_for_analysis(&input, &model)
+                            .await
+                            .map_err(CapabilityError::new)?;
+                        let references = self
+                            .speakers
+                            .reference_set()
+                            .await
+                            .map_err(CapabilityError::new)?;
+                        self.speakers
+                            .compare(input, sample, references, Some(&model), None, Some(&id))
+                            .await
+                            .map_err(CapabilityError::new)?
+                    };
+                    let prior = plan.clone();
+                    plan.suggestions.insert(candidate.id, receipt.id);
+                    self.save(Some(&prior), plan).await?;
+                }
             }
         }
         self.checkpoint_publication(plan).await?;
         Ok(())
     }
+}
+/// A speaker run of the replaced analysis that still describes this source and
+/// transcript, including one whose checkpoint was lost.
+fn reusable_diarization(
+    detail: &RecordingDetail,
+    replaced: &MeetingAnalysis,
+    source: &AnalysisSource,
+) -> Option<String> {
+    let transcription = source.transcription.as_ref()?;
+    let saved = replaced
+        .sources
+        .iter()
+        .find(|old| old.track.id == source.track.id)?
+        .diarization
+        .as_ref();
+    detail
+        .runs
+        .iter()
+        .rev()
+        .find(|run| {
+            saved.map_or(
+                run.configuration["meeting_analysis_id"] == replaced.id,
+                |id| run.id == *id,
+            ) && run.status == "completed"
+                && run.kind == "diarization"
+                && run.model == replaced.diarization.id
+                && run.model_revision == replaced.diarization.revision
+                && run.configuration["track"] == json!(source.track)
+                && run.configuration["attribution_transcription_run_id"] == json!(transcription)
+        })
+        .map(|run| run.id.clone())
+}
+fn suggestion_id(plan: &MeetingAnalysis, candidate: &EnrollmentCandidate) -> String {
+    stable_id(
+        "analysis-suggestion",
+        &format!("{}:{}", plan.id, candidate.id),
+    )
+}
+fn suggestion_input(
+    plan: &MeetingAnalysis,
+    candidate: &EnrollmentCandidate,
+    policy: &MatchPolicy,
+) -> SuggestSpeakerInput {
+    SuggestSpeakerInput {
+        recording_id: plan.recording_id.clone(),
+        track_id: candidate.track_id.clone(),
+        start_ms: candidate.local_start_ms,
+        end_ms: candidate.local_end_ms,
+        policy: policy.clone(),
+    }
+}
+fn evidence_changed(recording_id: &str) -> AnalyzeMeetingError {
+    AnalyzeMeetingError::Conflict(format!(
+        "verified voice references changed since this analysis started comparing; its saved suggestions are unchanged. Start a new analysis of recording {recording_id} to compare with the current references"
+    ))
 }
 fn analysis_request(
     plan: &MeetingAnalysis,

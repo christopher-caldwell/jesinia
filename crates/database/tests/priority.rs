@@ -392,6 +392,7 @@ fn meeting_input() -> RecordMeetingInput {
         },
         transcribe_after_stop: true,
         analyze_speakers: false,
+        recognition: None,
     }
 }
 async fn record_meeting(meeting: Arc<MeetingService>) {

@@ -858,6 +858,37 @@ async fn suggestion_resolution_is_durable_atomic_and_never_enrolls_predictions()
             .len(),
         2
     );
+
+    // The current outcome of a confirmation is read back with the review.
+    let review = service.review_suggestion(&s.id).await.unwrap();
+    assert_eq!(review.outcome, SuggestionOutcome::Open);
+    service
+        .resolve_suggestion(accept(review.review_revision))
+        .await
+        .unwrap();
+    assert_eq!(
+        service.review_suggestion(&s.id).await.unwrap().outcome,
+        SuggestionOutcome::Applied {
+            profile_id: "person".into(),
+            replaced: false,
+            can_undo: true,
+        }
+    );
+    // Leave it unresolved for what follows.
+    service
+        .resolve_suggestion(ResolveSuggestionInput {
+            id: s.id.clone(),
+            review_revision: service
+                .review_suggestion(&s.id)
+                .await
+                .unwrap()
+                .review_revision,
+            action: "undo".into(),
+            segment_id: None,
+            profile_id: None,
+        })
+        .await
+        .unwrap();
     assert!(matches!(
         service
             .resolve_suggestion(accept(fresh_review.review_revision))
@@ -1921,6 +1952,7 @@ async fn meeting_capture_saves_a_durable_plan_and_finalization_is_idempotent() {
                 },
                 transcribe_after_stop: true,
                 analyze_speakers: false,
+                recognition: None,
             },
             Arc::new(AtomicBool::new(false)),
         )
@@ -1980,7 +2012,11 @@ async fn meeting_capture_saves_a_durable_plan_and_finalization_is_idempotent() {
         transcribe_meetings_after_stop: true,
         ..earlier
     };
-    store.save_audio_preferences(&preferences).await.unwrap();
+    store
+        .save_audio_preferences(&preferences)
+        .await
+        .unwrap()
+        .expect("preferences were saved");
     let restored = store.audio_preferences().await.unwrap();
     assert_eq!(restored.meeting_audio_sources, MeetingAudioSources::System);
     assert_eq!(restored.microphone_uid.as_deref(), Some("selected-input"));

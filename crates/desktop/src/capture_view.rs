@@ -104,11 +104,11 @@ impl Workbench {
             "Saving recording settings",
             async move {
                 Ok(Update::AudioPreferencesSaved(
-                    service
-                        .save(&preferences)
-                        .await
-                        .map(|()| preferences)
-                        .map_err(|error| error.to_string()),
+                    match service.save(&preferences).await {
+                        Ok(saved) => Ok(saved),
+                        // Show what is saved now, so the next edit starts from it.
+                        Err(error) => Err((error.to_string(), service.get().await.ok())),
+                    },
                 ))
             },
             cx,
@@ -236,6 +236,20 @@ impl Workbench {
                                 ),
                             ),
                     ),
+            )
+            .when_some(
+                self.saved_recognition_blocker().filter(|_| !active),
+                |view, blocker| {
+                    view.child(
+                        div()
+                            .debug_selector(|| "record-recognition-blocked".into())
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(status_tag(blocker.reason(), WARNING))
+                            .child(supporting(blocker.remedy())),
+                    )
+                },
             )
             .when(active, |view| view.child(self.current_recording(&health)))
             .when_some(
@@ -417,6 +431,7 @@ impl Workbench {
                 ]),
             ))
             .child(self.after_recording_section(cx))
+            .child(self.recognition_settings(cx))
             .child(self.meeting_model_section(cx))
             .when(self.capture_setup.saving, |view| {
                 view.child(status_tag("Saving recording settings…", ACCENT))
@@ -621,10 +636,10 @@ impl Workbench {
                                 .child(label)
                                 .on_change(radio_listener(cx, move |this, _, cx| {
                                     let mut preferences = this.audio_preferences.clone();
-                                    preferences.transcribe_meetings_after_stop =
-                                        value != AfterRecording::Save;
-                                    preferences.analyze_meetings_after_stop =
-                                        value == AfterRecording::TranscribeWithSpeakers;
+                                    preferences.set_after_stop(
+                                        value != AfterRecording::Save,
+                                        value == AfterRecording::TranscribeWithSpeakers,
+                                    );
                                     this.save_recording_preferences(preferences, cx);
                                 }));
                         gated(

@@ -25,6 +25,7 @@ mod native_popup;
 mod performance;
 mod processing_activity;
 mod reader;
+mod recognition_view;
 mod recording_audio;
 mod recording_menu;
 mod retained_edits;
@@ -36,6 +37,7 @@ mod source_label_view;
 mod speaker_view;
 mod startup;
 mod storage;
+mod suggestion_summary;
 mod transcript_review;
 mod ui;
 #[cfg(target_os = "macos")]
@@ -144,8 +146,16 @@ enum Update {
         jesinia_application::jobs::ProcessingRecoveryReport,
         Vec<ProcessingRun>,
     ),
-    Suggestions(String, Vec<SpeakerSuggestion>),
-    SuggestionReview(SpeakerSuggestionReview),
+    Suggestions(
+        suggestion_summary::RequestToken,
+        anyhow::Result<Vec<SpeakerSuggestion>>,
+    ),
+    /// The flag says whether the task saved something.
+    SuggestionReview(
+        suggestion_summary::RequestToken,
+        bool,
+        anyhow::Result<Box<SpeakerSuggestionReview>>,
+    ),
     SourceLabel(Box<source_label_view::Change>),
     SourceLabelSaved(Box<source_label_view::Outcome>),
     SourceLabelHistory(Box<source_label_history::Change>),
@@ -157,12 +167,24 @@ enum Update {
         permissions: Result<serde_json::Value, String>,
     },
     RecentMeetings(Result<Vec<Recording>, String>),
-    AudioPreferencesSaved(Result<AudioPreferences, String>),
+    AudioPreferencesSaved(Result<AudioPreferences, (String, Option<AudioPreferences>)>),
+    /// Nothing was started: the saved settings differ from those on screen.
+    RecordingSettingsChanged(Box<AudioPreferences>),
+    RecognitionStatus(Result<Box<jesinia_application::settings::MeetingRecognitionStatus>, String>),
+    Decision(
+        suggestion_summary::RequestToken,
+        String,
+        suggestion_summary::Decided,
+    ),
+    SuggestionSummary(u64, Result<suggestion_summary::Summary, String>),
+    RecognitionSaved(Result<AudioPreferences, (String, Option<AudioPreferences>)>),
     Captured(Result<SavedMeeting, String>, u64),
     MeetingReminderChanged(String),
     MeetingFinalized(Result<reader::Document, String>, Option<String>),
     ResumeMeeting(String, Option<Vec<ModelInfo>>),
 }
+const SETTINGS_CHANGED: &str =
+    "Recording settings changed since they were shown. Check them and start again.";
 struct Workbench {
     #[cfg(feature = "performance")]
     performance: Option<performance::Recorder>,
@@ -207,6 +229,7 @@ struct Workbench {
     job_monitor_running: bool,
     suggestions: Vec<SpeakerSuggestion>,
     suggestion_review: Option<SpeakerSuggestionReview>,
+    suggestion_summary: suggestion_summary::View,
     match_score: Entity<InputState>,
     match_margin: Entity<InputState>,
     match_examples: Entity<InputState>,
@@ -221,6 +244,7 @@ struct Workbench {
     meeting_plans: Vec<(Recording, jesinia_application::meeting::MeetingFinalization)>,
     audio_inspection: Arc<AudioInspectionService>,
     audio_settings: Arc<AudioSettingsService>,
+    recognition: recognition_view::View,
     dictation_listener: Arc<DictationListener>,
     startup_root: PathBuf,
     listener_preferences: jesinia_application::settings::ListenerStartupPreferences,
@@ -531,6 +555,9 @@ impl Workbench {
                         let failure = match &result {
                             Ok(Ok(Update::Captured(Ok(_), _))) => None,
                             Ok(Ok(Update::Captured(Err(error), _))) => Some(error.clone()),
+                            Ok(Ok(Update::RecordingSettingsChanged(_))) => {
+                                Some(SETTINGS_CHANGED.into())
+                            }
                             Ok(Err(error)) => Some(format!("{error:#}")),
                             Err(error) => Some(format!("Recording task failed: {error}")),
                             _ => unreachable!("capture task must return a recording outcome"),
@@ -553,6 +580,9 @@ impl Workbench {
                         let failure = match &result {
                             Ok(Ok(Update::DictationStopped(Ok(())))) => None,
                             Ok(Ok(Update::DictationStopped(Err(error)))) => Some(error.clone()),
+                            Ok(Ok(Update::RecordingSettingsChanged(_))) => {
+                                Some(SETTINGS_CHANGED.into())
+                            }
                             Ok(Err(error)) => Some(format!("{error:#}")),
                             Err(error) => Some(format!("Dictation task failed: {error}")),
                             _ => unreachable!("dictation task must return a listener outcome"),
@@ -647,17 +677,25 @@ impl Workbench {
                                 this.status = format!("{} interrupted tasks recovered · {} active · {} need review",report.interrupted.len(),report.active.len(),report.unmanaged.len());
                                 cx.notify(); return;
                             }
-                            Update::Suggestions(recording, suggestions) => {
-                                if this.requested_recording.as_deref() == Some(recording.as_str()) {this.suggestions=suggestions;}
+                            Update::Decision(token, id, decided) => {
+                                let saved = matches!(decided, suggestion_summary::Decided::Saved(_));
+                                this.receive_decision(token, id, decided, cx);
+                                if !saved { return; }
                             }
-                            Update::SuggestionReview(review) => {
-                                if this.requested_recording.as_deref() == Some(review.suggestion.recording_id.as_str()) {
-                                    let id=review.suggestion.recording_id.clone();
-                                    if let Some(row)=this.suggestions.iter_mut().find(|r|r.id==review.suggestion.id){*row=review.suggestion.clone();}else{this.suggestions.push(review.suggestion.clone());}
-                                    this.suggestion_review=Some(review);
-                                    let library=this.library.clone();
-                                    this.task("Reloading current transcript",async move {Ok(Update::detail(library.show(&id).await?))},cx);
-                                }
+                            Update::SuggestionSummary(request, result) => {
+                                this.receive_suggestion_summary(request, result);
+                                cx.notify();
+                                return;
+                            }
+                            Update::Suggestions(token, result) => {
+                                let failed = result.is_err();
+                                this.receive_comparisons(token, result);
+                                if failed { cx.notify(); return; }
+                            }
+                            Update::SuggestionReview(token, wrote, result) => {
+                                let failed = result.is_err();
+                                this.receive_review(token, wrote, result, cx);
+                                if failed { cx.notify(); return; }
                             }
                             Update::SpeakerAssigned(navigation, detail) => {
                                 if this.navigation_generation == navigation {
@@ -701,11 +739,19 @@ impl Workbench {
                                         this.audio_preferences = preferences;
                                         this.capture_setup.preference_error = None;
                                     }
-                                    Err(error) => {
+                                    Err((error, latest)) => {
+                                        if let Some(latest) = latest {
+                                            this.audio_preferences = latest;
+                                        }
                                         this.capture_setup.preference_error =
                                             Some(format!("Couldn’t save recording settings. {error}"));
                                     }
                                 }
+                                this.recognition_outdated(cx);
+                            }
+                            Update::RecordingSettingsChanged(latest) => {
+                                this.audio_preferences = *latest;
+                                this.recognition_outdated(cx);
                             }
                             Update::Captured(result, navigation) => {
                                 match result {
@@ -795,11 +841,20 @@ impl Workbench {
                             Update::Profiles(generation, profiles) => {
                                 this.receive_profiles(generation, profiles, cx)
                             }
-                            Update::Models(m) => this.model_list = m,
+                            Update::Models(m) => {
+                                this.model_list = m;
+                                this.recognition_outdated(cx);
+                            }
+                            Update::RecognitionStatus(result) => {
+                                this.receive_recognition_status(result, cx);
+                                return;
+                            }
+                            Update::RecognitionSaved(result) => this.receive_recognition_saved(result, cx),
                             Update::Dictations(receipts) => this.dictations = receipts,
                             Update::Preferences(selection, models) => {
                                 this.model_selection = Some(selection);
                                 this.model_list = models;
+                                this.recognition_outdated(cx);
                             }
                             Update::LoginChanged(snapshot, result) => {
                                 this.login_snapshot = Some(snapshot);
@@ -1623,10 +1678,21 @@ impl Workbench {
         let meeting = self.meeting.clone();
         let inspection = self.audio_inspection.clone();
         let preferences = self.audio_preferences.clone();
+        let settings = self.audio_settings.clone();
         let navigation = self.navigation_generation;
         self.launch(
             "Recording — waiting for first buffers",
             Box::pin(async move {
+                // Another process or an earlier save may have changed the intent.
+                match settings.get().await {
+                    Ok(latest) if latest != preferences => {
+                        return Ok(Update::RecordingSettingsChanged(Box::new(latest)));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        return Ok(Update::Captured(Err(error.to_string()), navigation));
+                    }
+                }
                 let result = async {
                     let devices = if preferences.meeting_audio_sources.includes_microphone() {
                         inspection
@@ -1778,6 +1844,7 @@ impl Workbench {
         let models = ModelFiles::new(self.startup_root.join("models"));
         self.last_error = None;
         let listener = self.dictation_listener.clone();
+        let settings = self.audio_settings.clone();
         let stop = Arc::new(AtomicBool::new(false));
         self.dictation_stop = Some(stop.clone());
         self.dictation_shutdown.store(false, Ordering::SeqCst);
@@ -1792,6 +1859,16 @@ impl Workbench {
         self.launch(
             "Listening for configured hold shortcuts",
             Box::pin(async move {
+                // Never listen on a microphone that is no longer the saved one.
+                match settings.get().await {
+                    Ok(latest) if latest.microphone_uid.as_ref() != Some(&uid) => {
+                        return Ok(Update::RecordingSettingsChanged(Box::new(latest)));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        return Ok(Update::DictationStopped(Err(error.to_string())));
+                    }
+                }
                 let result = if silent {
                     match models.check_dictation_installation() {
                         Ok(()) => listener.restore_until_shutdown(uid, stop, &shutdown).await
@@ -1934,6 +2011,8 @@ struct DesktopCapture {
     bridge: PathBuf,
     #[cfg(test)]
     speech: Option<Arc<dyn SpeechProcessing>>,
+    #[cfg(test)]
+    voices: Option<Arc<dyn jesinia_application::processing::VoiceEmbeddings>>,
 }
 
 /// Stand-ins for the audio device, level decoding and the embedding model.
@@ -1958,6 +2037,8 @@ impl From<PathBuf> for DesktopCapture {
             bridge,
             #[cfg(test)]
             speech: None,
+            #[cfg(test)]
+            voices: None,
         }
     }
 }
@@ -2067,6 +2148,8 @@ fn prepare_desktop(
             recording_work.clone(),
         );
     let voice_engine: Arc<dyn VoiceEmbeddings> = engine.clone();
+    #[cfg(test)]
+    let voice_engine = adapters.voices.unwrap_or(voice_engine);
     let voice_models: Arc<dyn LocalModels> = models.clone();
     let player: Arc<dyn AudioPlayback> = Arc::new(LocalPlayback::new(
         root.join("playback"),
@@ -2232,6 +2315,13 @@ fn prepare_desktop(
         .with_background_assistance(assistance.clone(), assistance_events),
     );
     let audio_settings = Arc::new(AudioSettingsService::new(store.clone(), store.clone()));
+    let recognition = Arc::new(
+        jesinia_application::settings::MeetingRecognitionSettingsService::new(
+            store.clone(),
+            store.clone(),
+            models.clone(),
+        ),
+    );
     let audio_preferences = runtime.block_on(audio_settings.get())?;
     let shortcuts = runtime.block_on(settings.shortcuts())?;
     let dictation_state = Arc::new(Mutex::new(serde_json::json!({"state":"idle"})));
@@ -2474,6 +2564,7 @@ fn prepare_desktop(
                             job_monitor_running: false,
                             suggestions: vec![],
                             suggestion_review: None,
+                            suggestion_summary: Default::default(),
                             match_score,
                             match_margin,
                             match_examples,
@@ -2494,6 +2585,7 @@ fn prepare_desktop(
                             meeting_plans: vec![],
                             audio_inspection,
                             audio_settings,
+                            recognition: recognition_view::View::new(recognition, window, cx),
                             dictation_listener,
                             startup_root: root,
                             listener_preferences,
@@ -2656,11 +2748,18 @@ fn prepare_desktop(
                             this.subscribe_conversation(cx);
                             this.subscribe_content_fields(cx);
                             this.subscribe_assistance_model(cx);
+                            this.subscribe_recognition_fields(cx);
+                            this.watch_suggestion_summary(cx);
+                            this.recognition_outdated(cx);
                             // Read-only checks, so the status menu is right
                             // before the Dictation page has been opened.
                             this.refresh_dictation_requirements(cx);
                             // System Settings and device changes happen elsewhere.
                             cx.observe_window_activation(window, |this, window, cx| {
+                                if window.is_window_active() {
+                                    // Model files change outside this window.
+                                    this.recognition_outdated(cx);
+                                }
                                 if window.is_window_active()
                                     && (this.dictation_needs_setup()
                                         || matches!(
@@ -2819,6 +2918,7 @@ impl Workbench {
             }
         };
         let service = self.speakers.clone();
+        let token = self.next_review_request();
         self.task(
             "Comparing voices locally; no enrollment",
             async move {
@@ -2832,20 +2932,9 @@ impl Workbench {
                     })
                     .await?;
                 Ok(Update::SuggestionReview(
-                    service.review_suggestion(&suggestion.id).await?,
-                ))
-            },
-            cx,
-        );
-    }
-    fn resolve_review(&mut self, input: ResolveSuggestionInput, cx: &mut Context<Self>) {
-        let service = self.speakers.clone();
-        self.task(
-            "Saving reversible identity decision; no enrollment",
-            async move {
-                service.resolve_suggestion(input.clone()).await?;
-                Ok(Update::SuggestionReview(
-                    service.review_suggestion(&input.id).await?,
+                    token,
+                    true,
+                    Ok(Box::new(service.review_suggestion(&suggestion.id).await?)),
                 ))
             },
             cx,
@@ -2869,6 +2958,10 @@ impl Workbench {
                     )
                     .accessibility_label(format!("Replacement identity: {}", person.name))
                     .border_color(rgb(BORDER))
+                    .debug_selector({
+                        let id = person.id.clone();
+                        move || format!("comparison-person-{id}")
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.replacement_profile = Some(id.clone());
                         cx.notify();
@@ -2889,6 +2982,10 @@ impl Workbench {
             ));
         };
         let recording_id = detail.recording.id.clone();
+        panel = panel.children(self.unread_decision("review-unrefreshed", cx));
+        if let Some(review) = &self.suggestion_review {
+            panel = panel.child(self.comparison_review(review, cx));
+        }
         panel = panel
             .child(format!(
                 "Recording: {} · audio: {}",
@@ -2967,18 +3064,7 @@ impl Workbench {
                 button("load-suggestions", "Show saved comparisons")
                     .self_start()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let service = this.speakers.clone();
-                        let id = recording_id.clone();
-                        this.task(
-                            "Reading saved comparison evidence",
-                            async move {
-                                Ok(Update::Suggestions(
-                                    id.clone(),
-                                    service.suggestions(Some(&id)).await?,
-                                ))
-                            },
-                            cx,
-                        );
+                        this.read_comparisons(recording_id.clone(), cx);
                     })),
             );
         for suggestion in self.suggestions.iter().rev().take(20) {
@@ -3000,27 +3086,30 @@ impl Workbench {
                     ),
                 )
                 .self_start()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let service = this.speakers.clone();
-                    let id = id.clone();
-                    this.task(
-                        "Reading comparison and covered speech",
-                        async move {
-                            Ok(Update::SuggestionReview(
-                                service.review_suggestion(&id).await?,
-                            ))
-                        },
-                        cx,
-                    );
-                })),
+                .on_click(cx.listener(move |this, _, _, cx| this.read_review(id.clone(), cx))),
             );
         }
         if self.suggestions.len() > 20 {
             panel = panel.child("Showing the 20 most recent comparisons.");
         }
-        let Some(review) = &self.suggestion_review else {
-            return panel;
-        };
+        panel
+    }
+
+    fn comparison_review(&self, review: &SpeakerSuggestionReview, cx: &mut Context<Self>) -> Div {
+        let mut panel = div()
+            .debug_selector(|| "comparison-review".into())
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                quiet("back-to-recording", "‹ Back to recording")
+                    .debug_selector(|| "back-to-recording".into())
+                    .self_start()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.navigate(Area::Library, cx);
+                        this.library_list_only = false;
+                    })),
+            );
         let suggestion = &review.suggestion;
         let resolved = suggestion
             .resolutions
@@ -3039,6 +3128,15 @@ impl Workbench {
             "No clear match".to_owned()
         };
         panel = panel.child(section_heading(heading));
+        if let Some(note) = suggestion_summary::outcome_note(review, &self.profiles) {
+            panel = panel.child(supporting(note));
+        }
+        if self.deciding() {
+            panel = panel.child(caption("Saving your decision…"));
+        }
+        if let Some(reason) = suggestion_summary::reason_for(suggestion) {
+            panel = panel.child(supporting(reason));
+        }
         let independent = suggestion.decision.reference_scoring
             == jesinia_domain::recognition::ReferenceScoring::StrongestIndependent;
         if self.show_status_details {
@@ -3067,7 +3165,12 @@ impl Workbench {
             } else {
                 "examples"
             };
-            let mut description = if independent {
+            let mut description = if suggestion.recognition.is_some() {
+                format!(
+                    "{name} · {}",
+                    suggestion_summary::recordings_of_evidence(candidate.examples)
+                )
+            } else if independent {
                 format!(
                     "{name} · Verified clips from {} {}",
                     candidate.examples,
@@ -3115,25 +3218,40 @@ impl Workbench {
             review_revision: review.review_revision.clone(),
             action: action.into(),
             segment_id,
-            profile_id: self.selected_profile.clone(),
+            profile_id: self.replacement_profile.clone(),
         };
         if resolved {
+            use jesinia_application::speakers::SuggestionOutcome as Outcome;
+            match review.outcome {
+                Outcome::LineGone { .. } => return panel,
+                Outcome::Applied {
+                    can_undo: false, ..
+                }
+                | Outcome::Changed {
+                    can_undo: false, ..
+                } => {
+                    return panel.child(supporting(
+                        "To undo this decision, first undo the newer edit to that line.",
+                    ));
+                }
+                _ => {}
+            }
             let undo = resolution("undo", None);
             return panel.child(
                 button("undo-comparison", "Undo comparison decision")
+                    .debug_selector(|| "undo-comparison".into())
+                    .disabled(self.deciding())
                     .self_start()
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.resolve_review(undo.clone(), cx)),
-                    ),
+                    .on_click(cx.listener(move |this, _, _, cx| this.decide(undo.clone(), cx))),
             );
         }
         let reject = resolution("reject", None);
         panel = panel.child(
             button("reject-comparison", "Reject this comparison")
+                .debug_selector(|| "reject-comparison".into())
+                .disabled(self.deciding())
                 .self_start()
-                .on_click(
-                    cx.listener(move |this, _, _, cx| this.resolve_review(reject.clone(), cx)),
-                ),
+                .on_click(cx.listener(move |this, _, _, cx| this.decide(reject.clone(), cx))),
         );
         if review.eligible_segments.is_empty() {
             panel=panel.child("There are no covered Current segments without a speaker decision. You can edit assignments in the transcript.");
@@ -3159,10 +3277,10 @@ impl Workbench {
                         format!("accept-comparison-{}", segment.id),
                         "I listened — confirm speaker",
                     )
+                    .debug_selector(|| "accept-comparison".into())
+                    .disabled(self.deciding())
                     .self_start()
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.resolve_review(accept.clone(), cx)),
-                    ),
+                    .on_click(cx.listener(move |this, _, _, cx| this.decide(accept.clone(), cx))),
                 );
             }
             if self.replacement_profile.is_some() {
@@ -3178,10 +3296,10 @@ impl Workbench {
                                 .unwrap_or("selected person")
                         ),
                     )
+                    .debug_selector(|| "replace-comparison".into())
+                    .disabled(self.deciding())
                     .self_start()
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.resolve_review(replace.clone(), cx)),
-                    ),
+                    .on_click(cx.listener(move |this, _, _, cx| this.decide(replace.clone(), cx))),
                 );
             }
             panel = panel.child(row);

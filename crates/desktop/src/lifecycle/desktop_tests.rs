@@ -22,6 +22,8 @@ mod processing_page_checks;
 mod reader_benchmark;
 #[path = "reader_checks.rs"]
 mod reader_checks;
+#[path = "recognition_checks.rs"]
+mod recognition_checks;
 #[path = "save_key_checks.rs"]
 mod save_key_checks;
 #[path = "selection_checks.rs"]
@@ -268,7 +270,8 @@ fn fixture_library(root: &Path, runtime: &tokio::runtime::Runtime) {
                 ..Default::default()
             })
             .await
-            .unwrap();
+            .unwrap()
+            .expect("preferences were saved");
         store
             .replace_shortcuts(&[Shortcut {
                 id: "fixture".into(),
@@ -484,14 +487,17 @@ fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
     verified_model_fixture(root);
     let store = runtime.block_on(async {
         let store = SqliteStore::new(open_existing(&db).await.unwrap());
+        let revision = store.audio_preferences().await.unwrap().revision;
         store
             .save_audio_preferences(&AudioPreferences {
                 microphone_uid: Some("fixture-mic".into()),
                 meeting_audio_sources: MeetingAudioSources::MicrophoneAndSystem,
+                revision,
                 ..Default::default()
             })
             .await
-            .unwrap();
+            .unwrap()
+            .expect("preferences were saved");
         store
     });
     fs::write(root.join("health-fixture"), []).unwrap();
@@ -678,6 +684,27 @@ fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
             error.contains("no usable audio") && error.contains("low_disk"),
             "{error}"
         );
+    });
+    assert_eq!(runtime.block_on(store.list(None)).unwrap().len(), 2);
+
+    // A change saved elsewhere stops the next start and replaces the cache.
+    fs::remove_file(root.join("no-audio")).unwrap();
+    let mut elsewhere = runtime.block_on(store.audio_preferences()).unwrap();
+    elsewhere.microphone_uid = Some("changed-elsewhere".into());
+    let latest = runtime
+        .block_on(store.save_audio_preferences(&elsewhere))
+        .unwrap()
+        .unwrap();
+    menu_action(&cx, &events, Control::StartMeeting);
+    until(&cx, |_| {
+        cx.update(|cx| {
+            let view = owner.read(cx);
+            view.capture_stop.is_none() && view.audio_preferences == latest
+        })
+    });
+    cx.update(|cx| {
+        let error = owner.read(cx).capture_setup.recording_error.clone();
+        assert!(error.unwrap().contains("Recording settings changed"));
     });
     assert_eq!(runtime.block_on(store.list(None)).unwrap().len(), 2);
 }
@@ -939,7 +966,7 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
         let store = SqliteStore::new(pool.clone());
         let mut audio = store.audio_preferences().await.unwrap();
         audio.transcribe_meetings_after_stop = true;
-        store.save_audio_preferences(&audio).await.unwrap();
+        store.save_audio_preferences(&audio).await.unwrap().expect("preferences were saved");
         sqlx::query(
             "WITH RECURSIVE ids(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM ids WHERE n<31)
              INSERT INTO recordings (id, source_key, source_kind, source_title, created_at, metadata, original)
@@ -988,6 +1015,7 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
             DesktopCapture {
                 bridge: bridge.clone(),
                 speech: Some(speech.clone()),
+                voices: None,
             },
             None,
             true,
@@ -1460,6 +1488,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
             crate::DesktopCapture {
                 bridge: bridge.clone(),
                 speech: Some(speech.clone()),
+                voices: None,
             },
             None,
             true,
@@ -2586,7 +2615,8 @@ fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_aft
                 ..Default::default()
             })
             .await
-            .unwrap();
+            .unwrap()
+            .expect("preferences were saved");
         store
             .replace_shortcuts(&[Shortcut {
                 id: "fixture".into(),
@@ -2613,6 +2643,7 @@ fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_aft
             crate::DesktopCapture {
                 bridge: bridge.clone(),
                 speech: None,
+                voices: None,
             },
             None,
             true,
@@ -2831,6 +2862,7 @@ fn desktop_imports_and_follows_conversation_until_manual_scroll_and_stop() {
         crate::DesktopCapture {
             bridge,
             speech: None,
+            voices: None,
         },
         None,
         true,
@@ -3026,6 +3058,7 @@ fn desktop_delete_recording_and_transcript_for_meeting_and_dictation() {
         crate::DesktopCapture {
             bridge,
             speech: None,
+            voices: None,
         },
         None,
         true,

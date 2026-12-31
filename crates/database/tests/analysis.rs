@@ -5,11 +5,14 @@ use discard_preview::discard_preview;
 
 use async_trait::async_trait;
 use jesinia_application::{
-    analysis::*, audio_locations::*, capture::*, meeting::*, processing::*, processing_control::*,
-    speakers::*, *,
+    analysis::*, audio_locations::*, capture::*, jobs::ProcessingOwnership, meeting::*,
+    processing::*, processing_control::*, settings::*, speakers::*, *,
 };
 use jesinia_database::*;
-use jesinia_domain::{recognition::MatchPolicy, *};
+use jesinia_domain::{
+    recognition::{MatchPolicy, ReferenceScoring},
+    *,
+};
 use jesinia_infrastructure::{
     audio::LocalAudioIdentity, jobs::FileProcessingOwnership, native::NativeBridge,
 };
@@ -25,7 +28,13 @@ use std::{
 struct Models {
     revision: Mutex<String>,
     wrong: AtomicBool,
+    missing: AtomicBool,
+    /// Holds the next readiness check until released.
+    stall: AtomicBool,
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
     meeting_asr: Mutex<Option<String>>,
+    embedding: Mutex<Option<String>>,
     residency: Mutex<DictationResidency>,
 }
 #[async_trait]
@@ -34,7 +43,12 @@ impl LocalModels for Models {
         Ok(ModelSelection {
             asr: "asr".into(),
             diarization: "diari".into(),
-            embedding: "embed".into(),
+            embedding: self
+                .embedding
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "embed".into()),
             meeting_asr: self.meeting_asr.lock().unwrap().clone(),
             dictation_residency: *self.residency.lock().unwrap(),
         })
@@ -55,6 +69,10 @@ impl LocalModels for Models {
         unreachable!()
     }
     async fn verify(&self, id: &str) -> Result<ModelInfo, CapabilityError> {
+        if self.stall.swap(false, Ordering::SeqCst) {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
         Ok(ModelInfo {
             id: id.into(),
             category: if id.starts_with("asr") || self.wrong.load(Ordering::SeqCst) {
@@ -64,13 +82,13 @@ impl LocalModels for Models {
             }
             .into(),
             revision: self.revision.lock().unwrap().clone(),
-            installed: true,
-            verified: true,
+            installed: !self.missing.load(Ordering::SeqCst),
+            verified: !self.missing.load(Ordering::SeqCst),
             bytes: Some(1),
             license: "fixture".into(),
             path: None,
             experimental_word_timestamps: false,
-            detail: json!({"provides_voice_embeddings":id=="embed"}),
+            detail: json!({"provides_voice_embeddings":id=="embed" || id==REDIMNET2_B2}),
         })
     }
 }
@@ -79,6 +97,9 @@ struct Engine {
     calls: Mutex<Vec<(String, String)>>,
     fail: Mutex<Option<String>>,
     embeddings: AtomicUsize,
+    embedded_with: Mutex<Vec<String>>,
+    fail_embedding: AtomicUsize,
+    stall_embedding: AtomicUsize,
     yielding_embeddings: AtomicUsize,
     priorities: Mutex<Vec<ModelPriority>>,
     meetings: Mutex<Vec<bool>>,
@@ -177,9 +198,25 @@ impl VoiceEmbeddings for Engine {
     async fn embed(&self, request: &EmbeddingRequest) -> Result<EmbeddingOutput, CapabilityError> {
         self.yielding_embeddings
             .fetch_add(request.yields_to_dictation.into(), Ordering::SeqCst);
-        self.embeddings.fetch_add(1, Ordering::SeqCst);
+        let call = self.embeddings.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.fail_embedding.load(Ordering::SeqCst) == call {
+            return Err(CapabilityError::message("fixture embedding failure"));
+        }
+        if self.stall_embedding.load(Ordering::SeqCst) == call {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
+        self.embedded_with
+            .lock()
+            .unwrap()
+            .push(request.model.clone());
         Ok(EmbeddingOutput {
-            model: "fixture-space".into(),
+            model: if request.model == REDIMNET2_B2 {
+                REDIMNET2_B2
+            } else {
+                "fixture-space"
+            }
+            .into(),
             revision: "1".into(),
             vector: vec![1., 0.],
             metrics: json!({"synthetic":true}),
@@ -262,7 +299,12 @@ impl Fixture {
         let models = Arc::new(Models {
             revision: Mutex::new("1".into()),
             wrong: AtomicBool::new(false),
+            missing: AtomicBool::new(false),
+            stall: AtomicBool::new(false),
+            started: Default::default(),
+            release: Default::default(),
             meeting_asr: Mutex::new(None),
+            embedding: Mutex::new(None),
             residency: Default::default(),
         });
         let engine = Arc::new(Engine::default());
@@ -374,6 +416,7 @@ fn native_meeting_input(microphone: bool, analysis: bool) -> RecordMeetingInput 
         },
         transcribe_after_stop: true,
         analyze_speakers: analysis,
+        recognition: None,
     }
 }
 
@@ -753,6 +796,13 @@ async fn explicit_matching_stays_unknown_and_never_enrolls_predictions() {
     let suggestions = f.store.suggestions(Some("r")).await.unwrap();
     assert_eq!(suggestions.len(), 1);
     assert!(suggestions[0].decision.suggested_profile.is_none());
+    // Manual receipts keep their saved shape and reason.
+    let receipt = json!(suggestions[0]);
+    assert!(receipt.get("recognition").is_none());
+    assert_eq!(
+        receipt["decision"]["reason"],
+        "unknown_insufficient_or_ambiguous_evidence"
+    );
     assert!(f.store.examples(None).await.unwrap().is_empty());
     assert_eq!(f.analysis.analyze(input).await.unwrap().id, done.id);
     assert_eq!(f.engine.embeddings.load(Ordering::SeqCst), 1);
@@ -926,6 +976,7 @@ async fn after_stop_intent_preflights_and_completes_shared_workflow() {
                 },
                 transcribe_after_stop: true,
                 analyze_speakers: true,
+                recognition: None,
             },
             Arc::new(AtomicBool::new(false)),
         )
@@ -978,6 +1029,7 @@ async fn after_stop_analysis_failure_can_resume_through_finalization() {
                 },
                 transcribe_after_stop: true,
                 analyze_speakers: true,
+                recognition: None,
             },
             Arc::new(AtomicBool::new(false)),
         )
@@ -1075,7 +1127,8 @@ async fn wrong_model_role_refuses_capture_and_pending_analysis_protects_processi
                         release: None,
                     },
                     transcribe_after_stop: true,
-                    analyze_speakers: true
+                    analyze_speakers: true,
+                    recognition: None,
                 },
                 Arc::new(AtomicBool::new(false))
             )
@@ -1103,7 +1156,8 @@ async fn wrong_model_role_refuses_capture_and_pending_analysis_protects_processi
                         release: None,
                     },
                     transcribe_after_stop: true,
-                    analyze_speakers: true
+                    analyze_speakers: true,
+                    recognition: None,
                 },
                 Arc::new(AtomicBool::new(false))
             )
@@ -1982,5 +2036,1294 @@ async fn notes_follow_effective_current_after_staging_decisions_attribution_and_
     assert_eq!(
         requests[1]["transcript"][0]["speaker"],
         "Unidentified speaker 1"
+    );
+}
+
+fn recognition() -> RecognitionConfig {
+    RecognitionConfig {
+        version: 1,
+        embedding: AnalysisModel {
+            id: "embed".into(),
+            revision: "1".into(),
+        },
+        scoring: ReferenceScoring::Mean,
+        policy: MatchPolicy {
+            minimum_score: 0.8,
+            minimum_margin: 0.1,
+            minimum_examples: 2,
+        },
+        single_candidate_minimum_score: Some(0.9),
+    }
+}
+fn recognition_input(microphone: bool) -> RecordMeetingInput {
+    RecordMeetingInput {
+        recognition: Some(recognition()),
+        ..native_meeting_input(microphone, true)
+    }
+}
+impl Fixture {
+    /// Two separate verified clips of one synthetic person in one recording.
+    async fn enroll_references(&self, recording: &str) {
+        if self.store.detail(recording).await.unwrap().is_none() {
+            let mut other = self.bundle.clone();
+            other.recording.id = recording.into();
+            other.recording.source_key = format!("fixture:{recording}");
+            for track in &mut other.tracks {
+                track.id = format!("{recording}-{}", track.id);
+                track.recording_id = recording.into();
+            }
+            other.segments.clear();
+            self.store.import(&other).await.unwrap();
+        }
+        if self.store.profiles().await.unwrap().is_empty() {
+            self.store
+                .create_profile(&SpeakerProfile {
+                    id: "fixture-person".into(),
+                    name: "Fixture person".into(),
+                    created_at: now(),
+                })
+                .await
+                .unwrap();
+        }
+        let detail = self.store.detail(recording).await.unwrap().unwrap();
+        for n in 0..2 {
+            self.store
+                .enroll(&VoiceExample {
+                    id: format!("{recording}-{n}"),
+                    profile_id: "fixture-person".into(),
+                    recording_id: recording.into(),
+                    track_id: detail.tracks[0].id.clone(),
+                    start_ms: n * 4000,
+                    end_ms: n * 4000 + 4000,
+                    model: "fixture-space".into(),
+                    revision: "1".into(),
+                    capture_domain: "system".into(),
+                    vector: vec![1., 0.],
+                    verified_at: now(),
+                })
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn pinned_recognition_resumes_unchanged_and_counts_independent_recordings() {
+    for (references, expected) in [(&["r2"][..], None), (&["r2", "r3"], Some("fixture-person"))] {
+        let f = Fixture::new(false, false).await;
+        for recording in references {
+            f.enroll_references(recording).await;
+        }
+        *f.engine.fail.lock().unwrap() = Some("system:diari".into());
+        let service = f.meeting();
+        service
+            .record(recognition_input(false), Arc::new(AtomicBool::new(true)))
+            .await
+            .unwrap_err();
+        let plan = service.pending().await.unwrap().pop().unwrap();
+        let recipe = plan.speaker_analysis.clone().unwrap();
+        assert_eq!(recipe.recognition, Some(recognition()));
+        assert_eq!(recipe.embedding, None);
+
+        // Verified references from the recording under analysis never count.
+        f.enroll_references("r").await;
+        *f.models.embedding.lock().unwrap() = Some("other-embedding".into());
+        f.choose_meeting_model(Some("asr-later"));
+        *f.engine.fail.lock().unwrap() = None;
+        let done = f
+            .meeting()
+            .finalize(FinalizeMeetingInput {
+                id: "r".into(),
+                model: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(done.speaker_analysis, Some(recipe));
+        let analysis = f.analysis.show("r").await.unwrap().unwrap();
+        assert_eq!(analysis.recognition, Some(recognition()));
+        assert_eq!(analysis.embedding, Some(recognition().embedding));
+        assert_eq!(analysis.matching_policy, Some(recognition().policy));
+        assert_eq!(*f.engine.embedded_with.lock().unwrap(), ["embed"]);
+        let suggestions = f.store.suggestions(Some("r")).await.unwrap();
+        let decision = &suggestions[0].decision;
+        assert_eq!(decision.suggested_profile.as_deref(), expected);
+        assert_eq!(decision.reference_scoring, ReferenceScoring::Mean);
+        assert_eq!(decision.candidates[0].examples, references.len());
+
+        // A manual resume keeps the saved choice without repeating comparison.
+        assert_eq!(
+            f.analysis.analyze(f.input()).await.unwrap().recognition,
+            Some(recognition())
+        );
+        assert_eq!(f.engine.embeddings.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn capture_recovery_keeps_pinned_recognition() {
+    let f = Fixture::new(false, false).await;
+    let pool = open_existing(&f.tmp.path().join("db")).await.unwrap();
+    sqlx::query("CREATE TRIGGER reject_track BEFORE INSERT ON tracks BEGIN SELECT RAISE(ABORT, 'injected track import failure'); END")
+        .execute(&pool).await.unwrap();
+    let service = f.meeting_with_capture(f.native_capture());
+    service
+        .capture_and_save(recognition_input(false), Arc::new(AtomicBool::new(true)))
+        .await
+        .unwrap_err();
+    let directory = std::fs::read_dir(f.tmp.path().join("captures"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let session: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(directory.join("session.json")).unwrap()).unwrap();
+    assert_eq!(
+        session["final_transcription"]["speaker_analysis"]["recognition"],
+        json!(recognition())
+    );
+    sqlx::query("DROP TRIGGER reject_track")
+        .execute(&pool)
+        .await
+        .unwrap();
+    *f.models.embedding.lock().unwrap() = Some("other-embedding".into());
+    CaptureRecoveryService::new(
+        Arc::new(NativeBridge::new("unused".into(), f.tmp.path().into())),
+        f.store.clone(),
+        f.store.clone(),
+        f.store.clone(),
+    )
+    .recover_directory(&directory)
+    .await
+    .unwrap();
+    let plan = service.pending().await.unwrap().pop().unwrap();
+    assert_eq!(
+        json!(plan.speaker_analysis),
+        session["final_transcription"]["speaker_analysis"]
+    );
+    service
+        .finalize(FinalizeMeetingInput {
+            id: plan.recording_id.clone(),
+            model: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(*f.engine.embedded_with.lock().unwrap(), ["embed"]);
+    let analysis = f.analysis.show(&plan.recording_id).await.unwrap().unwrap();
+    assert_eq!(analysis.recognition, Some(recognition()));
+}
+
+#[tokio::test]
+async fn malformed_recognition_is_refused_before_capture_and_on_resume() {
+    let f = Fixture::new(false, false).await;
+    let service = f.meeting_with_capture(f.native_capture());
+    type Change = fn(&mut RecognitionConfig);
+    let changes: [Change; 12] = [
+        |c| c.version = 2,
+        |c| c.embedding.id = " ".into(),
+        |c| c.embedding.revision = String::new(),
+        |c| c.embedding.revision = "2".into(),
+        |c| c.embedding.id = "diari".into(),
+        |c| c.scoring = ReferenceScoring::StrongestIndependent,
+        |c| c.policy.minimum_score = f64::NAN,
+        |c| c.policy.minimum_score = 1.5,
+        |c| c.policy.minimum_margin = -0.1,
+        |c| c.policy.minimum_examples = 0,
+        |c| c.single_candidate_minimum_score = Some(f64::NAN),
+        // This model's existing minimum is two independent recordings.
+        |c| {
+            c.embedding.id = REDIMNET2_B2.into();
+            c.scoring = ReferenceScoring::StrongestIndependent;
+            c.policy.minimum_examples = 1;
+        },
+    ];
+    for change in changes {
+        let mut config = recognition();
+        change(&mut config);
+        let mut input = recognition_input(false);
+        input.recognition = Some(config.clone());
+        assert!(
+            service
+                .capture_and_save(input, Arc::new(AtomicBool::new(true)))
+                .await
+                .is_err(),
+            "{config:?}"
+        );
+    }
+    let mut input = recognition_input(false);
+    input.analyze_speakers = false;
+    assert_eq!(
+        service
+            .capture_and_save(input, Arc::new(AtomicBool::new(true)))
+            .await
+            .unwrap_err()
+            .kind(),
+        "invalid_input"
+    );
+    assert!(!f.tmp.path().join("captures").exists());
+    assert!(f.store.list(None).await.unwrap().is_empty());
+
+    for (field, value) in [("unexpected", json!(true)), ("scoring", json!("median"))] {
+        let mut saved = json!(recognition());
+        saved[field] = value;
+        assert!(serde_json::from_value::<RecognitionConfig>(saved).is_err());
+    }
+    for floor in [f64::INFINITY, 1.1, -1.1, 0.7] {
+        let mut config = recognition();
+        config.single_candidate_minimum_score = Some(floor);
+        assert!(config.validate().is_err(), "{floor}");
+    }
+    let mut absent = json!(recognition());
+    absent
+        .as_object_mut()
+        .unwrap()
+        .remove("single_candidate_minimum_score");
+    let absent: RecognitionConfig = serde_json::from_value(absent).unwrap();
+    assert_eq!(absent.single_candidate_minimum_score, None);
+    assert!(
+        json!(absent)
+            .get("single_candidate_minimum_score")
+            .is_none()
+    );
+    let mut incomplete = json!(recognition());
+    incomplete.as_object_mut().unwrap().remove("policy");
+    assert!(serde_json::from_value::<RecognitionConfig>(incomplete).is_err());
+
+    service
+        .capture_and_save(recognition_input(false), Arc::new(AtomicBool::new(true)))
+        .await
+        .unwrap();
+    let plan = service.pending().await.unwrap().pop().unwrap();
+    let mut invalid = plan.clone();
+    invalid
+        .speaker_analysis
+        .as_mut()
+        .unwrap()
+        .recognition
+        .as_mut()
+        .unwrap()
+        .version = 2;
+    assert!(
+        f.store
+            .replace_finalization(&plan.recording_id, Some(&plan), &invalid)
+            .await
+            .is_err()
+    );
+    let pool = open_existing(&f.tmp.path().join("db")).await.unwrap();
+    sqlx::query("UPDATE recordings SET metadata=json_set(metadata, '$.meeting_finalization.speaker_analysis.recognition.version', 2)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let error = service
+        .finalize(FinalizeMeetingInput {
+            id: plan.recording_id,
+            model: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), "invalid_input");
+    assert!(f.engine.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn plans_without_recognition_keep_their_saved_shape_and_stay_off() {
+    let model = |id: &str| json!({"id":id,"revision":"1"});
+    let legacy = json!({"asr":model("asr"),"diarization":model("diari"),"embedding":null});
+    let recipe: AnalysisRecipe = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(recipe.recognition, None);
+    assert_eq!(json!(recipe), legacy);
+
+    let f = Fixture::new(false, false).await;
+    f.enroll_references("r2").await;
+    let service = f.meeting();
+    let input = RecordMeetingInput {
+        recognition: None,
+        ..native_meeting_input(false, true)
+    };
+    let done = service
+        .record(input, Arc::new(AtomicBool::new(true)))
+        .await
+        .unwrap()
+        .finalization
+        .unwrap();
+    assert!(
+        !json!(done)["speaker_analysis"]
+            .as_object()
+            .unwrap()
+            .contains_key("recognition")
+    );
+    let saved = json!(f.analysis.show("r").await.unwrap().unwrap());
+    assert!(!saved.as_object().unwrap().contains_key("recognition"));
+    let reread: MeetingAnalysis = serde_json::from_value(saved.clone()).unwrap();
+    reread.validate().unwrap();
+    assert_eq!(json!(reread), saved);
+    assert_eq!(f.engine.embeddings.load(Ordering::SeqCst), 0);
+    assert!(f.store.suggestions(Some("r")).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pinned_mean_uses_every_clip_but_one_unit_per_recording() {
+    // Cosines against the synthetic query [1, 0]: 1, 0 and 0.6 in one meeting.
+    for (second_meeting, score, recordings) in
+        [(false, 1.6 / 3., 1), (true, (1.6 / 3. + 1.) / 2., 2)]
+    {
+        let f = Fixture::new(false, false).await;
+        f.enroll_references("r2").await;
+        for n in 0..2 {
+            f.store.remove_example(&format!("r2-{n}")).await.unwrap();
+        }
+        let clip = |recording: &str, n: i64, vector: [f32; 2]| VoiceExample {
+            id: format!("{recording}-clip-{n}"),
+            profile_id: "fixture-person".into(),
+            recording_id: recording.into(),
+            track_id: format!("{recording}-system"),
+            start_ms: n * 4000,
+            end_ms: n * 4000 + 4000,
+            model: "fixture-space".into(),
+            revision: "1".into(),
+            capture_domain: "system".into(),
+            vector: vector.into(),
+            verified_at: now(),
+        };
+        for (n, vector) in [[1., 0.], [0., 1.], [0.6, 0.8]].into_iter().enumerate() {
+            f.store.enroll(&clip("r2", n as i64, vector)).await.unwrap();
+        }
+        if second_meeting {
+            f.enroll_references("r3").await;
+        }
+        *f.engine.fail.lock().unwrap() = Some("system:diari".into());
+        let service = f.meeting();
+        service
+            .record(recognition_input(false), Arc::new(AtomicBool::new(true)))
+            .await
+            .unwrap_err();
+        // The analyzed recording's own references must not contribute.
+        f.enroll_references("r").await;
+        *f.engine.fail.lock().unwrap() = None;
+        service
+            .finalize(FinalizeMeetingInput {
+                id: "r".into(),
+                model: None,
+            })
+            .await
+            .unwrap();
+        let suggestions = f.store.suggestions(Some("r")).await.unwrap();
+        let candidate = &suggestions[0].decision.candidates[0];
+        assert!((candidate.score - score).abs() < 1e-6, "{candidate:?}");
+        assert_eq!(candidate.examples, recordings);
+        assert!(suggestions[0].decision.suggested_profile.is_none());
+    }
+}
+
+#[tokio::test]
+async fn lone_candidate_receipts_keep_the_pinned_floor_through_retry_on_both_models() {
+    for model in ["embed", REDIMNET2_B2] {
+        for floor in [None, Some(0.9)] {
+            let f = Fixture::new(false, false).await;
+            for recording in ["r2", "r3"] {
+                f.enroll_references(recording).await;
+            }
+            let mut config = recognition();
+            config.single_candidate_minimum_score = floor;
+            if model == REDIMNET2_B2 {
+                config.embedding.id = model.into();
+                config.scoring = ReferenceScoring::StrongestIndependent;
+                // Match the references to this model's vector space.
+                let pool = open_existing(&f.tmp.path().join("db")).await.unwrap();
+                sqlx::query("UPDATE voice_examples SET data=json_set(data, '$.model', ?1)")
+                    .bind(model)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            let mut input = recognition_input(false);
+            input.recognition = Some(config.clone());
+            f.meeting()
+                .record(input, Arc::new(AtomicBool::new(true)))
+                .await
+                .unwrap();
+            let receipt = f.store.suggestions(Some("r")).await.unwrap().remove(0);
+            assert_eq!(receipt.recognition, Some(config.clone()));
+            assert_eq!(
+                (
+                    receipt.decision.suggested_profile.as_deref(),
+                    receipt.decision.reason.as_str()
+                ),
+                if floor.is_some() {
+                    (Some("fixture-person"), "meets_single_candidate_floor")
+                } else {
+                    (None, "unknown_single_candidate_without_floor")
+                }
+            );
+
+            // Retry after a crash between saving the receipt and its checkpoint.
+            let done = f.analysis.show("r").await.unwrap().unwrap();
+            let mut interrupted = done.clone();
+            interrupted.status = "failed".into();
+            interrupted.suggestions.clear();
+            assert!(
+                f.store
+                    .replace_analysis(Some(&done), &interrupted)
+                    .await
+                    .unwrap()
+            );
+            let resumed = f.analysis.analyze(f.input()).await.unwrap();
+            assert_eq!(resumed.suggestions, done.suggestions);
+            assert_eq!(f.engine.embeddings.load(Ordering::SeqCst), 1);
+
+            // A receipt made under another floor is never reused.
+            let pool = open_existing(&f.tmp.path().join("db")).await.unwrap();
+            sqlx::query("UPDATE speaker_suggestions SET data=json_set(data, '$.recognition.single_candidate_minimum_score', 1.0)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let mut interrupted = resumed.clone();
+            interrupted.status = "failed".into();
+            interrupted.suggestions.clear();
+            assert!(
+                f.store
+                    .replace_analysis(Some(&resumed), &interrupted)
+                    .await
+                    .unwrap()
+            );
+            assert!(matches!(
+                f.analysis.analyze(f.input()).await,
+                Err(AnalyzeMeetingError::Incomplete(_))
+            ));
+        }
+    }
+}
+
+fn voice(id: &str, recording: &str, domain: &str, vector: [f32; 2]) -> VoiceExample {
+    VoiceExample {
+        id: id.into(),
+        profile_id: "fixture-person".into(),
+        recording_id: recording.into(),
+        track_id: format!("{recording}-system"),
+        start_ms: 0,
+        end_ms: 4000,
+        model: "fixture-space".into(),
+        revision: "1".into(),
+        capture_domain: domain.into(),
+        vector: vector.into(),
+        verified_at: "2026-01-01T00:00:00Z".into(),
+    }
+}
+/// A pinned after-Stop analysis with one candidate on each of two tracks and
+/// one prior reference in each capture domain from each of two recordings.
+async fn pinned_two_candidates() -> (Fixture, Vec<VoiceExample>) {
+    let mut f = Fixture::new(true, false).await;
+    f.bundle.segments.clear();
+    for recording in ["r2", "r3"] {
+        f.enroll_references(recording).await;
+        for n in 0..2 {
+            f.store
+                .remove_example(&format!("{recording}-{n}"))
+                .await
+                .unwrap();
+        }
+    }
+    let references = vec![
+        voice("system-2", "r2", "system", [1., 0.]),
+        voice("mic-2", "r2", "microphone", [1., 0.]),
+        voice("system-3", "r3", "system", [1., 0.]),
+        voice("mic-3", "r3", "microphone", [1., 0.]),
+    ];
+    for reference in &references {
+        f.store.enroll(reference).await.unwrap();
+    }
+    (f, references)
+}
+async fn record_pinned(f: &Fixture) -> Result<RecordedMeeting, RecordMeetingError> {
+    f.meeting()
+        .record(recognition_input(false), Arc::new(AtomicBool::new(true)))
+        .await
+}
+async fn resume(f: &Fixture) -> Result<MeetingFinalization, FinalizeMeetingError> {
+    f.meeting()
+        .finalize(FinalizeMeetingInput {
+            id: "r".into(),
+            model: None,
+        })
+        .await
+}
+async fn receipts(f: &Fixture) -> serde_json::Value {
+    json!(f.store.suggestions(Some("r")).await.unwrap())
+}
+async fn saved_analysis(f: &Fixture) -> MeetingAnalysis {
+    f.analysis.show("r").await.unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn interrupted_pinned_comparison_continues_only_on_the_same_references() {
+    for (change, continues) in [
+        ("none", true),
+        ("reorder", true),
+        ("irrelevant", true),
+        ("insert", false),
+        ("remove", false),
+        ("replace", false),
+    ] {
+        for lost_checkpoint in [false, true] {
+            let (f, references) = pinned_two_candidates().await;
+            f.engine.fail_embedding.store(2, Ordering::SeqCst);
+            record_pinned(&f).await.unwrap_err();
+            let mut interrupted = saved_analysis(&f).await;
+            let evidence = interrupted.reference_evidence.clone().unwrap();
+            let first = receipts(&f).await;
+            assert_eq!(first.as_array().unwrap().len(), 1);
+            assert_eq!(first[0]["reference_fingerprint"], evidence.sha256);
+            assert!(!json!(evidence).to_string().contains("vector"));
+            if lost_checkpoint {
+                let saved = interrupted.clone();
+                interrupted.suggestions.clear();
+                assert!(
+                    f.store
+                        .replace_analysis(Some(&saved), &interrupted)
+                        .await
+                        .unwrap()
+                );
+            }
+            match change {
+                "reorder" => {
+                    for reference in &references {
+                        f.store.remove_example(&reference.id).await.unwrap();
+                    }
+                    for reference in references.iter().rev() {
+                        f.store.enroll(reference).await.unwrap();
+                    }
+                }
+                "irrelevant" => {
+                    // The analyzed recording, another space and too short a clip.
+                    f.store
+                        .enroll(&voice("current", "r", "system", [0., 1.]))
+                        .await
+                        .unwrap();
+                    let mut other = voice("other", "r2", "system", [0., 1.]);
+                    other.model = "another-space".into();
+                    f.store.enroll(&other).await.unwrap();
+                    let mut short = voice("short", "r2", "system", [0., 1.]);
+                    short.end_ms = 2000;
+                    f.store.enroll(&short).await.unwrap();
+                }
+                "insert" => f
+                    .store
+                    .enroll(&voice("added", "r2", "system", [0., 1.]))
+                    .await
+                    .unwrap(),
+                "remove" => {
+                    f.store.remove_example("mic-3").await.unwrap();
+                }
+                "replace" => {
+                    f.store.remove_example("mic-3").await.unwrap();
+                    f.store
+                        .enroll(&voice("mic-3", "r3", "microphone", [0.6, 0.8]))
+                        .await
+                        .unwrap();
+                }
+                _ => {}
+            }
+            let examples = json!(f.store.examples(None).await.unwrap());
+            f.engine.fail_embedding.store(0, Ordering::SeqCst);
+            let result = resume(&f).await;
+            let after = receipts(&f).await;
+            let analysis = saved_analysis(&f).await;
+            assert_eq!(analysis.reference_evidence, Some(evidence.clone()));
+            assert_eq!(after[0], first[0], "{change}");
+            assert_eq!(json!(f.store.examples(None).await.unwrap()), examples);
+            if continues {
+                result.unwrap();
+                assert_eq!(after.as_array().unwrap().len(), 2, "{change}");
+                assert_eq!(after[1]["reference_fingerprint"], evidence.sha256);
+                assert_eq!(analysis.suggestions.len(), 2);
+                assert_eq!(f.engine.embeddings.load(Ordering::SeqCst), 3);
+            } else {
+                assert!(result.is_err(), "{change}");
+                assert_eq!(after, first);
+                assert_eq!(analysis.status, "failed");
+                assert!(analysis.failures[0].contains("Start a new analysis of recording r"));
+                assert_eq!(f.engine.embeddings.load(Ordering::SeqCst), 2);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn one_run_scores_one_reference_set_and_completed_results_stay() {
+    let (f, _) = pinned_two_candidates().await;
+    let f = Arc::new(f);
+    f.engine.stall_embedding.store(2, Ordering::SeqCst);
+    let worker = tokio::spawn({
+        let f = f.clone();
+        async move { record_pinned(&f).await.map(|_| ()) }
+    });
+    f.engine.started.notified().await;
+    f.store.remove_example("mic-3").await.unwrap();
+    f.store
+        .enroll(&voice("added", "r2", "microphone", [0., 1.]))
+        .await
+        .unwrap();
+    f.engine.release.notify_one();
+    worker.await.unwrap().unwrap();
+    let done = saved_analysis(&f).await;
+    let saved = receipts(&f).await;
+    for receipt in saved.as_array().unwrap() {
+        assert_eq!(
+            receipt["reference_fingerprint"],
+            done.reference_evidence.as_ref().unwrap().sha256
+        );
+        assert_eq!(receipt["decision"]["candidates"][0]["score"], 1.0);
+        assert_eq!(receipt["decision"]["candidates"][0]["examples"], 2);
+    }
+    // Later changes neither reopen nor rewrite a completed analysis.
+    assert_eq!(
+        json!(f.analysis.analyze(f.input()).await.unwrap()),
+        json!(done)
+    );
+    resume(&f).await.unwrap();
+    assert_eq!(receipts(&f).await, saved);
+}
+
+#[tokio::test]
+async fn a_new_analysis_after_changed_references_keeps_earlier_results() {
+    let (f, _) = pinned_two_candidates().await;
+    f.engine.fail_embedding.store(2, Ordering::SeqCst);
+    record_pinned(&f).await.unwrap_err();
+    let stale = saved_analysis(&f).await;
+    let first = receipts(&f).await;
+    f.store.remove_example("mic-3").await.unwrap();
+    f.engine.fail_embedding.store(0, Ordering::SeqCst);
+    resume(&f).await.unwrap_err();
+
+    let mut input = f.input();
+    input.new_run = true;
+    input.matching_policy = Some(recognition().policy);
+    let next = f.analysis.analyze(input).await.unwrap();
+    assert_ne!(next.id, stale.id);
+    assert_eq!(next.status, "completed");
+    let all = receipts(&f).await;
+    assert_eq!(all.as_array().unwrap().len(), 3);
+    assert_eq!(all[0], first[0]);
+    let detail = f.store.detail("r").await.unwrap().unwrap();
+    assert_eq!(
+        detail.recording.metadata["analysis_history"][0]["id"],
+        stale.id
+    );
+    assert!(f.meeting().pending().await.unwrap().is_empty());
+}
+
+impl Fixture {
+    async fn restart(&self, analysis: &str) -> Result<MeetingAnalysis, RestartRecognitionError> {
+        self.meeting()
+            .restart_recognition(RestartRecognitionInput {
+                recording_id: "r".into(),
+                expected_analysis_id: analysis.into(),
+            })
+            .await
+    }
+    /// Everything a refused restart must leave alone.
+    async fn saved_state(&self) -> serde_json::Value {
+        let detail = self.store.detail("r").await.unwrap().unwrap();
+        json!([
+            detail.recording.metadata,
+            detail.runs,
+            detail.segments,
+            detail.corrections,
+            receipts(self).await,
+            self.store.examples(None).await.unwrap(),
+        ])
+    }
+}
+/// Stops after one receipt, loses its checkpoint and then removes a reference.
+async fn stale_pinned_analysis() -> (Fixture, MeetingAnalysis) {
+    let (f, _) = pinned_two_candidates().await;
+    f.engine.fail_embedding.store(2, Ordering::SeqCst);
+    record_pinned(&f).await.unwrap_err();
+    let saved = saved_analysis(&f).await;
+    let mut lost = saved.clone();
+    lost.suggestions.clear();
+    assert!(f.store.replace_analysis(Some(&saved), &lost).await.unwrap());
+    f.store.remove_example("mic-3").await.unwrap();
+    f.engine.fail_embedding.store(0, Ordering::SeqCst);
+    resume(&f).await.unwrap_err();
+    let stale = saved_analysis(&f).await;
+    (f, stale)
+}
+
+#[tokio::test]
+async fn explicit_restart_compares_current_references_with_the_saved_recipe() {
+    let (f, stale) = stale_pinned_analysis().await;
+    let segment = f.store.detail("r").await.unwrap().unwrap().segments[0]
+        .id
+        .clone();
+    f.store
+        .correct(
+            &Correction {
+                id: "correction".into(),
+                segment_id: segment,
+                profile_id: None,
+                replacement_text: Some("Human words".into()),
+                action: "text".into(),
+                created_at: now(),
+                batch: None,
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    let before = f.store.detail("r").await.unwrap().unwrap();
+    let first = receipts(&f).await;
+    let inference = f.engine.calls.lock().unwrap().len();
+    *f.models.embedding.lock().unwrap() = Some("other-embedding".into());
+    f.choose_meeting_model(Some("asr-later"));
+
+    let next = f.restart(&stale.id).await.unwrap();
+    assert_ne!(next.id, stale.id);
+    assert_eq!(next.status, "completed");
+    assert_eq!(next.recognition, Some(recognition()));
+    assert_eq!(next.matching_policy, Some(recognition().policy));
+    assert_ne!(next.reference_evidence, stale.reference_evidence);
+    // Valid transcription and speaker runs are reused.
+    assert_eq!(f.engine.calls.lock().unwrap().len(), inference);
+    for (new, old) in next.sources.iter().zip(&stale.sources) {
+        assert_eq!(new.transcription, old.transcription);
+        assert_eq!(new.diarization, old.diarization);
+    }
+    let all = receipts(&f).await;
+    assert_eq!(all.as_array().unwrap().len(), 3);
+    assert_eq!(all[0], first[0]);
+    assert!(
+        f.engine
+            .embedded_with
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|m| m == "embed")
+    );
+    let after = f.store.detail("r").await.unwrap().unwrap();
+    assert_eq!(json!(after.runs), json!(before.runs));
+    assert_eq!(json!(after.segments), json!(before.segments));
+    assert_eq!(json!(after.corrections), json!(before.corrections));
+    assert_eq!(
+        after.recording.metadata["analysis_history"][0],
+        json!(stale)
+    );
+    assert!(f.meeting().pending().await.unwrap().is_empty());
+
+    // Finalizing again, and a repeated request, change nothing.
+    let state = f.saved_state().await;
+    resume(&f).await.unwrap();
+    resume(&f).await.unwrap();
+    for id in [&stale.id, &next.id] {
+        assert!(matches!(
+            f.restart(id).await,
+            Err(RestartRecognitionError::Analysis(
+                AnalyzeMeetingError::Conflict(_)
+            ))
+        ));
+    }
+    assert_eq!(f.saved_state().await, state);
+    assert_eq!(f.engine.embeddings.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn restart_refusals_write_nothing() {
+    let (f, stale) = stale_pinned_analysis().await;
+    let state = f.saved_state().await;
+    assert!(f.restart("another-analysis").await.is_err());
+    assert!(matches!(
+        f.meeting()
+            .restart_recognition(RestartRecognitionInput {
+                recording_id: "missing".into(),
+                expected_analysis_id: stale.id.clone(),
+            })
+            .await,
+        Err(RestartRecognitionError::NotFound(_))
+    ));
+    // A recording with references but no meeting plan.
+    assert!(
+        f.meeting()
+            .restart_recognition(RestartRecognitionInput {
+                recording_id: "r2".into(),
+                expected_analysis_id: stale.id.clone(),
+            })
+            .await
+            .is_err()
+    );
+    let plan: MeetingFinalization = serde_json::from_value(
+        f.store
+            .detail("r")
+            .await
+            .unwrap()
+            .unwrap()
+            .recording
+            .metadata["meeting_finalization"]
+            .clone(),
+    )
+    .unwrap();
+    let lease = f.ownership.try_acquire(&plan.id).await.unwrap().unwrap();
+    assert!(matches!(
+        f.restart(&stale.id).await,
+        Err(RestartRecognitionError::Conflict(_))
+    ));
+    drop(lease);
+    *f.models.revision.lock().unwrap() = "2".into();
+    assert!(f.restart(&stale.id).await.is_err());
+    *f.models.revision.lock().unwrap() = "1".into();
+    let path = f.tmp.path().join("mic");
+    let original = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"replaced").unwrap();
+    assert!(f.restart(&stale.id).await.is_err());
+    assert_eq!(f.saved_state().await, state);
+    assert_eq!(f.engine.embeddings.load(Ordering::SeqCst), 2);
+    std::fs::write(&path, original).unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_restart_can_be_resumed_or_restarted_again() {
+    for restart_again in [false, true] {
+        let (f, stale) = stale_pinned_analysis().await;
+        f.engine.fail_embedding.store(4, Ordering::SeqCst);
+        assert!(f.restart(&stale.id).await.is_err());
+        let failed = saved_analysis(&f).await;
+        assert_ne!(failed.id, stale.id);
+        assert_eq!(failed.status, "failed");
+        assert_eq!(f.meeting().pending().await.unwrap().len(), 1);
+        assert!(f.restart(&stale.id).await.is_err());
+        assert_eq!(json!(saved_analysis(&f).await), json!(failed));
+        let saved = receipts(&f).await;
+
+        f.engine.fail_embedding.store(0, Ordering::SeqCst);
+        if restart_again {
+            assert_ne!(f.restart(&failed.id).await.unwrap().id, failed.id);
+        } else {
+            resume(&f).await.unwrap();
+            assert_eq!(saved_analysis(&f).await.id, failed.id);
+        }
+        let all = receipts(&f).await;
+        // One receipt from each attempt, plus the retry's own.
+        assert_eq!(saved.as_array().unwrap().len(), 2);
+        let expected = if restart_again { 4 } else { 3 };
+        assert_eq!(all.as_array().unwrap().len(), expected);
+        assert_eq!(all[0], saved[0]);
+        assert_eq!(all[1], saved[1]);
+        assert!(f.meeting().pending().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn restart_reuses_finished_speaker_runs_even_without_their_checkpoint() {
+    for lost_checkpoint in [false, true] {
+        let (f, _) = pinned_two_candidates().await;
+        *f.engine.fail.lock().unwrap() = Some("system:diari".into());
+        record_pinned(&f).await.unwrap_err();
+        let mut failed = saved_analysis(&f).await;
+        let finished = failed.sources[0].diarization.clone().unwrap();
+        if lost_checkpoint {
+            let saved = failed.clone();
+            failed.sources[0].diarization = None;
+            assert!(
+                f.store
+                    .replace_analysis(Some(&saved), &failed)
+                    .await
+                    .unwrap()
+            );
+        }
+        *f.engine.fail.lock().unwrap() = None;
+        let inference = f.engine.calls.lock().unwrap().len();
+        let next = f.restart(&failed.id).await.unwrap();
+        assert_eq!(next.sources[0].diarization, Some(finished));
+        assert_eq!(
+            f.engine.calls.lock().unwrap()[inference..],
+            [("system".to_string(), "diari".to_string())]
+        );
+        assert!(f.meeting().pending().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn restart_refuses_a_meeting_that_did_not_opt_in() {
+    let f = Fixture::new(false, false).await;
+    *f.engine.fail.lock().unwrap() = Some("system:diari".into());
+    let input = RecordMeetingInput {
+        recognition: None,
+        ..native_meeting_input(false, true)
+    };
+    f.meeting()
+        .record(input, Arc::new(AtomicBool::new(true)))
+        .await
+        .unwrap_err();
+    let failed = saved_analysis(&f).await;
+    let state = f.saved_state().await;
+    *f.engine.fail.lock().unwrap() = None;
+    assert!(matches!(
+        f.restart(&failed.id).await,
+        Err(RestartRecognitionError::Conflict(_))
+    ));
+    assert_eq!(f.saved_state().await, state);
+}
+
+#[tokio::test]
+async fn restart_preserves_an_unfinished_job_and_its_analysis() {
+    use jesinia_application::processing::RunWrites;
+    let (f, stale) = stale_pinned_analysis().await;
+    let mut job = f
+        .store
+        .detail("r")
+        .await
+        .unwrap()
+        .unwrap()
+        .runs
+        .into_iter()
+        .find(|run| run.configuration["meeting_analysis_id"] == stale.id)
+        .unwrap();
+    job.id = jesinia_application::new_id();
+    job.status = "running".into();
+    job.completed_at = None;
+    job.result = json!({});
+    f.store.start(&job).await.unwrap();
+    let before = f.saved_state().await;
+    let error = f.restart(&stale.id).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("a job of this analysis is unfinished"),
+        "{error}"
+    );
+    assert_eq!(f.saved_state().await, before);
+}
+
+fn recognition_settings(f: &Fixture) -> MeetingRecognitionSettingsService {
+    MeetingRecognitionSettingsService::new(f.store.clone(), f.store.clone(), f.models.clone())
+}
+async fn enable_shown(
+    settings: &MeetingRecognitionSettingsService,
+) -> Result<AudioPreferences, EnableMeetingRecognitionError> {
+    let input = chosen(settings).await;
+    settings.enable(input).await
+}
+/// The explicit values, confirmed against what is shown right now.
+async fn chosen(settings: &MeetingRecognitionSettingsService) -> EnableMeetingRecognitionInput {
+    let shown = settings.status().await.unwrap();
+    EnableMeetingRecognitionInput {
+        shown_revision: shown.preferences.revision,
+        shown_model: shown.selected.model,
+        policy: recognition().policy,
+        single_candidate_minimum_score: Some(0.9),
+    }
+}
+async fn analyzing_preferences(f: &Fixture) -> AudioPreferences {
+    let preferences = AudioPreferences {
+        microphone_uid: Some("fixture-mic".into()),
+        meeting_audio_sources: MeetingAudioSources::System,
+        transcribe_meetings_after_stop: true,
+        analyze_meetings_after_stop: true,
+        ..Default::default()
+    };
+    f.store
+        .save_audio_preferences(&preferences)
+        .await
+        .unwrap()
+        .expect("preferences were saved")
+}
+
+#[tokio::test]
+async fn recognition_opt_in_round_trips_and_pins_the_selected_model() {
+    let f = Fixture::new(false, false).await;
+    let before = analyzing_preferences(&f).await;
+    let settings = recognition_settings(&f);
+    let saved = settings.enable(chosen(&settings).await).await.unwrap();
+    assert_eq!(saved.meeting_recognition, Some(recognition()));
+    let restored = f.store.audio_preferences().await.unwrap();
+    assert_eq!(json!(restored), json!(saved));
+    assert_eq!(restored.microphone_uid, before.microphone_uid);
+
+    // A meeting planned from the preference keeps it after it is turned off.
+    let restored_revision = restored.revision;
+    *f.engine.fail.lock().unwrap() = Some("system:diari".into());
+    let mut input = native_meeting_input(false, true);
+    input.recognition = restored.meeting_recognition;
+    f.meeting()
+        .record(input, Arc::new(AtomicBool::new(true)))
+        .await
+        .unwrap_err();
+    let off = settings.disable().await.unwrap();
+    assert_eq!(off.meeting_recognition, None);
+    assert!(off.analyze_meetings_after_stop);
+    assert_eq!(off.revision, restored_revision + 1);
+    assert_eq!(
+        json!(AudioPreferences {
+            revision: before.revision,
+            ..off
+        }),
+        json!(before)
+    );
+    *f.engine.fail.lock().unwrap() = None;
+    let plan = resume(&f).await.unwrap().speaker_analysis.unwrap();
+    assert_eq!(plan.recognition, Some(recognition()));
+}
+
+#[tokio::test]
+async fn refused_recognition_setup_saves_nothing() {
+    let f = Fixture::new(false, false).await;
+    let settings = recognition_settings(&f);
+    // Speaker analysis is off in a fresh library.
+    assert_eq!(
+        settings
+            .enable(chosen(&settings).await)
+            .await
+            .unwrap_err()
+            .kind(),
+        "conflict"
+    );
+    let before = json!(analyzing_preferences(&f).await);
+    type Change = fn(&mut EnableMeetingRecognitionInput);
+    let changes: [Change; 6] = [
+        |i| i.policy.minimum_score = f64::NAN,
+        |i| i.policy.minimum_score = 1.1,
+        |i| i.policy.minimum_margin = -0.1,
+        |i| i.policy.minimum_examples = 0,
+        |i| i.single_candidate_minimum_score = Some(0.7),
+        |i| i.single_candidate_minimum_score = Some(f64::INFINITY),
+    ];
+    for change in changes {
+        let mut input = chosen(&settings).await;
+        change(&mut input);
+        assert_eq!(
+            settings.enable(input).await.unwrap_err().kind(),
+            "invalid_input"
+        );
+    }
+    f.models.missing.store(true, Ordering::SeqCst);
+    assert_eq!(
+        settings
+            .enable(chosen(&settings).await)
+            .await
+            .unwrap_err()
+            .kind(),
+        "conflict"
+    );
+    f.models.missing.store(false, Ordering::SeqCst);
+    *f.models.embedding.lock().unwrap() = Some("diari".into());
+    assert_eq!(
+        settings
+            .enable(chosen(&settings).await)
+            .await
+            .unwrap_err()
+            .kind(),
+        "conflict"
+    );
+    // The stronger model needs two recordings.
+    *f.models.embedding.lock().unwrap() = Some(REDIMNET2_B2.into());
+    let mut one = chosen(&settings).await;
+    one.policy.minimum_examples = 1;
+    assert_eq!(
+        settings.enable(one).await.unwrap_err().kind(),
+        "invalid_input"
+    );
+    assert_eq!(json!(f.store.audio_preferences().await.unwrap()), before);
+    let stronger = settings.enable(chosen(&settings).await).await.unwrap();
+    assert_eq!(
+        stronger.meeting_recognition.unwrap().scoring,
+        ReferenceScoring::StrongestIndependent
+    );
+}
+
+#[tokio::test]
+async fn recognition_enables_only_the_model_and_preferences_that_were_shown() {
+    let f = Fixture::new(false, false).await;
+    analyzing_preferences(&f).await;
+    let settings = recognition_settings(&f);
+    let status = settings.status().await.unwrap();
+    assert!(status.selected.ready);
+    assert_eq!(status.saved_ready, None);
+
+    // Another model was selected, or its revision moved, since it was shown.
+    let changes: [fn(&Models); 2] = [
+        |m| *m.embedding.lock().unwrap() = Some(REDIMNET2_B2.into()),
+        |m| *m.revision.lock().unwrap() = "r2".into(),
+    ];
+    for change in changes {
+        let input = chosen(&settings).await;
+        let original = f.models.revision.lock().unwrap().clone();
+        change(&f.models);
+        let before = f.store.audio_preferences().await.unwrap();
+        assert_eq!(settings.enable(input).await.unwrap_err().kind(), "conflict");
+        assert_eq!(f.store.audio_preferences().await.unwrap(), before);
+        *f.models.embedding.lock().unwrap() = None;
+        *f.models.revision.lock().unwrap() = original;
+    }
+    // Preferences saved since they were shown.
+    let input = chosen(&settings).await;
+    let audio = AudioSettingsService::new(f.store.clone(), f.store.clone());
+    audio.save(&audio.get().await.unwrap()).await.unwrap();
+    assert_eq!(settings.enable(input).await.unwrap_err().kind(), "conflict");
+
+    enable_shown(&settings).await.unwrap();
+    // Saved readiness follows the pinned model, not the selected one.
+    *f.models.embedding.lock().unwrap() = Some(REDIMNET2_B2.into());
+    assert_eq!(settings.status().await.unwrap().saved_ready, Some(true));
+    *f.models.revision.lock().unwrap() = "r2".into();
+    assert_eq!(settings.status().await.unwrap().saved_ready, Some(false));
+    f.models.missing.store(true, Ordering::SeqCst);
+    let status = settings.status().await.unwrap();
+    assert_eq!(status.saved_ready, Some(false));
+    assert!(!status.selected.ready);
+    // Turning it off needs no model.
+    assert_eq!(settings.disable().await.unwrap().meeting_recognition, None);
+}
+
+#[tokio::test]
+async fn recognition_never_returns_after_speaker_analysis_is_turned_off() {
+    let f = Fixture::new(false, false).await;
+    let earlier: AudioPreferences = serde_json::from_value(json!({
+        "microphone_uid": null,
+        "system_audio": true,
+        "transcribe_meetings_after_stop": true,
+        "analyze_meetings_after_stop": true
+    }))
+    .unwrap();
+    assert_eq!(earlier.meeting_recognition, None);
+    assert!(json!(earlier).get("meeting_recognition").is_none());
+
+    analyzing_preferences(&f).await;
+    let enabled = enable_shown(&recognition_settings(&f)).await.unwrap();
+    let audio = AudioSettingsService::new(f.store.clone(), f.store.clone());
+    // Turning analysis off without discarding the setup is refused.
+    let mut inconsistent = enabled.clone();
+    inconsistent.analyze_meetings_after_stop = false;
+    assert!(audio.save(&inconsistent).await.is_err());
+    for (transcribe, analyze) in [(true, false), (false, false)] {
+        let mut next = audio.get().await.unwrap();
+        next.meeting_recognition = enabled.meeting_recognition.clone();
+        next.analyze_meetings_after_stop = true;
+        next.transcribe_meetings_after_stop = true;
+        let mut next = audio.save(&next).await.unwrap();
+        next.set_after_stop(transcribe, analyze);
+        let mut next = audio.save(&next).await.unwrap();
+        next.set_after_stop(true, true);
+        audio.save(&next).await.unwrap();
+        assert_eq!(audio.get().await.unwrap().meeting_recognition, None);
+    }
+}
+
+#[tokio::test]
+async fn stale_microphone_edit_cannot_restore_disabled_recognition() {
+    let f = Fixture::new(false, false).await;
+    analyzing_preferences(&f).await;
+    let settings = recognition_settings(&f);
+    let mut stale = settings.enable(chosen(&settings).await).await.unwrap();
+    settings.disable().await.unwrap();
+    stale.microphone_uid = Some("another-fixture-mic".into());
+    let audio = AudioSettingsService::new(f.store.clone(), f.store.clone());
+    // Either refuse the stale form or preserve the current opt-out.
+    let _ = audio.save(&stale).await;
+    assert!(audio.get().await.unwrap().meeting_recognition.is_none());
+}
+
+#[tokio::test]
+async fn competing_saves_keep_the_first_and_return_the_saved_state() {
+    let f = Fixture::new(false, false).await;
+    // Preferences written before revisions existed.
+    let pool = open_existing(&f.tmp.path().join("db")).await.unwrap();
+    sqlx::query("INSERT INTO audio_preferences(id,data) VALUES(1,?1)")
+        .bind(
+            json!({"microphone_uid":"old","system_audio":true,
+                "transcribe_meetings_after_stop":true,"analyze_meetings_after_stop":true})
+            .to_string(),
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    let audio = AudioSettingsService::new(f.store.clone(), f.store.clone());
+    let baseline = audio.get().await.unwrap();
+    assert_eq!(baseline.revision, 0);
+    let forms: Vec<_> = (0..6)
+        .map(|n| AudioPreferences {
+            microphone_uid: Some(format!("mic-{n}")),
+            ..baseline.clone()
+        })
+        .collect();
+    let results = tokio::join!(
+        audio.save(&forms[0]),
+        audio.save(&forms[1]),
+        audio.save(&forms[2]),
+        audio.save(&forms[3]),
+        audio.save(&forms[4]),
+        audio.save(&forms[5]),
+    );
+    let results = [
+        results.0, results.1, results.2, results.3, results.4, results.5,
+    ];
+    let saved: Vec<_> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].revision, 1);
+    assert_eq!(audio.get().await.unwrap(), *saved[0]);
+    for result in &results {
+        if let Err(error) = result {
+            assert_eq!(error.kind(), "conflict");
+            assert!(error.to_string().contains("Reload"));
+        }
+    }
+
+    // A form from before analysis was turned off cannot turn it back on.
+    let stale = saved[0].clone();
+    let mut off = stale.clone();
+    off.set_after_stop(false, false);
+    let off = audio.save(&off).await.unwrap();
+    assert!(audio.save(&stale).await.is_err());
+    assert_eq!(audio.get().await.unwrap(), off);
+}
+
+#[tokio::test]
+async fn changes_during_the_model_check_are_never_overwritten() {
+    for disable_meanwhile in [false, true] {
+        let f = Arc::new(Fixture::new(false, false).await);
+        analyzing_preferences(&f).await;
+        if disable_meanwhile {
+            enable_shown(&recognition_settings(&f)).await.unwrap();
+        }
+        let input = chosen(&recognition_settings(&f)).await;
+        f.models.stall.store(true, Ordering::SeqCst);
+        let enabling = tokio::spawn({
+            let f = f.clone();
+            async move { recognition_settings(&f).enable(input).await }
+        });
+        f.models.started.notified().await;
+        let latest = if disable_meanwhile {
+            recognition_settings(&f).disable().await.unwrap()
+        } else {
+            let audio = AudioSettingsService::new(f.store.clone(), f.store.clone());
+            let mut next = audio.get().await.unwrap();
+            next.microphone_uid = Some("chosen-meanwhile".into());
+            audio.save(&next).await.unwrap()
+        };
+        f.models.release.notify_one();
+        assert_eq!(enabling.await.unwrap().unwrap_err().kind(), "conflict");
+        assert_eq!(f.store.audio_preferences().await.unwrap(), latest);
+        assert_eq!(latest.meeting_recognition, None);
+    }
+}
+
+#[tokio::test]
+async fn disabling_applies_to_the_latest_preferences() {
+    let f = Fixture::new(false, false).await;
+    analyzing_preferences(&f).await;
+    let settings = recognition_settings(&f);
+    let audio = AudioSettingsService::new(f.store.clone(), f.store.clone());
+    let mut edit = settings.enable(chosen(&settings).await).await.unwrap();
+    edit.microphone_uid = Some("another".into());
+    let (saved, disabled) = tokio::join!(audio.save(&edit), settings.disable());
+    disabled.unwrap();
+    let latest = audio.get().await.unwrap();
+    assert_eq!(latest.meeting_recognition, None);
+    // The competing edit either landed first and was kept, or was refused.
+    assert_eq!(
+        latest.microphone_uid.as_deref(),
+        Some(if saved.is_ok() {
+            "another"
+        } else {
+            "fixture-mic"
+        })
     );
 }
