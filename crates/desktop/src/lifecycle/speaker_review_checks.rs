@@ -911,7 +911,12 @@ fn reidentify_saves_only_finished_passes_for_their_own_recording() {
     runtime.block_on(async {
         let path = app.fixture.path().join("jesinia.db");
         let store = SqliteStore::new(open_existing(&path).await.unwrap());
-        store.import(&transcript(OTHER, 2)).await.unwrap();
+        // Segment IDs are unique across the library, not per recording.
+        let mut other = transcript(OTHER, 2);
+        for segment in &mut other.segments {
+            segment.id = format!("other-{}", segment.id);
+        }
+        store.import(&other).await.unwrap();
     });
     let idle = |app: &Opened| {
         until(&app.cx, |_| {
