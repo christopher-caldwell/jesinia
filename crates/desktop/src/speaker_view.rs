@@ -29,6 +29,7 @@ impl Workbench {
     /// Keeps the selection while that person exists, otherwise takes the first.
     fn show_people(&mut self, profiles: Vec<SpeakerProfile>) {
         self.profiles = profiles;
+        self.rematch_candidates_stale();
         // Who counts as confirmed depends on who still has a profile.
         let anchor = self.review_anchor();
         self.refresh_review_rows(anchor);

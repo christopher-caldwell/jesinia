@@ -214,6 +214,8 @@ impl Workbench {
         self.transcript_mode = mode;
         if self.showing_review() {
             self.refresh_review_rows(None);
+            // Files and voice examples may have changed since the last visit.
+            self.rematch_candidates_stale();
             if let Some(segment) = top {
                 self.show_review_from(&segment);
                 let opened_at = self.top_visible_segment();

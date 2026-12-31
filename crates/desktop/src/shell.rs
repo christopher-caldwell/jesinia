@@ -43,6 +43,8 @@ impl Workbench {
         }
         self.recording_audio.close();
         self.selection = Default::default();
+        // Voice examples or files may have changed while elsewhere.
+        self.rematch_candidates_stale();
         self.advance_navigation();
         self.cancel_example_jump();
         self.revealed_segment = None;

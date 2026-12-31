@@ -113,6 +113,8 @@ pub(super) struct SpeakerReview {
     pub(super) list: ListState,
     /// The row "Next" last moved to.
     pub(super) current: Option<String>,
+    /// A just rejected or restored row, shown until the filter changes.
+    pub(super) kept: Option<String>,
     /// Segments picked one at a time, by recording and segment ID. Kept in
     /// memory only; it assigns nothing.
     selections: HashMap<String, HashSet<String>>,
@@ -139,6 +141,7 @@ impl SpeakerReview {
             suggestions: Default::default(),
             list: ListState::new(0, ListAlignment::Top, px(300.)),
             current: None,
+            kept: None,
             entry: None,
             selections: Default::default(),
             selected_only: false,
@@ -156,6 +159,7 @@ impl SpeakerReview {
         self.suggestions = Default::default();
         self.list.reset(0);
         self.current = None;
+        self.kept = None;
         self.entry = None;
         // Each recording keeps its own selection.
         self.selected_only = false;
@@ -271,7 +275,10 @@ impl Workbench {
             None if self
                 .speaker_review
                 .suggestions
-                .contains_key(&detail.segments[index].id) =>
+                .contains_key(&detail.segments[index].id)
+                || self
+                    .rematch_candidate(&detail.recording.id, &detail.segments[index].id)
+                    .is_some() =>
             {
                 ReviewState::Suggested
             }
@@ -330,7 +337,8 @@ impl Workbench {
                         *count += usize::from(filter.includes(state));
                     }
                 }
-                if editing || (in_source && self.speaker_review.filter.includes(state)) {
+                let kept = in_source && self.speaker_review.kept.as_ref() == Some(&segment.id);
+                if editing || kept || (in_source && self.speaker_review.filter.includes(state)) {
                     rows.push(index);
                 }
             }
@@ -436,6 +444,7 @@ impl Workbench {
         self.speaker_review.filter = filter;
         self.speaker_review.source = source;
         self.speaker_review.current = None;
+        self.speaker_review.kept = None;
         self.refresh_review_rows(anchor);
         cx.notify();
     }
@@ -653,6 +662,9 @@ impl Workbench {
         let suggestion = (state == ReviewState::Suggested)
             .then(|| self.speaker_review.suggestions.get(&id).cloned())
             .flatten();
+        // A live suggestion speaks for the row; a saved comparison of the same
+        // speech stays reachable without naming a second person.
+        let live = self.rematch_candidate(&detail.recording.id, &id).is_some();
         let editing = self.editing_segment.as_deref() == Some(id.as_str());
         let identify_id = id.clone();
         let identify_words = words.clone();
@@ -781,6 +793,7 @@ impl Workbench {
                     ),
             )
             .children(reason.map(caption))
+            .children(self.rematch_row(detail, index, cx))
             .children(suggestion.map(|suggestion| {
                 let covered = match suggestion.segments {
                     1 => "1 segment".into(),
@@ -792,17 +805,25 @@ impl Workbench {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(caption(format!(
-                        "Possible match: {}. This suggestion covers {covered}.",
-                        self.named_with_me(&suggestion.profile, &suggestion.name)
-                    )))
+                    .when(!live, |row| {
+                        row.child(caption(format!(
+                            "Possible match: {}. This suggestion covers {covered}.",
+                            self.named_with_me(&suggestion.profile, &suggestion.name)
+                        )))
+                    })
                     .child(gated(
                         format!("review-suggested-{id}"),
-                        button(format!("review-suggested-{id}"), "Review suggestion").on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.review_from_transcript(review_id.clone(), cx)
-                            }),
-                        ),
+                        button(
+                            format!("review-suggested-{id}"),
+                            if live {
+                                "Review saved comparison"
+                            } else {
+                                "Review suggestion"
+                            },
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.review_from_transcript(review_id.clone(), cx)
+                        })),
                         None,
                     ))
             }))

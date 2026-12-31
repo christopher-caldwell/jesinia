@@ -2,6 +2,7 @@
 //! saved as a snapshot. It transcribes and assigns nothing.
 use super::*;
 use jesinia_domain::recognition::ReviewUnresolved;
+use std::{collections::HashMap, rc::Rc};
 
 /// The pass in progress.
 pub(super) struct RunningRematch {
@@ -18,6 +19,12 @@ pub(super) struct Rematch {
     /// The saved snapshots of one recording.
     pub(super) history: Option<(String, RematchHistory)>,
     history_generation: u64,
+    /// The open recording's suggestions that still stand, by segment. Read
+    /// once per change and kept apart from the saved snapshots.
+    pub(super) live: Option<(String, Rc<HashMap<String, RematchCandidate>>)>,
+    live_generation: u64,
+    /// The transcript state the suggestions were last read for.
+    live_basis: Option<(String, i64, usize)>,
     /// Why one recording's last pass or history read saved or showed nothing.
     pub(super) note: Option<(String, String)>,
     /// Holds a finished pass before its save.
@@ -163,6 +170,7 @@ impl Workbench {
         self.rematch.note = note.map(|note| (finished.recording.clone(), note));
         if self.requested_recording.as_ref() == Some(&finished.recording) {
             self.load_rematch_history(cx);
+            self.rematch_candidates_stale();
         }
         cx.notify();
     }
@@ -210,6 +218,255 @@ impl Workbench {
             });
         })
         .detach();
+    }
+
+    pub(super) fn rematch_candidate(
+        &self,
+        recording: &str,
+        segment: &str,
+    ) -> Option<&RematchCandidate> {
+        self.rematch
+            .live
+            .as_ref()
+            .filter(|(of, _)| of == recording)
+            .and_then(|(_, live)| live.get(segment))
+    }
+
+    pub(super) fn forget_rematch_candidates(&mut self) {
+        self.rematch.live = None;
+        self.rematch.live_basis = None;
+        self.rematch.live_generation += 1;
+    }
+
+    /// Something the suggestions rest on may have changed: a pass, a person or
+    /// a voice example. They stay shown until the next read replaces them.
+    pub(super) fn rematch_candidates_stale(&mut self) {
+        self.rematch.live_basis = None;
+    }
+
+    /// Reads them when Speaker review shows them and they are stale, or the
+    /// transcript or its edits changed. Called for each frame, so it only
+    /// compares what was read last.
+    pub(super) fn follow_rematch_candidates(&mut self, cx: &mut Context<Self>) {
+        if self.area != Area::Library || !self.showing_review() {
+            return;
+        }
+        let Some(detail) = &self.detail else { return };
+        let basis = (
+            detail.recording.id.clone(),
+            detail.transcript_revision,
+            detail.corrections.len(),
+        );
+        if self.rematch.live_basis.as_ref() != Some(&basis) {
+            self.rematch.live_basis = Some(basis);
+            self.load_rematch_candidates(cx);
+        }
+    }
+
+    /// Reads which suggestions still stand, away from the interface. A reply
+    /// for an earlier request or recording is dropped.
+    fn load_rematch_candidates(&mut self, cx: &mut Context<Self>) {
+        let Some(recording) = self.requested_recording.clone() else {
+            return;
+        };
+        self.rematch.live_generation += 1;
+        let generation = self.rematch.live_generation;
+        let service = self.rematch_review_service.clone();
+        let id = recording.clone();
+        let handle = self
+            .runtime
+            .spawn(async move { service.candidates(&id).await.map_err(|e| e.to_string()) });
+        cx.spawn(async move |this, cx| {
+            let result = handle.await.unwrap_or_else(|error| Err(error.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                if generation != this.rematch.live_generation
+                    || this.requested_recording.as_ref() != Some(&recording)
+                {
+                    return;
+                }
+                let live = match result {
+                    Ok(candidates) => candidates
+                        .into_iter()
+                        .map(|candidate| (candidate.segment_id.clone(), candidate))
+                        .collect(),
+                    // Suggestions that can't be checked aren't offered.
+                    Err(error) => {
+                        let note = format!("Couldn't check the suggestions. {error}");
+                        this.rematch.note = Some((recording.clone(), note));
+                        HashMap::new()
+                    }
+                };
+                let anchor = this.review_anchor();
+                this.rematch.live = Some((recording, Rc::new(live)));
+                this.refresh_review_rows(anchor);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Rejects exactly the suggestion that was on screen. The service refuses
+    /// it if it has since been replaced.
+    pub(super) fn reject_rematch(&mut self, candidate: RematchCandidate, cx: &mut Context<Self>) {
+        let recording = candidate.recording_id.clone();
+        if self.requested_recording.as_ref() != Some(&recording) {
+            return;
+        }
+        let segment = candidate.segment_id.clone();
+        let service = self.rematch_review_service.clone();
+        let library = self.library.clone();
+        let navigation = self.navigation_generation;
+        self.task(
+            "Rejecting suggestion",
+            async move {
+                let saved = match service.reject(RejectRematchInput { candidate }).await {
+                    Ok(_) => library
+                        .show(&recording)
+                        .await
+                        .map(reader::Document::new)
+                        .map_err(|e| e.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                Ok(Update::RematchDecided(navigation, segment, saved))
+            },
+            cx,
+        );
+    }
+
+    fn undo_rematch_rejection(&mut self, rejection: RematchRejection, cx: &mut Context<Self>) {
+        let service = self.rematch_review_service.clone();
+        let library = self.library.clone();
+        let navigation = self.navigation_generation;
+        self.task(
+            "Undoing rejection",
+            async move {
+                let saved = match service.undo_rejection(&rejection).await {
+                    Ok(()) => library
+                        .show(&rejection.recording_id)
+                        .await
+                        .map(reader::Document::new)
+                        .map_err(|e| e.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                Ok(Update::RematchDecided(
+                    navigation,
+                    rejection.segment_id,
+                    saved,
+                ))
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn receive_rematch_decision(
+        &mut self,
+        navigation: u64,
+        segment: String,
+        saved: Result<reader::Document, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if navigation != self.navigation_generation {
+            return;
+        }
+        match saved {
+            Ok(detail) => {
+                let recording = detail.recording.id.clone();
+                // The row stays put, so its Undo is where Reject was.
+                self.speaker_review.kept = Some(segment);
+                self.receive_detail(detail);
+                self.refresh_transcript_review(&recording, cx);
+            }
+            Err(error) => {
+                self.last_error = Some(error);
+                self.rematch_candidates_stale();
+            }
+        }
+    }
+
+    /// A row's live suggestion with Reject, or the rejection with its Undo.
+    pub(super) fn rematch_row(
+        &self,
+        detail: &reader::Document,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let segment = &detail.segments[index].id;
+        let recording = &detail.recording.id;
+        let card = div().flex().flex_col().items_start().gap_1();
+        if detail.row_corrections[index].speaker.is_none() {
+            let candidate = self.rematch_candidate(recording, segment)?;
+            let profile = &candidate.profile_id;
+            let name = self
+                .profiles
+                .iter()
+                .find(|person| person.id == *profile)
+                .map_or(&candidate.profile_name, |person| &person.name);
+            let newly = candidate.newly;
+            let age = if newly {
+                "New suggestion"
+            } else {
+                "Also in the previous comparison"
+            };
+            let selector = format!("review-reject-{segment}");
+            // A different suggestion is a different button, so a click begun on
+            // one never lands on its replacement.
+            let id = format!("{selector}-{}-{profile}", candidate.pass_id);
+            let shown = candidate.clone();
+            return Some(
+                card.debug_selector(move || format!("review-live-{index}"))
+                    .child(caption(format!(
+                        "Suggested: {}",
+                        self.named_with_me(profile, name)
+                    )))
+                    .child(
+                        div()
+                            .debug_selector(move || {
+                                format!("review-{}-{index}", if newly { "new" } else { "prior" })
+                            })
+                            .child(caption(age)),
+                    )
+                    .child(
+                        caption(
+                            "Rejecting marks this speaker Unknown until you undo it or name someone. No voice is trained.",
+                        )
+                        .whitespace_normal(),
+                    )
+                    .child(gated(
+                        selector,
+                        button(id, "Reject suggestion").on_click(cx.listener(
+                            move |this, _, _, cx| this.reject_rematch(shown.clone(), cx),
+                        )),
+                        self.busy_blocker(),
+                    )),
+            );
+        }
+        let newest = detail
+            .corrections
+            .iter()
+            .rfind(|correction| correction.segment_id == *segment)
+            .filter(|correction| correction.action == "reject")?;
+        let rejection = RematchRejection {
+            recording_id: recording.clone(),
+            segment_id: segment.clone(),
+            correction_id: newest.id.clone(),
+        };
+        let id = format!("review-undo-reject-{segment}");
+        Some(
+            card.debug_selector(move || format!("review-rejected-{index}"))
+                .child(
+                    caption(
+                        "Rejected: Unknown until you undo or name someone. No voice was trained.",
+                    )
+                    .whitespace_normal(),
+                )
+                .child(gated(
+                    id.clone(),
+                    button(id, "Undo rejection").on_click(cx.listener(move |this, _, _, cx| {
+                        this.undo_rematch_rejection(rejection.clone(), cx)
+                    })),
+                    self.busy_blocker(),
+                )),
+        )
     }
 
     pub(super) fn rematch_panel(&self, detail: &reader::Document, cx: &mut Context<Self>) -> Div {
