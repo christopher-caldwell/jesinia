@@ -203,7 +203,11 @@ impl VoiceScreeningService {
             .await?
             .ok_or_else(changed)?;
         // The records measured against must still be the ones reported.
-        if revision(&latest, &examples, &input)? != unscreened.review_revision {
+        let person = profiles
+            .iter()
+            .find(|profile| profile.id == input.profile_id)
+            .ok_or_else(changed)?;
+        if revision(&latest, &examples, &input, &person.name)? != unscreened.review_revision {
             return Err(changed());
         }
         let mut review = select_records(&latest, &labeled, &profiles, &examples, input, &|id| {

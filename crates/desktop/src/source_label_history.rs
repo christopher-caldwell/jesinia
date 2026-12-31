@@ -541,9 +541,9 @@ impl Workbench {
                     blocker,
                 )));
             }
-            if let SourceLabelBatchTarget::Person { name: Some(name) } = &batch.target {
+            if let SourceLabelBatchTarget::Person { name: Some(_) } = &batch.target {
                 let showing = self.voice_samples.is_open_for(&batch.batch_id);
-                let (id, track, name) = (batch.batch_id.clone(), open.track.clone(), name.clone());
+                let (id, track) = (batch.batch_id.clone(), open.track.clone());
                 let selector = format!("label-voice-{number}");
                 card = card.child(
                     div().flex().flex_wrap().child(gated(
@@ -557,7 +557,7 @@ impl Workbench {
                             },
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_voice_samples(track.clone(), id.clone(), name.clone(), cx);
+                            this.toggle_voice_samples(track.clone(), id.clone(), cx);
                             cx.notify();
                         })),
                         (!showing).then(|| self.busy_blocker()).flatten(),

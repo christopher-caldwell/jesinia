@@ -7,7 +7,7 @@ use super::*;
 use crate::TestVoice;
 use crate::library::RecordingTab;
 use gpui::px;
-use jesinia_application::speakers::SpeakerQueries;
+use jesinia_application::speakers::{SpeakerQueries, SpeakerWrites};
 use jesinia_application::voice_review::ClipScreener;
 use jesinia_application::{
     AudioPlayback, CapabilityError, LocalModels, ModelInfo, ModelSelection,
@@ -219,6 +219,32 @@ fn a_saved_person_label_is_taught_one_heard_clip_at_a_time() {
         })
     };
     let examples = || runtime.block_on(store.examples(None)).unwrap();
+    // What the Save button drawn for this turn would send now.
+    let drawn = |turn: &str| {
+        cx.update(|cx| {
+            let open = view.read(cx).voice_samples.open.as_ref().unwrap();
+            let review = open.screened.as_ref().unwrap().review();
+            (
+                open.request.batch_id.clone(),
+                turn.to_owned(),
+                review.review_revision.clone(),
+            )
+        })
+    };
+    let press_save = |(batch, turn, revision): &(String, String, String)| {
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.save_voice_sample(batch, turn, revision, cx)
+            })
+        });
+    };
+    let shown_name = || {
+        cx.update(|cx| {
+            let open = view.read(cx).voice_samples.open.as_ref();
+            open.and_then(|open| open.screened.as_ref())
+                .map(|screened| screened.review().person_name.clone())
+        })
+    };
     let audio_tab = |visual: &mut VisualTestContext| {
         cx.update(|cx| {
             view.update(cx, |view, cx| {
@@ -251,7 +277,17 @@ fn a_saved_person_label_is_taught_one_heard_clip_at_a_time() {
         choose(&mut visual, selector);
     }
     choose(&mut visual, "label-voice-0");
-    assert_eq!(offered().unwrap(), ["turn-01", "turn-18"]);
+    let state = cx.update(|cx| {
+        let view = view.read(cx);
+        format!(
+            "{} pending={} status={:?} error={:?}",
+            view.voice_samples.diagnostic(),
+            view.pending,
+            view.status,
+            view.last_error
+        )
+    });
+    assert_eq!(offered().expect(&state), ["turn-01", "turn-18"]);
     assert!(shows(&mut visual, "blocked:voice-save-0"), "not heard yet");
     assert_eq!(stage.plays.load(Ordering::SeqCst), 0);
 
@@ -268,7 +304,7 @@ fn a_saved_person_label_is_taught_one_heard_clip_at_a_time() {
     choose(&mut visual, "voice-play-0");
     stage.hold.store(false, Ordering::SeqCst);
     assert_eq!(heard(), None);
-    cx.update(|cx| view.update(cx, |view, cx| view.save_voice_sample(cx)));
+    press_save(&drawn("turn-01"));
     settle();
     assert!(examples().is_empty());
 
@@ -280,6 +316,20 @@ fn a_saved_person_label_is_taught_one_heard_clip_at_a_time() {
     choose(&mut visual, "voice-play-1");
     assert_eq!(heard().as_deref(), Some("turn-18"));
     assert!(shows(&mut visual, "blocked:voice-save-0"));
+
+    // A control drawn for another row, label or earlier records can't use it.
+    let (batch, turn, revision) = drawn("turn-18");
+    for stale in [
+        drawn("turn-01"),
+        ("another-batch".into(), turn.clone(), revision.clone()),
+        (batch, turn, "earlier-records".into()),
+    ] {
+        press_save(&stale);
+        settle();
+        assert_eq!(heard().as_deref(), Some("turn-18"));
+    }
+    assert!(examples().is_empty());
+    assert_eq!(stage.saves.load(Ordering::SeqCst), 0);
 
     // Skipping drops it, and so does leaving.
     choose(&mut visual, "voice-skip-1");
@@ -307,12 +357,9 @@ fn a_saved_person_label_is_taught_one_heard_clip_at_a_time() {
 
     // One confirmation saves one example, however often it is repeated.
     choose(&mut visual, "voice-play-0");
-    cx.update(|cx| {
-        view.update(cx, |view, cx| {
-            view.save_voice_sample(cx);
-            view.save_voice_sample(cx);
-        })
-    });
+    let button = drawn("turn-01");
+    press_save(&button);
+    press_save(&button);
     settle();
     visual.run_until_parked();
     let saved = examples();
@@ -384,16 +431,13 @@ fn a_saved_person_label_is_taught_one_heard_clip_at_a_time() {
     choose(&mut visual, "label-voice-0");
     assert_eq!(heard(), None);
 
-    // So do leaving the Audio tab, and records that changed under a heard clip.
+    // So do another tab, and records that changed under a heard clip.
     choose(&mut visual, "voice-play-0");
     assert!(heard().is_some());
-    cx.update(|cx| {
-        view.update(cx, |view, cx| {
-            view.leave_voice_audition(cx);
-            cx.notify();
-        })
-    });
+    choose(&mut visual, "processing-tab");
     assert_eq!(heard(), None);
+    choose(&mut visual, "audio-tab");
+    assert!(shows(&mut visual, "blocked:voice-save-0"));
     choose(&mut visual, "voice-play-0");
     runtime.block_on(async {
         let pool = open_existing(&root.join("jesinia.db")).await.unwrap();
@@ -415,6 +459,63 @@ fn a_saved_person_label_is_taught_one_heard_clip_at_a_time() {
     assert!(cx.update(|cx| view.read(cx).voice_samples.open.is_none()));
     assert!(examples().is_empty());
     choose(&mut visual, "label-voice-0");
+
+    // Another source closes the panel and forgets the clip.
+    choose(&mut visual, "voice-play-0");
+    assert!(heard().is_some());
+    choose(&mut visual, "source-card-label-system");
+    assert!(cx.update(|cx| view.read(cx).voice_samples.open.is_none()));
+    choose(&mut visual, "source-card-label-mic");
+    choose(&mut visual, "label-history-toggle");
+    choose(&mut visual, "label-voice-0");
+
+    // A rename made elsewhere refuses the clip heard under the old name.
+    assert_eq!(shown_name().as_deref(), Some("Synthetic Person"));
+    choose(&mut visual, "voice-play-0");
+    let old_button = drawn("turn-01");
+    let saves = stage.saves.load(Ordering::SeqCst);
+    assert!(
+        runtime
+            .block_on(store.rename_profile("person", "Renamed"))
+            .unwrap()
+    );
+    choose(&mut visual, "voice-save-0");
+    assert!(examples().is_empty());
+    assert_eq!(stage.saves.load(Ordering::SeqCst), saves);
+    assert_eq!(heard(), None);
+    assert_eq!(shown_name(), None, "the old name is gone");
+    choose(&mut visual, "voice-screen-again");
+    assert_eq!(shown_name().as_deref(), Some("Renamed"));
+    choose(&mut visual, "voice-play-0");
+    press_save(&old_button);
+    settle();
+    assert_eq!(heard().as_deref(), Some("turn-01"));
+    // It also refuses an audition itself.
+    assert!(
+        runtime
+            .block_on(store.rename_profile("person", "Again"))
+            .unwrap()
+    );
+    choose(&mut visual, "voice-play-0");
+    assert_eq!(heard(), None);
+    choose(&mut visual, "voice-screen-again");
+    assert_eq!(shown_name().as_deref(), Some("Again"));
+
+    // A rename People reports refreshes an open panel without being asked.
+    choose(&mut visual, "voice-play-0");
+    assert!(
+        runtime
+            .block_on(store.rename_profile("person", "Final"))
+            .unwrap()
+    );
+    let profiles = runtime.block_on(store.profiles()).unwrap();
+    cx.update(|cx| view.update(cx, |view, cx| view.people_changed(None, profiles, cx)));
+    settle();
+    visual.run_until_parked();
+    assert_eq!(heard(), None);
+    assert_eq!(shown_name().as_deref(), Some("Final"));
+    assert!(shows(&mut visual, "blocked:voice-save-0"));
+    assert!(examples().is_empty());
 
     // Narrow windows keep every control on screen.
     visual.simulate_resize(gpui::size(px(760.), px(6000.)));

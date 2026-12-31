@@ -1663,16 +1663,72 @@ async fn paused_at_save(
 }
 
 #[tokio::test]
+async fn a_renamed_person_needs_screening_and_listening_again() {
+    use jesinia_application::speakers::{TeachAuditionedSampleInput, TeachSpeakerTurnError};
+    use jesinia_application::voice_review::AuditionVoiceSampleError;
+    use std::sync::atomic::Ordering;
+
+    let listening = Listening::new().await;
+    let scene = &listening.scene;
+    let screened = listening
+        .screening
+        .screen(listening.request.clone())
+        .await
+        .unwrap();
+    assert_eq!(screened.review().person_name, scene.person.name);
+    let heard = listening.listen().await;
+    rename_person(scene).await;
+
+    assert!(matches!(
+        listening.auditions.audition(&screened, &scene.id(3)).await,
+        Err(AuditionVoiceSampleError::Conflict(_))
+    ));
+    let model = Arc::new(StagedEmbeddings::default());
+    let refused = listening
+        .teaching(model.clone(), None)
+        .teach_audition(TeachAuditionedSampleInput {
+            audition: heard,
+            confirmed: true,
+        })
+        .await;
+    assert!(
+        matches!(refused, Err(TeachSpeakerTurnError::Conflict(_))),
+        "{refused:?}"
+    );
+    assert_eq!(model.calls.load(Ordering::SeqCst), 0);
+    assert!(listening.examples().await.is_empty());
+    let renamed = listening
+        .screening
+        .screen(listening.request.clone())
+        .await
+        .unwrap();
+    assert_eq!(renamed.review().person_name, "Renamed");
+}
+
+async fn rename_person(scene: &Scene) {
+    use jesinia_application::speakers::SpeakerWrites;
+    assert!(
+        scene
+            .library
+            .store
+            .rename_profile(&scene.person.id, "Renamed")
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
 async fn the_saving_writer_refuses_records_changed_after_every_earlier_check() {
     use jesinia_application::processing::RunWrites;
     use jesinia_application::speakers::TeachSpeakerTurnError;
 
-    for change in ["label", "timing", "speaker run", "current"] {
+    for change in ["label", "timing", "speaker run", "current", "rename"] {
         let listening = Listening::new().await;
         let scene = &listening.scene;
         let (probe, waiter) = paused_at_save(&listening).await;
         match change {
             "label" => scene.edit(3, "unknown", None, None).await,
+            "rename" => rename_person(scene).await,
             "timing" => {
                 sqlx::query(
                     "UPDATE segments SET data=json_set(data,'$.end_ms',

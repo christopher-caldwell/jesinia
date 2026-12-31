@@ -21,7 +21,6 @@ pub(super) struct View {
 
 pub(super) struct Open {
     pub(super) request: SelectVoiceSamplesInput,
-    name: String,
     /// The records on screen when these samples were asked for.
     evidence: String,
     pub(super) screened: Option<ScreenedVoiceReview>,
@@ -62,6 +61,19 @@ impl View {
             screen_generation: 0,
             audition_generation: 0,
             saving: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn diagnostic(&self) -> String {
+        match &self.open {
+            Some(open) => format!(
+                "panel open, loading={} screened={} note={:?}",
+                open.loading,
+                open.screened.is_some(),
+                open.note
+            ),
+            None => "panel closed".into(),
         }
     }
 
@@ -149,7 +161,6 @@ impl Workbench {
         &mut self,
         track: String,
         batch: String,
-        name: String,
         cx: &mut Context<Self>,
     ) {
         if self.voice_samples.is_open_for(&batch) {
@@ -177,7 +188,6 @@ impl Workbench {
                 track_id: track,
                 batch_id: batch,
             },
-            name,
             evidence: evidence(detail),
             screened: None,
             loading: false,
@@ -303,8 +313,43 @@ impl Workbench {
         }
     }
 
-    /// Saves the clip that was heard, once. The audition is used up.
-    pub(super) fn save_voice_sample(&mut self, cx: &mut Context<Self>) {
+    /// A person was renamed or removed, or may have been: names on screen are
+    /// read again and any clip must be played again.
+    pub(super) fn voice_people_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.voice_samples.open.as_ref() else {
+            return;
+        };
+        let person = self
+            .profiles
+            .iter()
+            .find(|person| person.id == open.request.profile_id);
+        let Some(person) = person else {
+            self.close_voice_samples(cx);
+            return;
+        };
+        let renamed = open
+            .screened
+            .as_ref()
+            .is_some_and(|screened| screened.review().person_name != person.name);
+        // A screening in flight may have read the earlier name.
+        if renamed || open.loading {
+            self.voice_samples
+                .invalidate("This person changed. Play a clip again before saving it.");
+            self.source_label_history.outdate();
+            self.refresh_source_label_history(cx);
+            self.screen_voice_samples(cx);
+        }
+    }
+
+    /// Saves the clip that was heard, once, if the control that asked was drawn
+    /// for that same label, turn and records. The audition is used up.
+    pub(super) fn save_voice_sample(
+        &mut self,
+        batch: &str,
+        segment: &str,
+        revision: &str,
+        cx: &mut Context<Self>,
+    ) {
         if self.voice_samples.saving || self.busy() {
             return;
         }
@@ -312,12 +357,22 @@ impl Workbench {
         let Some(open) = view.open.as_mut() else {
             return;
         };
-        let Some(audition) = open.heard.take() else {
+        if open.request.batch_id != batch {
+            return;
+        }
+        let Some(audition) = open
+            .heard
+            .take_if(|heard| heard.segment_id() == segment && heard.review_revision() == revision)
+        else {
             return;
         };
+        let name = open
+            .screened
+            .as_ref()
+            .map(|screened| screened.review().person_name.clone())
+            .unwrap_or_default();
         view.saving = true;
         let generation = view.screen_generation;
-        let name = open.name.clone();
         let service = self.speakers.clone();
         self.task(
             "Saving the verified voice example",
@@ -425,6 +480,7 @@ impl Workbench {
     /// A conflict means the records on screen may be behind the saved ones.
     fn reload_after_voice_conflict(&mut self, stale: bool, cx: &mut Context<Self>) {
         if stale && let Some(id) = self.requested_recording.clone() {
+            self.source_label_history.outdate();
             self.reload_labeled_recording(id, cx);
         }
     }
@@ -445,7 +501,16 @@ impl Workbench {
             .flex_col()
             .gap_2()
             .min_w_0()
-            .child(label(format!("Voice samples for {}", open.name)).whitespace_normal())
+            // Only a name read with these samples is ever shown.
+            .child(
+                label(match &open.screened {
+                    Some(screened) => {
+                        format!("Voice samples for {}", screened.review().person_name)
+                    }
+                    None => "Voice samples".into(),
+                })
+                .whitespace_normal(),
+            )
             .child(
                 caption(
                     "Listen, then save only clips where this person speaks alone. Each save is one clip. Only levels were checked, so noise or another voice can still be there.",
@@ -531,10 +596,18 @@ impl Workbench {
                         .filter(|blocker| *blocker != Blocker::PlayingAudio),
                 ));
                 let id = format!("voice-save-{number}");
+                let (batch, turn, revision) = (
+                    open.request.batch_id.clone(),
+                    sample.segment_id.clone(),
+                    review.review_revision.clone(),
+                );
                 actions = actions.child(gated(
                     id.clone(),
-                    primary(id, format!("Save: only {} is speaking", open.name))
-                        .on_click(cx.listener(|this, _, _, cx| this.save_voice_sample(cx))),
+                    primary(id, format!("Save: only {} is speaking", review.person_name)).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.save_voice_sample(&batch, &turn, &revision, cx)
+                        }),
+                    ),
                     (!heard)
                         .then_some(Blocker::VoiceNotHeard)
                         .or_else(|| self.busy_blocker()),

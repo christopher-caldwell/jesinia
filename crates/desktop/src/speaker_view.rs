@@ -31,14 +31,6 @@ impl Workbench {
         if matches!(&self.person_form, Some(PersonForm::Rename(id)) if gone(id)) {
             self.person_form = None;
         }
-        if self
-            .voice_samples
-            .open
-            .as_ref()
-            .is_some_and(|open| gone(&open.request.profile_id))
-        {
-            self.voice_samples.close();
-        }
         let removed = self.selected_profile.as_ref().is_some_and(gone);
         self.voice_clip_stale |= removed;
         if !removed && self.selected_profile.is_none() && profiles.len() == 1 {
@@ -88,6 +80,7 @@ impl Workbench {
     ) {
         if generation == self.profiles_generation {
             self.show_people(profiles);
+            self.voice_people_changed(cx);
             self.load_examples(cx);
         }
     }
@@ -107,6 +100,7 @@ impl Workbench {
             self.person_form = None;
         }
         self.show_people(profiles);
+        self.voice_people_changed(cx);
         // Another change may have finished first, so read the list once more.
         self.refresh_profiles(cx);
     }

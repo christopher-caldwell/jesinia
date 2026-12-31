@@ -130,6 +130,11 @@ the screened clips with their recording times and words, with Play clip, Skip
 and a save button that states the person is speaking alone. Save stays disabled
 until that clip has played to the end, and saves only that clip.
 
+The panel shows only the name read with the screened samples, and that name is
+part of the review revision: after a rename, the earlier screening, audition and
+save are refused, including at the writer. Save applies only to the label, turn
+and revision its button was drawn with.
+
 At most one audition is held. Another playback, a stopped or failed clip, a
 skip, a save, leaving the tab, area, source or recording, closing the panel,
 changed records, and added or removed examples all drop it, and a result that
