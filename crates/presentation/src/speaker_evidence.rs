@@ -39,6 +39,10 @@ impl Document {
     /// Model evidence behind an unresolved row. A human decision, including an
     /// explicit Unknown, replaces it.
     pub fn speaker_explanation(&self, index: usize) -> Option<String> {
+        self.explain(index, true)
+    }
+
+    fn explain(&self, index: usize, coverage_percent: bool) -> Option<String> {
         if self.row_corrections[index].speaker.is_some() {
             return None;
         }
@@ -72,11 +76,17 @@ impl Document {
             SpeakerEvidence::NoSpeech if unlabeled => {
                 "Speaker detection marked no voice at this time".into()
             }
-            SpeakerEvidence::PartialCoverage => format!(
-                "Speaker detection marked {} for only part of this speech ({}%)",
-                voices(),
-                (attribution.speech_coverage * 100.).floor()
-            ),
+            SpeakerEvidence::PartialCoverage => {
+                let percent = if coverage_percent {
+                    format!(" ({}%)", (attribution.speech_coverage * 100.).floor())
+                } else {
+                    String::new()
+                };
+                format!(
+                    "Speaker detection marked {} for only part of this speech{percent}",
+                    voices()
+                )
+            }
             SpeakerEvidence::SpeakerTurns => format!("Speaker turns detected: {}", voices()),
             SpeakerEvidence::OverlappingVoices => {
                 format!("Voices here, some overlapping: {}", voices())
@@ -108,7 +118,8 @@ impl Document {
 
     /// The evidence behind a notice, for an explicit disclosure.
     pub fn speaker_evidence_details(&self, index: usize) -> Vec<String> {
-        let Some(explanation) = self.speaker_explanation(index) else {
+        // The time-overlap line below is the one place the percentage appears.
+        let Some(explanation) = self.explain(index, false) else {
             return vec![];
         };
         let mut details = vec![explanation];
@@ -235,7 +246,9 @@ mod tests {
         assert!(doc.speaker_notice(3).unwrap().contains("overlap"));
         assert!(doc.speaker_notice(4).unwrap().contains("only part"));
         let partial = doc.speaker_evidence_details(4);
-        assert!(partial[0].contains("(45%)"), "{partial:?}");
+        assert!(!partial[0].contains('%'), "{partial:?}");
+        assert_eq!(partial.concat().matches('%').count(), 1, "{partial:?}");
+        assert!(doc.speaker_explanation(4).unwrap().contains("(45%)"));
         assert!(partial[1].starts_with("Time overlap:"), "{partial:?}");
         assert!(partial[1].contains("45% of this segment's time"));
         assert!(partial[1].contains("not voice similarity or confidence"));

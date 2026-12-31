@@ -370,6 +370,10 @@ struct Workbench {
     start: Entity<InputState>,
     end: Entity<InputState>,
     edit_text: Entity<TextareaState>,
+    /// The words the open editor started with, to tell a draft from an untouched editor.
+    edit_baseline: String,
+    /// The segment whose editor was refused to protect a draft on another one.
+    edit_blocked: Option<String>,
     held_modifier: Option<&'static str>,
     import_path: Entity<InputState>,
     media_url: Entity<InputState>,
@@ -743,6 +747,7 @@ impl Workbench {
                             Update::SegmentSaved(segment) => {
                                 if this.editing_segment.as_deref() == Some(segment.as_str()) {
                                     this.editing_segment = None;
+                                    this.edit_blocked = None;
                                 }
                                 if let Some(id) = this.requested_recording.clone() {
                                     this.meeting_recording_changed(id, cx);
@@ -1030,6 +1035,7 @@ impl Workbench {
         self.stop_playback(cx);
         self.segment_playback = None;
         self.speaker_details = None;
+        self.edit_blocked = None;
         self.conversation.reset_selection();
         self.selection = Default::default();
         let seek = self.conversation.seek.clone();
@@ -2758,6 +2764,8 @@ fn prepare_desktop(
                             start,
                             end,
                             edit_text,
+                            edit_baseline: String::new(),
+                            edit_blocked: None,
                             held_modifier: None,
                             import_path,
                             media_url,

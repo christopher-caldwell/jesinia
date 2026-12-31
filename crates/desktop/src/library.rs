@@ -2000,7 +2000,8 @@ impl Workbench {
                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
                 }),
             )
-            .child(
+            .child(gated(
+                format!("edit-segment-{}", segment.id),
                 quiet(
                     format!("edit-segment-{}", segment.id),
                     if editing { "Close" } else { "Edit" },
@@ -2008,13 +2009,15 @@ impl Workbench {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if this.editing_segment.as_deref() == Some(segment_id.as_str()) {
                         this.editing_segment = None;
+                        this.edit_blocked = None;
                         this.reset_reader_rows(false);
                         cx.notify();
                     } else {
                         this.open_segment_editor(&segment_id, &edit_text, window, cx);
                     }
                 })),
-            );
+                None,
+            ));
         let text = div()
             .id(format!("segment-accessibility-{}", segment.id))
             .role(Role::Label)
@@ -2089,6 +2092,18 @@ impl Workbench {
                 body = body.child(self.speaker_review_actions(detail, segment, index, cx));
             }
         }
+        if self.edit_blocked.as_deref() == Some(segment.id.as_str())
+            && let Some(draft) = self.draft_elsewhere(&segment.id, cx)
+        {
+            body = body.child(
+                caption(format!(
+                    "You have unsaved text on the segment at {}. Save it, or choose Close there, then try again.",
+                    time_label(draft.start_ms)
+                ))
+                .text_color(rgb(WARNING))
+                .debug_selector(move || format!("edit-blocked-{index}")),
+            );
+        }
         if editing {
             body = body.child(self.segment_editor(detail, segment, correction, cx));
         }
@@ -2150,8 +2165,22 @@ impl Workbench {
             .child(body)
             .when_some(trailing, |row, actions| row.child(actions))
     }
+    /// The other segment whose unsaved words opening `target` would replace.
+    fn draft_elsewhere(&self, target: &str, cx: &App) -> Option<&TranscriptSegment> {
+        let editing = self.editing_segment.as_deref().filter(|id| *id != target)?;
+        if *self.edit_text.read(cx).value() == *self.edit_baseline {
+            return None;
+        }
+        self.detail
+            .as_ref()?
+            .segments
+            .iter()
+            .find(|segment| segment.id == editing)
+    }
+
     /// Opens a segment's editor with its current words. An editor already open
-    /// on this segment keeps its draft.
+    /// on this segment keeps its draft, and a draft on another segment stays
+    /// open until it is saved or closed.
     fn open_segment_editor(
         &mut self,
         segment_id: &str,
@@ -2159,11 +2188,19 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.draft_elsewhere(segment_id, cx).is_some() {
+            self.edit_blocked = Some(segment_id.to_owned());
+            self.reset_reader_rows(false);
+            cx.notify();
+            return;
+        }
+        self.edit_blocked = None;
         if self.editing_segment.as_deref() != Some(segment_id) {
             self.editing_segment = Some(segment_id.to_owned());
             let words = words.to_owned();
             self.edit_text
                 .update(cx, |input, cx| input.set_value(words, window, cx));
+            self.edit_baseline = self.edit_text.read(cx).value().to_string();
             self.reset_reader_rows(false);
         }
         self.edit_text.focus_handle(cx).focus(window, cx);
