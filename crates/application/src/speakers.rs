@@ -8,8 +8,10 @@ pub use enrollment::*;
 mod rematch;
 pub use rematch::*;
 mod rematch_history;
+mod rematch_review;
 use rematch_history::SealedRematch;
 pub use rematch_history::*;
+pub use rematch_review::*;
 mod review_comparison;
 pub use review_comparison::*;
 mod assign_teach;
@@ -507,30 +509,8 @@ impl SpeakerService {
                 "no correction to undo".into(),
             ));
         }
-        let mut stack = Vec::new();
-        for event in &history {
-            if event.action == "undo" {
-                stack.pop();
-            } else {
-                stack.push(event);
-            }
-        }
-        if stack.is_empty() {
-            return Err(UndoCorrectionError::NotFound(
-                "no correction to undo".into(),
-            ));
-        }
-        stack.pop();
-        let prior = stack.last();
-        let c = Correction {
-            id: new_id(),
-            segment_id: segment_id.into(),
-            profile_id: prior.and_then(|x| x.profile_id.clone()),
-            replacement_text: prior.and_then(|x| x.replacement_text.clone()),
-            action: "undo".into(),
-            created_at: now(),
-            batch: None,
-        };
+        let c = undo_of(segment_id, &history)
+            .ok_or_else(|| UndoCorrectionError::NotFound("no correction to undo".into()))?;
         let attributed = profile_after(&history, &c);
         if !self
             .writes
@@ -543,6 +523,29 @@ impl SpeakerService {
         }
         Ok(c)
     }
+}
+
+/// The revision that takes back the newest surviving edit, if there is one.
+fn undo_of(segment_id: &str, history: &[Correction]) -> Option<Correction> {
+    let mut stack = Vec::new();
+    for event in history {
+        if event.action == "undo" {
+            stack.pop();
+        } else {
+            stack.push(event);
+        }
+    }
+    stack.pop()?;
+    let prior = stack.last();
+    Some(Correction {
+        id: new_id(),
+        segment_id: segment_id.into(),
+        profile_id: prior.and_then(|x| x.profile_id.clone()),
+        replacement_text: prior.and_then(|x| x.replacement_text.clone()),
+        action: "undo".into(),
+        created_at: now(),
+        batch: None,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -170,6 +170,12 @@ pub trait RematchHistoryStore<U: EnrollmentUnit>: Send + Sync {
         unit: &mut U,
         pass: &SavedRematchPass,
     ) -> Result<(), PersistenceError>;
+    /// Any retained segment, Current or replaced.
+    async fn held_segment(
+        &self,
+        unit: &mut U,
+        id: &str,
+    ) -> Result<Option<TranscriptSegment>, PersistenceError>;
 }
 
 operation_error!(SaveRematchError,sources{Persistence:PersistenceError=>"persistence",Model:CapabilityError=>"model",Admission:RecordingAdmissionError=>"recording_admission",RecordingWork:RecordingWorkError=>"recording_work_ownership",Invalid:ValidationError=>"invalid_input"},values{NotFound=>"not_found",Conflict=>"conflict"});

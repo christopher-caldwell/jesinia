@@ -3465,12 +3465,19 @@ const NEAR_PERSON: [f32; 3] = [0.8, 0.6, 0.];
 
 /// A meeting with timed turns, given as (id, track, source start, source end).
 async fn rematch_fixture(two: bool, turns: &[(&str, &str, i64, i64)]) -> Fixture {
+    rematch_fixture_lasting(two, turns, 40_000).await
+}
+async fn rematch_fixture_lasting(
+    two: bool,
+    turns: &[(&str, &str, i64, i64)],
+    duration_ms: i64,
+) -> Fixture {
     let mut f = Fixture::new(two, false).await;
     *f.models.embedding.lock().unwrap() = Some("speakrs-community-1-cpu".into());
     for track in &mut f.bundle.tracks {
-        track.duration_ms = Some(40_000);
+        track.duration_ms = Some(duration_ms);
     }
-    f.bundle.recording.duration_ms = Some(41_250);
+    f.bundle.recording.duration_ms = Some(duration_ms + 1250);
     f.bundle.segments = turns
         .iter()
         .enumerate()
@@ -3503,9 +3510,12 @@ async fn rematch_fixture(two: bool, turns: &[(&str, &str, i64, i64)]) -> Fixture
 }
 /// Saves a full-source speaker detection, given in source times.
 async fn detected(f: &Fixture, track: &str, voices: &[(i64, i64, &str)]) {
+    detected_as(f, &format!("speakers-{track}"), track, voices).await;
+}
+async fn detected_as(f: &Fixture, id: &str, track: &str, voices: &[(i64, i64, &str)]) {
     let offset = if track == "mic" { 1250 } else { 0 };
     let mut run = ProcessingRun {
-        id: format!("speakers-{track}"),
+        id: id.into(),
         recording_id: "r".into(),
         kind: "diarization".into(),
         model: "diari".into(),
@@ -4158,4 +4168,232 @@ async fn rematch_history_refuses_stale_passes_and_keeps_the_previous_result() {
             .unwrap()
             .is_none()
     );
+}
+
+fn rematch_review(f: &Fixture) -> RematchReviewService {
+    RematchReviewService::new(f.store.clone(), Arc::new(LocalAudioIdentity))
+}
+/// Two turns that a verified clip elsewhere can name, with a pass saved.
+async fn rematch_review_fixture() -> (Fixture, Arc<Voices>) {
+    let f = rematch_fixture(
+        false,
+        &[
+            ("first", "system", 5000, 9000),
+            ("second", "system", 10_000, 14_000),
+        ],
+    )
+    .await;
+    detected(&f, "system", &[(5000, 14_000, "anonymous-0")]).await;
+    verified(&f, "elsewhere", "r0", "r0-system", "system").await;
+    let voices = Arc::new(Voices::default());
+    voices.vectors.lock().unwrap().extend([
+        (("system".to_string(), 5000), NEAR_PERSON),
+        (("system".to_string(), 10_000), NEAR_PERSON),
+    ]);
+    saved_pass(&f, &voices).await;
+    (f, voices)
+}
+async fn saved_pass(f: &Fixture, voices: &Arc<Voices>) -> SavedRematchPass {
+    let report = rematch_once(f, voices).await;
+    rematch_history(f).save(&report).await.unwrap()
+}
+async fn open_turns(f: &Fixture) -> Vec<String> {
+    rematch_review(f)
+        .candidates("r")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|candidate| candidate.segment_id)
+        .collect()
+}
+async fn edit_turn(f: &Fixture, segment: &str, action: &str, text: Option<&str>) {
+    rematch_speakers(f)
+        .correct(CorrectSegmentInput {
+            segment_id: segment.into(),
+            profile_id: (action == "assign").then(|| "fixture-person".into()),
+            text: text.map(str::to_owned),
+            action: action.into(),
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn rematch_review_rejection_outlasts_reopen_and_rerun_until_undone() {
+    let (f, voices) = rematch_review_fixture().await;
+    edit_turn(&f, "first", "text", Some("Edited words")).await;
+    let review = rematch_review(&f);
+    let candidates = review.candidates("r").await.unwrap();
+    assert_eq!(candidates.len(), 2);
+    let first = candidates[0].clone();
+    assert_eq!(first.segment_id, "first");
+    assert_eq!(first.profile_id, "fixture-person");
+    assert_eq!(
+        (first.interval.start_ms, first.interval.duration_ms),
+        (5000, 4000)
+    );
+    let examples = json!(f.store.examples(None).await.unwrap());
+    let rejection = review
+        .reject(RejectRematchInput {
+            candidate: first.clone(),
+        })
+        .await
+        .unwrap();
+    // A repeated click cannot add a second rejection.
+    let repeated = review
+        .reject(RejectRematchInput { candidate: first })
+        .await
+        .unwrap_err();
+    assert_eq!(repeated.kind(), "conflict");
+    assert_eq!(open_turns(&f).await, ["second"]);
+    let detail = f.store.detail("r").await.unwrap().unwrap();
+    let state = jesinia_domain::corrections::resolve("first", &detail.corrections);
+    assert_eq!(state.text.as_deref(), Some("Edited words"));
+    assert!(matches!(
+        state.speaker,
+        Some(jesinia_domain::corrections::SpeakerOverride::Unknown)
+    ));
+    assert_eq!(json!(f.store.examples(None).await.unwrap()), examples);
+    assert!(f.store.suggestions(None).await.unwrap().is_empty());
+
+    let rerun = saved_pass(&f, &voices).await;
+    assert_eq!(rerun.counts().suggested, 1);
+    let reopened = Arc::new(SqliteStore::new(
+        open_existing(&f.tmp.path().join("db")).await.unwrap(),
+    ));
+    let review = RematchReviewService::new(reopened, Arc::new(LocalAudioIdentity));
+    assert_eq!(review.candidates("r").await.unwrap().len(), 1);
+
+    review.undo_rejection(&rejection).await.unwrap();
+    assert_eq!(
+        review.undo_rejection(&rejection).await.unwrap_err().kind(),
+        "conflict"
+    );
+    // Eligible again: the next pass suggests it.
+    assert_eq!(saved_pass(&f, &voices).await.counts().suggested, 2);
+    assert_eq!(open_turns(&f).await, ["first", "second"]);
+    let detail = f.store.detail("r").await.unwrap().unwrap();
+    let state = jesinia_domain::corrections::resolve("first", &detail.corrections);
+    assert_eq!(state.text.as_deref(), Some("Edited words"));
+    assert!(state.speaker.is_none());
+}
+
+#[tokio::test]
+async fn rematch_review_refuses_stale_choices_and_protects_later_edits() {
+    let (f, voices) = rematch_review_fixture().await;
+    let review = rematch_review(&f);
+    let first = |candidates: Vec<RematchCandidate>| candidates.into_iter().next().unwrap();
+    let reject = |candidate| RejectRematchInput { candidate };
+
+    // An edit to the same turn needs a fresh review; one elsewhere does not.
+    let listed = first(review.candidates("r").await.unwrap());
+    edit_turn(&f, "first", "text", Some("Changed meanwhile")).await;
+    assert_eq!(
+        review.reject(reject(listed)).await.unwrap_err().kind(),
+        "conflict"
+    );
+    let listed = first(review.candidates("r").await.unwrap());
+    edit_turn(&f, "second", "text", Some("Other turn")).await;
+    let rejection = review.reject(reject(listed)).await.unwrap();
+    edit_turn(&f, "first", "assign", None).await;
+    assert_eq!(
+        review.undo_rejection(&rejection).await.unwrap_err().kind(),
+        "conflict"
+    );
+
+    // A newer pass supersedes what was listed.
+    let listed = first(review.candidates("r").await.unwrap());
+    assert_eq!(listed.segment_id, "second");
+    saved_pass(&f, &voices).await;
+    assert_eq!(
+        review.reject(reject(listed)).await.unwrap_err().kind(),
+        "conflict"
+    );
+    let detail = f.store.detail("r").await.unwrap().unwrap();
+    assert!(
+        detail
+            .corrections
+            .iter()
+            .filter(|c| c.segment_id == "second")
+            .all(|c| c.action == "text")
+    );
+}
+
+#[tokio::test]
+async fn rematch_review_hides_suggestions_whose_support_changed() {
+    let (f, voices) = rematch_review_fixture().await;
+    edit_turn(&f, "first", "assign", None).await;
+    assert_eq!(open_turns(&f).await, ["second"]);
+
+    detected_as(
+        &f,
+        "speakers-again",
+        "system",
+        &[(5000, 14_000, "anonymous-0")],
+    )
+    .await;
+    assert!(open_turns(&f).await.is_empty());
+    saved_pass(&f, &voices).await;
+    assert_eq!(open_turns(&f).await, ["second"]);
+
+    f.store.remove_example("elsewhere").await.unwrap();
+    assert!(open_turns(&f).await.is_empty());
+    verified(&f, "restored", "r0", "r0-system", "system").await;
+    assert_eq!(open_turns(&f).await, ["second"]);
+
+    let audio = f.tmp.path().join("system");
+    let original = std::fs::read(&audio).unwrap();
+    std::fs::write(&audio, b"different synthetic audio").unwrap();
+    assert!(open_turns(&f).await.is_empty());
+    std::fs::write(&audio, original).unwrap();
+
+    f.store.delete_profile("fixture-person").await.unwrap();
+    assert!(open_turns(&f).await.is_empty());
+}
+
+#[tokio::test]
+async fn rematch_review_lists_a_long_meeting_and_rejects_one_turn() {
+    const TURNS: i64 = 845;
+    let ids: Vec<String> = (0..TURNS).map(|n| format!("turn-{n:03}")).collect();
+    let turns: Vec<_> = ids
+        .iter()
+        .zip(0..)
+        .map(|(id, n)| (id.as_str(), "system", n * 5000, n * 5000 + 4000))
+        .collect();
+    let f = rematch_fixture_lasting(false, &turns, TURNS * 5000).await;
+    // As many speaker intervals as turns, the payload a listing reads once.
+    let voices_heard: Vec<_> = turns
+        .iter()
+        .map(|(_, _, start, end)| (*start, *end, "anonymous-0"))
+        .collect();
+    detected(&f, "system", &voices_heard).await;
+    verified(&f, "elsewhere", "r0", "r0-system", "system").await;
+    let voices = Arc::new(Voices::default());
+    voices.vectors.lock().unwrap().extend(
+        turns
+            .iter()
+            .map(|(_, _, start, _)| (("system".to_string(), *start), NEAR_PERSON)),
+    );
+    saved_pass(&f, &voices).await;
+
+    let review = rematch_review(&f);
+    let candidates = review.candidates("r").await.unwrap();
+    assert_eq!(candidates.len(), ids.len());
+    for (candidate, (id, _, start, _)) in candidates.iter().zip(&turns) {
+        assert_eq!(candidate.segment_id, *id);
+        assert_eq!(
+            (candidate.interval.start_ms, candidate.interval.duration_ms),
+            (*start, 4000)
+        );
+    }
+    let chosen = candidates[422].clone();
+    review
+        .reject(RejectRematchInput {
+            candidate: chosen.clone(),
+        })
+        .await
+        .unwrap();
+    let remaining = review.candidates("r").await.unwrap();
+    assert_eq!(remaining.len(), ids.len() - 1);
+    assert!(remaining.iter().all(|c| c.segment_id != chosen.segment_id));
 }

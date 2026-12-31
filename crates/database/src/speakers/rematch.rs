@@ -115,6 +115,18 @@ impl RematchHistoryStore<SqliteEnrollmentUnit> for SqliteStore {
         }
         Ok(suggestions)
     }
+    async fn held_segment(
+        &self,
+        unit: &mut SqliteEnrollmentUnit,
+        id: &str,
+    ) -> Result<Option<TranscriptSegment>, PersistenceError> {
+        sqlx::query_file!("src/speakers/segment.sql", id)
+            .fetch_optional(&mut *unit.transaction)
+            .await
+            .map_err(PersistenceError::new)?
+            .map(|row| decode(&row.data))
+            .transpose()
+    }
     async fn insert_rematch_pass(
         &self,
         unit: &mut SqliteEnrollmentUnit,

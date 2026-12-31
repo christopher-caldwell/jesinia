@@ -156,14 +156,14 @@ impl Records {
     }
 }
 /// The selected speaker detection of one source, decoded and checked once.
-struct SourceSpeakers {
+pub(super) struct SourceSpeakers {
     run_id: String,
     /// False for a bounded run.
     full: bool,
     /// Absent when the run is damaged or its source can't be placed in time.
     intervals: Option<Vec<SpeakerInterval>>,
 }
-fn source_speakers(detail: &RecordingDetail) -> BTreeMap<String, SourceSpeakers> {
+pub(super) fn source_speakers(detail: &RecordingDetail) -> BTreeMap<String, SourceSpeakers> {
     crate::current_speaker_runs(detail, None)
         .into_iter()
         .filter_map(|(track_id, selected)| {
@@ -181,13 +181,13 @@ fn source_speakers(detail: &RecordingDetail) -> BTreeMap<String, SourceSpeakers>
         .collect()
 }
 /// One segment whose speech may be compared.
-struct Window {
+pub(super) struct Window {
     row: usize,
-    track: AudioTrack,
-    start_ms: i64,
-    end_ms: i64,
-    transcription_run_id: String,
-    speaker_run_id: String,
+    pub track: AudioTrack,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub transcription_run_id: String,
+    pub speaker_run_id: String,
 }
 fn digest(value: &impl serde::Serialize) -> Result<String, ValidationError> {
     let bytes = serde_json::to_vec(value).map_err(|e| ValidationError(e.to_string()))?;
@@ -481,22 +481,9 @@ impl RematchService {
         &self,
         detail: &RecordingDetail,
     ) -> Result<(Vec<TranscriptSegment>, Vec<String>), RematchError> {
-        let current: BTreeSet<&str> = detail.segments.iter().map(|s| s.id.as_str()).collect();
-        let replaced: BTreeSet<&str> = detail
-            .corrections
-            .iter()
-            .map(|c| c.segment_id.as_str())
-            .filter(|id| !current.contains(id))
-            .collect();
         let mut timed = vec![];
         let mut unplaced = vec![];
-        for id in replaced {
-            if corrections::resolve(id, &detail.corrections)
-                .speaker
-                .is_none()
-            {
-                continue;
-            }
+        for id in replaced_decision_ids(detail) {
             match self.speakers.segment(id).await? {
                 Some(segment) if meeting_span(&segment).is_some() => timed.push(segment),
                 _ => unplaced.push(id.to_owned()),
@@ -571,10 +558,29 @@ fn saved_outcome(detail: &RecordingDetail, row: &RematchRow) -> SavedRematchOutc
     }
 }
 
+/// Replaced segments on which a person, Unknown or a group was chosen.
+pub(super) fn replaced_decision_ids(detail: &RecordingDetail) -> Vec<&str> {
+    let current: BTreeSet<&str> = detail.segments.iter().map(|s| s.id.as_str()).collect();
+    let replaced: BTreeSet<&str> = detail
+        .corrections
+        .iter()
+        .map(|c| c.segment_id.as_str())
+        .filter(|id| !current.contains(id))
+        .collect();
+    replaced
+        .into_iter()
+        .filter(|id| {
+            corrections::resolve(id, &detail.corrections)
+                .speaker
+                .is_some()
+        })
+        .collect()
+}
+
 /// The source interval of one segment, when it can be trusted to hold one voice
 /// alone that nobody has decided about. A voice is never carried over from
 /// another segment of the same detected cluster.
-fn window(
+pub(super) fn window(
     records: &Records,
     replaced: &[TranscriptSegment],
     speakers: &BTreeMap<String, SourceSpeakers>,
