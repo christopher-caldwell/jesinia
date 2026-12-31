@@ -129,6 +129,47 @@ fn meeting(segment: &TranscriptSegment) -> Option<(i64, i64)> {
     segment.start_ms.zip(segment.end_ms)
 }
 
+/// What speaker detection shows about the other original sources.
+#[derive(Default)]
+pub(crate) struct OtherVoices {
+    /// Meeting-clock times of the voices detected.
+    pub spans: Vec<(i64, i64)>,
+    /// Detection for one of them is damaged or can't be placed in time, so it
+    /// can't show that speech elsewhere is alone.
+    pub unverifiable: bool,
+}
+
+pub(crate) fn other_source_voices(detail: &RecordingDetail, track_id: &str) -> OtherVoices {
+    let mut voices = OtherVoices::default();
+    for (id, run) in crate::current_speaker_runs(detail, None) {
+        let Some(other) = detail.tracks.iter().find(|other| {
+            other.id == id && other.id != track_id && other.kind != TrackKind::Playback
+        }) else {
+            continue;
+        };
+        match run.teaching_intervals(other) {
+            Some(intervals) => voices
+                .spans
+                .extend(intervals.iter().map(|i| (i.start_ms, i.end_ms))),
+            None => voices.unverifiable = true,
+        }
+    }
+    voices
+}
+
+/// Whether other speech was transcribed or detected during the turn.
+pub(crate) fn competing_speech(
+    detail: &RecordingDetail,
+    segment: &TranscriptSegment,
+    other_voices: &[(i64, i64)],
+) -> bool {
+    meeting(segment).is_some_and(|span| {
+        detail.segments.iter().any(|other| {
+            other.id != segment.id && meeting(other).is_some_and(|other| overlaps(span, other))
+        }) || other_voices.iter().any(|other| overlaps(span, *other))
+    })
+}
+
 fn select_records(
     detail: &RecordingDetail,
     labeled: &[TranscriptSegment],
@@ -176,26 +217,7 @@ fn select_records(
         .as_ref()
         .filter(|run| run.full)
         .map(|run| run.teaching_intervals(track).ok_or(()));
-    let other_voices: Vec<(i64, i64)> = crate::current_speaker_runs(detail, None)
-        .into_iter()
-        .filter(|(id, _)| {
-            id != &track.id
-                && detail
-                    .tracks
-                    .iter()
-                    .any(|other| &other.id == id && other.kind != TrackKind::Playback)
-        })
-        .filter_map(|(id, run)| {
-            let other = detail.tracks.iter().find(|other| other.id == id)?;
-            Some(
-                run.teaching_intervals(other)?
-                    .iter()
-                    .map(|i| (i.start_ms, i.end_ms))
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .flatten()
-        .collect();
+    let other_voices = other_source_voices(detail, &track.id).spans;
 
     let mut turns = Vec::with_capacity(members.len());
     let mut correction_ids = BTreeMap::new();
@@ -239,11 +261,7 @@ fn select_records(
                 }
             }
         };
-        let competing_speech = meeting(segment).is_some_and(|span| {
-            detail.segments.iter().any(|other| {
-                other.id != segment.id && meeting(other).is_some_and(|other| overlaps(span, other))
-            }) || other_voices.iter().any(|other| overlaps(span, *other))
-        });
+        let competing_speech = competing_speech(detail, segment, &other_voices);
         let already_taught = span.is_some_and(|span| {
             examples.iter().any(|example| {
                 example.recording_id == input.recording_id
