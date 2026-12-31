@@ -112,6 +112,8 @@ enum Update {
     PeopleChanged(Option<String>, Vec<SpeakerProfile>),
     Examples(u64, String, voice_examples::VoiceExamples),
     ExamplesChanged(String),
+    VoiceTaught,
+    ExampleCounts(u64, Result<Vec<VoiceExampleCount>, String>),
     ExampleTranscript(
         Box<example_jump::JumpRequest>,
         Result<reader::Document, ShowRecordingError>,
@@ -339,8 +341,9 @@ struct Workbench {
     /// The entered clip was prepared for someone who has since been removed.
     voice_clip_stale: bool,
     example_recordings: std::collections::HashMap<String, Recording>,
-    /// Example counts per person, absent until first loaded.
-    voice_evidence: Option<std::collections::HashMap<String, VoiceEvidence>>,
+    /// Example counts per person, absent until loaded. No entry means none.
+    voice_counts: Option<std::collections::HashMap<String, VoiceExampleCount>>,
+    counts_generation: u64,
     /// Recording groups the user opened or closed for the selected person.
     example_groups: std::collections::HashMap<String, bool>,
     show_example_details: bool,
@@ -664,13 +667,25 @@ impl Workbench {
                             }
                             Update::ExamplesChanged(profile_id) => {
                                 this.voice_examples_changed(cx);
-                                // On People the list counts everyone, not only the person
-                                // selected.
-                                if this.selected_profile.as_ref() == Some(&profile_id)
-                                    || this.area == Area::Speakers
-                                {
+                                this.load_example_counts(cx);
+                                if this.selected_profile.as_ref() == Some(&profile_id) {
                                     this.load_examples(cx);
                                 }
+                            }
+                            Update::VoiceTaught => {
+                                this.load_example_counts(cx);
+                                if this.area == Area::Speakers {
+                                    this.load_examples(cx);
+                                }
+                                this.status = "Verified voice example saved".into();
+                                cx.notify();
+                                return;
+                            }
+                            // Counting is background work; it leaves the status alone.
+                            Update::ExampleCounts(generation, counts) => {
+                                this.receive_example_counts(generation, counts);
+                                cx.notify();
+                                return;
                             }
                             Update::ExampleTranscript(request, result) => {
                                 this.receive_example_transcript(*request, result, cx)
@@ -2703,7 +2718,8 @@ fn prepare_desktop(
                             examples_generation: 0,
                             voice_clip_stale: false,
                             example_recordings: Default::default(),
-                            voice_evidence: None,
+                            voice_counts: None,
+                            counts_generation: 0,
                             example_groups: Default::default(),
                             show_example_details: false,
                             person_filter,

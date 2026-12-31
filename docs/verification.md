@@ -1577,4 +1577,6 @@ Automated GPUI on synthetic same-title recordings at 1240 and 560 px: Escape and
 
 People lists count verified examples and distinct recordings, profiles state readable evidence limits, grouped clips and model details are folded, and longer lists can be searched by name. Matching policy and enrollment are unchanged. The three-second reference minimum is now a named Domain constant.
 
-Added Presentation unit tests for the counts and limits, and synthetic GPUI checks for no, one and many recordings at 1100 and 640 points. At the time of this entry only `cargo fmt --check` and `git diff --check` had run: the code and tests had not been compiled or run, and Clippy, the native app, VoiceOver and human review were not exercised.
+List counts come from a grouped query over person and distinct recording ID that decodes no voice vectors, refreshed with the list and after examples are saved or removed. A profile reads only its own examples.
+
+Passed on synthetic data: four Presentation tests, one Database count test, 22 desktop People tests (no, one and many recordings at 1100 and 640 points) and the voice-sample teaching test, plus workspace Clippy with warnings denied. The refresh after teaching a single transcript turn has no test. The full workspace suite, the native app, VoiceOver, a large library and human review were not exercised.

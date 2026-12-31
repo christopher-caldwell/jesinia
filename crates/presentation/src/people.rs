@@ -20,6 +20,18 @@ fn counted(count: usize, noun: &str) -> String {
     format!("{count} {noun}{plural}")
 }
 
+/// The short form for a list of people.
+pub fn brief(examples: usize, recordings: usize) -> String {
+    if examples == 0 {
+        return "No verified examples".into();
+    }
+    format!(
+        "{} · {}",
+        counted(examples, "example"),
+        counted(recordings, "recording")
+    )
+}
+
 impl VoiceEvidence {
     pub fn of<'a>(examples: impl IntoIterator<Item = &'a VoiceExampleSummary>) -> Self {
         let mut evidence = Self::default();
@@ -40,33 +52,6 @@ impl VoiceEvidence {
         evidence.recordings = recordings.len();
         evidence.comparable_across_recordings = comparable.values().any(|found| found.len() > 1);
         evidence
-    }
-
-    /// Every person with at least one example.
-    pub fn by_person(examples: &[VoiceExampleSummary]) -> HashMap<String, Self> {
-        let mut grouped = HashMap::<&str, Vec<&VoiceExampleSummary>>::new();
-        for example in examples {
-            grouped
-                .entry(example.profile_id.as_str())
-                .or_default()
-                .push(example);
-        }
-        grouped
-            .into_iter()
-            .map(|(person, examples)| (person.to_owned(), Self::of(examples)))
-            .collect()
-    }
-
-    /// The short form for a list of people.
-    pub fn brief(&self) -> String {
-        if self.examples == 0 {
-            return "No verified examples".into();
-        }
-        format!(
-            "{} · {}",
-            counted(self.examples, "example"),
-            counted(self.recordings, "recording")
-        )
     }
 
     pub fn summary(&self) -> String {
@@ -132,7 +117,7 @@ mod tests {
     fn no_examples_claim_nothing() {
         let evidence = VoiceEvidence::of([]);
         assert_eq!(evidence, VoiceEvidence::default());
-        assert_eq!(evidence.brief(), "No verified examples");
+        assert_eq!(brief(0, 0), "No verified examples");
         assert_eq!(evidence.summary(), "No verified voice examples yet.");
         assert!(evidence.limits().is_empty());
     }
@@ -144,7 +129,8 @@ mod tests {
             clip("a", "one", "system", 5_000),
         ];
         let evidence = VoiceEvidence::of(&clips);
-        assert_eq!(evidence.brief(), "2 examples · 1 recording");
+        assert_eq!(brief(2, 1), "2 examples · 1 recording");
+        assert_eq!((evidence.examples, evidence.recordings), (2, 1));
         assert_eq!(
             evidence.summary(),
             "2 verified voice examples from 1 recording"
@@ -155,18 +141,17 @@ mod tests {
     }
 
     #[test]
-    fn people_and_recordings_are_counted_separately() {
+    fn distinct_recordings_are_counted_once() {
         let clips = [
             clip("a", "one", "system", 4_000),
             clip("a", "two", "system", 4_000),
             clip("a", "two", "system", 5_000),
-            clip("b", "one", "system", 4_000),
         ];
-        let people = VoiceEvidence::by_person(&clips);
-        assert_eq!(people.len(), 2);
-        assert_eq!(people["a"].brief(), "3 examples · 2 recordings");
-        assert!(people["a"].limits().is_empty());
-        assert_eq!(people["b"].brief(), "1 example · 1 recording");
+        let evidence = VoiceEvidence::of(&clips);
+        assert_eq!((evidence.examples, evidence.recordings), (3, 2));
+        assert!(evidence.limits().is_empty());
+        assert_eq!(brief(3, 2), "3 examples · 2 recordings");
+        assert_eq!(brief(1, 1), "1 example · 1 recording");
     }
 
     #[test]

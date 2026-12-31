@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use jesinia_application::speakers::{
     EnrollmentTransactions, EnrollmentUnit, RecordingEnrollmentStore, ReviewedCorrectionStore,
     SpeakerQueries, SpeakerSuggestion, SpeakerWrites, SuggestionDecisionStore,
-    SuggestionResolution,
+    SuggestionResolution, VoiceExampleCount,
 };
 #[async_trait]
 impl SpeakerQueries for SqliteStore {
@@ -33,6 +33,21 @@ impl SpeakerQueries for SqliteStore {
     async fn profiles(&self) -> Result<Vec<SpeakerProfile>, PersistenceError> {
         let mut db = self.pool.acquire().await.map_err(PersistenceError::new)?;
         profile_records(&mut db).await
+    }
+    async fn example_counts(&self) -> Result<Vec<VoiceExampleCount>, PersistenceError> {
+        sqlx::query_file!("src/speakers/example_counts.sql")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(PersistenceError::new)?
+            .into_iter()
+            .map(|row| {
+                Ok(VoiceExampleCount {
+                    profile_id: row.profile_id,
+                    examples: usize::try_from(row.examples).map_err(PersistenceError::new)?,
+                    recordings: usize::try_from(row.recordings).map_err(PersistenceError::new)?,
+                })
+            })
+            .collect()
     }
     async fn examples(&self, profile: Option<&str>) -> Result<Vec<VoiceExample>, PersistenceError> {
         let mut db = self.pool.acquire().await.map_err(PersistenceError::new)?;

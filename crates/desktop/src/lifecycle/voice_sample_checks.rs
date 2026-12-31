@@ -370,6 +370,13 @@ fn a_saved_person_label_is_taught_one_heard_clip_at_a_time() {
     assert_eq!(stage.saves.load(Ordering::SeqCst), 1);
     assert_eq!(heard(), None);
     assert_eq!(offered().unwrap(), ["turn-18"]);
+    cx.update(|cx| {
+        let counts = view.read(cx).voice_counts.as_ref().expect("counted");
+        assert_eq!(
+            (counts["person"].examples, counts["person"].recordings),
+            (1, 1)
+        );
+    });
 
     // Removing the example through People needs a fresh listen.
     choose(&mut visual, "voice-play-0");

@@ -1,6 +1,7 @@
 use super::*;
 use crate::voice_examples::VoiceExamples;
 use gpui_base::{Tabs, input::InputEvent};
+use jesinia_presentation::people;
 use std::collections::HashMap;
 
 /// A shorter list of people is quicker to scan than to search.
@@ -78,12 +79,55 @@ impl Workbench {
     pub(super) fn refresh_profiles(&mut self, cx: &mut Context<Self>) {
         self.profiles_generation += 1;
         let generation = self.profiles_generation;
+        self.load_example_counts(cx);
         let service = self.speakers.clone();
         self.task(
             "Loading speaker profiles",
             async move { Ok(Update::Profiles(generation, service.profiles().await?)) },
             cx,
         );
+    }
+
+    /// Recounts everyone. A count still on its way no longer applies.
+    pub(super) fn load_example_counts(&mut self, cx: &mut Context<Self>) {
+        self.counts_generation += 1;
+        let generation = self.counts_generation;
+        let service = self.speakers.clone();
+        self.quiet_task(
+            async move {
+                let counts = service.example_counts().await;
+                Ok(Update::ExampleCounts(
+                    generation,
+                    counts.map_err(|error| error.to_string()),
+                ))
+            },
+            cx,
+        );
+    }
+
+    /// Totals that could not be read again are not shown.
+    pub(super) fn receive_example_counts(
+        &mut self,
+        generation: u64,
+        counts: Result<Vec<VoiceExampleCount>, String>,
+    ) {
+        if generation != self.counts_generation {
+            return;
+        }
+        match counts {
+            Ok(counts) => {
+                self.voice_counts = Some(
+                    counts
+                        .into_iter()
+                        .map(|count| (count.profile_id.clone(), count))
+                        .collect(),
+                );
+            }
+            Err(error) => {
+                self.voice_counts = None;
+                self.last_error = Some(error);
+            }
+        }
     }
 
     pub(super) fn receive_profiles(
@@ -130,10 +174,7 @@ impl Workbench {
         self.task(
             "Loading verified examples",
             async move {
-                // One read counts everyone's examples for the list.
-                let mut examples = service.examples(None).await?;
-                let evidence = VoiceEvidence::by_person(&examples);
-                examples.retain(|example| example.profile_id == profile_id);
+                let examples = service.examples(Some(&profile_id)).await?;
                 // One metadata read names every clip; no transcript is loaded.
                 let mut recordings: HashMap<_, _> = library
                     .list(None)
@@ -145,7 +186,6 @@ impl Workbench {
                 let loaded = VoiceExamples {
                     examples,
                     recordings,
-                    evidence,
                 };
                 Ok(Update::Examples(generation, profile_id, loaded))
             },
@@ -159,11 +199,9 @@ impl Workbench {
         profile_id: &str,
         loaded: VoiceExamples,
     ) {
-        if generation != self.examples_generation {
-            return;
-        }
-        self.voice_evidence = Some(loaded.evidence);
-        if self.selected_profile.as_deref() == Some(profile_id) {
+        if generation == self.examples_generation
+            && self.selected_profile.as_deref() == Some(profile_id)
+        {
             self.examples = loaded.examples;
             self.example_recordings = loaded.recordings;
         }
@@ -464,10 +502,13 @@ impl Workbench {
                 .gap_1()
                 .children(shown.into_iter().map(|(index, p)| {
                     let id = p.id.clone();
-                    let brief = self
-                        .voice_evidence
-                        .as_ref()
-                        .map(|people| people.get(&p.id).copied().unwrap_or_default().brief());
+                    let brief = self.voice_counts.as_ref().map(|people| {
+                        let count = people.get(&p.id);
+                        people::brief(
+                            count.map_or(0, |c| c.examples),
+                            count.map_or(0, |c| c.recordings),
+                        )
+                    });
                     let spoken = match &brief {
                         Some(brief) => format!("{}, {brief}", p.name),
                         None => p.name.clone(),

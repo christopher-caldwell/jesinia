@@ -457,6 +457,7 @@ impl Workbench {
                     Ok(()) => {
                         self.status = format!("Saved a verified voice example for {name}");
                         self.voice_examples_changed(cx);
+                        self.load_example_counts(cx);
                         self.load_examples(cx);
                     }
                     Err((stale, message)) => {

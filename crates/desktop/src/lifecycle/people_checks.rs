@@ -298,7 +298,6 @@ fn late_responses_cannot_replace_a_newer_selection_or_list() {
                 let late = VoiceExamples {
                     examples: vec![VoiceExampleSummary::from(example("late"))],
                     recordings: Default::default(),
-                    evidence: Default::default(),
                 };
                 Ok(Update::Examples(old_examples, "person-a".into(), late))
             },
@@ -1312,10 +1311,10 @@ fn an_open_rename_survives_another_click_and_escape_elsewhere() {
 /// The counts shown beside one person in the list.
 fn counts(app: &Fixture, name: &str) -> Option<String> {
     app.cx.update(|cx| {
-        let people = app.view.read(cx).voice_evidence.as_ref().expect("counted");
+        let people = app.view.read(cx).voice_counts.as_ref().expect("counted");
         people
             .get(&format!("person-{name}"))
-            .map(|evidence| evidence.brief())
+            .map(|c| jesinia_presentation::people::brief(c.examples, c.recordings))
     })
 }
 
@@ -1414,4 +1413,66 @@ fn many_recordings_and_people_are_counted_folded_and_searchable() {
     click(&mut app.visual, "add-person");
     assert!(app.rendered("person-row-0"), "adding clears the search");
     assert_eq!(app.stored_examples(), 12, "browsing changes nothing");
+}
+
+#[test]
+fn switching_people_reads_only_their_examples_and_counts_need_no_vectors() {
+    let mut app = open(&["a", "b", "c"]);
+    app.go(Area::Speakers);
+    // Person c's stored vector can no longer be decoded, so any read that
+    // includes it fails.
+    app.runtime.block_on(async {
+        let path = app._root.path().join("jesinia.db");
+        let pool = open_existing(&path).await.unwrap();
+        sqlx::query(
+            "UPDATE voice_examples SET data = json_set(data, '$.vector', 'unreadable') \
+             WHERE id = 'example-c'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    });
+    assert!(app.runtime.block_on(app.store.examples(None)).is_err());
+    let counted_before = app.cx.update(|cx| app.view.read(cx).counts_generation);
+
+    click(&mut app.visual, "person-row-1");
+    app.settle();
+    assert_eq!(app.shown(), showing("b"));
+    app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        assert_eq!(view.last_error, None);
+        assert_eq!(view.counts_generation, counted_before, "no recount");
+    });
+
+    app.update(|view, cx| view.refresh_profiles(cx));
+    app.settle();
+    assert_eq!(counts(&app, "c"), Some("1 example · 1 recording".into()));
+    app.cx
+        .update(|cx| assert_eq!(app.view.read(cx).last_error, None));
+}
+
+#[test]
+fn totals_follow_removal_and_a_late_count_cannot_replace_them() {
+    let mut app = open(&["a", "b"]);
+    add_recording(&app, "second", "Synthetic review", "2026-02-01T10:00:00Z");
+    add_clip(&app, "second-1", "second", "microphone", 0, 4_000);
+    app.visual.simulate_resize(size(px(1100.), px(1400.)));
+    app.go(Area::Speakers);
+    assert_eq!(counts(&app, "a"), Some("2 examples · 2 recordings".into()));
+    assert_eq!(counts(&app, "b"), Some("1 example · 1 recording".into()));
+    let old = app.cx.update(|cx| app.view.read(cx).counts_generation);
+
+    click(&mut app.visual, "example-toggle-0");
+    click(&mut app.visual, "example-remove-0");
+    click(&mut app.visual, "confirm-delete");
+    app.settle();
+    assert_eq!(counts(&app, "a"), Some("1 example · 1 recording".into()));
+    click(&mut app.visual, "example-remove-0");
+    click(&mut app.visual, "confirm-delete");
+    app.settle();
+    assert_eq!(counts(&app, "a"), None, "shown as no examples");
+    assert_eq!(counts(&app, "b"), Some("1 example · 1 recording".into()));
+
+    app.update(|view, _| view.receive_example_counts(old, Ok(vec![])));
+    assert_eq!(counts(&app, "b"), Some("1 example · 1 recording".into()));
 }

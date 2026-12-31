@@ -6,7 +6,6 @@ use std::collections::HashMap;
 pub(super) struct VoiceExamples {
     pub examples: Vec<VoiceExampleSummary>,
     pub recordings: HashMap<String, Recording>,
-    pub evidence: HashMap<String, VoiceEvidence>,
 }
 
 fn source_name(capture_domain: &str) -> String {

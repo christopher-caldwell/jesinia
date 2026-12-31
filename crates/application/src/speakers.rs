@@ -84,8 +84,18 @@ pub struct CorrectSegmentInput {
     pub text: Option<String>,
     pub action: String,
 }
+/// How much verified evidence one person has. Holds no reference data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceExampleCount {
+    pub profile_id: String,
+    pub examples: usize,
+    /// Distinct recordings the examples came from.
+    pub recordings: usize,
+}
 #[async_trait]
 pub trait SpeakerQueries: Send + Sync {
+    /// One entry for each person who has at least one example.
+    async fn example_counts(&self) -> Result<Vec<VoiceExampleCount>, PersistenceError>;
     async fn profiles(&self) -> Result<Vec<SpeakerProfile>, PersistenceError>;
     async fn examples(&self, profile: Option<&str>) -> Result<Vec<VoiceExample>, PersistenceError>;
     async fn segment(&self, id: &str) -> Result<Option<TranscriptSegment>, PersistenceError>;
@@ -202,6 +212,10 @@ impl SpeakerService {
             .into_iter()
             .map(VoiceExampleSummary::from)
             .collect())
+    }
+    /// Counts everyone's examples without reading any voice vector.
+    pub async fn example_counts(&self) -> Result<Vec<VoiceExampleCount>, ListVoiceExamplesError> {
+        Ok(self.queries.example_counts().await?)
     }
     pub async fn create(&self, name: &str) -> Result<SpeakerProfile, CreateSpeakerError> {
         Recording::validate_title(name)?;

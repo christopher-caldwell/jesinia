@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT profile_id AS \"profile_id!: String\",\n       COUNT(*) AS \"examples!: i64\",\n       COUNT(DISTINCT json_extract(data, '$.recording_id')) AS \"recordings!: i64\"\nFROM voice_examples\nGROUP BY profile_id\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "profile_id!: String",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "examples!: i64",
+        "ordinal": 1,
+        "type_info": "Integer"
+      },
+      {
+        "name": "recordings!: i64",
+        "ordinal": 2,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "70fecd50afd48935e6d425f0ff38b43505aa11d3bf25434d349ed6c087632e11"
+}
