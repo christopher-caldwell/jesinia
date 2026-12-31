@@ -486,24 +486,39 @@ async fn text_edits_and_unrelated_decisions_keep_a_joined_retry() {
 async fn join_read_failures_keep_names_and_retry_only_adjacent_groups() {
     for failure in ["detail", "examples"] {
         let scene = detected(&[PAIR[0], PAIR[1], ("far", 20_000, 22_000)]).await;
-        match failure {
-            "detail" => scene.faults.fail_detail_at(4),
-            _ => scene.faults.fail_examples_at(1),
-        }
+        let raw_error = match failure {
+            "detail" => {
+                scene.faults.fail_detail_at(4);
+                "synthetic detail read failure"
+            }
+            _ => {
+                scene.faults.fail_examples_at(1);
+                "synthetic examples read failure"
+            }
+        };
         let result = run(&scene, &["far", TURN, "next"]).await;
         let ids = [TURN, "next", "far"];
         assert_eq!(named_count(&scene, &ids).await, 3, "{failure}");
         assert_eq!(scene.examples().await, 0, "{failure}");
         assert_eq!(*scene.engine.calls.lock().unwrap(), 0, "{failure}");
         assert!(result.joined.is_empty(), "{failure}");
-        for segment in ids {
+        for segment in [TURN, "next"] {
             match teaching(&result, segment) {
                 TeachingOutcome::Retryable { reason, .. } => {
                     assert!(reason.contains("Retry teaching"), "{failure}: {reason}");
+                    assert!(!reason.contains(raw_error), "{failure}: {reason}");
+                    assert!(!reason.contains("persistence"), "{failure}: {reason}");
                 }
                 other => panic!("{failure}: {segment}: {other:?}"),
             }
         }
+        assert!(
+            matches!(
+                teaching(&result, "far"),
+                TeachingOutcome::Skipped(TeachingSkip::TooShort)
+            ),
+            "{failure}"
+        );
 
         let example = saved_id(
             scene
@@ -525,16 +540,26 @@ async fn join_read_failures_keep_names_and_retry_only_adjacent_groups() {
                 .await,
             TeachingOutcome::AlreadyPresent(found) if found.id == example
         ));
-        assert!(matches!(
-            scene
-                .service
-                .retry_teaching(&retry_for(&result, "far"))
-                .await,
-            TeachingOutcome::Skipped(TeachingSkip::TooShort)
-        ));
         assert_eq!(named_count(&scene, &ids).await, 3, "{failure}");
         assert_eq!(scene.examples().await, 1, "{failure}");
     }
+
+    // Two adjacent turns whose whole span is under three seconds are definitely
+    // too short, so they keep the original skip and offer no retry.
+    let scene = detected(&[("tiny-a", 4_000, 4_800), ("tiny-b", 5_000, 5_800)]).await;
+    scene.faults.fail_detail_at(3);
+    let result = run(&scene, &["tiny-a", "tiny-b"]).await;
+    for segment in ["tiny-a", "tiny-b"] {
+        assert!(
+            matches!(
+                teaching(&result, segment),
+                TeachingOutcome::Skipped(TeachingSkip::TooShort)
+            ),
+            "{segment}"
+        );
+    }
+    assert_eq!(named_count(&scene, &["tiny-a", "tiny-b"]).await, 2);
+    assert_eq!(scene.examples().await, 0);
 
     // A retry after the read failure still checks the saved decisions.
     let scene = detected(&PAIR).await;

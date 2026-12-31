@@ -265,10 +265,27 @@ fn put_group_outcome(
     }
 }
 
-/// Keep saved names and make every short row retryable when grouping couldn't
-/// read what it needs.
+/// Whether metadata alone leaves open that a group can teach as one example.
+fn plausibly_joinable(group: &[Member]) -> bool {
+    let (Some(first), Some(last)) = (group.first(), group.last()) else {
+        return false;
+    };
+    group.len() >= 2
+        && first
+            .turn
+            .segment()
+            .start_ms
+            .zip(last.turn.segment().end_ms)
+            .is_some_and(|(start, end)| (3_000..=30_000).contains(&(end - start)))
+}
+
+/// Keep saved names and make every plausibly joinable short group retryable
+/// when grouping couldn't read what it needs. Other rows keep their skip.
 fn retry_groups(rows: &mut [BatchTurn], short: &[Member], profile_id: &str, reason: &str) {
     for group in adjacent_groups(short) {
+        if !plausibly_joinable(&group) {
+            continue;
+        }
         put_group_outcome(rows, &group, |member| TeachingOutcome::Retryable {
             retry: Box::new(TeachingRetry::joined(member, profile_id, &group)),
             reason: reason.to_owned(),
@@ -338,13 +355,12 @@ impl SpeakerService {
                 return vec![];
             }
             Err(error) => {
+                eprintln!("Could not read the transcript to check nearby short turns: {error}");
                 retry_groups(
                     rows,
                     &short,
                     profile_id,
-                    &format!(
-                        "The transcript could not be read to check nearby short turns: {error}. Retry teaching."
-                    ),
+                    "The transcript could not be read to check nearby short turns. Retry teaching.",
                 );
                 return vec![];
             }
@@ -352,13 +368,14 @@ impl SpeakerService {
         let examples = match self.queries.examples(None).await {
             Ok(examples) => examples,
             Err(error) => {
+                eprintln!(
+                    "Could not read saved voice examples to check nearby short turns: {error}"
+                );
                 retry_groups(
                     rows,
                     &short,
                     profile_id,
-                    &format!(
-                        "Saved voice examples could not be read to check nearby short turns: {error}. Retry teaching."
-                    ),
+                    "Saved voice examples could not be read to check nearby short turns. Retry teaching.",
                 );
                 return vec![];
             }
