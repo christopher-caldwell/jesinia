@@ -139,10 +139,13 @@ impl Scene {
         let pool = open_existing(&self.tmp.path().join("test.db"))
             .await
             .unwrap();
-        sqlx::query_as("SELECT id, source_segment_id FROM voice_examples ORDER BY id")
-            .fetch_all(&pool)
-            .await
-            .unwrap()
+        sqlx::query_as(
+            "SELECT e.id, s.segment_id FROM voice_examples e \
+             LEFT JOIN voice_example_sources s ON s.example_id=e.id ORDER BY e.id, s.segment_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
     }
 
     async fn ids(&self) -> Vec<String> {
@@ -393,3 +396,5 @@ async fn undoing_a_suggestion_decision_retires_what_it_taught() {
     decide("undo").await;
     assert!(scene.saved().await.is_empty());
 }
+#[path = "joined_sources.rs"]
+mod joined;

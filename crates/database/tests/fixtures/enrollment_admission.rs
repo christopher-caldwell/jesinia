@@ -230,22 +230,22 @@ impl RecordingEnrollmentStore<Unit> for EnrollmentWrites {
         self.store.held_examples(unit).await
     }
 
-    async fn held_example_source(
+    async fn held_example_sources(
         &self,
         unit: &mut Unit,
         id: &str,
-    ) -> Result<Option<Option<ExampleSource>>, PersistenceError> {
-        self.store.held_example_source(unit, id).await
+    ) -> Result<Option<Vec<ExampleSource>>, PersistenceError> {
+        self.store.held_example_sources(unit, id).await
     }
 
     async fn insert_recording_example(
         &self,
         unit: &mut Unit,
         example: &VoiceExample,
-        source: Option<&ExampleSource>,
-    ) -> Result<VoiceExample, PersistenceError> {
+        sources: &[ExampleSource],
+    ) -> Result<RecordedExample, PersistenceError> {
         self.store
-            .insert_recording_example(unit, example, source)
+            .insert_recording_example(unit, example, sources)
             .await
     }
 }

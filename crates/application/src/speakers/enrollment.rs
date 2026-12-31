@@ -20,12 +20,20 @@ pub trait EnrollmentTransactions: Send + Sync {
     async fn begin_enrollment(&self) -> Result<Self::Unit, PersistenceError>;
 }
 
-/// The transcript turn and speaker decision an example was taught from. Its
-/// evidence lasts only while that turn stays attributed to the same person.
+/// A transcript turn and speaker decision an example was taught from. Its
+/// evidence lasts only while every such turn stays attributed to the same person.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExampleSource {
     pub segment_id: String,
     pub decision_id: String,
+}
+
+/// The example now stored under the ID that was saved.
+#[derive(Debug, Clone)]
+pub struct RecordedExample {
+    pub example: VoiceExample,
+    /// False when that ID was already taken and nothing was inserted.
+    pub inserted: bool,
 }
 
 #[async_trait]
@@ -59,20 +67,20 @@ pub trait RecordingEnrollmentStore<U: EnrollmentUnit>: RecordingWorkQueries {
     async fn held_examples(&self, unit: &mut U) -> Result<Vec<VoiceExample>, PersistenceError>;
 
     /// The outer value is absent when the example no longer exists.
-    async fn held_example_source(
+    async fn held_example_sources(
         &self,
         unit: &mut U,
         id: &str,
-    ) -> Result<Option<Option<ExampleSource>>, PersistenceError>;
+    ) -> Result<Option<Vec<ExampleSource>>, PersistenceError>;
 
-    /// An existing example keeps its own source, except that saving it with no
-    /// source makes it independent.
+    /// Saves the example and its contributors together. An existing example
+    /// keeps its own, except that saving it with none makes it independent.
     async fn insert_recording_example(
         &self,
         unit: &mut U,
         example: &VoiceExample,
-        source: Option<&ExampleSource>,
-    ) -> Result<VoiceExample, PersistenceError>;
+        sources: &[ExampleSource],
+    ) -> Result<RecordedExample, PersistenceError>;
 }
 
 pub(super) struct TeachingWrite<'a> {
@@ -110,7 +118,7 @@ pub(super) trait EnrollmentWriter: Send + Sync {
         teaching: Option<TeachingWrite<'_>>,
         rebuilt_from: Option<&str>,
         cancelled: &tokio::sync::oneshot::Sender<()>,
-    ) -> Result<VoiceExample, EnrollSpeakerError>;
+    ) -> Result<RecordedExample, EnrollSpeakerError>;
 }
 
 #[async_trait]
@@ -145,7 +153,7 @@ where
         teaching: Option<TeachingWrite<'_>>,
         rebuilt_from: Option<&str>,
         cancelled: &tokio::sync::oneshot::Sender<()>,
-    ) -> Result<VoiceExample, EnrollSpeakerError> {
+    ) -> Result<RecordedExample, EnrollSpeakerError> {
         let mut unit = self.begin_enrollment().await?;
         if expected_track.id != example.track_id
             || expected_track.recording_id != example.recording_id
@@ -160,21 +168,21 @@ where
             ));
         }
         // A rebuilt vector rests on the same verification as the clip it copies.
-        let mut source = match rebuilt_from {
+        let mut sources = match rebuilt_from {
             Some(id) => self
-                .held_example_source(&mut unit, id)
+                .held_example_sources(&mut unit, id)
                 .await?
                 .ok_or_else(|| {
                     EnrollSpeakerError::Conflict(
                         "The verified clip being rebuilt was removed".into(),
                     )
                 })?,
-            None => None,
+            None => vec![],
         };
         if let Some(teaching) = teaching {
-            source = Some(
+            sources = vec![
                 check_held_teaching(self, &mut unit, teaching.input, teaching.audition).await?,
-            );
+            ];
             if teaching.isolated {
                 check_held_isolation(self, &mut unit, teaching.input).await?;
             }
@@ -189,7 +197,7 @@ where
             ensure_enrollment_waiter(cancelled)?;
         }
         let saved = self
-            .insert_recording_example(&mut unit, example, source.as_ref())
+            .insert_recording_example(&mut unit, example, &sources)
             .await?;
         unit.commit().await?;
         Ok(saved)
@@ -1082,7 +1090,6 @@ impl SpeakerService {
             .save_checked(&example, &track, teaching, rebuilt_from, &cancelled)
             .await?;
         // Another writer may have saved this exact example first.
-        let existed = saved.verified_at != example.verified_at;
-        Ok((saved.into(), existed))
+        Ok((saved.example.into(), !saved.inserted))
     }
 }

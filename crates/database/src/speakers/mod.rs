@@ -1,9 +1,9 @@
 use super::*;
 use async_trait::async_trait;
 use jesinia_application::speakers::{
-    EnrollmentTransactions, EnrollmentUnit, ExampleSource, RecordingEnrollmentStore,
-    ReviewedCorrectionStore, SpeakerQueries, SpeakerSuggestion, SpeakerWrites,
-    SuggestionDecisionStore, SuggestionResolution, VoiceExampleCount,
+    EnrollmentTransactions, EnrollmentUnit, ExampleSource, RecordedExample,
+    RecordingEnrollmentStore, ReviewedCorrectionStore, SpeakerQueries, SpeakerSuggestion,
+    SpeakerWrites, SuggestionDecisionStore, SuggestionResolution, VoiceExampleCount,
 };
 mod rematch;
 
@@ -139,7 +139,7 @@ impl SpeakerWrites for SqliteStore {
     }
     async fn enroll(&self, e: &VoiceExample) -> Result<(), PersistenceError> {
         let mut db = self.pool.acquire().await.map_err(PersistenceError::new)?;
-        insert_example(&mut db, e, None).await.map(|_| ())
+        insert_example(&mut db, e).await.map(|_| ())
     }
     async fn remove_example(&self, id: &str) -> Result<bool, PersistenceError> {
         Ok(sqlx::query_file!("src/speakers/remove_example.sql", id)
@@ -301,35 +301,53 @@ impl RecordingEnrollmentStore<SqliteEnrollmentUnit> for SqliteStore {
         example_records(&mut unit.transaction, None).await
     }
 
-    async fn held_example_source(
+    async fn held_example_sources(
         &self,
         unit: &mut SqliteEnrollmentUnit,
         id: &str,
-    ) -> Result<Option<Option<ExampleSource>>, PersistenceError> {
-        Ok(sqlx::query_file!("src/speakers/example_source.sql", id)
-            .fetch_optional(&mut *unit.transaction)
+    ) -> Result<Option<Vec<ExampleSource>>, PersistenceError> {
+        let rows = sqlx::query_file!("src/speakers/example_sources.sql", id)
+            .fetch_all(&mut *unit.transaction)
             .await
-            .map_err(PersistenceError::new)?
-            .map(|row| {
-                row.source_segment_id.zip(row.source_decision_id).map(
-                    |(segment_id, decision_id)| ExampleSource {
-                        segment_id,
-                        decision_id,
-                    },
-                )
-            }))
+            .map_err(PersistenceError::new)?;
+        Ok((!rows.is_empty()).then(|| {
+            rows.into_iter()
+                .filter_map(|row| {
+                    row.segment_id
+                        .zip(row.decision_id)
+                        .map(|(segment_id, decision_id)| ExampleSource {
+                            segment_id,
+                            decision_id,
+                        })
+                })
+                .collect()
+        }))
     }
 
     async fn insert_recording_example(
         &self,
         unit: &mut SqliteEnrollmentUnit,
         example: &VoiceExample,
-        source: Option<&ExampleSource>,
-    ) -> Result<VoiceExample, PersistenceError> {
-        if insert_example(&mut unit.transaction, example, source).await? {
-            return Ok(example.clone());
+        sources: &[ExampleSource],
+    ) -> Result<RecordedExample, PersistenceError> {
+        if insert_example(&mut unit.transaction, example).await? {
+            for source in sources {
+                sqlx::query_file!(
+                    "src/speakers/link_example_source.sql",
+                    example.id,
+                    source.segment_id,
+                    source.decision_id
+                )
+                .execute(&mut *unit.transaction)
+                .await
+                .map_err(PersistenceError::new)?;
+            }
+            return Ok(RecordedExample {
+                example: example.clone(),
+                inserted: true,
+            });
         }
-        if source.is_none() {
+        if sources.is_empty() {
             sqlx::query_file!("src/speakers/detach_example_source.sql", example.id)
                 .execute(&mut *unit.transaction)
                 .await
@@ -339,7 +357,10 @@ impl RecordingEnrollmentStore<SqliteEnrollmentUnit> for SqliteStore {
             .fetch_one(&mut *unit.transaction)
             .await
             .map_err(PersistenceError::new)?;
-        decode(&data)
+        Ok(RecordedExample {
+            example: decode(&data)?,
+            inserted: false,
+        })
     }
 }
 
@@ -447,18 +468,13 @@ async fn append_correction(
 async fn insert_example(
     db: &mut sqlx::SqliteConnection,
     example: &VoiceExample,
-    source: Option<&ExampleSource>,
 ) -> Result<bool, PersistenceError> {
     let data = encode(example)?;
-    let segment_id = source.map(|source| source.segment_id.as_str());
-    let decision_id = source.map(|source| source.decision_id.as_str());
     let result = sqlx::query_file!(
         "src/speakers/enroll.sql",
         example.id,
         example.profile_id,
-        data,
-        segment_id,
-        decision_id
+        data
     )
     .execute(db)
     .await

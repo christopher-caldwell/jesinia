@@ -30,13 +30,21 @@ The fixtures do not measure that cost on long recordings.
 
 ## Where taught evidence comes from
 
-An example taught from a transcript turn, including an auditioned sample, saves that turn and the correction that named the person, in the same writer as the example. Migration 0029 adds these two columns. A rebuilt vector copies them from the example it rebuilds, and the rebuild fails if that example has gone.
+An example taught from a transcript turn, including an auditioned sample, saves that turn and the correction that named the person, in the same writer as the example. Schema 32 keeps each turn and correction as a row in `voice_example_sources`, carrying over the two columns added by migration 0029. A rebuilt vector copies every row from the example it rebuilds, and the rebuild fails if that example has gone.
 
-Every saved correction works out who the turn now belongs to and, in the same transaction, deletes examples taught from it for anyone else. This covers edits, undo, comparison decisions and source-label apply and undo. Text changes, restating the same person and edits to other turns keep the evidence. A stale or failed correction saves neither. Restoring an assignment does not restore the evidence; teach it again.
+Every saved correction works out who the turn now belongs to and, in the same transaction, deletes examples it contributed to for anyone else. This covers edits, undo, comparison decisions and source-label apply and undo. Text changes, restating the same person and edits to other turns keep the evidence. A stale or failed correction saves neither. Restoring an assignment does not restore the evidence; teach it again.
 
 Examples verified by hand and examples saved before 0029 have no source and are never linked afterwards or retired this way. Teaching a clip that is already saved returns it unchanged. Verifying a taught clip by hand removes its source. A clip already taught from one turn stays tied to that turn when another turn with the same interval is taught.
 
 Replacing or deleting a transcript is not a change of attribution and retires nothing. Retired examples are deleted without a separate history. The reader does not yet say that evidence was retired.
+
+### An example resting on several turns
+
+`LinkedExampleWriter::save_linked_example` saves one already extracted example and two or more contributing turns in one transaction. Nothing calls it yet: choosing which short turns go together, extracting their audio and checking for other voices are later work. It is not safe to expose without those checks.
+
+It writes only if the source record and profile are unchanged, and every turn is Current on that source, still holds the given decision for that person, and lies inside the example's 3–30 second interval. It refuses a source removed on purpose, an interval past the source's known end, audio that overlaps another person's example, and an ID already naming a different person, audio or voice model. If this person already has the same audio and model, that example is returned with its own basis untouched. It does not check the audio file, the audio between the turns or overlapping speech.
+
+Changing any one contributor to anyone else, Unknown, rejected or undone removes the example, including each rebuilt vector. Verifying the same clip by hand clears all of its contributors.
 
 ## Naming one turn and teaching from it
 
