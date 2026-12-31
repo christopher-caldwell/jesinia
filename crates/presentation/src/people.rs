@@ -71,7 +71,7 @@ impl VoiceEvidence {
         if self.recordings == 1 {
             limits.push(
                 "Everything comes from one recording, so this doesn’t show how well the voice is \
-                 recognized elsewhere. Add an example from another recording when you can."
+                 recognized elsewhere."
                     .to_owned(),
             );
         } else if self.recordings > 1 && !self.comparable_across_recordings {
@@ -90,6 +90,28 @@ impl VoiceEvidence {
             ));
         }
         limits
+    }
+
+    /// What these examples are evidence for, and what to do next. It follows the
+    /// matching rules and promises no match.
+    pub fn readiness(&self) -> String {
+        let seconds = MINIMUM_REFERENCE_MS / 1000;
+        if self.examples == self.short {
+            format!(
+                "Not ready for matching. Next: add a clip of at least {seconds} seconds where \
+                 only they are speaking."
+            )
+        } else if !self.comparable_across_recordings {
+            "No cross-meeting evidence yet. In a clip’s own meeting, Re-identify speakers can \
+             already use it with WeSpeaker, but not with ReDimNet2. Next: verify a clip from \
+             another meeting, from the same kind of audio."
+                .into()
+        } else {
+            "Cross-meeting evidence: examples from at least two recordings can be compared \
+             together when their voice model is selected. Suggestions can still be wrong or \
+             missing. Next: listen before you confirm one."
+                .into()
+        }
     }
 }
 
@@ -120,6 +142,7 @@ mod tests {
         assert_eq!(brief(0, 0), "No verified examples");
         assert_eq!(evidence.summary(), "No verified voice examples yet.");
         assert!(evidence.limits().is_empty());
+        assert!(evidence.readiness().starts_with("Not ready"));
     }
 
     #[test]
@@ -138,6 +161,10 @@ mod tests {
         let limits = evidence.limits();
         assert_eq!(limits.len(), 1);
         assert!(limits[0].contains("one recording"), "{limits:?}");
+        // Several clips of one meeting are still first-meeting evidence.
+        let next = evidence.readiness();
+        assert!(next.starts_with("No cross-meeting evidence"), "{next}");
+        assert!(next.contains("another meeting"), "{next}");
     }
 
     #[test]
@@ -150,6 +177,7 @@ mod tests {
         let evidence = VoiceEvidence::of(&clips);
         assert_eq!((evidence.examples, evidence.recordings), (3, 2));
         assert!(evidence.limits().is_empty());
+        assert!(evidence.readiness().starts_with("Cross-meeting evidence"));
         assert_eq!(brief(3, 2), "3 examples · 2 recordings");
         assert_eq!(brief(1, 1), "1 example · 1 recording");
     }
@@ -160,6 +188,11 @@ mod tests {
             clip("a", "one", "system", 4_000),
             clip("a", "two", "microphone", 4_000),
         ];
+        assert!(
+            VoiceEvidence::of(&unlike)
+                .readiness()
+                .starts_with("No cross-meeting evidence")
+        );
         let limits = VoiceEvidence::of(&unlike).limits();
         assert!(limits[0].contains("aren’t compared together"), "{limits:?}");
 
@@ -170,5 +203,16 @@ mod tests {
         let limits = VoiceEvidence::of(&short).limits();
         assert_eq!(limits.len(), 2, "{limits:?}");
         assert!(limits[1].starts_with("1 example is shorter than 3 seconds"));
+        assert!(
+            VoiceEvidence::of(&short)
+                .readiness()
+                .starts_with("No cross-meeting evidence")
+        );
+        let unusable = [clip("a", "one", "system", 2_999)];
+        assert!(
+            VoiceEvidence::of(&unusable)
+                .readiness()
+                .starts_with("Not ready")
+        );
     }
 }

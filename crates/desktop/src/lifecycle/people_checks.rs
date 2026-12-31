@@ -1328,6 +1328,7 @@ fn a_person_without_recordings_shows_no_evidence_at_either_width() {
     for width in [1100., 640.] {
         app.visual.simulate_resize(size(px(width), px(900.)));
         assert!(app.rendered("evidence-summary"), "{width}");
+        assert!(app.rendered("evidence-next-step"), "{width}");
         assert!(!app.rendered("evidence-limit-0"), "{width}");
         assert!(!app.rendered("example-group-0"), "{width}");
         assert!(!app.rendered("example-details"), "{width}");
@@ -1349,7 +1350,12 @@ fn one_recording_states_its_limit_and_keeps_technical_details_folded() {
         );
         assert!(!app.rendered("example-technical-0"), "{width}");
         let window = app.visual.update(|window, _| window.viewport_size().width);
-        for selector in ["evidence-limit-0", "example-toggle-0", "example-play-0"] {
+        for selector in [
+            "evidence-limit-0",
+            "evidence-next-step",
+            "example-toggle-0",
+            "example-play-0",
+        ] {
             let rect = bounds(&mut app.visual, selector);
             assert!(rect.right() <= window, "{selector}: {rect:?}");
         }
