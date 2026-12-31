@@ -5,7 +5,10 @@
 use super::*;
 use crate::library::time_label;
 use jesinia_domain::corrections::SpeakerOverride;
-use std::{collections::HashMap, rc::Rc};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 const ROW_HEIGHT_HINT: f32 = 128.;
 
@@ -108,7 +111,18 @@ pub(super) struct SpeakerReview {
     suggestions: Rc<HashMap<String, PendingSuggestion>>,
     pub(super) list: ListState,
     /// The row "Next" last moved to.
-    current: Option<String>,
+    pub(super) current: Option<String>,
+    /// Segments picked one at a time, by recording and segment ID. Kept in
+    /// memory only; it assigns nothing.
+    selections: HashMap<String, HashSet<String>>,
+    /// The queue shows only the selection.
+    pub(super) selected_only: bool,
+    /// Where the queue was when the selection was opened on its own.
+    queue_place: Option<ReviewAnchor>,
+    /// Selected segments that the rows don't currently include.
+    pub(super) selected_hidden: usize,
+    /// Selected segments that have left the transcript.
+    pub(super) selected_dropped: usize,
     /// The segment the reader was on when review opened, and the queued segment
     /// it opened at.
     pub(super) entry: Option<(String, Option<String>)>,
@@ -125,6 +139,11 @@ impl SpeakerReview {
             list: ListState::new(0, ListAlignment::Top, px(300.)),
             current: None,
             entry: None,
+            selections: Default::default(),
+            selected_only: false,
+            queue_place: None,
+            selected_hidden: 0,
+            selected_dropped: 0,
         }
     }
 
@@ -137,10 +156,95 @@ impl SpeakerReview {
         self.list.reset(0);
         self.current = None;
         self.entry = None;
+        // Each recording keeps its own selection.
+        self.selected_only = false;
+        self.queue_place = None;
+        self.selected_hidden = 0;
+        self.selected_dropped = 0;
     }
 }
 
 impl Workbench {
+    /// The open recording's selected segments.
+    pub(super) fn selected_segments(&self) -> Option<&HashSet<String>> {
+        let detail = self.detail.as_ref()?;
+        self.speaker_review.selections.get(&detail.recording.id)
+    }
+
+    fn is_selected(&self, segment_id: &str) -> bool {
+        self.selected_segments()
+            .is_some_and(|selected| selected.contains(segment_id))
+    }
+
+    /// Forgets selected segments the transcript no longer has. Nothing else
+    /// takes their place.
+    fn prune_selection(&mut self) {
+        let Some(detail) = &self.detail else { return };
+        let Some(selected) = self
+            .speaker_review
+            .selections
+            .get_mut(&detail.recording.id)
+            .filter(|selected| !selected.is_empty())
+        else {
+            return;
+        };
+        let present: HashSet<&str> = detail.segments.iter().map(|s| s.id.as_str()).collect();
+        let before = selected.len();
+        selected.retain(|id| present.contains(id.as_str()));
+        self.speaker_review.selected_dropped += before - selected.len();
+    }
+
+    fn toggle_selected(&mut self, segment_id: &str, cx: &mut Context<Self>) {
+        let Some(recording) = self.detail.as_ref().map(|d| d.recording.id.clone()) else {
+            return;
+        };
+        let anchor = self.review_anchor();
+        let selected = self
+            .speaker_review
+            .selections
+            .entry(recording.clone())
+            .or_default();
+        if !selected.remove(segment_id) {
+            selected.insert(segment_id.to_owned());
+        }
+        self.speaker_review.selected_dropped = 0;
+        self.refresh_review_rows(anchor);
+        // A row that left takes its Stop control with it.
+        if self.review_row(segment_id).is_none()
+            && self.segment_playback_label(&recording, segment_id) == "Stop"
+        {
+            self.stop_playback(cx);
+        }
+        cx.notify();
+    }
+
+    fn review_selection(&mut self, cx: &mut Context<Self>) {
+        self.speaker_review.queue_place = self.review_anchor();
+        self.speaker_review.selected_only = true;
+        self.speaker_review.current = None;
+        self.refresh_review_rows(None);
+        self.suspend_playback_follow(cx);
+        cx.notify();
+    }
+
+    fn leave_selection(&mut self, cx: &mut Context<Self>) {
+        self.speaker_review.selected_only = false;
+        self.speaker_review.current = None;
+        let anchor = self.speaker_review.queue_place.take();
+        self.refresh_review_rows(anchor);
+        cx.notify();
+    }
+
+    fn clear_selected(&mut self, cx: &mut Context<Self>) {
+        let anchor = self.review_anchor();
+        if let Some(detail) = &self.detail {
+            self.speaker_review.selections.remove(&detail.recording.id);
+        }
+        self.speaker_review.selected_dropped = 0;
+        self.refresh_review_rows(anchor);
+        cx.notify();
+    }
+
     pub(super) fn showing_review(&self) -> bool {
         self.transcript_mode == reader::TranscriptMode::Review
             && self.detail.as_ref().is_some_and(|d| !d.segments.is_empty())
@@ -187,7 +291,14 @@ impl Workbench {
     /// Rebuilds the queue from the Current transcript, search, source and saved
     /// suggestions. With an anchor, the queue stays at that place: on the same
     /// segment, or on the next one after it.
-    pub(super) fn refresh_review_rows(&mut self, anchor: Option<ReviewAnchor>) {
+    pub(super) fn refresh_review_rows(&mut self, mut anchor: Option<ReviewAnchor>) {
+        self.prune_selection();
+        let selected = self.selected_segments().cloned().unwrap_or_default();
+        // With nothing left selected, the queue returns to where it was.
+        if self.speaker_review.selected_only && selected.is_empty() && self.detail.is_some() {
+            self.speaker_review.selected_only = false;
+            anchor = self.speaker_review.queue_place.take();
+        }
         // While saved suggestions are being read again, the last ones stand, so
         // the queue doesn't empty and lose its place.
         if let Some(suggestions) = match &self.detail {
@@ -218,7 +329,26 @@ impl Workbench {
                     rows.push(index);
                 }
             }
+            // The selection on its own ignores filter, source and search.
+            if self.speaker_review.selected_only {
+                rows = detail
+                    .segments
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, segment)| {
+                        selected.contains(&segment.id)
+                            || self.editing_segment.as_ref() == Some(&segment.id)
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+            }
         }
+        let shown = self.detail.as_ref().map_or(0, |detail| {
+            rows.iter()
+                .filter(|index| selected.contains(&detail.segments[**index].id))
+                .count()
+        });
+        self.speaker_review.selected_hidden = selected.len() - shown;
         self.speaker_review.counts = counts;
         self.speaker_review.rows = Rc::new(rows);
         self.reset_review_list(true);
@@ -383,6 +513,55 @@ impl Workbench {
                             ))
                     }))
             });
+        let selected_only = review.selected_only;
+        let count = self.selected_segments().map_or(0, HashSet::len);
+        let selection = (count > 0 || review.selected_dropped > 0).then(|| {
+            let mut summary = format!("{count} selected");
+            if review.selected_hidden > 0 {
+                summary.push_str(&format!(" · {} not shown here", review.selected_hidden));
+            }
+            if review.selected_dropped > 0 {
+                summary.push_str(&format!(
+                    " · {} no longer in this transcript",
+                    review.selected_dropped
+                ));
+            }
+            div()
+                .debug_selector(|| "review-selection-bar".into())
+                .flex_shrink_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .px_5()
+                .when(!self.short_window, |bar| bar.py_1())
+                .child(caption(summary))
+                .when(count > 0 && !selected_only, |bar| {
+                    bar.child(gated(
+                        "review-selection",
+                        button("review-selection", "Review selection")
+                            .on_click(cx.listener(|this, _, _, cx| this.review_selection(cx))),
+                        None,
+                    ))
+                })
+                .when(selected_only, |bar| {
+                    bar.child(gated(
+                        "review-back-to-queue",
+                        button("review-back-to-queue", "Back to queue")
+                            .on_click(cx.listener(|this, _, _, cx| this.leave_selection(cx))),
+                        None,
+                    ))
+                })
+                .when(count > 0, |bar| {
+                    bar.child(gated(
+                        "review-clear-selection",
+                        quiet("review-clear-selection", "Clear")
+                            .accessibility_label("Clear the selection")
+                            .on_click(cx.listener(|this, _, _, cx| this.clear_selected(cx))),
+                        None,
+                    ))
+                })
+        });
         let body = if review.rows.is_empty() {
             div()
                 .debug_selector(|| "review-empty".into())
@@ -425,8 +604,10 @@ impl Workbench {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(filters)
-            .children(source_filters)
+            .when(!selected_only, |view| {
+                view.child(filters).children(source_filters)
+            })
+            .children(selection)
             .child(body)
     }
 
@@ -468,6 +649,9 @@ impl Workbench {
         let identify_id = id.clone();
         let identify_words = words.clone();
         let next_id = id.clone();
+        let select_id = id.clone();
+        let selected = self.is_selected(&id);
+        let selected_only = self.speaker_review.selected_only;
         let identify = if editing {
             "Close"
         } else if decided {
@@ -480,6 +664,25 @@ impl Workbench {
             .flex_wrap()
             .items_center()
             .gap_2()
+            .child(gated(
+                format!("review-select-{id}"),
+                choice(
+                    format!("review-select-{id}"),
+                    match (selected, selected_only) {
+                        (true, true) => "Remove",
+                        (true, false) => "Selected ✓",
+                        (false, _) => "Select",
+                    },
+                    selected,
+                )
+                .accessibility_label(if selected {
+                    "Remove this segment from the selection"
+                } else {
+                    "Add this segment to the selection"
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_selected(&select_id, cx))),
+                None,
+            ))
             // The open editor has its own playback control.
             .when(!editing, |actions| {
                 actions.child(self.segment_playback_control(
