@@ -1,5 +1,7 @@
 //! Naming one turn and teaching from it. Synthetic audio bytes and vectors only.
 use super::*;
+#[path = "batch_teach.rs"]
+mod batch;
 use jesinia_application::processing::{EmbeddingOutput, EmbeddingRequest, VoiceEmbeddings};
 use jesinia_application::speakers::*;
 use std::sync::{Arc, Mutex};
@@ -9,6 +11,8 @@ use tokio::sync::Notify;
 #[derive(Default)]
 struct Engine {
     fail: Mutex<bool>,
+    /// Fails only this extraction, counting from one.
+    fail_call: Mutex<Option<usize>>,
     /// Holds extraction until released, so records can change meanwhile.
     pause: Mutex<Option<Arc<Pause>>>,
     calls: Mutex<usize>,
@@ -26,13 +30,17 @@ impl VoiceEmbeddings for Engine {
         &self,
         _: &EmbeddingRequest,
     ) -> Result<EmbeddingOutput, jesinia_application::CapabilityError> {
-        *self.calls.lock().unwrap() += 1;
+        let call = {
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            *calls
+        };
         let pause = self.pause.lock().unwrap().take();
         if let Some(pause) = pause {
             pause.entered.notify_one();
             pause.resume.notified().await;
         }
-        if *self.fail.lock().unwrap() {
+        if *self.fail.lock().unwrap() || *self.fail_call.lock().unwrap() == Some(call) {
             return Err(jesinia_application::CapabilityError::message(
                 "synthetic model failure",
             ));

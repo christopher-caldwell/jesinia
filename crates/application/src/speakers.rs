@@ -13,8 +13,10 @@ pub use rematch_history::*;
 mod review_comparison;
 pub use review_comparison::*;
 mod assign_teach;
+mod batch_teach;
 mod suggestion_decision;
 pub use assign_teach::*;
+pub use batch_teach::*;
 pub use suggestion_decision::{ReviewedCorrectionStore, SuggestionDecisionStore};
 
 pub use jesinia_domain::recognition::REDIMNET2_B2;
