@@ -13,7 +13,7 @@ pub(super) const DISCLOSURE: &str = "Choosing a name saves it on this turn and, 
 enum Note {
     Named {
         profile_id: String,
-        result: AssignAndTeachResult,
+        result: Box<AssignAndTeachResult>,
     },
     NotSaved(String),
 }
@@ -142,7 +142,10 @@ impl Workbench {
         result: Result<AssignAndTeachResult, String>,
     ) {
         let note = match result {
-            Ok(result) => Note::Named { profile_id, result },
+            Ok(result) => Note::Named {
+                profile_id,
+                result: Box::new(result),
+            },
             Err(error) => Note::NotSaved(error),
         };
         self.naming.record(recording, segment, note);
