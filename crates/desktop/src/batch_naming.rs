@@ -370,7 +370,7 @@ impl Workbench {
     /// Progress, the choice of person and the last result for the picks.
     pub(super) fn batch_panel(&self, recording: &str, cx: &mut Context<Self>) -> Stateful<Div> {
         let batch = &self.batch_naming;
-        let mut panel = div()
+        let panel = div()
             .id("batch-naming")
             .debug_selector(|| "batch-naming".into())
             .min_h_0()

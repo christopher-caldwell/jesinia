@@ -110,6 +110,14 @@ pub(super) struct ReviewControl {
     pub(super) selector: String,
     pub(super) focus: FocusHandle,
     pub(super) bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// The row build that last showed this control, and its order within it.
+    build: Cell<u64>,
+    order: Cell<u64>,
+}
+
+#[derive(Clone, Copy)]
+struct ReviewFocusSpot {
+    item: usize,
 }
 
 pub(super) struct SpeakerReview {
@@ -123,6 +131,9 @@ pub(super) struct SpeakerReview {
     pub(super) list: ListState,
     /// Each shown row's controls, to bring the focused one into view.
     pub(super) row_controls: RefCell<HashMap<String, Vec<ReviewControl>>>,
+    row_builds: RefCell<HashMap<String, u64>>,
+    next_row_build: Cell<u64>,
+    next_control_order: Cell<u64>,
     /// The row "Next" last moved to.
     pub(super) current: Option<String>,
     /// A just rejected or restored row, shown until the filter changes.
@@ -153,6 +164,9 @@ impl SpeakerReview {
             suggestions: Default::default(),
             list: ListState::new(0, ListAlignment::Top, px(300.)),
             row_controls: Default::default(),
+            row_builds: Default::default(),
+            next_row_build: Cell::new(0),
+            next_control_order: Cell::new(0),
             current: None,
             kept: None,
             entry: None,
@@ -172,6 +186,9 @@ impl SpeakerReview {
         self.suggestions = Default::default();
         self.list.reset(0);
         self.row_controls.get_mut().clear();
+        self.row_builds.get_mut().clear();
+        self.next_row_build.set(0);
+        self.next_control_order.set(0);
         self.current = None;
         self.kept = None;
         self.entry = None;
@@ -180,6 +197,34 @@ impl SpeakerReview {
         self.queue_place = None;
         self.selected_hidden = 0;
         self.selected_dropped = 0;
+    }
+
+    /// Start recording the controls a row build actually shows, in paint order.
+    pub(super) fn begin_row(&self, segment: &str) {
+        let build = self.next_row_build.get() + 1;
+        self.next_row_build.set(build);
+        self.next_control_order.set(0);
+        self.row_builds
+            .borrow_mut()
+            .insert(segment.to_owned(), build);
+    }
+
+    fn active_controls(&self, segment: &str) -> Vec<ReviewControl> {
+        let build = self.row_builds.borrow().get(segment).copied();
+        let Some(build) = build else {
+            return Vec::new();
+        };
+        let rows = self.row_controls.borrow();
+        let mut controls: Vec<_> = rows
+            .get(segment)
+            .into_iter()
+            .flatten()
+            .filter(|control| control.build.get() == build)
+            .cloned()
+            .collect();
+        drop(rows);
+        controls.sort_by_key(|control| control.order.get());
+        controls
     }
 }
 
@@ -705,15 +750,28 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> ReviewControl {
         let selector = selector.into();
+        let build = self
+            .speaker_review
+            .row_builds
+            .borrow()
+            .get(segment)
+            .copied()
+            .unwrap_or(0);
+        let order = self.speaker_review.next_control_order.get();
+        self.speaker_review.next_control_order.set(order + 1);
         let mut rows = self.speaker_review.row_controls.borrow_mut();
         let controls = rows.entry(segment.to_owned()).or_default();
         if let Some(control) = controls.iter().find(|control| control.selector == selector) {
+            control.build.set(build);
+            control.order.set(order);
             return control.clone();
         }
         let control = ReviewControl {
             selector,
             focus: cx.focus_handle(),
             bounds: Rc::new(Cell::new(Bounds::default())),
+            build: Cell::new(build),
+            order: Cell::new(order),
         };
         controls.push(control.clone());
         control
@@ -721,9 +779,127 @@ impl Workbench {
 
     pub(super) fn tracked_review_control(control: &ReviewControl, button: Button) -> Button {
         let bounds = control.bounds.clone();
+        let focus = control.focus.clone();
         button
             .track_focus(&control.focus)
-            .on_prepaint(move |rect, _, _| bounds.set(rect))
+            .on_prepaint(move |rect, window, _| {
+                bounds.set(rect);
+                if focus.is_focused(window) {
+                    window.request_autoscroll(rect);
+                }
+            })
+    }
+
+    fn review_focus_spot(&self, window: &Window, cx: &App) -> Option<ReviewFocusSpot> {
+        let focused = window.focused(cx)?;
+        let rows = self.speaker_review.row_controls.borrow();
+        rows.iter().find_map(|(segment, controls)| {
+            if !controls.iter().any(|control| control.focus == focused) {
+                return None;
+            }
+            Some(ReviewFocusSpot {
+                item: self.review_row(segment)?,
+            })
+        })
+    }
+
+    fn registered_review_controls(
+        &mut self,
+        item: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, Vec<ReviewControl>)> {
+        let (index, segment) = {
+            let detail = self.detail.as_ref()?;
+            let &index = self.speaker_review.rows.get(item)?;
+            (index, detail.segments.get(index)?.id.clone())
+        };
+        let has_next = item + 1 < self.speaker_review.rows.len();
+        let detail = self.detail.as_ref()?;
+        let _ = self.review_queue_row(detail, index, has_next, cx);
+        let controls = self.speaker_review.active_controls(&segment);
+        (!controls.is_empty()).then_some((segment, controls))
+    }
+
+    fn focus_review_row_control(
+        &mut self,
+        item: usize,
+        last: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((_, controls)) = self.registered_review_controls(item, cx) else {
+            return false;
+        };
+        let Some(control) = (if last {
+            controls.last()
+        } else {
+            controls.first()
+        })
+        .cloned() else {
+            return false;
+        };
+        self.speaker_review.list.scroll_to(ListOffset {
+            item_ix: item,
+            offset_in_item: px(0.),
+        });
+        window.focus(&control.focus, cx);
+        self.suspend_playback_follow(cx);
+        cx.notify();
+        true
+    }
+
+    /// Move to the next/previous focusable element, keeping review rows in
+    /// queue order even when the list has not rendered the neighbouring row.
+    pub(super) fn focus_step(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.review_focus_spot(window, cx);
+        if forward {
+            window.focus_next(cx);
+        } else {
+            window.focus_prev(cx);
+        }
+        let redirected = if !self.showing_review() || self.editing_segment.is_some() {
+            false
+        } else {
+            let after = self.review_focus_spot(window, cx);
+            if forward {
+                match (before, after) {
+                    (Some(before), None) => {
+                        let next = before.item + 1;
+                        next < self.speaker_review.rows.len()
+                            && self.focus_review_row_control(next, false, window, cx)
+                    }
+                    (None, Some(after)) if after.item != 0 => {
+                        self.focus_review_row_control(0, false, window, cx)
+                    }
+                    (Some(before), Some(after)) if after.item > before.item + 1 => {
+                        self.focus_review_row_control(before.item + 1, false, window, cx)
+                    }
+                    _ => false,
+                }
+            } else {
+                match (before, after) {
+                    (Some(before), None) if before.item > 0 => {
+                        self.focus_review_row_control(before.item - 1, true, window, cx)
+                    }
+                    (None, Some(after)) => {
+                        let last = self.speaker_review.rows.len().saturating_sub(1);
+                        after.item != last && self.focus_review_row_control(last, true, window, cx)
+                    }
+                    (Some(before), Some(after)) if after.item + 1 < before.item => {
+                        self.focus_review_row_control(before.item - 1, true, window, cx)
+                    }
+                    _ => false,
+                }
+            }
+        };
+        if !redirected {
+            self.reveal_focused_row(window, cx);
+        }
     }
 
     /// Tab can move to a row's controls while they are outside the list.
@@ -786,6 +962,7 @@ impl Workbench {
     ) -> Div {
         let segment = &detail.segments[index];
         let id = segment.id.clone();
+        self.speaker_review.begin_row(&id);
         let words = detail.text(index).to_owned();
         let state = self.review_state(detail, index);
         let (speaker, _, color) = self.speaker_caption(detail, segment, index);
@@ -829,6 +1006,45 @@ impl Workbench {
         } else {
             "Identify speaker"
         };
+        let rematch = self.rematch_row(detail, index, cx);
+        let suggestion_row = suggestion.map(|suggestion| {
+            let covered = match suggestion.segments {
+                1 => "1 segment".into(),
+                count => format!("{count} segments"),
+            };
+            let review_id = suggestion.id.clone();
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .when(!live, |row| {
+                    row.child(caption(format!(
+                        "Possible match: {}. This suggestion covers {covered}.",
+                        self.named_with_me(&suggestion.profile, &suggestion.name)
+                    )))
+                })
+                .child({
+                    let selector = format!("review-suggested-{id}");
+                    let control = self.review_control(&id, selector.clone(), cx);
+                    let action = button(
+                        selector.clone(),
+                        if live {
+                            "Review saved comparison"
+                        } else {
+                            "Review suggestion"
+                        },
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.review_from_transcript(review_id.clone(), cx)
+                    }));
+                    gated(
+                        selector,
+                        Self::tracked_review_control(&control, action),
+                        None,
+                    )
+                })
+        });
         let mut actions = div().flex().flex_wrap().items_center().gap_2();
         let select_selector = format!("review-select-{id}");
         let select_control = self.review_control(&id, select_selector.clone(), cx);
@@ -954,45 +1170,8 @@ impl Workbench {
                     .then(|| self.short_turn_label(segment, index))
                     .flatten(),
             )
-            .children(self.rematch_row(detail, index, cx))
-            .children(suggestion.map(|suggestion| {
-                let covered = match suggestion.segments {
-                    1 => "1 segment".into(),
-                    count => format!("{count} segments"),
-                };
-                let review_id = suggestion.id.clone();
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .when(!live, |row| {
-                        row.child(caption(format!(
-                            "Possible match: {}. This suggestion covers {covered}.",
-                            self.named_with_me(&suggestion.profile, &suggestion.name)
-                        )))
-                    })
-                    .child({
-                        let selector = format!("review-suggested-{id}");
-                        let control = self.review_control(&id, selector.clone(), cx);
-                        let action = button(
-                            selector.clone(),
-                            if live {
-                                "Review saved comparison"
-                            } else {
-                                "Review suggestion"
-                            },
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.review_from_transcript(review_id.clone(), cx)
-                        }));
-                        gated(
-                            selector,
-                            Self::tracked_review_control(&control, action),
-                            None,
-                        )
-                    })
-            }))
+            .children(rematch)
+            .children(suggestion_row)
             .child(actions)
             .children(self.naming_note(detail, &segment.id, index, cx))
             .children(self.edit_blocked_note(&segment.id, index, cx))
