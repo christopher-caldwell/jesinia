@@ -291,6 +291,27 @@ impl MeetingAnalysisService {
         .await
         .map_err(CapabilityError::new)?
     }
+    /// The ID of an unfinished opted-in analysis whose saved references no
+    /// longer match the verified ones.
+    pub(crate) async fn unfinished_with_changed_references(
+        &self,
+        recording_id: &str,
+    ) -> Result<Option<String>, AnalyzeMeetingError> {
+        let Some(detail) = self.queries.detail(recording_id).await? else {
+            return Ok(None);
+        };
+        let Some(plan) = read_plan(&detail.recording)?
+            .filter(|plan| plan.status != "completed" && plan.recognition.is_some())
+        else {
+            return Ok(None);
+        };
+        let references = self
+            .speakers
+            .reference_set()
+            .await
+            .map_err(CapabilityError::new)?;
+        Ok(references_changed(&plan, &references)?.then_some(plan.id))
+    }
     /// Everything a restart needs to be true before it may write anything.
     async fn check_restart(
         &self,
@@ -708,16 +729,7 @@ impl MeetingAnalysisService {
         model: &AnalysisModel,
     ) -> Result<(), AnalyzeMeetingError> {
         let recording_id = plan.recording_id.clone();
-        let domains: BTreeSet<_> = plan
-            .sources
-            .iter()
-            .filter(|source| {
-                plan.candidates
-                    .iter()
-                    .any(|candidate| candidate.track_id == source.track.id)
-            })
-            .map(|source| capture_domain(&source.track))
-            .collect();
+        let domains = compared_domains(plan);
         let references = self
             .speakers
             .reference_set()
@@ -726,11 +738,7 @@ impl MeetingAnalysisService {
         let fingerprint = |space: &str, revision: &str| {
             reference_fingerprint(&references, &recording_id, space, revision, &domains)
         };
-        if let Some(evidence) = &plan.reference_evidence {
-            if fingerprint(&evidence.model, &evidence.revision)? != evidence.sha256 {
-                return Err(evidence_changed(&recording_id));
-            }
-        } else if !plan.suggestions.is_empty() {
+        if references_changed(plan, &references)? {
             return Err(evidence_changed(&recording_id));
         }
         for candidate in plan.candidates.clone() {
@@ -993,6 +1001,36 @@ fn suggestion_input(
         end_ms: candidate.local_end_ms,
         policy: policy.clone(),
     }
+}
+/// The kinds of source the analysis compares.
+fn compared_domains(plan: &MeetingAnalysis) -> BTreeSet<String> {
+    plan.sources
+        .iter()
+        .filter(|source| {
+            plan.candidates
+                .iter()
+                .any(|candidate| candidate.track_id == source.track.id)
+        })
+        .map(|source| capture_domain(&source.track))
+        .collect()
+}
+/// Whether this analysis can no longer add to what it compared.
+fn references_changed(
+    plan: &MeetingAnalysis,
+    references: &[VoiceExample],
+) -> Result<bool, AnalyzeMeetingError> {
+    Ok(match &plan.reference_evidence {
+        Some(evidence) => {
+            reference_fingerprint(
+                references,
+                &plan.recording_id,
+                &evidence.model,
+                &evidence.revision,
+                &compared_domains(plan),
+            )? != evidence.sha256
+        }
+        None => !plan.suggestions.is_empty(),
+    })
 }
 fn evidence_changed(recording_id: &str) -> AnalyzeMeetingError {
     AnalyzeMeetingError::Conflict(format!(

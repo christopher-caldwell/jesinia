@@ -69,6 +69,7 @@ impl Workbench {
                 );
             }
         }
+        panel = panel.children(self.restart_section(cx));
         panel=panel.child(div().flex().flex_wrap().gap_2()
             .child(gated("analyze-meeting",button("analyze-meeting","Analyze or resume meeting").on_click(cx.listener(|this,_,_,cx|this.analyze_meeting(false,false,cx))),self.busy_blocker()))
             .child(gated("analysis-new-anonymous",quiet("analysis-new-anonymous","New anonymous analysis").on_click(cx.listener(|this,_,_,cx|this.analyze_meeting(true,false,cx))),self.busy_blocker())))

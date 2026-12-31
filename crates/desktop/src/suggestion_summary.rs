@@ -220,6 +220,7 @@ impl Workbench {
             if this.detail.is_some() && this.suggestion_summary.read_revision != Some(revision) {
                 this.suggestion_summary.read_revision = Some(revision);
                 this.read_suggestion_summary(cx);
+                this.read_restart_offer(cx);
             }
         })
         .detach();
@@ -237,7 +238,7 @@ impl Workbench {
     fn read_suggestion_summary(&mut self, cx: &mut Context<Self>) {
         let Some(detail) = &self.detail else { return };
         let recording = detail.recording.id.clone();
-        let ids: Vec<String> = match &detail.analysis {
+        let mut ids: Vec<String> = match &detail.analysis {
             Ok(Some(plan)) if plan.recognition.is_some() => {
                 plan.suggestions.values().cloned().collect()
             }
@@ -250,9 +251,18 @@ impl Workbench {
         if view.recording.as_ref() != Some(&recording) || ids.is_empty() {
             view.reviews.clear();
         }
+        // A saved comparison may be manual or from an earlier analysis.
+        // A new document alone never proves its decision was read back.
+        for (id, (owner, before)) in &view.unread {
+            if owner == &recording
+                && self.meeting_work.reader_revision > *before
+                && !ids.contains(id)
+            {
+                ids.push(id.clone());
+            }
+        }
         view.recording = Some(recording);
         if ids.is_empty() {
-            self.settle_unread();
             return;
         }
         let request = view.request;
@@ -303,8 +313,11 @@ impl Workbench {
         let revision = self.meeting_work.reader_revision;
         let view = &mut self.suggestion_summary;
         let read = view.recording.as_ref();
-        view.unread
-            .retain(|_, (recording, before)| Some(&*recording) != read || revision <= *before);
+        view.unread.retain(|id, (recording, before)| {
+            Some(&*recording) != read
+                || revision <= *before
+                || !view.reviews.iter().any(|r| r.suggestion.id == *id)
+        });
     }
 
     /// A decision is unread for the open recording.
@@ -328,6 +341,15 @@ impl Workbench {
         let Some(recording) = self.requested_recording.clone() else {
             return;
         };
+        let Some(review) = &self.suggestion_review else {
+            return;
+        };
+        if review.suggestion.recording_id != recording
+            || review.suggestion.id != input.id
+            || review.review_revision != input.review_revision
+        {
+            return;
+        }
         self.suggestion_summary.deciding = true;
         #[cfg(test)]
         let fail_reread = std::mem::take(&mut self.suggestion_summary.fail_next_reread);
@@ -369,6 +391,10 @@ impl Workbench {
     ) {
         self.suggestion_summary.deciding = false;
         let wanted = self.still_wanted(&token, self.suggestion_summary.review_request);
+        if !matches!(&decided, Decided::Refused(_)) && token.recording == self.requested_recording {
+            self.suggestion_summary.list_request += 1;
+            self.suggestion_summary.request += 1;
+        }
         // What is on screen for this comparison predates the decision.
         let shown = self
             .suggestion_review
@@ -408,6 +434,10 @@ impl Workbench {
                     return;
                 }
                 let saved = &review.suggestion;
+                if self.newer_decision_shown(saved) {
+                    self.refresh_meeting_reader(&saved.recording_id, cx);
+                    return;
+                }
                 if let Some(row) = self.suggestions.iter_mut().find(|row| row.id == saved.id) {
                     *row = saved.clone();
                 }
@@ -541,6 +571,20 @@ impl Workbench {
         );
     }
 
+    // Resolution history is append-only, even when the last action is Undo.
+    fn newer_decision_shown(&self, saved: &SpeakerSuggestion) -> bool {
+        self.suggestions
+            .iter()
+            .chain(self.suggestion_review.iter().map(|r| &r.suggestion))
+            .chain(
+                self.suggestion_summary
+                    .reviews
+                    .iter()
+                    .map(|r| &r.suggestion),
+            )
+            .any(|row| row.id == saved.id && row.resolutions.len() > saved.resolutions.len())
+    }
+
     pub(super) fn receive_comparisons(
         &mut self,
         token: RequestToken,
@@ -579,9 +623,13 @@ impl Workbench {
             return;
         }
         let saved = &review.suggestion;
+        if self.newer_decision_shown(saved) {
+            if wanted {
+                self.read_review(saved.id.clone(), cx);
+            }
+            return;
+        }
         match self.suggestions.iter_mut().find(|row| row.id == saved.id) {
-            // An older reply never takes a saved decision back off the list.
-            Some(row) if row.resolutions.len() > saved.resolutions.len() => {}
             Some(row) => *row = saved.clone(),
             None => self.suggestions.push(saved.clone()),
         }
@@ -641,7 +689,12 @@ impl Workbench {
             .flex_col()
             .gap_2()
             .child(label("Speaker name suggestions"))
-            .children(self.unread_decision("suggestions-unrefreshed", cx));
+            .children(self.unread_decision("suggestions-unrefreshed", cx))
+            .children(self.restart_section(cx));
+        // What is in hand may predate the restart.
+        if self.restart_unread() {
+            return Some(card);
+        }
         let note = |selector: &'static str, text: String| {
             div()
                 .debug_selector(move || selector.into())

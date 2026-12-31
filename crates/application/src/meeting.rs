@@ -165,6 +165,13 @@ pub struct RestartRecognitionInput {
     /// The unfinished analysis the user reviewed.
     pub expected_analysis_id: String,
 }
+/// An unfinished comparison that can't continue because the verified
+/// references it started with have changed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecognitionRestartOffer {
+    pub recording_id: String,
+    pub analysis_id: String,
+}
 #[derive(Debug, thiserror::Error)]
 pub enum RestartRecognitionError {
     #[error(transparent)]
@@ -831,6 +838,34 @@ impl MeetingService {
                 report: Box::new(plan),
             })
         }
+    }
+    /// Whether `restart_recognition` is the way forward for this meeting.
+    /// Reads only.
+    pub async fn recognition_restart_offer(
+        &self,
+        recording_id: &str,
+    ) -> Result<Option<RecognitionRestartOffer>, RestartRecognitionError> {
+        let detail = self
+            .queries
+            .detail(recording_id)
+            .await?
+            .ok_or_else(|| RestartRecognitionError::NotFound(recording_id.into()))?;
+        let opted_in = Self::read_plan(&detail.recording)?.is_some_and(|plan| {
+            plan.status == "completed"
+                && plan
+                    .speaker_analysis
+                    .is_some_and(|recipe| recipe.recognition.is_some())
+        });
+        let Some(service) = self.analysis.as_ref().filter(|_| opted_in) else {
+            return Ok(None);
+        };
+        Ok(service
+            .unfinished_with_changed_references(recording_id)
+            .await?
+            .map(|analysis_id| RecognitionRestartOffer {
+                recording_id: recording_id.into(),
+                analysis_id,
+            }))
     }
     /// Starts an opted-in meeting's unfinished analysis again with the recipe
     /// and policy saved for it and the references verified now. Nothing calls

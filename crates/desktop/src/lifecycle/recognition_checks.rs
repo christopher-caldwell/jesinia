@@ -354,6 +354,7 @@ enum Expect {
     Name,
     NoFloor,
     NoEvidence,
+    Restart,
 }
 
 /// Turns suggestions on, records, lets the meeting process itself, then reads
@@ -482,7 +483,7 @@ fn from_settings_to_suggestion(floor: &'static str, reference_source: &str, expe
             suggestion.decision.reason.as_str()
         ),
         match expect {
-            Expect::Name => (Some("alex"), "meets_single_candidate_floor"),
+            Expect::Name | Expect::Restart => (Some("alex"), "meets_single_candidate_floor"),
             Expect::NoFloor => (None, "unknown_single_candidate_without_floor"),
             Expect::NoEvidence => (None, "unknown_no_compatible_references"),
         }
@@ -499,6 +500,97 @@ fn from_settings_to_suggestion(floor: &'static str, reference_source: &str, expe
     assert!(shown(&mut visual, "suggestion-summary"));
     assert!(shown(&mut visual, "review-suggestion-0"));
 
+    if expect == Expect::Restart {
+        use jesinia_application::analysis::{MeetingAnalysis, MeetingAnalysisWrites};
+        let saved = || -> MeetingAnalysis {
+            serde_json::from_value(detail().recording.metadata["meeting_analysis"].clone()).unwrap()
+        };
+        let original = saved();
+        let service = cx.update(|cx| view.read(cx).meeting.clone());
+        let offer = || {
+            runtime
+                .block_on(service.recognition_restart_offer(&meeting))
+                .unwrap()
+        };
+        assert!(offer().is_none());
+        // Emulate interruption after the first persisted comparison.
+        let mut stopped = original.clone();
+        stopped.status = "interrupted".into();
+        assert!(
+            runtime
+                .block_on(store.replace_analysis(Some(&original), &stopped))
+                .unwrap()
+        );
+        assert!(offer().is_none());
+        let earlier_id = runtime.block_on(store.examples(None)).unwrap()[0]
+            .recording_id
+            .clone();
+        assert!(runtime.block_on(store.remove_example("reference")).unwrap());
+        assert_eq!(offer().unwrap().analysis_id, stopped.id);
+        visual.update(|window, cx| {
+            view.update(cx, |view, cx| view.open(meeting.clone(), window, cx));
+        });
+        settled(&cx, &view);
+        until(&cx, |_| shown(&mut visual, "restart-review"));
+        // A delayed completion from a previously open recording must not
+        // retire this meeting's review or displace its document.
+        let mut earlier = offer().unwrap();
+        earlier.recording_id = earlier_id;
+        cx.update(|cx| {
+            view.update(cx, |v, cx| {
+                v.receive_restarted(earlier, Ok(()), Err("old read failed".into()), cx);
+            })
+        });
+        settled(&cx, &view);
+        assert!(shown(&mut visual, "restart-review"));
+        assert!(!shown(&mut visual, "restart-unrefreshed"));
+        click(&mut visual, "restart-review");
+        click(&mut visual, "restart-cancel");
+        assert_eq!(saved().id, stopped.id);
+        assert_eq!(comparisons().len(), 1);
+        click(&mut visual, "restart-review");
+        go(&cx, &view, Area::Capture);
+        cx.update(|cx| view.update(cx, |v, cx| v.confirm_restart(cx)));
+        settled(&cx, &view);
+        assert_eq!(saved().id, stopped.id);
+        go(&cx, &view, Area::Library);
+        until(&cx, |_| shown(&mut visual, "restart-review"));
+        click(&mut visual, "restart-review");
+        cx.update(|cx| view.update(cx, |v, _| v.recognition_restart.fail_next_reread()));
+        click(&mut visual, "restart-confirm");
+        cx.update(|cx| view.update(cx, |v, cx| v.confirm_restart(cx)));
+        settled(&cx, &view);
+        let fresh = saved();
+        assert_ne!(fresh.id, stopped.id);
+        assert_eq!(fresh.status, "completed");
+        assert_eq!(comparisons().len(), 2);
+        assert!(offer().is_none());
+        assert!(detail().corrections.is_empty());
+        assert!(runtime.block_on(store.examples(None)).unwrap().is_empty());
+        assert!(comparisons().iter().any(|s| s.id == suggestion.id));
+        assert!(
+            comparisons()
+                .iter()
+                .any(|s| s.id != suggestion.id && s.decision.suggested_profile.is_none())
+        );
+        until(&cx, |_| {
+            cx.update(|cx| {
+                view.read(cx)
+                    .detail
+                    .as_ref()
+                    .unwrap()
+                    .analysis
+                    .as_ref()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .id
+                    == fresh.id
+            })
+        });
+        assert!(!shown(&mut visual, "restart-review"));
+        return;
+    }
     click(&mut visual, "review-suggestion-0");
     settled(&cx, &view);
     assert!(shown(&mut visual, "comparison-review"));
@@ -688,9 +780,23 @@ fn decision_lifecycle(
     assert_eq!(edits(), before);
 
     // Assign someone else, reopen, undo.
+    let before_replace = cx.update(|cx| view.read(cx).suggestion_review.clone().unwrap());
     press(visual, "comparison-person-sam");
     press(visual, "replace-comparison");
     assert_eq!(speaker(), is("sam"));
+    // A comparison read that returned pre-commit history cannot roll back
+    // the saved speaker, even when it has the latest navigation token.
+    cx.update(|cx| {
+        view.update(cx, |v, cx| {
+            let late = v.next_review_request();
+            v.receive_review(late, false, Ok(Box::new(before_replace)), cx);
+            assert_eq!(
+                v.suggestion_review.as_ref().unwrap().outcome,
+                applied("sam", true, true)
+            );
+        })
+    });
+    settled(cx, view);
     assert_eq!(reopen(visual), [applied("sam", true, true)]);
     review(visual);
     press(visual, "undo-comparison");
@@ -826,4 +932,9 @@ fn one_person_without_a_floor_is_not_named() {
 #[test]
 fn a_reference_from_another_kind_of_source_is_not_compared() {
     from_settings_to_suggestion("0.9", "system", Expect::NoEvidence);
+}
+
+#[test]
+fn changed_references_require_a_reviewed_restart() {
+    from_settings_to_suggestion("0.9", "microphone", Expect::Restart);
 }

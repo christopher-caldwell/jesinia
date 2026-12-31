@@ -25,6 +25,7 @@ mod native_popup;
 mod performance;
 mod processing_activity;
 mod reader;
+mod recognition_restart;
 mod recognition_view;
 mod recording_audio;
 mod recording_menu;
@@ -176,6 +177,15 @@ enum Update {
         String,
         suggestion_summary::Decided,
     ),
+    RestartOffer(
+        u64,
+        Result<Option<jesinia_application::meeting::RecognitionRestartOffer>, String>,
+    ),
+    RecognitionRestarted(
+        jesinia_application::meeting::RecognitionRestartOffer,
+        Result<(), String>,
+        Result<reader::Document, String>,
+    ),
     SuggestionSummary(u64, Result<suggestion_summary::Summary, String>),
     RecognitionSaved(Result<AudioPreferences, (String, Option<AudioPreferences>)>),
     Captured(Result<SavedMeeting, String>, u64),
@@ -230,6 +240,7 @@ struct Workbench {
     suggestions: Vec<SpeakerSuggestion>,
     suggestion_review: Option<SpeakerSuggestionReview>,
     suggestion_summary: suggestion_summary::View,
+    recognition_restart: recognition_restart::View,
     match_score: Entity<InputState>,
     match_margin: Entity<InputState>,
     match_examples: Entity<InputState>,
@@ -681,6 +692,14 @@ impl Workbench {
                                 let saved = matches!(decided, suggestion_summary::Decided::Saved(_));
                                 this.receive_decision(token, id, decided, cx);
                                 if !saved { return; }
+                            }
+                            Update::RestartOffer(request, result) => {
+                                this.receive_restart_offer(request, result);
+                                cx.notify();
+                                return;
+                            }
+                            Update::RecognitionRestarted(offer, restarted, detail) => {
+                                this.receive_restarted(offer, restarted, detail, cx);
                             }
                             Update::SuggestionSummary(request, result) => {
                                 this.receive_suggestion_summary(request, result);
@@ -2565,6 +2584,7 @@ fn prepare_desktop(
                             suggestions: vec![],
                             suggestion_review: None,
                             suggestion_summary: Default::default(),
+                            recognition_restart: Default::default(),
                             match_score,
                             match_margin,
                             match_examples,
