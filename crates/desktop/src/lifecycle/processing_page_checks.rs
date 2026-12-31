@@ -163,11 +163,8 @@ fn processing_page_shows_work_before_and_after_it_has_a_saved_run() {
         view.meeting_plans = vec![(row.clone(), plan.clone())];
     });
     assert!(!see(&mut visual, stage(b, PHASE)));
-    assert!(
-        see(&mut visual, format!("open-finalization-{}", plan.id)) || {
-            visual.update(|_, cx| view.read(cx).meeting_plans.len() == 1)
-        }
-    );
+    assert!(see(&mut visual, format!("meeting-stage:{b}:{PHASE}")));
+    assert!(!see(&mut visual, format!("resume-{}", plan.id)));
     change(&|view, _| view.meeting_plans.clear());
 
     // Failure and completion both clear their entries.
