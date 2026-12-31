@@ -562,6 +562,17 @@ fn source_qualified_speakers_and_reasons_fit_narrow_readers() {
             cx.notify();
         })
     });
+    // Disclose the partly covered row's evidence by clicking.
+    let partial = cx.update(|cx| {
+        view.read(cx).detail.as_ref().unwrap().segments[1]
+            .id
+            .clone()
+    });
+    let details: &'static str = Box::leak(format!("speaker-details-{partial}").into_boxed_str());
+    let hear: &'static str = Box::leak(format!("hear-segment-{partial}").into_boxed_str());
+    let identify: &'static str = Box::leak(format!("identify-segment-{partial}").into_boxed_str());
+    click(&mut visual, details);
+    visual.run_until_parked();
     // The smallest window, both sides of the column layout, and a wide one.
     for width in [560., 720., 900., 1100., 1440.] {
         visual.simulate_resize(gpui::size(px(width), px(900.)));
@@ -572,6 +583,10 @@ fn source_qualified_speakers_and_reasons_fit_narrow_readers() {
             "speaker-label-1",
             "speaker-label-2",
             "speaker-explanation-1",
+            "speaker-evidence-1",
+            hear,
+            identify,
+            details,
         ] {
             let rect = bounds(&mut visual, selector);
             assert!(
@@ -593,4 +608,167 @@ fn source_qualified_speakers_and_reasons_fit_narrow_readers() {
             );
         }
     }
+}
+
+#[test]
+fn unresolved_segments_offer_listening_identifying_and_evidence_by_click() {
+    use jesinia_domain::{
+        AudioTrack, SpeakerInterval, TrackKind, TranscriptSegment, reconciliation::reconcile,
+    };
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let bridge = helper(root);
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    fixture_library(root, &runtime);
+    std::fs::copy(root.join("fixture.wav"), root.join("voice.wav")).unwrap();
+    runtime.block_on(async {
+        let mut bundle = transcript(ID, 2);
+        bundle.tracks = vec![AudioTrack {
+            id: "voice".into(),
+            recording_id: ID.into(),
+            kind: TrackKind::System,
+            path: root.join("voice.wav").display().to_string(),
+            start_offset_ms: Some(0),
+            sample_rate: Some(16000),
+            duration_ms: Some(1000),
+            available: true,
+            size_bytes: None,
+            modified_unix_ms: None,
+            provenance: serde_json::json!({}),
+        }];
+        bundle.segments = bundle
+            .segments
+            .into_iter()
+            .enumerate()
+            .map(|(row, segment)| TranscriptSegment {
+                track_id: Some("voice".into()),
+                speaker_claim: None,
+                start_ms: Some(row as i64 * 500),
+                end_ms: Some(row as i64 * 500 + 500),
+                evidence: serde_json::json!({}),
+                ..segment
+            })
+            .collect();
+        let store = SqliteStore::new(open_existing(&root.join("jesinia.db")).await.unwrap());
+        store.import(&bundle).await.unwrap();
+    });
+    let reservation =
+        jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, root)
+            .unwrap();
+    let (_events, launch) = prepare_desktop(
+        root.to_path_buf(),
+        runtime.clone(),
+        reservation,
+        #[cfg(feature = "performance")]
+        None,
+        #[cfg(not(feature = "performance"))]
+        (),
+        bridge.into(),
+        None,
+        false,
+    )
+    .unwrap();
+    let cx = context();
+    let _release = crate::lifecycle::desktop_tests::release_on_drop(&cx);
+    cx.update(|cx| launch(cx, false));
+    let (window, view) = cx.update(|cx| {
+        let desktop = cx.global::<Desktop>();
+        (desktop.window, desktop.view.clone())
+    });
+    let mut visual = VisualTestContext::from_window(window, &cx);
+    visual.simulate_resize(gpui::size(px(1100.), px(900.)));
+    cx.update(|cx| view.update(cx, |view, cx| view.open_recording(ID.into(), cx)));
+    let settled = |cx: &TestAppContext| {
+        until(cx, |_| {
+            cx.update(|cx| {
+                let view = view.read(cx);
+                view.detail.is_some() && !view.busy()
+            })
+        })
+    };
+    settled(&cx);
+    // The first segment is only partly covered; the second has one clear voice.
+    let id = cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            let mut detail = (**view.detail.as_ref().unwrap()).clone();
+            let voice = |start_ms, end_ms| SpeakerInterval {
+                start_ms,
+                end_ms,
+                speaker: "voice:SPEAKER_00".into(),
+                track_id: Some("voice".into()),
+            };
+            detail.attributions = reconcile(&detail.segments, &[voice(0, 200), voice(500, 1000)]);
+            let id = detail.segments[0].id.clone();
+            view.detail = Some(crate::reader::Document::new(detail));
+            view.refresh_reader_matches();
+            view.reset_reader_rows(true);
+            cx.notify();
+            id
+        })
+    });
+    let selector =
+        |prefix: &str| -> &'static str { Box::leak(format!("{prefix}-{id}").into_boxed_str()) };
+    let (hear, identify, details) = (
+        selector("hear-segment"),
+        selector("identify-segment"),
+        selector("speaker-details"),
+    );
+    bounds(&mut visual, "speaker-explanation-0");
+    assert!(visual.debug_bounds("speaker-explanation-1").is_none());
+    assert!(visual.debug_bounds("speaker-evidence-0").is_none());
+
+    click(&mut visual, details);
+    visual.run_until_parked();
+    bounds(&mut visual, "speaker-evidence-0");
+    click(&mut visual, details);
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(visual.debug_bounds("speaker-evidence-0").is_none());
+
+    click(&mut visual, hear);
+    until(&cx, |_| {
+        cx.update(|cx| view.read(cx).segment_playback_label(ID, &id) == "Replay")
+    });
+    settled(&cx);
+    assert_eq!(
+        std::fs::read_to_string(root.join("interval-plays")).unwrap(),
+        format!("{} 0 500\n", root.join("voice.wav").display())
+    );
+
+    click(&mut visual, identify);
+    visual.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| view.read(cx).editing_segment.clone()),
+        Some(id.clone())
+    );
+    let words = cx.update(|cx| view.read(cx).edit_text.read(cx).value().to_string());
+    assert_eq!(
+        words,
+        cx.update(|cx| view.read(cx).detail.as_ref().unwrap().text(0).to_owned())
+    );
+    // Identifying again keeps an unsaved draft.
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.edit_text
+                .update(cx, |input, cx| input.set_value("Unsaved draft", window, cx))
+        })
+    });
+    click(&mut visual, identify);
+    visual.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| view.read(cx).edit_text.read(cx).value().to_string()),
+        "Unsaved draft"
+    );
+
+    // Naming the voice in the editor, here as Unknown, settles the notice.
+    click(&mut visual, selector("unknown"));
+    settled(&cx);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.update(|cx| {
+        view.read(cx).detail.as_ref().unwrap().row_corrections[0]
+            .speaker
+            .is_some()
+    }));
+    assert!(visual.debug_bounds("speaker-explanation-0").is_none());
+    assert!(visual.debug_bounds(identify).is_none());
 }

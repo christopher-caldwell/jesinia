@@ -85,6 +85,57 @@ impl Document {
         };
         Some(format!("{reason} · identity unresolved"))
     }
+
+    /// The short, plain-language form of [`Self::speaker_explanation`], shown
+    /// beside a segment. It is present exactly when the explanation is.
+    pub fn speaker_notice(&self, index: usize) -> Option<&'static str> {
+        self.speaker_explanation(index)?;
+        let attribution = &self.attributions[self.row_attributions[index]?];
+        if attribution.overlapping_speech {
+            return Some("Not sure who spoke. Voices may overlap here.");
+        }
+        Some(match attribution.speaker_evidence {
+            SpeakerEvidence::PartialCoverage => {
+                "Not sure who spoke. A voice was picked out for only part of this."
+            }
+            SpeakerEvidence::SpeakerTurns => "More than one voice may speak here.",
+            SpeakerEvidence::OverlappingVoices => "Not sure who spoke. Voices may overlap here.",
+            SpeakerEvidence::NoSpeech => "Not sure who spoke. No voice was picked out here.",
+            SpeakerEvidence::Untimed => "Not sure who spoke. There is no reliable timing to check.",
+            _ => "Not sure who spoke. This part hasn't been fully checked for voices.",
+        })
+    }
+
+    /// The evidence behind a notice, for an explicit disclosure.
+    pub fn speaker_evidence_details(&self, index: usize) -> Vec<String> {
+        let Some(explanation) = self.speaker_explanation(index) else {
+            return vec![];
+        };
+        let mut details = vec![explanation];
+        if let Some(attribution) = self.row_attributions[index].map(|i| &self.attributions[i])
+            && matches!(
+                attribution.speaker_evidence,
+                SpeakerEvidence::PartialCoverage
+                    | SpeakerEvidence::SpeakerTurns
+                    | SpeakerEvidence::OverlappingVoices
+            )
+        {
+            details.push(format!(
+                "Time overlap: detected voice intervals cover {}% of this segment's time. This measures time only. It is not voice similarity or confidence in who spoke.",
+                (attribution.speech_coverage * 100.).floor()
+            ));
+        }
+        details.push(
+            match self.timing_confidence(index) {
+                "recording_clock" => "Timing: placed on the recording's clock.",
+                "imported_recording_clock" => "Timing: imported recording clock.",
+                "source_local_only" => "Timing: known only within this audio source.",
+                _ => "Timing: no reliable time for this segment.",
+            }
+            .into(),
+        );
+        details
+    }
 }
 
 #[cfg(test)]
@@ -169,6 +220,34 @@ mod tests {
     }
 
     #[test]
+    fn notices_stay_plain_and_details_explain_coverage_as_time_overlap() {
+        let doc = document(json!([]));
+        for row in [0, 1] {
+            assert_eq!(doc.speaker_notice(row), None);
+            assert!(doc.speaker_evidence_details(row).is_empty());
+        }
+        for row in 2..7 {
+            let notice = doc.speaker_notice(row).unwrap();
+            for technical in ["%", "similar", "confiden", "identity", "Microphone speaker"] {
+                assert!(!notice.contains(technical), "{notice}");
+            }
+        }
+        assert!(doc.speaker_notice(3).unwrap().contains("overlap"));
+        assert!(doc.speaker_notice(4).unwrap().contains("only part"));
+        let partial = doc.speaker_evidence_details(4);
+        assert!(partial[0].contains("(45%)"), "{partial:?}");
+        assert!(partial[1].starts_with("Time overlap:"), "{partial:?}");
+        assert!(partial[1].contains("45% of this segment's time"));
+        assert!(partial[1].contains("not voice similarity or confidence"));
+        assert_eq!(partial[2], "Timing: placed on the recording's clock.");
+        assert_eq!(doc.speaker_evidence_details(5).len(), 2);
+        assert_eq!(
+            doc.speaker_evidence_details(6)[1],
+            "Timing: no reliable time for this segment."
+        );
+    }
+
+    #[test]
     fn human_decisions_including_unknown_replace_model_reasons() {
         let correction = |id: &str, action: &str, profile: Value| {
             json!({"id":id,"segment_id":id,"profile_id":profile,"replacement_text":null,
@@ -181,6 +260,8 @@ mod tests {
         for row in [2, 3] {
             assert!(doc.row_corrections[row].speaker.is_some());
             assert_eq!(doc.speaker_explanation(row), None);
+            assert_eq!(doc.speaker_notice(row), None);
+            assert!(doc.speaker_evidence_details(row).is_empty());
         }
     }
 

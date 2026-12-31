@@ -324,6 +324,8 @@ struct Workbench {
     show_location_tools: bool,
     show_run_history: bool,
     show_timing_details: bool,
+    /// The one segment whose speaker evidence is disclosed.
+    speaker_details: Option<String>,
     records: Vec<Recording>,
     detail: Option<reader::Document>,
     profiles: Vec<SpeakerProfile>,
@@ -1027,6 +1029,7 @@ impl Workbench {
     fn begin_recording(&mut self, id: String, cx: &mut Context<Self>) {
         self.stop_playback(cx);
         self.segment_playback = None;
+        self.speaker_details = None;
         self.conversation.reset_selection();
         self.selection = Default::default();
         let seek = self.conversation.seek.clone();
@@ -2716,6 +2719,7 @@ fn prepare_desktop(
                             show_location_tools: false,
                             show_run_history: false,
                             show_timing_details: false,
+                            speaker_details: None,
                             records,
                             detail: None,
                             profiles,
