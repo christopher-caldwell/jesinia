@@ -828,6 +828,7 @@ impl Workbench {
                     ))
             }))
             .child(actions)
+            .children(self.naming_note(detail, &segment.id, index, cx))
             .children(self.edit_blocked_note(&segment.id, index, cx))
             .when(editing, |row| {
                 row.child(self.segment_editor(detail, segment, &detail.row_corrections[index], cx))

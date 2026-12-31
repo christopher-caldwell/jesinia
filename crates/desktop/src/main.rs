@@ -18,6 +18,7 @@ mod local_models;
 mod me_view;
 mod meeting_assistance;
 mod meeting_processing;
+mod naming;
 #[cfg(target_os = "macos")]
 mod native_lifecycle;
 #[cfg(target_os = "macos")]
@@ -116,7 +117,9 @@ enum Update {
     PeopleChanged(Option<String>, Vec<SpeakerProfile>),
     Examples(u64, String, voice_examples::VoiceExamples),
     ExamplesChanged(String),
-    VoiceTaught,
+    TurnNamed(Box<naming::NamedTurn>),
+    /// Recording, segment, the saved decision and what teaching came to.
+    TeachingRetried(String, String, String, TeachingOutcome),
     ExampleCounts(u64, Result<Vec<VoiceExampleCount>, String>),
     Me(u64, Result<Option<String>, String>),
     MeChanged,
@@ -342,6 +345,7 @@ struct Workbench {
     show_timing_details: bool,
     /// The one segment whose speaker evidence is disclosed.
     speaker_details: Option<String>,
+    naming: naming::Naming,
     records: Vec<Recording>,
     detail: Option<reader::Document>,
     profiles: Vec<SpeakerProfile>,
@@ -701,21 +705,17 @@ impl Workbench {
                             }
                             Update::ExamplesChanged(profile_id) => {
                                 this.rematch_candidates_stale();
+                                this.naming.forget_examples_of(&profile_id);
+                                this.reset_reader_rows(false);
                                 this.voice_examples_changed(cx);
                                 this.load_example_counts(cx);
                                 if this.selected_profile.as_ref() == Some(&profile_id) {
                                     this.load_examples(cx);
                                 }
                             }
-                            Update::VoiceTaught => {
-                                this.rematch_candidates_stale();
-                                this.load_example_counts(cx);
-                                if this.area == Area::Speakers {
-                                    this.load_examples(cx);
-                                }
-                                this.status = "Verified voice example saved".into();
-                                cx.notify();
-                                return;
+                            Update::TurnNamed(named) => this.receive_named_turn(*named, cx),
+                            Update::TeachingRetried(recording, segment, decision, teaching) => {
+                                this.receive_teaching_retry(recording, segment, decision, teaching, cx)
                             }
                             // Counting is background work; it leaves the status alone.
                             Update::ExampleCounts(generation, counts) => {
@@ -789,6 +789,7 @@ impl Workbench {
                                     this.receive_detail(detail);
                                     this.refresh_transcript_review(&id, cx);
                                 }
+                                this.speaker_evidence_changed(cx);
                             }
                             Update::SegmentSaved(segment) => {
                                 if this.editing_segment.as_deref() == Some(segment.as_str()) {
@@ -798,6 +799,7 @@ impl Workbench {
                                 if let Some(id) = this.requested_recording.clone() {
                                     this.meeting_recording_changed(id, cx);
                                 }
+                                this.speaker_evidence_changed(cx);
                             }
                             Update::DictationRequirements {
                                 devices,
@@ -1090,6 +1092,7 @@ impl Workbench {
         self.stop_playback(cx);
         self.segment_playback = None;
         self.speaker_details = None;
+        self.naming.forget_refusals();
         self.edit_blocked = None;
         self.conversation.reset_selection();
         self.selection = Default::default();
@@ -1102,12 +1105,6 @@ impl Workbench {
         self.source_label_history.close();
         self.voice_samples.close();
         self.advance_navigation();
-        if matches!(
-            self.confirm_action,
-            Some(shell::ConfirmAction::TeachVoice(_))
-        ) {
-            self.confirm_action = None;
-        }
         self.meeting_work.reader_dirty = false;
         self.area = Area::Library;
         self.library_list_only = false;
@@ -2810,6 +2807,7 @@ fn prepare_desktop(
                             show_run_history: false,
                             show_timing_details: false,
                             speaker_details: None,
+                            naming: Default::default(),
                             records,
                             detail: None,
                             profiles,

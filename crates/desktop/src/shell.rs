@@ -7,7 +7,6 @@ pub(super) enum ConfirmAction {
     DeleteProfile(String),
     RemoveModel(String),
     RemoveExample { id: String, profile: String },
-    TeachVoice(Box<TeachSpeakerTurnInput>),
 }
 
 #[cfg(target_os = "macos")]
@@ -52,9 +51,6 @@ impl Workbench {
         self.source_label_history.dismiss_review();
         self.leave_voice_audition(cx);
         self.dismiss_transcript_overlay();
-        if matches!(self.confirm_action, Some(ConfirmAction::TeachVoice(_))) {
-            self.confirm_action = None;
-        }
         if self.area == Area::Jobs && area != Area::Jobs {
             self.leave_capture_recovery();
         }
@@ -581,22 +577,11 @@ impl Workbench {
             Some(ConfirmAction::RemoveModel(id)) => {
                 format!("Remove the downloaded files for {}? You can download them again later.",model_name(id))
             }
-            Some(ConfirmAction::TeachVoice(input)) => {
-                let name = self.profiles.iter()
-                    .find(|person| person.id == input.profile_id)
-                    .map(|person| person.name.as_str())
-                    .unwrap_or("the assigned speaker");
-                format!(
-                    "Listen to this {} clip. Save it only if you hear {name} speaking alone.",
-                    clock::format(input.clip.interval.duration_ms)
-                )
-            }
             None => String::new(),
         };
         let confirm_label = match &self.confirm_action {
             Some(ConfirmAction::Transcript(request)) => request.action.label(),
             Some(ConfirmAction::StageCleanup { .. }) => "Move reviewed files",
-            Some(ConfirmAction::TeachVoice(_)) => "Save verified voice example",
             _ => "Confirm removal",
         };
         let short = self.short_window;
@@ -638,31 +623,6 @@ impl Workbench {
                 }
                 _ => None,
             })
-            .children(match &self.confirm_action {
-                Some(ConfirmAction::TeachVoice(input)) => {
-                    let input = input.clone();
-                    Some(gated(
-                        "play-teaching-clip",
-                        button("play-teaching-clip", "Play clip")
-                            .flex_shrink_0()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let playback = this.playback.clone();
-                                let speakers = this.speakers.clone();
-                                let input = input.clone();
-                                this.playback_task(
-                                    "Playing the voice example",
-                                    async move {
-                                        speakers.audition_teach_turn(*input, &playback).await?;
-                                        Ok(Update::Message("Playback finished".into()))
-                                    },
-                                    cx,
-                                );
-                            })),
-                        self.busy_blocker(),
-                    ))
-                }
-                _ => None,
-            })
             .child(
                 transcript_review::transcript_control(
                     "cancel-delete",
@@ -684,73 +644,57 @@ impl Workbench {
             .child(
                 gated(
                     "confirm-delete",
-                    if matches!(self.confirm_action, Some(ConfirmAction::TeachVoice(_))) {
-                        primary("confirm-delete", confirm_label)
-                    } else {
-                        danger("confirm-delete", confirm_label)
-                    }
-                    .flex_shrink_0()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        match this.confirm_action.take() {
-                            Some(ConfirmAction::Transcript(request)) => {
-                                this.transcript_review.confirmation_origin = None;
-                                this.confirm_transcript_decision(request, cx)
+                    danger("confirm-delete", confirm_label)
+                        .flex_shrink_0()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            match this.confirm_action.take() {
+                                Some(ConfirmAction::Transcript(request)) => {
+                                    this.transcript_review.confirmation_origin = None;
+                                    this.confirm_transcript_decision(request, cx)
+                                }
+                                Some(ConfirmAction::StageCleanup { id, digest }) => {
+                                    this.run_cleanup(id, Some(digest), cx)
+                                }
+                                Some(ConfirmAction::DeleteProfile(id)) => {
+                                    let service = this.speakers.clone();
+                                    this.task(
+                                        "Deleting local voice profile",
+                                        async move {
+                                            service.delete(&id).await?;
+                                            Ok(Update::PeopleChanged(
+                                                None,
+                                                service.profiles().await?,
+                                            ))
+                                        },
+                                        cx,
+                                    );
+                                }
+                                Some(ConfirmAction::RemoveExample { id, profile }) => {
+                                    let service = this.speakers.clone();
+                                    this.task(
+                                        "Removing voice example",
+                                        async move {
+                                            service.remove_example(&id).await?;
+                                            Ok(Update::ExamplesChanged(profile))
+                                        },
+                                        cx,
+                                    );
+                                }
+                                Some(ConfirmAction::RemoveModel(id)) => {
+                                    let service = this.models.clone();
+                                    this.task(
+                                        "Removing downloaded model files",
+                                        async move {
+                                            service.remove(&id).await?;
+                                            Ok(Update::Models(service.list().await?))
+                                        },
+                                        cx,
+                                    );
+                                }
+                                None => {}
                             }
-                            Some(ConfirmAction::StageCleanup { id, digest }) => {
-                                this.run_cleanup(id, Some(digest), cx)
-                            }
-                            Some(ConfirmAction::DeleteProfile(id)) => {
-                                let service = this.speakers.clone();
-                                this.task(
-                                    "Deleting local voice profile",
-                                    async move {
-                                        service.delete(&id).await?;
-                                        Ok(Update::PeopleChanged(None, service.profiles().await?))
-                                    },
-                                    cx,
-                                );
-                            }
-                            Some(ConfirmAction::RemoveExample { id, profile }) => {
-                                let service = this.speakers.clone();
-                                this.task(
-                                    "Removing voice example",
-                                    async move {
-                                        service.remove_example(&id).await?;
-                                        Ok(Update::ExamplesChanged(profile))
-                                    },
-                                    cx,
-                                );
-                            }
-                            Some(ConfirmAction::RemoveModel(id)) => {
-                                let service = this.models.clone();
-                                this.task(
-                                    "Removing downloaded model files",
-                                    async move {
-                                        service.remove(&id).await?;
-                                        Ok(Update::Models(service.list().await?))
-                                    },
-                                    cx,
-                                );
-                            }
-                            Some(ConfirmAction::TeachVoice(mut input))
-                                if this.requested_recording.as_deref()
-                                    == Some(input.clip.interval.recording_id.as_str()) =>
-                            {
-                                input.confirmed = true;
-                                let service = this.speakers.clone();
-                                this.task(
-                                    "Saving the verified voice example",
-                                    async move {
-                                        service.teach_turn(*input).await?;
-                                        Ok(Update::VoiceTaught)
-                                    },
-                                    cx,
-                                );
-                            }
-                            Some(ConfirmAction::TeachVoice(_)) | None => {}
-                        }
-                        cx.notify();
-                    })),
+                            cx.notify();
+                        })),
                     if matches!(
                         self.confirm_action,
                         Some(ConfirmAction::StageCleanup { .. })

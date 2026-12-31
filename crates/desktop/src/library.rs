@@ -714,27 +714,24 @@ impl Workbench {
             cx,
         );
     }
-    fn assign_segment(&mut self, id: String, profile: Option<String>, cx: &mut Context<Self>) {
+    /// Marking a turn Unknown names nobody, so nothing is taught.
+    fn unknown_segment(&mut self, id: String, cx: &mut Context<Self>) {
         let Some(recording) = self.requested_recording.clone() else {
             return;
         };
+        self.naming.forget(&recording, &id);
         let navigation = self.navigation_generation;
         let service = self.speakers.clone();
         let library = self.library.clone();
-        let action = if profile.is_some() {
-            "assign"
-        } else {
-            "unknown"
-        };
         self.task(
             "Saving speaker correction",
             async move {
                 service
                     .correct(CorrectSegmentInput {
                         segment_id: id,
-                        profile_id: profile,
+                        profile_id: None,
                         text: None,
-                        action: action.into(),
+                        action: "unknown".into(),
                     })
                     .await?;
                 let detail = library.show(&recording).await?;
@@ -746,13 +743,29 @@ impl Workbench {
             cx,
         );
     }
+    /// An editor holding unsaved words stays open through an undo.
     fn undo_segment(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(recording) = self.requested_recording.clone() else {
+            return;
+        };
+        let drafting = self.editing_segment.as_deref() == Some(id.as_str())
+            && *self.edit_text.read(cx).value() != *self.edit_baseline;
+        self.naming.forget(&recording, &id);
+        let navigation = self.navigation_generation;
         let service = self.speakers.clone();
+        let library = self.library.clone();
         self.task(
             "Undoing latest correction",
             async move {
                 service.undo(&id).await?;
-                Ok(Update::SegmentSaved(id))
+                if !drafting {
+                    return Ok(Update::SegmentSaved(id));
+                }
+                let detail = library.show(&recording).await?;
+                Ok(Update::SpeakerAssigned(
+                    navigation,
+                    reader::Document::new(detail),
+                ))
             },
             cx,
         );
@@ -2123,6 +2136,7 @@ impl Workbench {
                 body = body.child(self.speaker_review_actions(detail, segment, index, cx));
             }
         }
+        body = body.children(self.naming_note(detail, &segment.id, index, cx));
         body = body.children(self.edit_blocked_note(&segment.id, index, cx));
         if editing {
             body = body.child(self.segment_editor(detail, segment, correction, cx));
@@ -2357,19 +2371,21 @@ impl Workbench {
             .flex_wrap()
             .gap_2()
             .child(caption("Speaker").py_1());
+        // The turn as this frame shows it. A click names exactly this.
+        let shown = detail.reviewed_turn(&id);
         let unknown_id = id.clone();
         people = people.child(gated(
             format!("unknown-{}", id),
             button(format!("unknown-{}", id), "Unknown").on_click(cx.listener(
                 move |this, _, _, cx| {
-                    this.assign_segment(unknown_id.clone(), None, cx);
+                    this.unknown_segment(unknown_id.clone(), cx);
                 },
             )),
             self.busy_blocker(),
         ));
         for profile in &self.profiles {
             let profile_id = profile.id.clone();
-            let segment_id = id.clone();
+            let turn = shown.clone();
             let me = self.marks_me(&profile.id, &profile.name);
             let mark = me.then(|| me_view::me_mark(format!("assign-me-{}-{}", id, profile.id)));
             people = people.child(gated(
@@ -2382,25 +2398,14 @@ impl Workbench {
                 .gap_1()
                 .children(mark)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.assign_segment(segment_id.clone(), Some(profile_id.clone()), cx)
+                    if let Some(turn) = turn.clone() {
+                        this.name_turn(turn, profile_id.clone(), cx)
+                    }
                 })),
                 self.busy_blocker(),
             ));
         }
         let undo_id = id.clone();
-        let teaching = match (&correction.speaker, &self.detail) {
-            (Some(corrections::SpeakerOverride::Profile(profile_id)), Some(detail)) => Some(
-                detail
-                    .reviewed_voice_clip(segment)
-                    .map(|clip| TeachSpeakerTurnInput {
-                        segment_id: id.clone(),
-                        profile_id: profile_id.clone(),
-                        clip,
-                        confirmed: false,
-                    }),
-            ),
-            _ => None,
-        };
         div()
             .p_3()
             .rounded_md()
@@ -2424,24 +2429,12 @@ impl Workbench {
                     ))
                     .child(caption("Plays only this segment from its original source.")),
             )
+            .child(
+                caption(naming::DISCLOSURE)
+                    .whitespace_normal()
+                    .debug_selector(|| "naming-disclosure".into()),
+            )
             .child(people)
-            .child(caption(
-                "Assign after listening. Use Teach this voice to save a separate voice example.",
-            ))
-            .children(teaching.map(|teaching| match teaching {
-                Ok(input) => div().child(gated(
-                    format!("teach-voice-{id}"),
-                    button(format!("teach-voice-{id}"), "Teach this voice…").on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.confirm_action =
-                                Some(shell::ConfirmAction::TeachVoice(Box::new(input.clone())));
-                            cx.notify();
-                        },
-                    )),
-                    self.busy_blocker(),
-                )),
-                Err(error) => div().child(caption(error.to_string())),
-            }))
             .child(
                 div()
                     .id("transcript-input-context")
