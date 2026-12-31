@@ -130,6 +130,27 @@ async fn adjacent_short_turns_teach_one_shared_example() {
 }
 
 #[tokio::test]
+async fn a_pause_with_no_detected_voice_between_same_speaker_turns_still_joins() {
+    let scene = short_scene(&PAIR, |_| {}).await;
+    scene
+        .publish(
+            "detection",
+            "track",
+            json!([
+                {"start_ms":4000,"end_ms":6000,"speaker":"a","track_id":"track"},
+                {"start_ms":6500,"end_ms":8500,"speaker":"a","track_id":"track"}
+            ]),
+        )
+        .await;
+    let result = run(&scene, &[TURN, "next"]).await;
+    let example = saved_id(teaching(&result, TURN));
+    assert_eq!(saved_id(teaching(&result, "next")), example);
+    assert_eq!(result.joined.len(), 1);
+    assert_eq!(result.joined[0].segment_ids, [TURN, "next"]);
+    assert_eq!(links(&scene).await, ["next", TURN].map(String::from));
+}
+
+#[tokio::test]
 async fn a_join_never_runs_past_thirty_seconds() {
     let ids: Vec<String> = (0..11).map(|i| format!("turn-{i:02}")).collect();
     let turns: Vec<(&str, i64, i64)> = ids
@@ -250,6 +271,91 @@ async fn interruptions_and_unproven_audio_are_never_joined() {
         .unwrap();
     *scene.engine.calls.lock().unwrap() = 0;
     assert_not_joined(&scene, "someone else").await;
+}
+
+#[tokio::test]
+async fn untimed_other_turns_skip_a_join_only_when_overlap_cannot_be_ruled_out() {
+    async fn blocked(
+        second_offset: Option<Option<i64>>,
+        track: Option<&str>,
+        evidence: serde_json::Value,
+    ) {
+        let scene = short_scene(&PAIR, |fixture| {
+            if let Some(offset) = second_offset {
+                second_source(offset)(fixture);
+            }
+            let mut untimed = fixture.segments[0].clone();
+            untimed.id = "untimed".into();
+            untimed.ordinal = 2;
+            untimed.track_id = track.map(str::to_owned);
+            untimed.start_ms = None;
+            untimed.end_ms = None;
+            untimed.evidence = evidence;
+            fixture.segments.push(untimed);
+        })
+        .await;
+        scene
+            .publish("detection", "track", voice(3000, 60_000, "track"))
+            .await;
+        assert_not_joined(&scene, "untimed other turn").await;
+    }
+
+    // No source to locate, a source without local bounds, local bounds that
+    // overlap, and an unaligned other source that cannot be placed in time.
+    blocked(None, None, json!({"timing_space":"unknown"})).await;
+    blocked(None, Some("track"), json!({})).await;
+    blocked(
+        None,
+        Some("track"),
+        json!({
+            "local_start_ms":2000,
+            "local_end_ms":3000,
+            "timing_space":"track_local_only"
+        }),
+    )
+    .await;
+    blocked(
+        Some(None),
+        Some("second"),
+        json!({
+            "local_start_ms":1000,
+            "local_end_ms":2000,
+            "timing_space":"track_local_only"
+        }),
+    )
+    .await;
+
+    // Reliable local bounds away from the joined interval do not block other
+    // untimed rows on this source or an aligned source.
+    let scene = short_scene(&PAIR, |fixture| {
+        second_source(Some(2800))(fixture);
+        for (id, track, local_start, local_end) in [
+            ("untimed-same", "track", 20_000, 21_000),
+            ("untimed-other", "second", 30_000, 31_000),
+        ] {
+            let mut untimed = fixture.segments[0].clone();
+            untimed.id = id.into();
+            untimed.ordinal = fixture.segments.len();
+            untimed.track_id = Some(track.into());
+            untimed.start_ms = None;
+            untimed.end_ms = None;
+            untimed.evidence = json!({
+                "local_start_ms":local_start,
+                "local_end_ms":local_end,
+                "timing_space":"track_local_only"
+            });
+            fixture.segments.push(untimed);
+        }
+    })
+    .await;
+    scene
+        .publish("detection", "track", voice(3000, 60_000, "track"))
+        .await;
+    let result = run(&scene, &[TURN, "next"]).await;
+    let example = saved_id(teaching(&result, TURN));
+    assert_eq!(saved_id(teaching(&result, "next")), example);
+    assert_eq!(scene.examples().await, 1);
+    assert_eq!(links(&scene).await, ["next", TURN].map(String::from));
 }
 
 #[tokio::test]

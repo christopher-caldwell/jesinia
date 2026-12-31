@@ -104,14 +104,46 @@ pub(super) fn joined_interval(
         .ok_or(TeachingSkip::UnreliableTiming)?;
     let span = (start_ms + offset, end_ms + offset);
     let inside = |other: (i64, i64)| other.0 < span.1 && other.1 > span.0;
-    if detail.segments.iter().enumerate().any(|(index, other)| {
-        !positions.contains(&index) && other.start_ms.zip(other.end_ms).is_some_and(inside)
-    }) {
+    let other_overlaps = |other: &TranscriptSegment| {
+        if let Some(other_span) = crate::playback::recording_interval(other) {
+            return inside(other_span);
+        }
+        let Some(other_track) = other.track_id.as_ref().and_then(|id| {
+            detail.tracks.iter().find(|candidate| {
+                &candidate.id == id && candidate.recording_id == detail.recording.id
+            })
+        }) else {
+            return true;
+        };
+        let Ok((other_start, other_end)) = crate::segment_source_bounds(other, other_track) else {
+            return true;
+        };
+        if other_track.id == track.id {
+            return other_start < end_ms && other_end > start_ms;
+        }
+        let Some(other_offset) = other_track.meeting_offset_ms() else {
+            return true;
+        };
+        let (Some(other_start), Some(other_end)) = (
+            other_start.checked_add(other_offset),
+            other_end.checked_add(other_offset),
+        ) else {
+            return true;
+        };
+        inside((other_start, other_end))
+    };
+    if detail
+        .segments
+        .iter()
+        .enumerate()
+        .any(|(index, other)| !positions.contains(&index) && other_overlaps(other))
+    {
         return Err(TeachingSkip::OverlappingSpeech);
     }
 
-    // Unlike one turn, the silences here were never transcribed, so speaker
-    // detection has to show what is in them.
+    // A full valid detection run with same-speaker turns up to one second apart
+    // and no detected speech in the gap is eligible. That pause is not proof of
+    // literal silence; only detected speech, and all selected turns, matter.
     let selected = crate::current_speaker_runs(detail, None)
         .remove(&track.id)
         .filter(|selected| selected.full)
