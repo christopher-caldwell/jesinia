@@ -8,6 +8,18 @@ use gpui::{Modifiers, MouseButton};
 
 #[test]
 fn library_selection_stays_explicit_and_never_grows_on_its_own() {
+    selection_scenario(4);
+}
+
+/// Imported media lands among the rows the menu and deletion checks use.
+#[test]
+fn library_selection_holds_with_imported_media_beside_meetings() {
+    selection_scenario(1);
+}
+
+/// Rows share a title and length. Their dates fix the listed order, with the
+/// imported recording at `media_at`; IDs alone would order them at random.
+fn selection_scenario(media_at: usize) {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
     let bridge = helper(&root);
@@ -15,11 +27,26 @@ fn library_selection_stays_explicit_and_never_grows_on_its_own() {
     fixture_library(&root, &runtime);
     fs::write(root.join("capture.lock"), []).unwrap();
     let database = root.join("jesinia.db");
-    runtime.block_on(async {
-        let store = SqliteStore::new(open_existing(&database).await.unwrap());
-        for mode in ["meeting", "meeting", "meeting", "meeting", "youtube"] {
-            recording_audio_fixture::seed(&store, &root, mode, false, None).await;
+    let (pool, fixtures) = runtime.block_on(async {
+        let pool = open_existing(&database).await.unwrap();
+        let store = SqliteStore::new(pool.clone());
+        let mut fixtures = Vec::new();
+        for position in 0..5 {
+            let mode = if position == media_at {
+                "youtube"
+            } else {
+                "meeting"
+            };
+            let seeded = recording_audio_fixture::seed(&store, &root, mode, false, None).await;
+            sqlx::query("UPDATE recordings SET created_at = ? WHERE id = ?")
+                .bind(format!("2026-01-0{}T00:00:00Z", 9 - position))
+                .bind(&seeded.recording)
+                .execute(&pool)
+                .await
+                .unwrap();
+            fixtures.push(seeded);
         }
+        (pool, fixtures)
     });
     let reservation =
         jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, &root)
@@ -60,6 +87,11 @@ fn library_selection_stays_explicit_and_never_grows_on_its_own() {
     let records = listed();
     assert_eq!(records.len(), 5);
     let ids = records.iter().map(|row| row.0.clone()).collect::<Vec<_>>();
+    assert!(
+        ids.iter()
+            .eq(fixtures.iter().map(|seeded| &seeded.recording))
+    );
+    assert_eq!(records[media_at].1, "youtube");
     let meetings = records
         .iter()
         .filter(|row| row.1 == "meeting")
@@ -161,23 +193,67 @@ fn library_selection_stays_explicit_and_never_grows_on_its_own() {
     press(&mut visual, "escape");
     assert!(!shown(&mut visual, "confirm-transcript-deletion"));
     assert_eq!(selected(), three);
-    right_click(&mut visual, &ids[1]);
-    click(&mut visual, "context-delete-recording");
-    wait();
-    click(&mut visual, "confirm-transcript-deletion");
-    wait();
-    let remaining = [ids[0].as_str(), &ids[2], &ids[3], &ids[4]];
+    // What SQLite and the disk retain for one recording.
+    let retained = |id: &str| {
+        let rows: i64 = runtime
+            .block_on(
+                sqlx::query_scalar("SELECT count(*) FROM recordings WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&pool),
+            )
+            .unwrap();
+        let file = &fixtures
+            .iter()
+            .find(|seeded| seeded.recording == id)
+            .unwrap()
+            .files[0];
+        (rows, file.exists())
+    };
+    let delete = |visual: &mut VisualTestContext, id: &str| {
+        right_click(visual, id);
+        click(visual, "context-delete-recording");
+        wait();
+        click(visual, "confirm-transcript-deletion");
+        wait();
+    };
+
+    // Imported media is refused at confirmation and everything stays.
+    delete(&mut visual, &media);
+    cx.update(|cx| {
+        assert_eq!(
+            view.read(cx).recording_audio.message(),
+            Some("Deletion requires a native capture with exact ownership evidence")
+        );
+    });
+    assert!(!shown(&mut visual, "confirm-transcript-deletion"));
+    assert_eq!(listed(), records);
+    assert_eq!(retained(&media), (1, true));
+    click(&mut visual, "close-transcript-deletion");
+    assert_eq!(selected(), three);
+
+    let target = three.iter().find(|id| **id != media).unwrap().clone();
+    delete(&mut visual, &target);
+    let remaining = ids.iter().filter(|id| **id != target).collect::<Vec<_>>();
     assert_eq!(
         listed().iter().map(|row| &row.0).collect::<Vec<_>>(),
         remaining
     );
-    assert_eq!(selected(), [ids[2].clone(), ids[3].clone()]);
+    assert_eq!(retained(&target), (0, false));
+    assert_eq!(retained(&media), (1, true));
+    assert_eq!(
+        selected(),
+        three
+            .iter()
+            .filter(|id| **id != target)
+            .cloned()
+            .collect::<Vec<_>>()
+    );
     press(&mut visual, "escape");
 
     // Filtering drops hidden rows for good, and new or reordered rows never join.
     let meetings = meetings
         .into_iter()
-        .filter(|id| *id != ids[1])
+        .filter(|id| *id != target)
         .collect::<Vec<_>>();
     plain(&mut visual, &media);
     command(&mut visual, &meetings[0]);
@@ -247,14 +323,14 @@ fn library_selection_stays_explicit_and_never_grows_on_its_own() {
             cx.notify();
         })
     });
-    plain(&mut visual, &ids[0]);
+    plain(&mut visual, remaining[0]);
     cx.update(|cx| {
         view.update(cx, |view, cx| {
             view.library_list_only = true;
             cx.notify();
         })
     });
-    command(&mut visual, &ids[2]);
+    command(&mut visual, remaining[1]);
     assert!(shown(&mut visual, "selection-count:2"));
     assert!(!shown(&mut visual, "selection-summary"));
     visual.simulate_resize(gpui::size(gpui::px(1240.), gpui::px(900.)));
@@ -263,7 +339,7 @@ fn library_selection_stays_explicit_and_never_grows_on_its_own() {
     assert!(selected().is_empty());
 
     // Leaving the Library ends the selection.
-    command(&mut visual, &ids[2]);
+    command(&mut visual, remaining[1]);
     assert!(!selected().is_empty());
     cx.update(|cx| {
         view.update(cx, |view, cx| {

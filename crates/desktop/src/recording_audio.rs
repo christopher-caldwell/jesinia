@@ -57,6 +57,11 @@ struct Panel {
 }
 
 impl View {
+    #[cfg(test)]
+    pub(super) fn message(&self) -> Option<&str> {
+        self.panel.as_ref()?.message.as_deref()
+    }
+
     pub(super) fn new(
         service: Arc<Service>,
         store: Arc<SqliteStore>,
