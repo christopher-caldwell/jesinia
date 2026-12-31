@@ -245,7 +245,7 @@ fn selection_scenario(media_at: usize) {
             assert_eq!(
                 view.read(cx).recording_audio.message(),
                 Some(
-                    "Only recordings made in Jesinia can be deleted. \
+                    "Jesinia can delete only recordings it can verify it owns. \
                      This one stays in your library as it is."
                 )
             );

@@ -504,7 +504,7 @@ impl Workbench {
                 panel.unsupported = true;
                 panel.transcript_review = None;
                 panel.transcript_live = None;
-                panel.message = Some(Blocker::NotRecordedHere.explanation());
+                panel.message = Some(Blocker::NotVerifiedOwned.explanation());
             }
             Ok(ResultData::ContentDeleted(scope)) => {
                 panel.transcript_review = None;
@@ -1100,7 +1100,7 @@ impl Workbench {
                         )
                     },
                 )),
-                blocked.or(panel.unsupported.then_some(Blocker::NotRecordedHere)),
+                blocked.or(panel.unsupported.then_some(Blocker::NotVerifiedOwned)),
             ));
         }
         if panel.busy {

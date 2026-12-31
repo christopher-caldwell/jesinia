@@ -673,7 +673,7 @@ fn remedy(blocker: &BulkDeletionBlocker) -> String {
         NotFound => "It’s no longer in the library. Select again.".into(),
         Changed => "It changed after you selected it. Review again.".into(),
         Unsupported => {
-            "Only recordings made in Jesinia can be deleted. Leave it out of the selection.".into()
+            "Jesinia can delete only recordings it can verify it owns. Leave it out of the selection.".into()
         }
         ActiveWork => {
             "It’s in use. Stop playback, wait for its processing to finish, then review again."

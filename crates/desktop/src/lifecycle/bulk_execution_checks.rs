@@ -190,7 +190,11 @@ fn confirmed_bulk_deletion_is_bound_to_what_was_reviewed_and_reports_each_record
                 .unwrap();
         });
     };
+    // The receipts are retired in the background, so the held writer shows the
+    // page is gone before either that or the rows catch up.
     review(&mut visual, &first_two);
+    assert_eq!(saved(), (2, 0));
+    let writer = lock();
     search("nothing-matches");
     visual.run_until_parked();
     assert!(!shown(&mut visual, "bulk-deletion"));
@@ -201,7 +205,11 @@ fn confirmed_bulk_deletion_is_bound_to_what_was_reviewed_and_reports_each_record
             Some(Blocker::SearchPending)
         )
     });
-    assert_eq!(saved(), (0, 0));
+    assert_eq!(saved(), (2, 0), "retirement cannot have written yet");
+    unlock(writer);
+    until(&cx, |_| {
+        cx.update(|cx| !view.read(cx).busy()) && saved() == (0, 0)
+    });
     assert!(file(&ids[0]).is_file() && file(&ids[1]).is_file());
     search("");
     wait();
