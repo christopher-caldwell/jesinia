@@ -130,7 +130,9 @@ fn observe(
         return Err(AudioMissing);
     }
 
-    let unrecognized_entries = other_entries(&folder).map_err(|_| UnsafeFolder)?.any();
+    let unrecognized_entries = other_entries(&folder, &target.session)
+        .map_err(|_| UnsafeFolder)?
+        .any();
     // The name must still lead to the directory that was read.
     let current = open(&["captures", target.session.as_str()])?
         .metadata()

@@ -1,6 +1,6 @@
 # Recording folder
 
-**Show in Finder** and **Copy Path** will point an agent or a person at one recording's folder. Only the read-only resolver exists so far (issue 10a). Nothing writes a transcript there, and nothing in the app or CLI uses the resolver yet.
+**Show in Finder** and **Copy Path** will point an agent or a person at one recording's folder. So far there is a read-only resolver (issue 10a) and removal coverage for a transcript snapshot (10c). Nothing writes a snapshot yet, and nothing in the app or CLI uses the resolver.
 
 ## Resolver
 
@@ -35,10 +35,32 @@ Anything else still blocks removal: other names, including case variants and `._
 
 The resolver takes no capture or recording lock, because acquiring one can create a marker file.
 
+## Transcript snapshot ownership
+
+`application::transcript_snapshot` is the one contract for removal and for the future writer. Two names directly inside a capture folder are reserved: `current-transcript.jsonl` and `current-transcript.jsonl.tmp`. A name alone owns nothing. Line 1 must be, byte for byte:
+
+```json
+{"type":"jesinia.transcript_snapshot","version":1,"session_id":"<session>","recording_id":"<recording>"}
+```
+
+The folder must already be the recording's capture folder by its saved identity, and the file must be a regular file with one link, owned by the current user, on the library's volume, opened without following links. File permissions are not part of the check. The session sidecars are not needed, because transcript deletion erases them.
+
+| What holds a reserved name | Capture inventory, review and resolver | Deleting the transcript or recording |
+|---|---|---|
+| Either name with the exact header, whatever follows | Recognized; review lists it as a transcript copy | Erases it and keeps audio when deleting only the transcript |
+| Temporary name, empty or ending partway through the header | Recognized, not listed | Leaves it |
+| Anything else: other text, another recording, a newer version, zeros, a link, a directory, an empty or partial published file | Unknown name | Refused |
+
+Review binds the file it listed by identity, size, times and digest. A snapshot that appears, changes, is replaced or disappears after review stops confirmation; review again. A retry of an interrupted deletion accepts a listed file already gone and refuses a different file at that name. A review saved before this coverage stays current while neither name exists. Automatic transcript expiry uses the same review and erasure. Audio expiry leaves the snapshot.
+
+The header is not a signature. Someone who knows both IDs can write it, and Jesinia would then remove that file from its own capture folder along with the transcript or recording. Lines added to an owned snapshot by a person or agent are removed with it.
+
+An interrupted writer can leave the short temporary file behind, including after the recording is deleted. It holds no transcript content. A header damaged by a crash, such as zeros, blocks deletion until someone removes the file by hand.
+
 ## Lifecycle constraints
 
-- **Unrecognized names block deletion.** Any unknown entry in a capture folder, apart from the Finder file above, makes exact review incomplete, so **Delete recording** and transcript deletion are refused. A transcript snapshot must be recognized before it is written.
-- **Transcript deletion removes the sidecars.** It erases `session.json` and the other capture sidecars while keeping the audio. The resolver then answers **unidentified** for that recording. Before the actions ship, decide whether such a folder should resolve from its saved identity, or be refused with a clearer reason.
+- **Unrecognized names block deletion.** Any unknown entry in a capture folder, apart from the Finder file and owned snapshot above, makes exact review incomplete, so **Delete recording** and transcript deletion are refused.
+- **Transcript deletion removes the sidecars.** It erases `session.json` and the other capture sidecars while keeping the audio. The resolver then answers **unidentified** for that recording. It stays refused; 10e must show a reason that says the transcript was deleted, not a generic identity failure.
 - **No current transcript is on disk.** Corrections, speaker names, titles and notes live in SQLite. Capture sidecars describe the capture and are not updated.
 - **`transcript.json` is taken.** Folder import reads it as source transcript, and capture inventory and removal treat it as capture evidence. A snapshot needs another name, and existing sidecars must never be overwritten.
 - **Removal leaves folders behind.** Removing audio moves sources into `.owned-audio-recovery` and keeps the sidecars; restoring moves them back. Deleting a recording can leave an empty capture directory. External copies, exports and backups are outside removal.
@@ -47,8 +69,7 @@ The resolver takes no capture or recording lock, because acquiring one can creat
 
 ## Recommended next slices
 
-1. **Removal coverage first, with no writer (10c).** Reserve one snapshot name, such as `current-transcript.jsonl`, and its temporary name, as transcript copies that review lists and that transcript deletion, recording deletion and automatic expiry erase. Test interruption with each present.
-2. **Writer (10d).** Only on an explicit **Show in Finder** or **Copy Path**. Hold shared recording work, check the removal fence, render with the existing JSONL export, write a mode 0600 temporary file in the folder, `fsync` and rename over only the reserved name. Refuse a link or any file there that Jesinia didn't write. Put the recording ID, selection and correction revisions and generation time inside, and reread revisions before renaming.
-3. **Actions and wording (10e).** Say the file is a snapshot from when the button was pressed. Later edits don't update it until it is pressed again. Replace standalone **Copy transcript** only when both actions work, and keep **Export**. For recordings without a folder, show the reason and leave **Export** as the way out.
+1. **Writer (10d).** Only on an explicit **Show in Finder** or **Copy Path**. Hold shared recording work for the whole write and check the removal fence, including an interrupted deletion: a snapshot first written after a review is not in that review and would survive its retry. Refuse either name unless it is absent or owned. Create the temporary file new with mode 0600, write the header and `fsync` it before any transcript content, write the existing JSONL export, `fsync` and rename over only the published name. Put the selection and correction revisions and generation time after line 1, and reread revisions before renaming.
+2. **Actions and wording (10e).** Say the file is a snapshot from when the button was pressed. Later edits don't update it until it is pressed again. Replace standalone **Copy transcript** only when both actions work, and keep **Export**. For recordings without a folder, show the reason and leave **Export** as the way out.
 
-A snapshot needs no import or recovery change if it uses a new name: folder import reads only the manifest, report and `transcript.json`. That expectation should be tested with the writer.
+A snapshot needs no import or recovery change because it uses new names: folder import reads only the manifest, report and `transcript.json`. That expectation should be tested with the writer.

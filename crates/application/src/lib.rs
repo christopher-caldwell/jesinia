@@ -27,6 +27,7 @@ pub mod reservation;
 pub mod settings;
 pub mod speakers;
 mod transcript_export;
+pub mod transcript_snapshot;
 pub mod transcripts;
 pub use transcript_export::{ExportJsonlError, ExportXmlError};
 
