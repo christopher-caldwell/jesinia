@@ -482,7 +482,21 @@ async fn suggestion_undo_follows_the_surviving_correction_after_later_edits_are_
                 scene.undo_edit().await;
             }
             let gone = scene.reviewed(Action::Undo).await;
-            scene.assert_undo_refused(gone, "already undone").await;
+            // The assignment is gone, but the comparison decision is still
+            // active. Undo only that decision, never the earlier text edit.
+            let (decisions, corrections, examples) = scene.saved().await;
+            plain(&scene.library)
+                .resolve_suggestion(gone.clone())
+                .await
+                .unwrap();
+            let (after, unchanged, enrolled) = scene.saved().await;
+            assert!(after.starts_with(&decisions));
+            assert_eq!(after.len(), decisions.len() + 1);
+            assert_eq!((unchanged, enrolled), (corrections, examples));
+            assert_eq!(scene.resolved().await.speaker, None);
+            scene
+                .assert_undo_refused(gone, "replayed decision undo")
+                .await;
             assert_eq!(
                 scene.resolved().await.text.as_deref(),
                 Some("Earlier corrected words")
