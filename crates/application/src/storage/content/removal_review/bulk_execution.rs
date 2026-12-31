@@ -6,12 +6,25 @@ use crate::PersistenceError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 
-/// What the person confirmed. It must name the approval's recordings, IDs and
-/// library exactly.
+/// What the person confirmed. It must repeat the approval's library, IDs and
+/// each recording's listed record exactly, in order.
 pub struct BulkDeletionConfirmation {
     pub confirmed: bool,
     pub library: OwnedAudioScope,
     pub shown: Vec<BulkDeletionRequest>,
+}
+
+/// Stops one execution. It cannot be withdrawn once requested.
+#[derive(Default)]
+pub struct BulkDeletionCancellation(AtomicBool);
+
+impl BulkDeletionCancellation {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 /// Why nothing was deleted or reserved.
@@ -83,7 +96,7 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
         approval: BulkDeletionReview,
         confirmation: BulkDeletionConfirmation,
         at_ms: i64,
-        cancel: &AtomicBool,
+        cancel: &BulkDeletionCancellation,
     ) -> Result<BulkDeletionReport, BulkExecutionRefusal> {
         let report = match self.admit(&approval, confirmation, at_ms, cancel).await {
             Ok(()) => Ok(self.run(&approval, at_ms, cancel).await),
@@ -110,7 +123,7 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
         approval: &BulkDeletionReview,
         confirmation: BulkDeletionConfirmation,
         at_ms: i64,
-        cancel: &AtomicBool,
+        cancel: &BulkDeletionCancellation,
     ) -> Result<(), BulkExecutionRefusal> {
         use BulkExecutionRefusal::*;
         if !confirmation.confirmed {
@@ -119,13 +132,17 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
         if !approval.fully_reviewed() {
             return Err(NotFullyReviewed);
         }
-        let ids = |r: &BulkDeletionRequest| (r.selected.id.clone(), r.review_id, r.operation_id);
+        let same = |(shown, item): (&BulkDeletionRequest, &BulkDeletionItem)| {
+            let reviewed = item.request();
+            shown.review_id == reviewed.review_id
+                && shown.operation_id == reviewed.operation_id
+                && shown.selected.id == reviewed.selected.id
+                && bulk_deletion::listed(&shown.selected)
+                    == bulk_deletion::listed(&reviewed.selected)
+        };
         if &confirmation.library != approval.library()
-            || !confirmation
-                .shown
-                .iter()
-                .map(ids)
-                .eq(approval.items().iter().map(|item| ids(item.request())))
+            || confirmation.shown.len() != approval.items().len()
+            || !confirmation.shown.iter().zip(approval.items()).all(same)
         {
             return Err(Mismatched);
         }
@@ -134,7 +151,7 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
             .await
             .map_err(|error| Library(error.to_string()))?;
         for item in approval.items() {
-            if cancel.load(Ordering::SeqCst) {
+            if cancel.is_cancelled() {
                 break;
             }
             let request = item.request();
@@ -171,7 +188,7 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
         &self,
         approval: &BulkDeletionReview,
         at_ms: i64,
-        cancel: &AtomicBool,
+        cancel: &BulkDeletionCancellation,
     ) -> BulkDeletionReport {
         let mut report = BulkDeletionReport {
             items: Vec::with_capacity(approval.items().len()),
@@ -181,7 +198,7 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
         let mut stopped = false;
         for item in approval.items() {
             let recording_id = item.request().selected.id.clone();
-            let outcome = if stopped || cancel.load(Ordering::SeqCst) {
+            let outcome = if stopped || cancel.is_cancelled() {
                 BulkDeletionOutcome::Untouched
             } else {
                 let (outcome, errored) = self
@@ -201,7 +218,7 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
                 outcome,
             });
         }
-        report.cancelled = cancel.load(Ordering::SeqCst)
+        report.cancelled = cancel.is_cancelled()
             && report
                 .items
                 .iter()
@@ -214,7 +231,7 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
         approval: &BulkDeletionReview,
         recording: &str,
         at_ms: i64,
-        cancel: &AtomicBool,
+        cancel: &BulkDeletionCancellation,
         unretired: &mut Vec<Uuid>,
     ) -> (BulkDeletionOutcome, bool) {
         use BulkDeletionOutcome::*;
@@ -231,7 +248,7 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
         let mut errored = true;
         let outcome = if let Err(refusal) = self.still_approved(approval, recording).await {
             Failed(BulkDeletionFailure::Approval(refusal))
-        } else if cancel.load(Ordering::SeqCst) {
+        } else if cancel.is_cancelled() {
             Untouched
         } else {
             match self.removal.delete_content(selection.clone(), at_ms).await {

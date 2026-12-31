@@ -342,17 +342,6 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
             .map_err(failed)?
             .ok_or(BulkDeletionBlocker::NotFound)?
             .recording;
-        let listed = |r: &Recording| {
-            (
-                r.source_key.clone(),
-                r.source_kind.clone(),
-                r.source_title.clone(),
-                r.title_override.clone(),
-                r.generated_title.clone(),
-                r.created_at.clone(),
-                r.duration_ms,
-            )
-        };
         if listed(&current) != listed(selected) {
             return Err(BulkDeletionBlocker::Changed);
         }
@@ -366,6 +355,19 @@ fn saved(trace: &TraceSink) -> Saved {
         Ok(SaveTrace::Inserted(_)) => Saved::ByThisReview,
         Ok(SaveTrace::Committing) | Err(_) => Saved::Unknown,
     }
+}
+
+/// What a listing shows about a recording, besides its ID.
+pub(super) fn listed(r: &Recording) -> impl PartialEq + '_ {
+    (
+        &r.source_key,
+        &r.source_kind,
+        &r.source_title,
+        &r.title_override,
+        &r.generated_title,
+        &r.created_at,
+        r.duration_ms,
+    )
 }
 
 fn failed(error: impl std::fmt::Display) -> BulkDeletionBlocker {

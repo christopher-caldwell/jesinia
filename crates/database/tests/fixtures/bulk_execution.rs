@@ -7,7 +7,10 @@ use jesinia_application::storage::content::{
     capture_inventory::CaptureInventoryStatus, inventory::ContentInventoryScope::WholeRecording,
     removal_review::*,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 async fn approve<S: TranscriptDeletionStore + 'static>(
     library: &Library,
@@ -41,7 +44,7 @@ fn confirm(approval: &BulkDeletionReview) -> BulkDeletionConfirmation {
 async fn run<S: TranscriptDeletionStore + 'static>(
     service: &BulkDeletionReviewService<S>,
     approval: BulkDeletionReview,
-    cancel: &AtomicBool,
+    cancel: &BulkDeletionCancellation,
 ) -> BulkDeletionReport {
     let confirmation = confirm(&approval);
     service
@@ -111,7 +114,7 @@ async fn bulk_execution_deletes_the_confirmed_set_and_nothing_else() {
     let approval = approve(&library, &service, &[first, second, third]).await;
     let used = approval.items()[0].request().operation_id;
 
-    let report = run(&service, approval, &AtomicBool::new(false)).await;
+    let report = run(&service, approval, &BulkDeletionCancellation::default()).await;
     assert_eq!(shape(&report), ["completed"; 3]);
     assert!(!report.cancelled && report.unretired.is_empty());
     for seed in [first, second, third] {
@@ -139,7 +142,12 @@ async fn bulk_execution_deletes_the_confirmed_set_and_nothing_else() {
     let confirmation = confirm(&approval);
     assert!(matches!(
         service
-            .execute(approval, confirmation, NOW + 1, &AtomicBool::new(false))
+            .execute(
+                approval,
+                confirmation,
+                NOW + 1,
+                &BulkDeletionCancellation::default()
+            )
             .await,
         Err(BulkExecutionRefusal::OperationUsed { .. })
     ));
@@ -152,7 +160,7 @@ async fn bulk_execution_refuses_the_whole_set_before_anything_starts() {
     let library = Library::new().await;
     let [first, second, third] = &three(&library).await;
     let service = bulk(&library, |_, _| true).await;
-    let go = AtomicBool::new(false);
+    let go = BulkDeletionCancellation::default();
     for case in 0..8 {
         let approval = if case == 4 {
             let mut requests = Vec::new();
@@ -221,7 +229,7 @@ async fn bulk_execution_stops_at_a_recording_replaced_partway() {
     })
     .await;
     let approval = approve(&library, &service, &[first, second, third]).await;
-    let report = run(&service, approval, &AtomicBool::new(false)).await;
+    let report = run(&service, approval, &BulkDeletionCancellation::default()).await;
     assert_eq!(shape(&report), ["completed", "failed", "untouched"]);
     assert_eq!(
         failure(&report, 1),
@@ -241,13 +249,13 @@ async fn bulk_execution_honors_cancellation_before_dispatch() {
     for case in 0..3 {
         let library = Library::new().await;
         let [first, second, third] = &three(&library).await;
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(BulkDeletionCancellation::default());
         let report = if case == 2 {
             let (store, _entered, _resume) = PausedStore::new(&library, PauseAt::BeforeWriter);
             store.disarm();
             let flag = cancel.clone();
             *store.fault.lock().unwrap() = Some(Fault::AfterSettle(Box::pin(async move {
-                flag.store(true, Ordering::SeqCst);
+                flag.cancel();
             })));
             let service = bulk_over(&library, store).await;
             let approval = approve(&library, &service, &[first, second, third]).await;
@@ -256,13 +264,15 @@ async fn bulk_execution_honors_cancellation_before_dispatch() {
             let (flag, gone, id) = (cancel.clone(), first.path.clone(), second.id.clone());
             let service = bulk(&library, move |read, _| {
                 if read == id && !gone.exists() {
-                    flag.store(true, Ordering::SeqCst);
+                    flag.cancel();
                 }
                 true
             })
             .await;
             let approval = approve(&library, &service, &[first, second, third]).await;
-            cancel.store(case == 0, Ordering::SeqCst);
+            if case == 0 {
+                cancel.cancel();
+            }
             run(&service, approval, &cancel).await
         };
         assert!(report.cancelled, "case {case}");
@@ -299,7 +309,7 @@ async fn bulk_execution_is_not_reauthorized_after_a_competing_cancellation() {
     *fault.fault.lock().unwrap() = Some(Fault::AfterSettle(Box::pin(async move {
         other.cancel(cancel).await.unwrap();
     })));
-    let report = run(&service, approval, &AtomicBool::new(false)).await;
+    let report = run(&service, approval, &BulkDeletionCancellation::default()).await;
     assert_eq!(shape(&report), ["completed", "failed", "untouched"]);
     assert_eq!(
         failure(&report, 1),
@@ -322,7 +332,7 @@ async fn interrupted_bulk_deletion_is_recovered_only_explicitly() {
         });
         let service = bulk_over(&library, store).await;
         let approval = approve(&library, &service, &[first, second, third]).await;
-        let report = run(&service, approval, &AtomicBool::new(false)).await;
+        let report = run(&service, approval, &BulkDeletionCancellation::default()).await;
         assert!(second.path.is_file() && third.path.is_file());
         assert_eq!(first.path.is_file(), case == 0);
         assert_eq!(loose(&library).await, 0);
@@ -371,4 +381,66 @@ async fn interrupted_bulk_deletion_is_recovered_only_explicitly() {
         );
         assert!(second.path.is_file() && third.path.is_file());
     }
+}
+
+#[tokio::test]
+async fn bulk_execution_refuses_a_confirmation_that_showed_other_record_details() {
+    let library = Library::new().await;
+    let [first, second, _] = &three(&library).await;
+    let service = bulk(&library, |_, _| true).await;
+    let tamper: [fn(&mut Recording); 7] = [
+        |r| r.source_title.push('x'),
+        |r| r.title_override = Some("another title".into()),
+        |r| r.generated_title = Some("another title".into()),
+        |r| r.created_at.push('x'),
+        |r| r.duration_ms = Some(r.duration_ms.unwrap_or(0) + 1),
+        |r| r.source_key.push('x'),
+        |r| r.source_kind.push('x'),
+    ];
+    for (case, tamper) in tamper.into_iter().enumerate() {
+        let approval = approve(&library, &service, &[first, second]).await;
+        let mut confirmation = confirm(&approval);
+        tamper(&mut confirmation.shown[1].selected);
+        let refusal = service
+            .execute(
+                approval,
+                confirmation,
+                NOW + 1,
+                &BulkDeletionCancellation::default(),
+            )
+            .await
+            .err();
+        assert_eq!(refusal, Some(BulkExecutionRefusal::Mismatched), "{case}");
+        let (_, _, intents, deletions) = counts(&library).await;
+        assert_eq!((intents, deletions, loose(&library).await), (0, 0, 0));
+        assert!(first.path.is_file() && second.path.is_file());
+    }
+}
+
+#[tokio::test]
+async fn bulk_execution_cancelled_during_the_up_front_check_reads_and_deletes_nothing_more() {
+    let library = Library::new().await;
+    let [first, second, third] = &three(&library).await;
+    let cancel = Arc::new(BulkDeletionCancellation::default());
+    let armed = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let (flag, on, seen) = (cancel.clone(), armed.clone(), reads.clone());
+    let service = bulk(&library, move |read, _| {
+        if on.load(Ordering::SeqCst) {
+            seen.lock().unwrap().push(read.to_string());
+            flag.cancel();
+        }
+        true
+    })
+    .await;
+    let approval = approve(&library, &service, &[first, second, third]).await;
+    armed.store(true, Ordering::SeqCst);
+    let report = run(&service, approval, &cancel).await;
+    assert!(report.cancelled && report.unretired.is_empty());
+    assert_eq!(shape(&report), ["untouched"; 3]);
+    let reads = reads.lock().unwrap().clone();
+    assert!(!reads.is_empty() && reads.iter().all(|read| read == &first.id));
+    let (_, _, intents, deletions) = counts(&library).await;
+    assert_eq!((intents, deletions, loose(&library).await), (0, 0, 0));
+    assert!(first.path.is_file() && second.path.is_file() && third.path.is_file());
 }
