@@ -282,11 +282,13 @@ impl Workbench {
         teaching: TeachingOutcome,
         cx: &mut Context<Self>,
     ) {
-        if let Some(Note::Named { result, .. }) =
-            self.naming.notes.get(&(recording.clone(), segment))
-            && result.correction_id == decision
-            && matches!(result.teaching, TeachingOutcome::Retryable { .. })
-        {
+        let retryable = matches!(
+            self.naming.notes.get(&(recording.clone(), segment)),
+            Some(Note::Named { result, .. })
+                if result.correction_id == decision
+                    && matches!(result.teaching, TeachingOutcome::Retryable { .. })
+        );
+        if retryable {
             for ((owner, _), note) in &mut self.naming.notes {
                 if owner == &recording
                     && let Note::Named { result, .. } = note

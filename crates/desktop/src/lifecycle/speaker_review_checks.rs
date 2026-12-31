@@ -1294,6 +1294,91 @@ fn open_voices_with(
     app
 }
 
+/// Two adjacent 2-second turns and a separate 4-second turn, all on one
+/// disposable source and covered by one detected voice. No model or device is
+/// used. Embedding fails while `unavailable` is set.
+fn open_short_voices(unavailable: Arc<std::sync::atomic::AtomicBool>) -> Opened {
+    use jesinia_application::processing::RunWrites;
+    use jesinia_domain::{
+        AudioTrack, ProcessingRun, SpeakerInterval, TrackKind, TranscriptSegment,
+    };
+    let fixture = tempfile::tempdir().unwrap();
+    let audio = fixture.path().join("voice.synthetic");
+    std::fs::write(&audio, b"disposable synthetic audio").unwrap();
+    let mut bundle = transcript(ID, 3);
+    bundle.recording.duration_ms = Some(60_000);
+    bundle.tracks = vec![AudioTrack {
+        id: "voice".into(),
+        recording_id: ID.into(),
+        kind: TrackKind::System,
+        path: audio.display().to_string(),
+        start_offset_ms: Some(0),
+        sample_rate: Some(16000),
+        duration_ms: Some(60_000),
+        available: true,
+        size_bytes: None,
+        modified_unix_ms: None,
+        provenance: serde_json::json!({}),
+    }];
+    bundle.segments = bundle
+        .segments
+        .into_iter()
+        .zip([(4_000, 6_000), (6_500, 8_500), (12_000, 16_000)])
+        .map(|(segment, (start, end))| TranscriptSegment {
+            track_id: Some("voice".into()),
+            speaker_claim: None,
+            start_ms: Some(start),
+            end_ms: Some(end),
+            evidence: serde_json::json!({"local_start_ms": start, "local_end_ms": end}),
+            ..segment
+        })
+        .collect();
+    let voices = Arc::new(FakeVoices { unavailable });
+    crate::TEST_VOICE.set(Some(crate::TestVoice {
+        player: voices.clone(),
+        screener: voices.clone(),
+        embeddings: voices.clone(),
+        models: voices,
+    }));
+    let mut app = open_with_people(fixture, bundle, &[("alex", "Alex"), ("sam", "Sam")], None);
+    let runtime = app.cx.update(|cx| app.view.read(cx).runtime.clone());
+    runtime.block_on(async {
+        let path = app.fixture.path().join("jesinia.db");
+        let store = SqliteStore::new(open_existing(&path).await.unwrap());
+        let mut run = ProcessingRun {
+            id: "speakers-voice".into(),
+            recording_id: ID.into(),
+            kind: "diarization".into(),
+            model: "synthetic".into(),
+            model_revision: "1".into(),
+            status: "running".into(),
+            started_at: "2026-01-02".into(),
+            completed_at: None,
+            configuration: serde_json::json!({"track": {"id": "voice"}, "request": {}}),
+            result: serde_json::json!({}),
+            error: None,
+        };
+        store.start(&run).await.unwrap();
+        let intervals = vec![SpeakerInterval {
+            start_ms: 3_000,
+            end_ms: 60_000,
+            speaker: "a".into(),
+            track_id: Some("voice".into()),
+        }];
+        run.status = "completed".into();
+        run.result = serde_json::json!({ "intervals": intervals });
+        store.finish(&run, &[]).await.unwrap();
+    });
+    app.cx.update(|cx| {
+        app.view
+            .update(cx, |view, cx| view.open_recording(ID.into(), cx))
+    });
+    app.settle();
+    app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
+    app.click("speaker-review-view");
+    app
+}
+
 /// Runs a pass by click and returns what was saved.
 fn reidentify(app: &mut Opened) -> jesinia_application::speakers::SavedRematchPass {
     app.click("rematch-start");
@@ -1976,6 +2061,87 @@ fn a_batch_names_only_the_picks_and_keeps_what_was_not_saved_for_retry() {
     drafting(&app);
     app.click("review-back-to-queue");
     assert!(!app.shown("batch-summary"));
+}
+
+#[test]
+fn a_joined_retry_from_either_row_updates_the_group_and_counts_one_example() {
+    use jesinia_application::speakers::SpeakerQueries;
+    for retry_row in 0..=1 {
+        let unavailable = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut app = open_short_voices(unavailable.clone());
+        let held = |app: &Opened, row: usize| {
+            app.cx
+                .update(|cx| app.view.read(cx).naming.held(ID, &format!("row-{row}")))
+        };
+        let summary = |app: &Opened| {
+            app.cx.update(|cx| {
+                app.view
+                    .read(cx)
+                    .batch_summary_text(ID)
+                    .expect("the batch keeps its summary")
+            })
+        };
+        let examples = |app: &Opened| {
+            let runtime = app.cx.update(|cx| app.view.read(cx).runtime.clone());
+            runtime.block_on(async {
+                let path = app.fixture.path().join("jesinia.db");
+                let store = SqliteStore::new(open_existing(&path).await.unwrap());
+                store.examples(None).await.unwrap()
+            })
+        };
+
+        // An unrelated turn on the same recording already has its own retry.
+        app.click("review-identify-row-2");
+        app.click("assign-row-2-alex");
+        app.settle();
+        let unrelated = held(&app, 2).expect("the unrelated turn keeps its note");
+        assert!(unrelated.contains("Teaching didn't finish"));
+        assert!(app.shown("retry-teaching-row-2"));
+        app.click("review-identify-row-2");
+        app.settle();
+
+        // Name the adjacent pair together while teaching fails for both.
+        app.click("review-select-row-0");
+        app.click("review-select-row-1");
+        app.click("review-selection");
+        app.click("batch-person-alex");
+        let commit = leak(format!(
+            "batch-commit-{}",
+            app.cx
+                .update(|cx| app.view.read(cx).batch_naming.armed_choice())
+                .expect("the person is armed")
+        ));
+        app.click(commit);
+        app.settle();
+        assert_eq!(summary(&app), "2 named · 2 with teaching to retry");
+        assert_eq!(held(&app, 0), held(&app, 1));
+        assert!(app.shown("retry-teaching-row-0"));
+        assert!(app.shown("retry-teaching-row-1"));
+        assert!(examples(&app).is_empty());
+
+        // Retrying from either row saves one shared example for both.
+        unavailable.store(false, std::sync::atomic::Ordering::SeqCst);
+        app.click(leak(format!("retry-teaching-row-{retry_row}")));
+        app.settle();
+        assert_eq!(
+            held(&app, 0).as_deref(),
+            Some("Named Alex. Voice example saved.")
+        );
+        assert_eq!(held(&app, 1), held(&app, 0));
+        assert!(!app.shown("retry-teaching-row-0"));
+        assert!(!app.shown("retry-teaching-row-1"));
+        assert_eq!(summary(&app), "2 named · 1 voice example");
+        assert_eq!(held(&app, 2).as_deref(), Some(unrelated.as_str()));
+        let saved = examples(&app);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].profile_id, "alex");
+        assert_eq!(saved[0].recording_id, ID);
+
+        // The unrelated row still offers its own retry.
+        app.click("review-back-to-queue");
+        assert!(app.shown("naming-note-2"));
+        assert!(app.shown("retry-teaching-row-2"));
+    }
 }
 
 #[test]

@@ -356,6 +356,17 @@ impl Workbench {
         summary
     }
 
+    /// The summary shown for the last batch on this recording.
+    #[cfg(test)]
+    pub(super) fn batch_summary_text(&self, recording: &str) -> Option<String> {
+        let done = self
+            .batch_naming
+            .done
+            .as_ref()
+            .filter(|done| done.recording == recording)?;
+        Some(self.batch_summary(done))
+    }
+
     /// Progress, the choice of person and the last result for the picks.
     pub(super) fn batch_panel(&self, recording: &str, cx: &mut Context<Self>) -> Stateful<Div> {
         let batch = &self.batch_naming;
