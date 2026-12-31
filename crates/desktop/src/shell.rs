@@ -48,6 +48,7 @@ impl Workbench {
         self.revealed_segment = None;
         self.source_label.dismiss_confirmation();
         self.source_label_history.dismiss_review();
+        self.leave_voice_audition(cx);
         self.dismiss_transcript_overlay();
         if matches!(self.confirm_action, Some(ConfirmAction::TeachVoice(_))) {
             self.confirm_action = None;
@@ -741,6 +742,7 @@ impl Workbench {
         let anchor = self.reader_anchor();
         self.reader_matches = d.matching(&self.transcript_query);
         self.source_label.detail_changed(&d);
+        self.voice_samples.detail_changed(&d);
         self.source_label_history.detail_changed(&d);
         self.detail = Some(d);
         self.reset_reader_rows(false);

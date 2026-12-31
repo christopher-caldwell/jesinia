@@ -1505,6 +1505,7 @@ impl Workbench {
                     this.recording_tab = tab;
                     this.source_label.dismiss_confirmation();
                     this.source_label_history.dismiss_review();
+                    this.leave_voice_audition(cx);
                     this.dismiss_transcript_overlay();
                     if tab == RecordingTab::Preview
                         && let Some(id) = this.requested_recording.clone()
@@ -2312,6 +2313,7 @@ impl Workbench {
                         this.reset_playback_position(window, cx);
                         this.source_label.close();
                         this.source_label_history.close();
+                        this.close_voice_samples(cx);
                     }
                     this.selected_track = Some(id.clone());
                     this.cluster_review = None;

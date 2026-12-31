@@ -413,6 +413,7 @@ impl Workbench {
         self.requested_recording = None;
         self.source_label.close();
         self.source_label_history.close();
+        self.voice_samples.close();
         self.detail = None;
         self.editing_segment = None;
         self.editing_title = false;

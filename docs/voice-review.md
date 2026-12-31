@@ -122,7 +122,27 @@ those records again too; it still needs its own explicit confirmation.
 Ordinary manual teaching is unchanged. It still accepts a turn the user picks in
 the transcript, without screening or the overlap rules above.
 
-Later: 21c2 adds the verification and removal screens.
+## Desktop review (21c2)
+
+In Audio & sources, each saved person label under Saved source labels offers
+Review voice samples. The person is the one that label names. The panel lists
+the screened clips with their recording times and words, with Play clip, Skip
+and a save button that states the person is speaking alone. Save stays disabled
+until that clip has played to the end, and saves only that clip.
+
+At most one audition is held. Another playback, a stopped or failed clip, a
+skip, a save, leaving the tab, area, source or recording, closing the panel,
+changed records, and added or removed examples all drop it, and a result that
+arrives afterwards is ignored. Examples are removed with the existing People
+controls; an open panel then screens again and needs a new listen.
+
+Only the spread of samples screening chose is offered; skipping one does not
+bring in a replacement. There is no group enrollment and nothing saves on its
+own.
+
+Desktop checks use a synthetic label, player, level screener and embedding
+model. Nothing was played, and the panel has not been reviewed by a person on
+screen.
 
 ## Verification
 

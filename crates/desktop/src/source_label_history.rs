@@ -206,7 +206,9 @@ impl Workbench {
         let recording = detail.recording.id.clone();
         if self.source_label_history.is_open_for(&recording, &track) {
             self.source_label_history.close();
+            self.close_voice_samples(cx);
         } else {
+            self.close_voice_samples(cx);
             self.source_label_history.open_for(recording, track);
             self.refresh_source_label_history(cx);
         }
@@ -538,6 +540,32 @@ impl Workbench {
                     )),
                     blocker,
                 )));
+            }
+            if let SourceLabelBatchTarget::Person { name: Some(name) } = &batch.target {
+                let showing = self.voice_samples.is_open_for(&batch.batch_id);
+                let (id, track, name) = (batch.batch_id.clone(), open.track.clone(), name.clone());
+                let selector = format!("label-voice-{number}");
+                card = card.child(
+                    div().flex().flex_wrap().child(gated(
+                        selector.clone(),
+                        button(
+                            selector,
+                            if showing {
+                                "Close voice samples"
+                            } else {
+                                "Review voice samples"
+                            },
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_voice_samples(track.clone(), id.clone(), name.clone(), cx);
+                            cx.notify();
+                        })),
+                        (!showing).then(|| self.busy_blocker()).flatten(),
+                    )),
+                );
+                if showing {
+                    card = card.children(self.voice_sample_panel(detail, cx));
+                }
             }
             panel = panel.child(card);
         }
