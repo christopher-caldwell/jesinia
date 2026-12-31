@@ -4,8 +4,10 @@
 //! its own.
 use super::*;
 use crate::library::time_label;
+use gpui_base::ElementExt as _;
 use jesinia_domain::corrections::SpeakerOverride;
 use std::{
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     rc::Rc,
 };
@@ -102,6 +104,14 @@ pub(super) struct ReviewAnchor {
     offset: Pixels,
 }
 
+/// One focusable control in a review row, with the bounds last painted.
+#[derive(Clone)]
+pub(super) struct ReviewControl {
+    pub(super) selector: String,
+    pub(super) focus: FocusHandle,
+    pub(super) bounds: Rc<Cell<Bounds<Pixels>>>,
+}
+
 pub(super) struct SpeakerReview {
     pub(super) filter: ReviewFilter,
     /// Only this audio source, when chosen.
@@ -112,7 +122,7 @@ pub(super) struct SpeakerReview {
     suggestions: Rc<HashMap<String, PendingSuggestion>>,
     pub(super) list: ListState,
     /// Each shown row's controls, to bring the focused one into view.
-    pub(super) row_focus: HashMap<String, FocusHandle>,
+    pub(super) row_controls: RefCell<HashMap<String, Vec<ReviewControl>>>,
     /// The row "Next" last moved to.
     pub(super) current: Option<String>,
     /// A just rejected or restored row, shown until the filter changes.
@@ -142,7 +152,7 @@ impl SpeakerReview {
             counts: [0; 7],
             suggestions: Default::default(),
             list: ListState::new(0, ListAlignment::Top, px(300.)),
-            row_focus: Default::default(),
+            row_controls: Default::default(),
             current: None,
             kept: None,
             entry: None,
@@ -161,7 +171,7 @@ impl SpeakerReview {
         self.counts = [0; 7];
         self.suggestions = Default::default();
         self.list.reset(0);
-        self.row_focus.clear();
+        self.row_controls.get_mut().clear();
         self.current = None;
         self.kept = None;
         self.entry = None;
@@ -619,13 +629,9 @@ impl Workbench {
                     let Some(&index) = rows.get(i) else {
                         return div().into_any_element();
                     };
-                    let Some(segment) = detail.segments.get(index) else {
+                    if detail.segments.get(index).is_none() {
                         return div().into_any_element();
-                    };
-                    this.speaker_review
-                        .row_focus
-                        .entry(segment.id.clone())
-                        .or_insert_with(|| cx.focus_handle());
+                    }
                     div()
                         .w_full()
                         .px_5()
@@ -690,39 +696,85 @@ impl Workbench {
             )
     }
 
+    /// A row control keeps its focus handle and painted bounds, so Tab can
+    /// bring the actual focused button into view even on a tall row.
+    pub(super) fn review_control(
+        &self,
+        segment: &str,
+        selector: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) -> ReviewControl {
+        let selector = selector.into();
+        let mut rows = self.speaker_review.row_controls.borrow_mut();
+        let controls = rows.entry(segment.to_owned()).or_default();
+        if let Some(control) = controls.iter().find(|control| control.selector == selector) {
+            return control.clone();
+        }
+        let control = ReviewControl {
+            selector,
+            focus: cx.focus_handle(),
+            bounds: Rc::new(Cell::new(Bounds::default())),
+        };
+        controls.push(control.clone());
+        control
+    }
+
+    pub(super) fn tracked_review_control(control: &ReviewControl, button: Button) -> Button {
+        let bounds = control.bounds.clone();
+        button
+            .track_focus(&control.focus)
+            .on_prepaint(move |rect, _, _| bounds.set(rect))
+    }
+
     /// Tab can move to a row's controls while they are outside the list.
     pub(super) fn reveal_focused_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.showing_review() {
             return;
         }
-        let review = &self.speaker_review;
-        let Some(detail) = &self.detail else {
+        let Some(focused) = window.focused(cx) else {
             return;
         };
-        let Some(item) = review.rows.iter().position(|&index| {
-            detail
-                .segments
-                .get(index)
-                .and_then(|segment| review.row_focus.get(&segment.id))
-                .is_some_and(|handle| handle.contains_focused(window, cx))
+        let Some((segment, bounds)) = ({
+            let controls = self.speaker_review.row_controls.borrow();
+            controls.iter().find_map(|(segment, controls)| {
+                controls
+                    .iter()
+                    .find(|control| control.focus == focused)
+                    .map(|control| (segment.clone(), control.bounds.get()))
+            })
         }) else {
             return;
         };
-        let view = review.list.viewport_bounds();
-        // The controls end the row, so its bottom edge is what has to show.
-        let shown = review.list.bounds_for_item(item).is_some_and(|row| {
-            row.bottom() <= view.bottom() + px(1.) && row.bottom() >= view.top() + px(40.)
+        let shown = self.detail.as_ref().is_some_and(|detail| {
+            self.speaker_review.rows.iter().any(|&index| {
+                detail
+                    .segments
+                    .get(index)
+                    .is_some_and(|item| item.id == segment)
+            })
         });
-        if shown {
+        if !shown || bounds.size.height <= px(0.) {
             return;
         }
-        review.list.scroll_to(ListOffset {
-            item_ix: item + 1,
-            offset_in_item: px(0.),
-        });
-        review.list.scroll_by(-view.size.height);
-        self.suspend_playback_follow(cx);
-        cx.notify();
+        let view = self.speaker_review.list.viewport_bounds();
+        if view.size.height <= px(0.) {
+            return;
+        }
+        let margin = px(4.);
+        let top = view.top() + margin;
+        let bottom = (view.bottom() - margin).max(top);
+        let delta = if bounds.top() < top {
+            bounds.top() - top
+        } else if bounds.bottom() > bottom {
+            bounds.bottom() - bottom
+        } else {
+            return;
+        };
+        if delta != px(0.) {
+            self.speaker_review.list.scroll_by(delta);
+            self.suspend_playback_follow(cx);
+            cx.notify();
+        }
     }
 
     fn review_queue_row(
@@ -777,66 +829,69 @@ impl Workbench {
         } else {
             "Identify speaker"
         };
-        let actions = div()
-            .when_some(self.speaker_review.row_focus.get(&id), |actions, focus| {
-                actions.track_focus(focus)
-            })
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(gated(
-                format!("review-select-{id}"),
-                choice(
-                    format!("review-select-{id}"),
-                    match (selected, selected_only) {
-                        (true, true) => "Remove",
-                        (true, false) => "Selected ✓",
-                        (false, _) => "Select",
-                    },
-                    selected,
-                )
-                .accessibility_label(if selected {
-                    "Remove this segment from the selection"
+        let mut actions = div().flex().flex_wrap().items_center().gap_2();
+        let select_selector = format!("review-select-{id}");
+        let select_control = self.review_control(&id, select_selector.clone(), cx);
+        let select_action = choice(
+            select_selector.clone(),
+            match (selected, selected_only) {
+                (true, true) => "Remove",
+                (true, false) => "Selected ✓",
+                (false, _) => "Select",
+            },
+            selected,
+        )
+        .accessibility_label(if selected {
+            "Remove this segment from the selection"
+        } else {
+            "Add this segment to the selection"
+        })
+        .on_click(cx.listener(move |this, _, _, cx| this.toggle_selected(&select_id, cx)));
+        actions = actions.child(gated(
+            select_selector,
+            Self::tracked_review_control(&select_control, select_action),
+            None,
+        ));
+        // The open editor has its own playback control.
+        if !editing {
+            let play_selector = format!("review-play-{id}");
+            let play_control = self.review_control(&id, play_selector.clone(), cx);
+            actions = actions.child(self.segment_playback_control(
+                detail,
+                segment,
+                play_selector,
+                Some(&play_control),
+                cx,
+            ));
+        }
+        let identify_selector = format!("review-identify-{id}");
+        let identify_control = self.review_control(&id, identify_selector.clone(), cx);
+        let identify_action = button(identify_selector.clone(), identify).on_click(cx.listener(
+            move |this, _, window, cx| {
+                if this.editing_segment.as_deref() == Some(identify_id.as_str()) {
+                    this.close_segment_editor(cx);
                 } else {
-                    "Add this segment to the selection"
-                })
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle_selected(&select_id, cx))),
+                    this.open_segment_editor(&identify_id, &identify_words, window, cx);
+                }
+            },
+        ));
+        actions = actions.child(gated(
+            identify_selector,
+            Self::tracked_review_control(&identify_control, identify_action),
+            None,
+        ));
+        if has_next {
+            let next_selector = format!("review-next-{id}");
+            let next_control = self.review_control(&id, next_selector.clone(), cx);
+            let next_action = quiet(next_selector.clone(), "Next")
+                .accessibility_label("Go to the next segment in this review")
+                .on_click(cx.listener(move |this, _, _, cx| this.review_next(&next_id, cx)));
+            actions = actions.child(gated(
+                next_selector,
+                Self::tracked_review_control(&next_control, next_action),
                 None,
-            ))
-            // The open editor has its own playback control.
-            .when(!editing, |actions| {
-                actions.child(self.segment_playback_control(
-                    detail,
-                    segment,
-                    format!("review-play-{id}"),
-                    cx,
-                ))
-            })
-            .child(gated(
-                format!("review-identify-{id}"),
-                button(format!("review-identify-{id}"), identify).on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        if this.editing_segment.as_deref() == Some(identify_id.as_str()) {
-                            this.close_segment_editor(cx);
-                        } else {
-                            this.open_segment_editor(&identify_id, &identify_words, window, cx);
-                        }
-                    },
-                )),
-                None,
-            ))
-            .when(has_next, |actions| {
-                actions.child(gated(
-                    format!("review-next-{id}"),
-                    quiet(format!("review-next-{id}"), "Next")
-                        .accessibility_label("Go to the next segment in this review")
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.review_next(&next_id, cx)),
-                        ),
-                    None,
-                ))
-            });
+            ));
+        }
         div()
             .debug_selector(move || format!("review-row-{index}"))
             .w_full()
@@ -917,10 +972,11 @@ impl Workbench {
                             self.named_with_me(&suggestion.profile, &suggestion.name)
                         )))
                     })
-                    .child(gated(
-                        format!("review-suggested-{id}"),
-                        button(
-                            format!("review-suggested-{id}"),
+                    .child({
+                        let selector = format!("review-suggested-{id}");
+                        let control = self.review_control(&id, selector.clone(), cx);
+                        let action = button(
+                            selector.clone(),
                             if live {
                                 "Review saved comparison"
                             } else {
@@ -929,9 +985,13 @@ impl Workbench {
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.review_from_transcript(review_id.clone(), cx)
-                        })),
-                        None,
-                    ))
+                        }));
+                        gated(
+                            selector,
+                            Self::tracked_review_control(&control, action),
+                            None,
+                        )
+                    })
             }))
             .child(actions)
             .children(self.naming_note(detail, &segment.id, index, cx))
