@@ -282,19 +282,35 @@ pub struct SpeakerIntervalSelection {
     /// Sources whose selected run covers the whole source.
     pub analyzed_tracks: std::collections::BTreeSet<String>,
 }
-/// Choose intervals from completed runs, given in the order they were recorded.
-pub fn select_speaker_intervals(d: &RecordingDetail) -> SpeakerIntervalSelection {
-    let mut latest = std::collections::BTreeMap::<String, (bool, Vec<SpeakerInterval>)>::new();
-    for run in d
-        .runs
-        .iter()
-        .filter(|r| r.kind == "diarization" && r.status == "completed")
-    {
+/// The speaker-detection run that currently speaks for one source.
+pub(crate) struct SpeakerRun<'a> {
+    pub run: &'a ProcessingRun,
+    /// False for a bounded run, which may be shown but never counts as full.
+    pub full: bool,
+    pub intervals: Vec<SpeakerInterval>,
+}
+/// The one run selection shared by displayed attribution and enrollment
+/// candidates, keyed by source. Completed runs are read in recorded order; a run
+/// made for a transcript that is not Current is skipped, and a bounded run never
+/// replaces a full-source one. `only` names an analysis's own runs, which may
+/// preview a transcript that has not become Current.
+pub(crate) fn current_speaker_runs<'a>(
+    d: &'a RecordingDetail,
+    only: Option<&[String]>,
+) -> std::collections::BTreeMap<String, SpeakerRun<'a>> {
+    let mut latest = std::collections::BTreeMap::<String, SpeakerRun<'a>>::new();
+    for run in d.runs.iter().filter(|r| {
+        r.kind == "diarization"
+            && r.status == "completed"
+            && only.is_none_or(|ids| ids.contains(&r.id))
+    }) {
         let track = run.configuration["track"]["id"]
             .as_str()
             .unwrap_or("unknown")
             .to_owned();
-        if let Some(transcription) = run.configuration["attribution_transcription_run_id"].as_str()
+        if only.is_none()
+            && let Some(transcription) =
+                run.configuration["attribution_transcription_run_id"].as_str()
             && !d.segments.iter().any(|segment| {
                 segment.run_id == transcription && segment.track_id.as_deref() == Some(&track)
             })
@@ -304,22 +320,34 @@ pub fn select_speaker_intervals(d: &RecordingDetail) -> SpeakerIntervalSelection
         let full = covers_full_source(run, &d.runs);
         if latest
             .get(&track)
-            .is_some_and(|(current, _)| *current && !full)
+            .is_some_and(|current| current.full && !full)
         {
             continue;
         }
         if let Ok(intervals) = serde_json::from_value(run.result["intervals"].clone()) {
-            latest.insert(track, (full, intervals));
+            latest.insert(
+                track,
+                SpeakerRun {
+                    run,
+                    full,
+                    intervals,
+                },
+            );
         }
     }
+    latest
+}
+/// Choose intervals from completed runs, given in the order they were recorded.
+pub fn select_speaker_intervals(d: &RecordingDetail) -> SpeakerIntervalSelection {
+    let latest = current_speaker_runs(d, None);
     let analyzed_tracks = latest
         .iter()
-        .filter(|(_, (full, _))| *full)
+        .filter(|(_, selected)| selected.full)
         .map(|(track, _)| track.clone())
         .collect::<std::collections::BTreeSet<_>>();
     let intervals = latest
         .into_values()
-        .flat_map(|(_, intervals)| intervals)
+        .flat_map(|selected| selected.intervals)
         .collect::<Vec<_>>();
     SpeakerIntervalSelection {
         intervals,

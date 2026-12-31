@@ -378,6 +378,101 @@ async fn teaching_from_a_current_assigned_turn_requires_exact_reviewed_audio() {
     assert_eq!(service.examples(Some(&person.id)).await.unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn teaching_and_candidates_judge_the_same_run_the_reader_shows() {
+    use jesinia_application::{LibraryService, speakers::*};
+    use std::sync::Arc;
+
+    let (tmp, store) = database().await;
+    let mut fixture = bundle();
+    fixture.tracks[0].available = true;
+    fixture.segments[0].track_id = Some("track".into());
+    fixture.segments[0].start_ms = Some(4000);
+    fixture.segments[0].end_ms = Some(8400);
+    store.import(&fixture).await.unwrap();
+    let store = Arc::new(store);
+    let service = SpeakerService::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        Arc::new(FixtureEngine),
+        Arc::new(FixtureModels),
+        store.clone(),
+        Arc::new(
+            jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
+                &tmp.path().join("test.db"),
+            ),
+        ),
+    );
+    let library = LibraryService::new(store.clone(), store.clone(), Arc::new(NoRecordingSource));
+    let diarize = async |id: &str, request: serde_json::Value, speakers: &[&str]| {
+        let intervals = speakers
+            .iter()
+            .map(|speaker| {
+                json!({"start_ms":3000,"end_ms":10000,"speaker":speaker,"track_id":"track"})
+            })
+            .collect::<Vec<_>>();
+        let mut run = ProcessingRun {
+            id: id.into(),
+            recording_id: "r".into(),
+            kind: "diarization".into(),
+            model: "test".into(),
+            model_revision: "1".into(),
+            status: "running".into(),
+            started_at: "now".into(),
+            completed_at: None,
+            configuration: json!({"track":{"id":"track"},"request":request}),
+            result: json!({}),
+            error: None,
+        };
+        store.start(&run).await.unwrap();
+        run.status = "completed".into();
+        run.result = json!({"intervals":intervals});
+        store.finish(&run, &[]).await.unwrap();
+    };
+    let person = service.create("Public fixture").await.unwrap();
+    service
+        .correct(CorrectSegmentInput {
+            segment_id: "segment".into(),
+            profile_id: Some(person.id.clone()),
+            text: None,
+            action: "assign".into(),
+        })
+        .await
+        .unwrap();
+
+    // Bounded analysis is shown but offers no candidate to teach from.
+    diarize("bounded", json!({"start_ms":0,"duration_ms":10000}), &["a"]).await;
+    assert!(service.candidates("r").await.unwrap().is_empty());
+    let shown = library.show("r").await.unwrap();
+    assert_eq!(shown.attributions[0].anonymous_speakers, ["a"]);
+    let input = TeachSpeakerTurnInput {
+        segment_id: "segment".into(),
+        profile_id: person.id.clone(),
+        clip: shown.reviewed_voice_clip(&shown.segments[0]).unwrap(),
+        confirmed: true,
+    };
+
+    // Overlap published after the clip was reviewed blocks teaching it.
+    diarize("overlap", json!({}), &["a", "b"]).await;
+    let shown = library.show("r").await.unwrap();
+    assert!(shown.reviewed_voice_clip(&shown.segments[0]).is_err());
+    assert!(matches!(
+        service.teach_turn(input.clone()).await,
+        Err(TeachSpeakerTurnError::Invalid(_))
+    ));
+    assert!(service.examples(Some(&person.id)).await.unwrap().is_empty());
+
+    // A newer bounded run cannot hide the full-source overlap.
+    diarize("narrow", json!({"start_ms":0,"duration_ms":10000}), &["a"]).await;
+    assert!(service.teach_turn(input.clone()).await.is_err());
+
+    diarize("full", json!({}), &["a"]).await;
+    assert_eq!(service.candidates("r").await.unwrap()[0].run_id, "full");
+    service.teach_turn(input).await.unwrap();
+    assert_eq!(service.examples(Some(&person.id)).await.unwrap().len(), 1);
+}
+
 #[async_trait::async_trait]
 impl jesinia_application::processing::SpeechProcessing for FixtureEngine {
     async fn process(

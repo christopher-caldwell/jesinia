@@ -60,3 +60,13 @@ The same commands with a build of `635236f` should give identical `state`, `anon
 - Any coinciding time between two voices counts as overlap, as before.
 - Segment timing cannot place individual words within a turn.
 - Not exercised: visual review in the running app.
+
+## Teaching and candidates use the shown run
+
+Displayed attribution and enrollment candidates share one run selection per source: completed runs in recorded order, skipping a run made for a transcript that is not Current, and never letting a bounded run replace a full-source one.
+
+- Candidates come only from a full-source run. A source with only bounded analysis still shows it in the reader but offers no candidate. An analysis preview compares voices from its own full-source runs even before its transcript becomes Current.
+- Teaching a turn rechecks the clip against the shown attribution, before and after the voice embedding is computed. Multiple or overlapping voices in the shown run block it, including when that run is bounded.
+- Teaching does not require speaker detection. A turn with no analysis, or only bounded analysis, can be taught from an explicit assignment and confirmation; the missing analysis is never read as evidence that one person speaks.
+- Not yet covered: a correction, transcript selection or new run that lands between the last recheck and the write. Only the source track is compared inside the write transaction.
+- Cluster inspection keeps its own run choice and does not skip runs for a replaced transcript.

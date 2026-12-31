@@ -85,3 +85,47 @@ fn silence_is_only_claimed_for_fully_analyzed_sources() {
         [OneVoice, NoSpeech, OneVoice, NotAnalyzed, NotAnalyzed]
     );
 }
+#[test]
+fn one_run_selection_skips_stale_runs_and_marks_bounded_ones() {
+    let diarization = |id: &str, track: &str, duration: Value, transcript: Option<&str>| {
+        let mut r = run(
+            id,
+            json!({"track":{"id":track},"request":{"start_ms":0,"duration_ms":duration},
+                "attribution_transcription_run_id":transcript}),
+        );
+        r.result = json!({"intervals":[]});
+        r
+    };
+    let mut detail: RecordingDetail = serde_json::from_value(json!({
+        "recording":{"id":"r","source_key":"k","source_kind":"meeting","source_title":"t",
+            "title_override":null,"generated_title":null,"created_at":"","duration_ms":null,"metadata":{}},
+        "tracks":[],"runs":[],"corrections":[],"attributions":[],"word_attributions":[],
+        "unmapped_corrected_segments":[],
+        "segments":[{"id":"s","recording_id":"r","run_id":"asr","track_id":"a","ordinal":0,
+            "start_ms":0,"end_ms":1000,"text":"words","speaker_claim":null,"evidence":{}}]
+    }))
+    .unwrap();
+    detail.runs = vec![
+        diarization("full", "a", Value::Null, Some("asr")),
+        diarization("bounded", "a", json!(1000), Some("asr")),
+        diarization("stale", "a", Value::Null, Some("replaced")),
+        diarization("only-bounded", "b", json!(1000), None),
+    ];
+    let chosen = |only: Option<&[String]>| {
+        current_speaker_runs(&detail, only)
+            .into_values()
+            .map(|selected| (selected.run.id.clone(), selected.full))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        chosen(None),
+        [("full".into(), true), ("only-bounded".into(), false)]
+    );
+    // An analysis may preview its own unpublished transcript, but naming a run
+    // never turns bounded analysis into full analysis.
+    assert_eq!(chosen(Some(&["stale".into()])), [("stale".into(), true)]);
+    assert_eq!(
+        chosen(Some(&["bounded".into()])),
+        [("bounded".into(), false)]
+    );
+}

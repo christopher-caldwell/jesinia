@@ -194,13 +194,16 @@ impl SpeakerService {
     ) -> Result<(), EnrollSpeakerError> {
         use jesinia_domain::corrections::{SpeakerOverride, resolve};
 
-        let detail = self
+        let mut detail = self
             .library
             .detail(&input.clip.interval.recording_id)
             .await?
             .ok_or_else(|| {
                 EnrollSpeakerError::Conflict("Reopen the recording and review the turn".into())
             })?;
+        // The query returns retained records only. Judge the clip against the
+        // same attribution the reader shows.
+        crate::attribute_speakers(&mut detail);
         let segment = detail
             .segments
             .iter()

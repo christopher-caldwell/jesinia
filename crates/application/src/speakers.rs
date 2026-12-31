@@ -408,37 +408,21 @@ impl SpeakerService {
             .detail(recording_id)
             .await?
             .ok_or_else(|| EnrollmentCandidatesError::NotFound(recording_id.into()))?;
-        let mut latest = std::collections::BTreeMap::<String, (bool, &ProcessingRun)>::new();
-        for r in d.runs.iter().filter(|r| {
-            r.kind == "diarization"
-                && r.status == "completed"
-                && run_ids.is_none_or(|ids| ids.contains(&r.id))
-        }) {
-            if let Some(track) = r.configuration["track"]["id"].as_str() {
-                // Explicitly selected runs are honored; otherwise a bounded run
-                // never replaces a full-source run for the same track.
-                let full = run_ids.is_some() || crate::covers_full_source(r, &d.runs);
-                if latest
-                    .get(track)
-                    .is_some_and(|(current, _)| *current && !full)
-                {
-                    continue;
-                }
-                latest.insert(track.to_owned(), (full, r));
-            }
-        }
         let mut selected =
             std::collections::BTreeMap::<(String, String), EnrollmentCandidate>::new();
-        for (track_id, (_, run)) in latest {
+        // Candidates feed teaching, so only full-source analysis offers them.
+        for (track_id, speaker_run) in crate::current_speaker_runs(&d, run_ids) {
+            if !speaker_run.full {
+                continue;
+            }
+            let run = speaker_run.run;
             let Some(track) = d.tracks.iter().find(|t| t.id == track_id && t.available) else {
                 continue;
             };
             let Some(offset) = track.meeting_offset_ms() else {
                 continue;
             };
-            let intervals: Vec<SpeakerInterval> =
-                serde_json::from_value(run.result["intervals"].clone())
-                    .map_err(|e| EnrollmentCandidatesError::Embedding(CapabilityError::new(e)))?;
+            let intervals = &speaker_run.intervals;
             for (ordinal, i) in intervals.iter().enumerate() {
                 if i.end_ms - i.start_ms < 4000 {
                     continue;
