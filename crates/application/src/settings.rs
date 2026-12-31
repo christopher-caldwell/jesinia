@@ -1,5 +1,8 @@
 use super::*;
-use jesinia_domain::gestures::Shortcut;
+use jesinia_domain::{
+    gestures::Shortcut,
+    recognition::{AnalysisModel, MatchPolicy, RecognitionConfig},
+};
 operation_error!(ListPromptsError,sources{Persistence:PersistenceError=>"persistence"},values{});
 operation_error!(SavePromptError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence"},values{});
 operation_error!(RevokePromptError,sources{Persistence:PersistenceError=>"persistence"},values{NotFound=>"not_found"});
@@ -151,6 +154,74 @@ pub trait AudioPreferencesWrites: Send + Sync {
         &self,
         preferences: &AudioPreferences,
     ) -> Result<(), PersistenceError>;
+}
+/// Explicit values the user chose. Nothing here has a default.
+#[derive(Debug, Clone)]
+pub struct EnableMeetingRecognitionInput {
+    pub policy: MatchPolicy,
+    pub single_candidate_minimum_score: Option<f64>,
+}
+operation_error!(EnableMeetingRecognitionError,sources{Persistence:PersistenceError=>"persistence",Capability:CapabilityError=>"model",Invalid:ValidationError=>"invalid_input"},values{Conflict=>"conflict"});
+/// Opts future meetings into suggestion-only voice recognition.
+pub struct MeetingRecognitionSettingsService {
+    queries: Arc<dyn AudioPreferencesQueries>,
+    writes: Arc<dyn AudioPreferencesWrites>,
+    models: Arc<dyn LocalModels>,
+}
+impl MeetingRecognitionSettingsService {
+    pub fn new(
+        queries: Arc<dyn AudioPreferencesQueries>,
+        writes: Arc<dyn AudioPreferencesWrites>,
+        models: Arc<dyn LocalModels>,
+    ) -> Self {
+        Self {
+            queries,
+            writes,
+            models,
+        }
+    }
+    /// Binds the choice to the voice model selected now. Installs nothing.
+    pub async fn enable(
+        &self,
+        input: EnableMeetingRecognitionInput,
+    ) -> Result<AudioPreferences, EnableMeetingRecognitionError> {
+        let mut preferences = self.queries.audio_preferences().await?;
+        if !preferences.analyze_meetings_after_stop {
+            return Err(EnableMeetingRecognitionError::Conflict(
+                "Choose to transcribe and identify speakers after recording first".into(),
+            ));
+        }
+        let selected = self.models.selection().await?.embedding;
+        let model = self.models.readiness(&selected).await?;
+        if !model.installed || !model.verified || model.detail["provides_voice_embeddings"] != true
+        {
+            return Err(EnableMeetingRecognitionError::Conflict(format!(
+                "Install and verify a voice model, and select it for voice examples; {selected} is not ready"
+            )));
+        }
+        preferences.meeting_recognition = Some(RecognitionConfig::new(
+            AnalysisModel {
+                id: model.id,
+                revision: model.revision,
+            },
+            input.policy,
+            input.single_candidate_minimum_score,
+        ));
+        preferences.validate()?;
+        self.writes.save_audio_preferences(&preferences).await?;
+        Ok(preferences)
+    }
+    /// Turns recognition off for future meetings. Saved plans keep their choice.
+    pub async fn disable(&self) -> Result<AudioPreferences, SaveAudioPreferencesError> {
+        let mut preferences = self
+            .queries
+            .audio_preferences()
+            .await
+            .map_err(SaveAudioPreferencesError::Persistence)?;
+        preferences.meeting_recognition = None;
+        self.writes.save_audio_preferences(&preferences).await?;
+        Ok(preferences)
+    }
 }
 pub struct AudioSettingsService {
     queries: Arc<dyn AudioPreferencesQueries>,

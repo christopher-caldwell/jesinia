@@ -8,76 +8,13 @@ use crate::{
         RunProcessingInput,
     },
     speakers::{
-        EnrollmentCandidate, PinnedReceipt, REDIMNET2_B2, SpeakerService, SuggestSpeakerInput,
-        capture_domain, reference_fingerprint,
+        EnrollmentCandidate, PinnedReceipt, SpeakerService, SuggestSpeakerInput, capture_domain,
+        reference_fingerprint,
     },
 };
-use jesinia_domain::recognition::{MatchPolicy, PinnedRules, ReferenceScoring};
+use jesinia_domain::recognition::MatchPolicy;
+pub use jesinia_domain::recognition::{AnalysisModel, RecognitionConfig};
 use std::collections::{BTreeMap, BTreeSet};
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct AnalysisModel {
-    pub id: String,
-    pub revision: String,
-}
-/// Explicit opt-in identity comparison for one new meeting plan. Absent means off.
-///
-/// Version 1 compares only verified references from the same capture domain and
-/// the same embedding space, never from the recording under analysis, and counts
-/// each recording as one unit of evidence.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct RecognitionConfig {
-    pub version: u32,
-    pub embedding: AnalysisModel,
-    pub scoring: ReferenceScoring,
-    pub policy: MatchPolicy,
-    /// Explicit floor, waived only when two people meet the evidence minimum.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub single_candidate_minimum_score: Option<f64>,
-}
-impl RecognitionConfig {
-    pub const VERSION: u32 = 1;
-    pub fn validate(&self) -> Result<(), ValidationError> {
-        if self.version != Self::VERSION {
-            return Err(ValidationError(format!(
-                "unsupported recognition configuration version {}",
-                self.version
-            )));
-        }
-        if self.embedding.id.trim().is_empty() || self.embedding.revision.trim().is_empty() {
-            return Err(ValidationError(
-                "recognition requires a pinned embedding model and revision".into(),
-            ));
-        }
-        // Each model keeps its existing scoring method and evidence minimum.
-        let (scoring, minimum_examples) = if self.embedding.id == REDIMNET2_B2 {
-            (ReferenceScoring::StrongestIndependent, 2)
-        } else {
-            (ReferenceScoring::Mean, 1)
-        };
-        if self.scoring != scoring {
-            return Err(ValidationError(format!(
-                "recognition scoring does not match embedding model {}",
-                self.embedding.id
-            )));
-        }
-        self.rules().validate()?;
-        if self.policy.minimum_examples < minimum_examples {
-            return Err(ValidationError(format!(
-                "embedding model {} requires at least {minimum_examples} independent references",
-                self.embedding.id
-            )));
-        }
-        Ok(())
-    }
-    pub(crate) fn rules(&self) -> PinnedRules<'_> {
-        PinnedRules {
-            policy: &self.policy,
-            scoring: self.scoring,
-            single_candidate_minimum_score: self.single_candidate_minimum_score,
-        }
-    }
-}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AnalysisRecipe {
     pub asr: AnalysisModel,
@@ -293,7 +230,8 @@ impl MeetingAnalysisService {
             config.validate()?;
             if self.pin(&config.embedding.id, "embedding").await? != config.embedding {
                 return Err(AnalyzeMeetingError::Conflict(
-                    "embedding model differs from the recognition configuration".into(),
+                    "the voice model saved for recognition has changed; set up recognition again or turn it off"
+                        .into(),
                 ));
             }
         }

@@ -14,6 +14,9 @@ pub fn cosine(a: &[f32], b: &[f32]) -> Option<f64> {
         Some((dot / (an * bn).sqrt()).clamp(-1., 1.))
     }
 }
+/// The embedding model that compares only its own strongest independent clips.
+pub const REDIMNET2_B2: &str = "redimnet2-b2";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MatchPolicy {
     pub minimum_score: f64,
@@ -58,6 +61,88 @@ pub struct IdentityDecision {
     pub reason: String,
     #[serde(default, skip_serializing_if = "ReferenceScoring::is_mean")]
     pub reference_scoring: ReferenceScoring,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AnalysisModel {
+    pub id: String,
+    pub revision: String,
+}
+/// Explicit opt-in identity comparison for a new meeting plan. Absent means off.
+///
+/// Version 1 compares only verified references from the same capture domain and
+/// the same embedding space, never from the recording under analysis, and counts
+/// each recording as one unit of evidence.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RecognitionConfig {
+    pub version: u32,
+    pub embedding: AnalysisModel,
+    pub scoring: ReferenceScoring,
+    pub policy: MatchPolicy,
+    /// Explicit floor, waived only when two people meet the evidence minimum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_candidate_minimum_score: Option<f64>,
+}
+impl RecognitionConfig {
+    pub const VERSION: u32 = 1;
+    /// A current-version configuration using the model's own scoring method.
+    /// Call `validate` before relying on it.
+    pub fn new(
+        embedding: AnalysisModel,
+        policy: MatchPolicy,
+        single_candidate_minimum_score: Option<f64>,
+    ) -> Self {
+        Self {
+            version: Self::VERSION,
+            scoring: Self::method(&embedding.id).0,
+            embedding,
+            policy,
+            single_candidate_minimum_score,
+        }
+    }
+    /// Each model keeps its existing scoring method and evidence minimum.
+    fn method(model: &str) -> (ReferenceScoring, usize) {
+        if model == REDIMNET2_B2 {
+            (ReferenceScoring::StrongestIndependent, 2)
+        } else {
+            (ReferenceScoring::Mean, 1)
+        }
+    }
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.version != Self::VERSION {
+            return Err(ValidationError(format!(
+                "unsupported recognition configuration version {}",
+                self.version
+            )));
+        }
+        if self.embedding.id.trim().is_empty() || self.embedding.revision.trim().is_empty() {
+            return Err(ValidationError(
+                "recognition requires a pinned embedding model and revision".into(),
+            ));
+        }
+        let (scoring, minimum_examples) = Self::method(&self.embedding.id);
+        if self.scoring != scoring {
+            return Err(ValidationError(format!(
+                "recognition scoring does not match embedding model {}",
+                self.embedding.id
+            )));
+        }
+        self.rules().validate()?;
+        if self.policy.minimum_examples < minimum_examples {
+            return Err(ValidationError(format!(
+                "embedding model {} requires at least {minimum_examples} independent references",
+                self.embedding.id
+            )));
+        }
+        Ok(())
+    }
+    pub fn rules(&self) -> PinnedRules<'_> {
+        PinnedRules {
+            policy: &self.policy,
+            scoring: self.scoring,
+            single_candidate_minimum_score: self.single_candidate_minimum_score,
+        }
+    }
 }
 /// Whether a reference can count as evidence for this embedding space and domain.
 pub fn is_comparable(

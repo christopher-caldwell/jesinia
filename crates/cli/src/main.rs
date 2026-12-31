@@ -1800,16 +1800,12 @@ async fn execute(
             let service = AudioSettingsService::new(store.clone(), store.clone());
             let mut preferences = service.get().await?;
             if let Some(enabled) = analyze_after_stop {
-                preferences.analyze_meetings_after_stop = enabled;
-                if enabled {
-                    preferences.transcribe_meetings_after_stop = true;
-                }
+                let transcribe = enabled || preferences.transcribe_meetings_after_stop;
+                preferences.set_after_stop(transcribe, enabled);
             }
             if let Some(enabled) = transcribe_after_stop {
-                preferences.transcribe_meetings_after_stop = enabled;
-                if !enabled {
-                    preferences.analyze_meetings_after_stop = false;
-                }
+                let analyze = enabled && preferences.analyze_meetings_after_stop;
+                preferences.set_after_stop(enabled, analyze);
             }
             if let Some(ref source) = sources {
                 preferences.meeting_audio_sources = serde_json::from_value(json!(source))?;

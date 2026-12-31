@@ -6,7 +6,7 @@ use discard_preview::discard_preview;
 use async_trait::async_trait;
 use jesinia_application::{
     analysis::*, audio_locations::*, capture::*, jobs::ProcessingOwnership, meeting::*,
-    processing::*, processing_control::*, speakers::*, *,
+    processing::*, processing_control::*, settings::*, speakers::*, *,
 };
 use jesinia_database::*;
 use jesinia_domain::{
@@ -28,6 +28,7 @@ use std::{
 struct Models {
     revision: Mutex<String>,
     wrong: AtomicBool,
+    missing: AtomicBool,
     meeting_asr: Mutex<Option<String>>,
     embedding: Mutex<Option<String>>,
     residency: Mutex<DictationResidency>,
@@ -73,8 +74,8 @@ impl LocalModels for Models {
             }
             .into(),
             revision: self.revision.lock().unwrap().clone(),
-            installed: true,
-            verified: true,
+            installed: !self.missing.load(Ordering::SeqCst),
+            verified: !self.missing.load(Ordering::SeqCst),
             bytes: Some(1),
             license: "fixture".into(),
             path: None,
@@ -290,6 +291,7 @@ impl Fixture {
         let models = Arc::new(Models {
             revision: Mutex::new("1".into()),
             wrong: AtomicBool::new(false),
+            missing: AtomicBool::new(false),
             meeting_asr: Mutex::new(None),
             embedding: Mutex::new(None),
             residency: Default::default(),
@@ -2978,4 +2980,137 @@ async fn restart_preserves_an_unfinished_job_and_its_analysis() {
         "{error}"
     );
     assert_eq!(f.saved_state().await, before);
+}
+
+fn recognition_settings(f: &Fixture) -> MeetingRecognitionSettingsService {
+    MeetingRecognitionSettingsService::new(f.store.clone(), f.store.clone(), f.models.clone())
+}
+fn chosen() -> EnableMeetingRecognitionInput {
+    EnableMeetingRecognitionInput {
+        policy: recognition().policy,
+        single_candidate_minimum_score: Some(0.9),
+    }
+}
+async fn analyzing_preferences(f: &Fixture) -> AudioPreferences {
+    let preferences = AudioPreferences {
+        microphone_uid: Some("fixture-mic".into()),
+        meeting_audio_sources: MeetingAudioSources::System,
+        transcribe_meetings_after_stop: true,
+        analyze_meetings_after_stop: true,
+        ..Default::default()
+    };
+    f.store.save_audio_preferences(&preferences).await.unwrap();
+    preferences
+}
+
+#[tokio::test]
+async fn recognition_opt_in_round_trips_and_pins_the_selected_model() {
+    let f = Fixture::new(false, false).await;
+    let before = analyzing_preferences(&f).await;
+    let settings = recognition_settings(&f);
+    let saved = settings.enable(chosen()).await.unwrap();
+    assert_eq!(saved.meeting_recognition, Some(recognition()));
+    let restored = f.store.audio_preferences().await.unwrap();
+    assert_eq!(json!(restored), json!(saved));
+    assert_eq!(restored.microphone_uid, before.microphone_uid);
+
+    // A meeting planned from the preference keeps it after it is turned off.
+    *f.engine.fail.lock().unwrap() = Some("system:diari".into());
+    let mut input = native_meeting_input(false, true);
+    input.recognition = restored.meeting_recognition;
+    f.meeting()
+        .record(input, Arc::new(AtomicBool::new(true)))
+        .await
+        .unwrap_err();
+    let off = settings.disable().await.unwrap();
+    assert_eq!(off.meeting_recognition, None);
+    assert!(off.analyze_meetings_after_stop);
+    assert_eq!(json!(off), json!(before));
+    *f.engine.fail.lock().unwrap() = None;
+    let plan = resume(&f).await.unwrap().speaker_analysis.unwrap();
+    assert_eq!(plan.recognition, Some(recognition()));
+}
+
+#[tokio::test]
+async fn refused_recognition_setup_saves_nothing() {
+    let f = Fixture::new(false, false).await;
+    let settings = recognition_settings(&f);
+    // Speaker analysis is off in a fresh library.
+    assert_eq!(
+        settings.enable(chosen()).await.unwrap_err().kind(),
+        "conflict"
+    );
+    let before = json!(analyzing_preferences(&f).await);
+    type Change = fn(&mut EnableMeetingRecognitionInput);
+    let changes: [Change; 6] = [
+        |i| i.policy.minimum_score = f64::NAN,
+        |i| i.policy.minimum_score = 1.1,
+        |i| i.policy.minimum_margin = -0.1,
+        |i| i.policy.minimum_examples = 0,
+        |i| i.single_candidate_minimum_score = Some(0.7),
+        |i| i.single_candidate_minimum_score = Some(f64::INFINITY),
+    ];
+    for change in changes {
+        let mut input = chosen();
+        change(&mut input);
+        assert_eq!(
+            settings.enable(input).await.unwrap_err().kind(),
+            "invalid_input"
+        );
+    }
+    f.models.missing.store(true, Ordering::SeqCst);
+    assert_eq!(
+        settings.enable(chosen()).await.unwrap_err().kind(),
+        "conflict"
+    );
+    f.models.missing.store(false, Ordering::SeqCst);
+    *f.models.embedding.lock().unwrap() = Some("diari".into());
+    assert_eq!(
+        settings.enable(chosen()).await.unwrap_err().kind(),
+        "conflict"
+    );
+    // The stronger model needs two recordings.
+    *f.models.embedding.lock().unwrap() = Some(REDIMNET2_B2.into());
+    let mut one = chosen();
+    one.policy.minimum_examples = 1;
+    assert_eq!(
+        settings.enable(one).await.unwrap_err().kind(),
+        "invalid_input"
+    );
+    assert_eq!(json!(f.store.audio_preferences().await.unwrap()), before);
+    let stronger = settings.enable(chosen()).await.unwrap();
+    assert_eq!(
+        stronger.meeting_recognition.unwrap().scoring,
+        ReferenceScoring::StrongestIndependent
+    );
+}
+
+#[tokio::test]
+async fn recognition_never_returns_after_speaker_analysis_is_turned_off() {
+    let f = Fixture::new(false, false).await;
+    let earlier: AudioPreferences = serde_json::from_value(json!({
+        "microphone_uid": null,
+        "system_audio": true,
+        "transcribe_meetings_after_stop": true,
+        "analyze_meetings_after_stop": true
+    }))
+    .unwrap();
+    assert_eq!(earlier.meeting_recognition, None);
+    assert!(json!(earlier).get("meeting_recognition").is_none());
+
+    analyzing_preferences(&f).await;
+    let enabled = recognition_settings(&f).enable(chosen()).await.unwrap();
+    let audio = AudioSettingsService::new(f.store.clone(), f.store.clone());
+    // Turning analysis off without discarding the setup is refused.
+    let mut inconsistent = enabled.clone();
+    inconsistent.analyze_meetings_after_stop = false;
+    assert!(audio.save(&inconsistent).await.is_err());
+    for (transcribe, analyze) in [(true, false), (false, false)] {
+        let mut next = enabled.clone();
+        next.set_after_stop(transcribe, analyze);
+        audio.save(&next).await.unwrap();
+        next.set_after_stop(true, true);
+        audio.save(&next).await.unwrap();
+        assert_eq!(audio.get().await.unwrap().meeting_recognition, None);
+    }
 }

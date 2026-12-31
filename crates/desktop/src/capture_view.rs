@@ -621,10 +621,10 @@ impl Workbench {
                                 .child(label)
                                 .on_change(radio_listener(cx, move |this, _, cx| {
                                     let mut preferences = this.audio_preferences.clone();
-                                    preferences.transcribe_meetings_after_stop =
-                                        value != AfterRecording::Save;
-                                    preferences.analyze_meetings_after_stop =
-                                        value == AfterRecording::TranscribeWithSpeakers;
+                                    preferences.set_after_stop(
+                                        value != AfterRecording::Save,
+                                        value == AfterRecording::TranscribeWithSpeakers,
+                                    );
                                     this.save_recording_preferences(preferences, cx);
                                 }));
                         gated(

@@ -272,7 +272,7 @@ pub fn saved_meeting(
         },
         transcribe_after_stop: preferences.transcribe_meetings_after_stop,
         analyze_speakers: preferences.analyze_meetings_after_stop,
-        recognition: None,
+        recognition: preferences.meeting_recognition.clone(),
     })
 }
 
@@ -324,6 +324,47 @@ mod tests {
         let system = request(&saved, serde_json::Value::Null).unwrap();
         assert!(system.capture.microphone_uid.is_none());
         assert!(system.capture.system_audio);
+    }
+
+    #[test]
+    fn saved_meeting_carries_only_an_opted_in_recognition_setup() {
+        use jesinia_domain::recognition::{
+            AnalysisModel, MatchPolicy, RecognitionConfig, ReferenceScoring,
+        };
+        let mut saved = AudioPreferences {
+            meeting_audio_sources: jesinia_domain::MeetingAudioSources::System,
+            transcribe_meetings_after_stop: true,
+            analyze_meetings_after_stop: true,
+            ..Default::default()
+        };
+        let request = |saved: &AudioPreferences| {
+            saved_meeting(
+                saved,
+                &serde_json::Value::Null,
+                "Test".into(),
+                CaptureDuration::UserStopped,
+            )
+            .unwrap()
+        };
+        assert_eq!(request(&saved).recognition, None);
+        saved.meeting_recognition = Some(RecognitionConfig {
+            version: 1,
+            embedding: AnalysisModel {
+                id: "model".into(),
+                revision: "1".into(),
+            },
+            scoring: ReferenceScoring::Mean,
+            policy: MatchPolicy {
+                minimum_score: 0.5,
+                minimum_margin: 0.1,
+                minimum_examples: 2,
+            },
+            single_candidate_minimum_score: None,
+        });
+        assert_eq!(request(&saved).recognition, saved.meeting_recognition);
+        saved.set_after_stop(true, false);
+        saved.set_after_stop(true, true);
+        assert_eq!(request(&saved).recognition, None);
     }
 
     #[test]

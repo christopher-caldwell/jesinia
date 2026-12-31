@@ -7,11 +7,11 @@ pub use enrollment::*;
 mod suggestion_decision;
 pub use suggestion_decision::{ReviewedCorrectionStore, SuggestionDecisionStore};
 
+pub use jesinia_domain::recognition::REDIMNET2_B2;
 use jesinia_domain::recognition::{
     IdentityDecision, MatchPolicy, ReferenceScoring, is_comparable, suggest_pinned,
     suggest_with_scoring,
 };
-pub const REDIMNET2_B2: &str = "redimnet2-b2";
 operation_error!(ListSpeakersError,sources{Persistence:PersistenceError=>"persistence"},values{});
 operation_error!(ListVoiceExamplesError,sources{Persistence:PersistenceError=>"persistence"},values{});
 operation_error!(CreateSpeakerError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence"},values{});

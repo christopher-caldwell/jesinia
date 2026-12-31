@@ -37,7 +37,11 @@ After-Stop intent is saved in the existing capture/finalization sidecar before c
 
 ## Pinned recognition for new meeting plans
 
-`RecordMeetingInput.recognition` accepts an optional `RecognitionConfig`. It is off when absent. No CLI command, desktop control or preference sets it, so shipped entry points keep it off. It requires `analyze_speakers`.
+`RecordMeetingInput.recognition` accepts an optional `RecognitionConfig`. It is off when absent and requires `analyze_speakers`.
+
+The saved recording preference `meeting_recognition` supplies it to new meetings started with the saved settings, in the desktop and `capture record --saved`. No CLI command or desktop control sets that preference yet. `MeetingRecognitionSettingsService::enable` takes the explicit policy and optional floor, requires speaker analysis to be on, and binds the selected voice model at its verified revision with that model's scoring method. It installs nothing. `disable` clears it. Turning speaker analysis or transcription off also clears it, so turning them back on leaves recognition off. Older settings load as off.
+
+Selecting another voice model later does not change the saved binding. If the bound model is missing or its revision changes, a meeting with saved settings is refused before capture until recognition is set up again or turned off. Saved meeting plans are unaffected by preference changes.
 
 ```json
 {"version":1,"embedding":{"id":"MODEL","revision":"REVISION"},"scoring":"mean",

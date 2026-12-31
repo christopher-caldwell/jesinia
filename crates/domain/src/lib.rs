@@ -368,8 +368,21 @@ pub struct AudioPreferences {
     pub transcribe_meetings_after_stop: bool,
     #[serde(default)]
     pub analyze_meetings_after_stop: bool,
+    /// Voice recognition opted into for future meetings; absent is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meeting_recognition: Option<recognition::RecognitionConfig>,
 }
 impl AudioPreferences {
+    /// Sets what follows Stop. Recognition needs speaker analysis, so turning
+    /// analysis off discards it rather than leaving it to return later.
+    pub fn set_after_stop(&mut self, transcribe: bool, analyze: bool) {
+        self.transcribe_meetings_after_stop = transcribe;
+        self.analyze_meetings_after_stop = analyze;
+        if !analyze {
+            self.meeting_recognition = None;
+        }
+    }
+
     /// Resolve a meeting input from the devices visible at start. Keep the
     /// resolved UID for the entire recording.
     pub fn meeting_microphone(&self, mut available: impl FnMut(&str) -> bool) -> Option<&str> {
@@ -404,6 +417,14 @@ impl AudioPreferences {
             return Err(ValidationError(
                 "speaker analysis after Stop requires local transcription".into(),
             ));
+        }
+        if let Some(recognition) = &self.meeting_recognition {
+            if !self.analyze_meetings_after_stop {
+                return Err(ValidationError(
+                    "voice recognition requires speaker analysis after Stop".into(),
+                ));
+            }
+            recognition.validate()?;
         }
         Ok(())
     }
