@@ -1601,6 +1601,11 @@ async fn execute(
                     json!({"segment":segment, "text":document.text(i), "correction":correction,
                         "attribution":document.row_attributions[i].map(|index| &document.attributions[index]),
                         "words":words, "speaker_provenance":document.speaker_provenance(i),
+                        "speaker_label":matches!(document.speaker_provenance(i), jesinia_application::playback::ReaderSpeaker::AnonymousModel)
+                            .then(|| document.row_attributions[i].and_then(|index| document.attributions[index].anonymous_speakers.first()))
+                            .flatten()
+                            .map(|speaker| document.anonymous_speaker_label(segment.track_id.as_deref(), speaker)),
+                        "speaker_explanation":document.speaker_explanation(i),
                         "timing_confidence":document.timing_confidence(i),
                         "source":source.map(|track| json!({"track_id":track.id,"kind":track.kind,
                             "recording_offset_ms":track.meeting_offset_ms(),"timeline_integrity":track.timeline_integrity(),

@@ -184,6 +184,7 @@ mod tests {
         let attribution = |id: &str| SegmentAttribution {
             segment_id: id.into(),
             state: "unknown".into(),
+            speaker_evidence: jesinia_domain::reconciliation::SpeakerEvidence::NotAnalyzed,
             anonymous_speakers: vec![],
             speech_coverage: 0.,
             overlapping_speech: false,

@@ -10,6 +10,7 @@ use jesinia_domain::{AudioPreferences, Recording, ValidationError};
 use std::{collections::HashMap, ops::Deref, rc::Rc};
 
 pub mod capture_health;
+mod speaker_evidence;
 
 pub struct Document {
     detail: RecordingDetail,

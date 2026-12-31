@@ -1854,7 +1854,9 @@ impl Workbench {
                         attribution
                             .anonymous_speakers
                             .iter()
-                            .map(|id| anonymous_label(id))
+                            .map(|id| {
+                                detail.anonymous_speaker_label(segment.track_id.as_deref(), id)
+                            })
                             .collect::<Vec<_>>()
                             .join(", "),
                         false,
@@ -1885,6 +1887,12 @@ impl Workbench {
         let editing = self.editing_segment.as_deref() == Some(segment.id.as_str());
         // Time and speaker get their own columns when the reader has room.
         let columns = self.group_width >= px(720.);
+        // An anonymous label already names its source.
+        let names_source = correction.speaker.is_none()
+            && matches!(
+                detail.speaker_provenance(index),
+                jesinia_application::playback::ReaderSpeaker::AnonymousModel
+            );
         let speaker = div()
             .flex()
             .flex_wrap()
@@ -1899,10 +1907,14 @@ impl Workbench {
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(color))
+                    // Source-qualified names wrap inside the speaker column.
+                    .min_w_0()
+                    .max_w_full()
+                    .debug_selector(move || format!("speaker-label-{index}"))
                     .child(label.clone()),
             )
             .when(confirmed, |row| row.child(status_tag("Confirmed", SUCCESS)))
-            .child(caption(source));
+            .when(!names_source, |row| row.child(caption(source)));
         let recorded = jesinia_application::playback::recording_interval(segment).is_some();
         let local = detail.timing_confidence(index) == "source_local_only";
         let can_play_speech = detail.tracks.iter().any(|track| {
@@ -1991,7 +2003,7 @@ impl Workbench {
         };
         if let Some(a) = attribution {
             let uncertain = segment.evidence["uncertain_speech"] == true;
-            let ambiguous = a.state == "ambiguous" && correction.speaker.is_none();
+            let explanation = detail.speaker_explanation(index);
             let timing_overlap = self.show_timing_details && a.overlapping_source_audio;
             let mut evidence = div().flex().flex_wrap().gap_2();
             if a.overlapping_speech {
@@ -2003,10 +2015,13 @@ impl Workbench {
             if uncertain {
                 evidence = evidence.child(pill("Uncertain speech", WARNING));
             }
-            if ambiguous && !a.overlapping_speech {
-                evidence = evidence.child(caption(
-                    "Multiple voices or a turn boundary · identity unresolved",
-                ));
+            let explained = explanation.is_some();
+            if let Some(explanation) = explanation {
+                evidence = evidence.child(
+                    caption(explanation)
+                        .min_w_0()
+                        .debug_selector(move || format!("speaker-explanation-{index}")),
+                );
             }
             if timing_overlap {
                 evidence = evidence.child(caption("Timing overlaps another audio source"));
@@ -2014,7 +2029,7 @@ impl Workbench {
             if a.overlapping_speech
                 || a.possible_cross_source_duplicate
                 || uncertain
-                || ambiguous
+                || explained
                 || timing_overlap
             {
                 body = body.child(evidence);
@@ -2036,7 +2051,9 @@ impl Workbench {
                             w.attribution
                                 .anonymous_speakers
                                 .iter()
-                                .map(|s| anonymous_label(s))
+                                .map(|s| {
+                                    detail.anonymous_speaker_label(segment.track_id.as_deref(), s)
+                                })
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         } else {

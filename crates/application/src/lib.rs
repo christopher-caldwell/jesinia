@@ -276,6 +276,70 @@ pub(crate) fn covers_full_source(run: &ProcessingRun, runs: &[ProcessingRun]) ->
     }
     false
 }
+/// Derive anonymous attribution from retained intervals at read time. Nothing
+/// here is persisted, so original runs replay unchanged.
+fn attribute_speakers(d: &mut RecordingDetail) {
+    let mut latest = std::collections::BTreeMap::<String, (bool, Vec<SpeakerInterval>)>::new();
+    for run in d
+        .runs
+        .iter()
+        .filter(|r| r.kind == "diarization" && r.status == "completed")
+    {
+        let track = run.configuration["track"]["id"]
+            .as_str()
+            .unwrap_or("unknown")
+            .to_owned();
+        if let Some(transcription) = run.configuration["attribution_transcription_run_id"].as_str()
+            && !d.segments.iter().any(|segment| {
+                segment.run_id == transcription && segment.track_id.as_deref() == Some(&track)
+            })
+        {
+            continue;
+        }
+        let full = covers_full_source(run, &d.runs);
+        if latest
+            .get(&track)
+            .is_some_and(|(current, _)| *current && !full)
+        {
+            continue;
+        }
+        if let Ok(intervals) = serde_json::from_value(run.result["intervals"].clone()) {
+            latest.insert(track, (full, intervals));
+        }
+    }
+    let analyzed = latest
+        .iter()
+        .filter(|(_, (full, _))| *full)
+        .map(|(track, _)| track.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let intervals = latest
+        .into_values()
+        .flat_map(|(_, intervals)| intervals)
+        .collect::<Vec<_>>();
+    d.attributions = jesinia_domain::reconciliation::reconcile(&d.segments, &intervals);
+    d.word_attributions = jesinia_domain::word_timing::reconcile_words(
+        &d.segments,
+        &intervals,
+        &d.attributions,
+        &d.tracks,
+    );
+    let unanalyzed = d
+        .segments
+        .iter()
+        .filter(|s| s.track_id.as_ref().is_none_or(|t| !analyzed.contains(t)))
+        .map(|s| s.id.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    for attribution in &mut d.attributions {
+        if unanalyzed.contains(attribution.segment_id.as_str()) {
+            attribution.mark_unanalyzed();
+        }
+    }
+    for word in &mut d.word_attributions {
+        if unanalyzed.contains(word.segment_id.as_str()) {
+            word.attribution.mark_unanalyzed();
+        }
+    }
+}
 #[derive(Clone)]
 pub struct LibraryService {
     queries: Arc<dyn LibraryQueries>,
@@ -347,46 +411,7 @@ impl LibraryService {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        let mut latest = std::collections::BTreeMap::<String, (bool, Vec<SpeakerInterval>)>::new();
-        for run in d
-            .runs
-            .iter()
-            .filter(|r| r.kind == "diarization" && r.status == "completed")
-        {
-            let track = run.configuration["track"]["id"]
-                .as_str()
-                .unwrap_or("unknown")
-                .to_owned();
-            if let Some(transcription) =
-                run.configuration["attribution_transcription_run_id"].as_str()
-                && !d.segments.iter().any(|segment| {
-                    segment.run_id == transcription && segment.track_id.as_deref() == Some(&track)
-                })
-            {
-                continue;
-            }
-            let full = covers_full_source(run, &d.runs);
-            if latest
-                .get(&track)
-                .is_some_and(|(current, _)| *current && !full)
-            {
-                continue;
-            }
-            if let Ok(intervals) = serde_json::from_value(run.result["intervals"].clone()) {
-                latest.insert(track, (full, intervals));
-            }
-        }
-        let intervals = latest
-            .into_values()
-            .flat_map(|(_, intervals)| intervals)
-            .collect::<Vec<_>>();
-        d.attributions = jesinia_domain::reconciliation::reconcile(&d.segments, &intervals);
-        d.word_attributions = jesinia_domain::word_timing::reconcile_words(
-            &d.segments,
-            &intervals,
-            &d.attributions,
-            &d.tracks,
-        );
+        attribute_speakers(&mut d);
         Ok(d)
     }
     pub async fn tracks(&self, id: &str) -> Result<Vec<Value>, InspectTracksError> {

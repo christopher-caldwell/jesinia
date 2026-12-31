@@ -1,7 +1,7 @@
 //! The reader as one continuous list: scrolling, keys, jumps, anchors and an
 //! editor draft, over synthetic rows of differing heights.
 use super::reader_benchmark::transcript;
-use super::transcript_review_checks::{click, context, press};
+use super::transcript_review_checks::{bounds, click, context, press};
 use super::*;
 use gpui::{Modifiers, ScrollDelta, ScrollWheelEvent, point, px};
 use jesinia_application::LibraryWrites;
@@ -218,4 +218,126 @@ fn long_transcript_is_one_continuous_list_that_keeps_its_place() {
         assert_eq!(view.edit_text.read(cx).value().matches("away").count(), 1);
         assert_eq!(view.edit_text.read(cx).value().matches("kept").count(), 1);
     });
+}
+
+#[test]
+fn source_qualified_speakers_and_reasons_fit_narrow_readers() {
+    use jesinia_domain::{AudioTrack, SpeakerInterval, TrackKind, reconciliation::reconcile};
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let bridge = helper(root);
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    fixture_library(root, &runtime);
+    runtime.block_on(async {
+        let store = SqliteStore::new(open_existing(&root.join("jesinia.db")).await.unwrap());
+        store.import(&transcript(ID, 2)).await.unwrap();
+    });
+    let reservation =
+        jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, root)
+            .unwrap();
+    let (_events, launch) = prepare_desktop(
+        root.to_path_buf(),
+        runtime.clone(),
+        reservation,
+        #[cfg(feature = "performance")]
+        None,
+        #[cfg(not(feature = "performance"))]
+        (),
+        bridge.into(),
+        None,
+        false,
+    )
+    .unwrap();
+    let cx = context();
+    cx.update(|cx| launch(cx, false));
+    let (window, view) = cx.update(|cx| {
+        let desktop = cx.global::<Desktop>();
+        (desktop.window, desktop.view.clone())
+    });
+    let mut visual = VisualTestContext::from_window(window, &cx);
+    visual.simulate_resize(gpui::size(px(1100.), px(900.)));
+    cx.update(|cx| view.update(cx, |view, cx| view.open_recording(ID.into(), cx)));
+    until(&cx, |_| {
+        cx.update(|cx| {
+            let view = view.read(cx);
+            view.detail.is_some() && !view.busy()
+        })
+    });
+    let mut detail = cx.update(|cx| (**view.read(cx).detail.as_ref().unwrap()).clone());
+    let track = |id: &str| AudioTrack {
+        id: id.into(),
+        recording_id: ID.into(),
+        kind: TrackKind::System,
+        path: "fixture".into(),
+        start_offset_ms: Some(0),
+        sample_rate: Some(16000),
+        duration_ms: Some(10_000),
+        available: true,
+        size_bytes: None,
+        modified_unix_ms: None,
+        provenance: serde_json::json!({}),
+    };
+    detail.tracks = vec![track("first"), track("second")];
+    for (row, segment) in detail.segments.iter_mut().enumerate() {
+        segment.track_id = Some("second".into());
+        segment.speaker_claim = None;
+        segment.start_ms = Some(row as i64 * 1000);
+        segment.end_ms = Some(row as i64 * 1000 + 1000);
+        segment.evidence = serde_json::json!({});
+    }
+    let voice = |start_ms, end_ms, n| SpeakerInterval {
+        start_ms,
+        end_ms,
+        speaker: format!("second:SPEAKER_0{n}"),
+        track_id: Some("second".into()),
+    };
+    detail.attributions = reconcile(
+        &detail.segments,
+        &[
+            voice(0, 1000, 0),
+            voice(1000, 1800, 0),
+            voice(1400, 2000, 1),
+        ],
+    );
+    assert_eq!(
+        crate::reader::Document::new(detail.clone())
+            .anonymous_speaker_label(Some("second"), "second:SPEAKER_00"),
+        "System audio 2 speaker 1"
+    );
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.detail = Some(crate::reader::Document::new(detail));
+            view.refresh_reader_matches();
+            cx.notify();
+        })
+    });
+    // The smallest window, both sides of the column layout, and a wide one.
+    for width in [560., 720., 900., 1100., 1440.] {
+        visual.simulate_resize(gpui::size(px(width), px(900.)));
+        visual.run_until_parked();
+        let reader = bounds(&mut visual, "current-reader-body");
+        for selector in [
+            "speaker-label-0",
+            "speaker-label-1",
+            "speaker-explanation-1",
+        ] {
+            let rect = bounds(&mut visual, selector);
+            assert!(
+                rect.left() >= reader.left()
+                    && rect.right() <= reader.right() + px(1.)
+                    && rect.right() <= px(width),
+                "{width}: {selector} {rect:?} leaves {reader:?}"
+            );
+        }
+        for (label, text) in [
+            ("speaker-label-0", "current-segment-0"),
+            ("speaker-label-1", "current-segment-1"),
+        ] {
+            let (label, text) = (bounds(&mut visual, label), bounds(&mut visual, text));
+            assert!(
+                label.right() <= text.left() + px(1.) || label.bottom() <= text.top() + px(1.),
+                "{width}: {label:?} covers {text:?}"
+            );
+        }
+    }
 }

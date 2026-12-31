@@ -1,0 +1,186 @@
+//! Source-scoped anonymous labels and the reason a row has no single voice.
+use crate::Document;
+use jesinia_application::playback::ReaderSpeaker;
+use jesinia_domain::{TrackKind, reconciliation::SpeakerEvidence};
+
+impl Document {
+    /// Speaker numbers restart on every source, so the label names the source.
+    pub fn anonymous_speaker_label(&self, track_id: Option<&str>, speaker: &str) -> String {
+        let leaf = speaker.rsplit(':').next().unwrap_or(speaker);
+        let voice = if speaker.starts_with("manual:") {
+            format!("edited voice {}", leaf.chars().take(8).collect::<String>())
+        } else {
+            leaf.strip_prefix("SPEAKER_")
+                .and_then(|n| n.parse::<usize>().ok())
+                .map(|n| format!("speaker {}", n + 1))
+                .unwrap_or_else(|| format!("speaker {leaf}"))
+        };
+        format!("{} {voice}", self.source_name(track_id))
+    }
+
+    fn source_name(&self, track_id: Option<&str>) -> String {
+        let Some(track) = self.tracks.iter().find(|t| Some(t.id.as_str()) == track_id) else {
+            return "Unresolved source".into();
+        };
+        let name = match track.kind {
+            TrackKind::Microphone => "Microphone",
+            TrackKind::System => "System audio",
+            TrackKind::File => "Audio file",
+            TrackKind::Playback => "Playback mix",
+        };
+        let same = self.tracks.iter().filter(|t| t.kind == track.kind);
+        if same.clone().count() < 2 {
+            return name.into();
+        }
+        let number = same.take_while(|t| t.id != track.id).count() + 1;
+        format!("{name} {number}")
+    }
+
+    /// Model evidence behind an unresolved row. A human decision, including an
+    /// explicit Unknown, replaces it.
+    pub fn speaker_explanation(&self, index: usize) -> Option<String> {
+        if self.row_corrections[index].speaker.is_some() {
+            return None;
+        }
+        let attribution = &self.attributions[self.row_attributions[index]?];
+        let unlabeled = matches!(self.speaker_provenance(index), ReaderSpeaker::Unknown);
+        // Without any speaker detection, a reason on every row would only be noise.
+        let detected = || {
+            self.attributions.iter().any(|a| {
+                !matches!(
+                    a.speaker_evidence,
+                    SpeakerEvidence::Untimed | SpeakerEvidence::NotAnalyzed
+                )
+            })
+        };
+        let voices = || {
+            let track = self.segments[index].track_id.as_deref();
+            attribution
+                .anonymous_speakers
+                .iter()
+                .map(|speaker| self.anonymous_speaker_label(track, speaker))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let reason = match attribution.speaker_evidence {
+            SpeakerEvidence::Untimed if unlabeled && detected() => {
+                "No reliable time to compare with speaker detection".into()
+            }
+            SpeakerEvidence::NotAnalyzed if unlabeled && detected() => {
+                "Speaker detection hasn't covered this whole source".into()
+            }
+            SpeakerEvidence::NoSpeech if unlabeled => {
+                "Speaker detection marked no voice at this time".into()
+            }
+            SpeakerEvidence::PartialCoverage => format!(
+                "Speaker detection marked {} for only part of this speech ({}%)",
+                voices(),
+                (attribution.speech_coverage * 100.).floor()
+            ),
+            SpeakerEvidence::SpeakerTurns => format!("Speaker turns detected: {}", voices()),
+            SpeakerEvidence::OverlappingVoices => {
+                format!("Voices here, some overlapping: {}", voices())
+            }
+            _ => return None,
+        };
+        Some(format!("{reason} · identity unresolved"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jesinia_application::RecordingDetail;
+    use jesinia_domain::reconciliation::reconcile;
+    use serde_json::{Value, json};
+
+    fn document(corrections: Value) -> Document {
+        let track = |id: &str, kind: &str| {
+            json!({"id":id,"recording_id":"r","kind":kind,"path":"fixture","start_offset_ms":0,
+                "sample_rate":16000,"duration_ms":10000,"available":true,"size_bytes":null,
+                "modified_unix_ms":null,"provenance":{}})
+        };
+        let segment = |id: &str, track: &str, start: Value, end: Value| {
+            json!({"id":id,"recording_id":"r","run_id":"asr","track_id":track,"ordinal":0,
+                "start_ms":start,"end_ms":end,"text":"words","speaker_claim":null,"evidence":{}})
+        };
+        let mut detail: RecordingDetail = serde_json::from_value(json!({
+            "recording":{"id":"r","source_key":"k","source_kind":"meeting","source_title":"t",
+                "title_override":null,"generated_title":null,"created_at":"","duration_ms":null,"metadata":{}},
+            "tracks":[track("mic","microphone"),track("sys","system")],
+            "segments":[
+                segment("mic-one","mic",json!(0),json!(1000)),
+                segment("sys-one","sys",json!(0),json!(1000)),
+                segment("turns","mic",json!(2000),json!(3000)),
+                segment("overlap","mic",json!(4000),json!(5000)),
+                segment("partial","mic",json!(6000),json!(7000)),
+                segment("silent","mic",json!(8000),json!(9000)),
+                segment("untimed","mic",Value::Null,Value::Null),
+            ],
+            "runs":[],"corrections":corrections,"attributions":[],"word_attributions":[],
+            "unmapped_corrected_segments":[]
+        }))
+        .unwrap();
+        let voices = [
+            ("mic", 0, 1000, 0),
+            ("sys", 0, 1000, 0),
+            ("mic", 2000, 2500, 0),
+            ("mic", 2500, 3000, 1),
+            ("mic", 4000, 4800, 0),
+            ("mic", 4400, 5000, 1),
+            ("mic", 6000, 6450, 0),
+        ];
+        let intervals =
+            voices.map(
+                |(track, start_ms, end_ms, n)| jesinia_domain::SpeakerInterval {
+                    start_ms,
+                    end_ms,
+                    speaker: format!("{track}:SPEAKER_0{n}"),
+                    track_id: Some(track.into()),
+                },
+            );
+        detail.attributions = reconcile(&detail.segments, &intervals);
+        Document::new(detail)
+    }
+
+    #[test]
+    fn each_source_and_each_reason_reads_differently() {
+        let doc = document(json!([]));
+        let label = |track, n| doc.anonymous_speaker_label(Some(track), n);
+        assert_eq!(label("mic", "mic:SPEAKER_00"), "Microphone speaker 1");
+        assert_eq!(label("sys", "sys:SPEAKER_00"), "System audio speaker 1");
+        assert_eq!(doc.speaker_explanation(0), None);
+        assert_eq!(doc.speaker_explanation(1), None);
+        let pair = "Microphone speaker 1, Microphone speaker 2";
+        let expected = [
+            format!("Speaker turns detected: {pair}"),
+            format!("Voices here, some overlapping: {pair}"),
+            "Speaker detection marked Microphone speaker 1 for only part of this speech (45%)"
+                .into(),
+            "Speaker detection marked no voice at this time".into(),
+            "No reliable time to compare with speaker detection".into(),
+        ];
+        for (row, reason) in (2..).zip(expected) {
+            assert_eq!(
+                doc.speaker_explanation(row),
+                Some(format!("{reason} · identity unresolved"))
+            );
+        }
+    }
+
+    #[test]
+    fn human_decisions_including_unknown_replace_model_reasons() {
+        let correction = |id: &str, action: &str, profile: Value| {
+            json!({"id":id,"segment_id":id,"profile_id":profile,"replacement_text":null,
+                "action":action,"created_at":"2020-01-01T00:00:00Z"})
+        };
+        let doc = document(json!([
+            correction("turns", "unknown", Value::Null),
+            correction("overlap", "assign", json!("person")),
+        ]));
+        for row in [2, 3] {
+            assert!(doc.row_corrections[row].speaker.is_some());
+            assert_eq!(doc.speaker_explanation(row), None);
+        }
+    }
+}
