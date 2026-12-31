@@ -241,10 +241,10 @@ fn explicit_library_folder_actions_publish_and_guard_platform_effects() {
 
     // An unexpected entry appearing after the read-only check blocks the
     // explicit action. Neither platform effect sees a path.
-    let foreign = folder.join("notes.txt");
-    fs::write(&foreign, "Synthetic unrelated file").unwrap();
     open_actions(&mut visual, "copy-recording-path");
     ready(&mut visual);
+    let foreign = folder.join("notes.txt");
+    fs::write(&foreign, "Synthetic unrelated file").unwrap();
     click(&mut visual, "copy-recording-path");
     until(&cx, |_| {
         cx.update(|cx| {

@@ -1367,6 +1367,7 @@ impl Workbench {
                     .child(
                         div()
                             .id("recording-title")
+                            .debug_selector(|| "recording-title".into())
                             .flex_1()
                             .min_w(px(if short { 60. } else { 160. }))
                             .text_size(px(if short { 16. } else { 23. }))

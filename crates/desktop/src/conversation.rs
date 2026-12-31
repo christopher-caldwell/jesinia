@@ -244,8 +244,6 @@ impl Workbench {
             .flex()
             .items_center()
             .gap_2()
-            .px_2()
-            .bg(rgb(PANEL))
             .child(gated(
                 "play-conversation",
                 quiet("play-conversation", "")
@@ -276,6 +274,10 @@ impl Workbench {
                         .min_w_0()
                         .items_center()
                         .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(PANEL))
                         .child(caption(library::time_label(Some(shown))))
                         .child(
                             div()

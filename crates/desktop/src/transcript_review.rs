@@ -615,39 +615,33 @@ impl Workbench {
             && self.confirm_action.is_none()
             && !self.recording_audio.is_open()
             && !state.retained.is_open();
-        div().child(control).when(listed, |slot| {
-            let origin = state.actions_bounds.get();
+        div().relative().child(control).when(listed, |slot| {
             slot.child(
                 deferred(
-                    anchored()
-                        .anchor(Anchor::TopRight)
-                        .position(point(origin.right(), origin.bottom() + px(2.)))
-                        .snap_to_window_with_margin(px(8.))
-                        .child(
-                            div()
-                                .debug_selector(|| "recording-actions-menu".into())
-                                .occlude()
-                                .w(px(280.))
-                                .p_1()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .bg(rgb(PANEL))
-                                .border_1()
-                                .border_color(rgb(BORDER))
-                                .rounded_md()
-                                .shadow_lg()
-                                .on_mouse_down_out(cx.listener(
-                                    |this, event: &MouseDownEvent, _, cx| {
-                                        let trigger = this.transcript_review.actions_bounds.get();
-                                        if !trigger.contains(&event.position) {
-                                            this.transcript_review.actions_open = false;
-                                            cx.notify();
-                                        }
-                                    },
-                                ))
-                                .children(self.recording_actions(cx)),
-                        ),
+                    div()
+                        .debug_selector(|| "recording-actions-menu".into())
+                        .absolute()
+                        .top(px(30.))
+                        .right(px(0.))
+                        .occlude()
+                        .w(px(280.))
+                        .p_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .bg(rgb(PANEL))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .rounded_md()
+                        .shadow_lg()
+                        .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            let trigger = this.transcript_review.actions_bounds.get();
+                            if !trigger.contains(&event.position) {
+                                this.transcript_review.actions_open = false;
+                                cx.notify();
+                            }
+                        }))
+                        .children(self.recording_actions(cx)),
                 )
                 .with_priority(2),
             )

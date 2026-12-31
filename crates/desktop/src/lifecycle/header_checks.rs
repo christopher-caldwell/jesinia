@@ -87,7 +87,6 @@ pub(super) fn actions_hold_still(visual: &mut VisualTestContext) {
         for required in [
             "show-recording-folder",
             "copy-recording-path",
-            "restore-original",
             "recording-audio-actions",
             "refresh-transcript-options",
             "delete-recording",

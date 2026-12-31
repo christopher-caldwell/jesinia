@@ -2975,6 +2975,16 @@ fn desktop_imports_and_follows_conversation_until_manual_scroll_and_stop() {
         gpui::Modifiers::none(),
     );
     query(&|view| view.conversation.running && view.conversation.progress.position_ms > 5300);
+    // Pause retains the seek, and Play resumes from that position.
+    click(&mut visual, "play-conversation");
+    query(&|view| !view.conversation.running && !view.busy());
+    let retained = cx.update(|cx| view.read(cx).conversation.seek.read(cx).value().end());
+    assert!(
+        retained > 750.,
+        "the seek should keep the paused position: {retained}"
+    );
+    click(&mut visual, "play-conversation");
+    query(&|view| view.conversation.running && view.conversation.progress.position_ms > 5000);
 
     cx.update(|cx| view.update(cx, |view, cx| view.navigate(Area::Dictation, cx)));
     click(&mut visual, "stop-playback");
