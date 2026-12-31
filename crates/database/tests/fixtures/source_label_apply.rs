@@ -816,11 +816,17 @@ async fn an_undo_review_belongs_to_the_selected_source_only() {
 
 /// Four second turns a minute apart, under one detected voice.
 async fn voiced_scene() -> Scene {
+    voiced_scene_at(0).await
+}
+
+/// The source starts `offset` ms into the meeting.
+async fn voiced_scene_at(offset: i64) -> Scene {
     use jesinia_application::processing::RunWrites;
 
     let scene = Scene::new().await;
-    sqlx::query("UPDATE tracks SET data=json_set(data,'$.duration_ms',600000,'$.start_offset_ms',0) WHERE id=?1")
+    sqlx::query("UPDATE tracks SET data=json_set(data,'$.duration_ms',600000,'$.start_offset_ms',?2) WHERE id=?1")
         .bind(&scene.seed.track)
+        .bind(offset)
         .execute(&scene.library.pool)
         .await
         .unwrap();
@@ -829,8 +835,8 @@ async fn voiced_scene() -> Scene {
             "UPDATE segments SET data=json_set(data,'$.start_ms',?2,'$.end_ms',?3) WHERE id=?1",
         )
         .bind(scene.id(turn))
-        .bind(turn as i64 * 60_000)
-        .bind(turn as i64 * 60_000 + 4_000)
+        .bind(offset + turn as i64 * 60_000)
+        .bind(offset + turn as i64 * 60_000 + 4_000)
         .execute(&scene.library.pool)
         .await
         .unwrap();
@@ -852,7 +858,7 @@ async fn voiced_scene() -> Scene {
     run.status = "completed".into();
     run.completed_at = Some("2026-01-01".into());
     run.result = serde_json::json!({"intervals":[
-        {"start_ms":0,"end_ms":300_000,"speaker":"A","track_id":scene.seed.track}
+        {"start_ms":offset,"end_ms":offset + 300_000,"speaker":"A","track_id":scene.seed.track}
     ]});
     scene.library.store.finish(&run, &[]).await.unwrap();
     scene
@@ -898,6 +904,11 @@ async fn choosing_voice_samples_writes_nothing_and_leaves_automatic_candidates_a
 /// Sound in turns 0 and 4, silence in turn 3, and a file that ends inside
 /// turn 4.
 fn write_screened_audio(path: &std::path::Path) {
+    write_audio(path, &[0..4, 240..242]);
+}
+
+/// 242 seconds of silence with a tone in the given seconds.
+fn write_audio(path: &std::path::Path, audible: &[std::ops::Range<u32>]) {
     let rate = 8_000u32;
     let mut wav = Vec::from(&b"RIFF"[..]);
     let samples = 242 * rate;
@@ -914,7 +925,7 @@ fn write_screened_audio(path: &std::path::Path) {
     wav.extend((samples * 2).to_le_bytes());
     for n in 0..samples {
         let second = n / rate;
-        let loud = !(4..240).contains(&second);
+        let loud = audible.iter().any(|range| range.contains(&second));
         let value = if loud && n % 40 < 20 {
             6_000i16
         } else if loud {
@@ -1065,4 +1076,263 @@ async fn screening_drops_unusable_audio_and_refuses_a_changed_source() {
     ));
     let after = scene.saved().await;
     assert_eq!((&after.0, after.1), (&before.0, 0), "nothing was written");
+}
+
+/// A playback spy that can wait, fail or change the file while "playing".
+#[derive(Default)]
+struct PlaybackSpy {
+    played: std::sync::Mutex<Vec<(String, i64, i64)>>,
+    hold: std::sync::Mutex<Option<Arc<Probe>>>,
+    fail: std::sync::atomic::AtomicBool,
+    append: std::sync::Mutex<Option<std::path::PathBuf>>,
+}
+
+#[async_trait::async_trait]
+impl jesinia_application::AudioPlayback for PlaybackSpy {
+    async fn play(
+        &self,
+        track: &jesinia_domain::AudioTrack,
+        start_ms: i64,
+        duration_ms: i64,
+    ) -> Result<(), jesinia_application::CapabilityError> {
+        self.played
+            .lock()
+            .unwrap()
+            .push((track.id.clone(), start_ms, duration_ms));
+        let hold = self.hold.lock().unwrap().clone();
+        if let Some(probe) = hold {
+            probe.entered.notify_one();
+            probe.resume.notified().await;
+        }
+        let append = self.append.lock().unwrap().take();
+        if let Some(path) = append {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            file.write_all(&[0, 0]).unwrap();
+        }
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(jesinia_application::CapabilityError::message(
+                "synthetic playback failure",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn play_from(
+        &self,
+        _: &jesinia_domain::AudioTrack,
+        _: i64,
+    ) -> Result<(), jesinia_application::CapabilityError> {
+        panic!("an audition plays one bounded clip")
+    }
+}
+
+#[tokio::test]
+async fn audition_plays_only_the_exact_screened_clip_while_it_is_still_true() {
+    use jesinia_application::recording_work::{RecordingWorkAccess, RecordingWorkOwnership};
+    use jesinia_application::voice_review::*;
+    use std::sync::atomic::Ordering;
+
+    // The meeting clock runs seven seconds ahead of the source.
+    let scene = voiced_scene_at(7_000).await;
+    sqlx::query(
+        "UPDATE tracks SET data=json_remove(data,'$.size_bytes','$.modified_unix_ms',
+         '$.provenance.content_sha256') WHERE id=?1",
+    )
+    .bind(&scene.seed.track)
+    .execute(&scene.library.pool)
+    .await
+    .unwrap();
+    write_audio(&scene.seed.path, &[0..4, 180..184]);
+    let batch = scene.apply().await;
+    let request = SelectVoiceSamplesInput {
+        profile_id: scene.person.id.clone(),
+        recording_id: scene.seed.id.clone(),
+        track_id: scene.seed.track.clone(),
+        batch_id: batch.batch_id.clone(),
+    };
+    let ownership = Arc::new(LocalRecordingWorkOwnership::new(&scene.library.database));
+    let spy = Arc::new(PlaybackSpy::default());
+    let store = scene.library.store.clone();
+    let samples = VoiceSampleService::new(store.clone(), store.clone(), store.clone());
+    let files = Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity);
+    let screening = VoiceScreeningService::new(
+        samples.clone(),
+        ownership.clone(),
+        store.clone(),
+        Arc::new(StagedScreener::default()),
+        files.clone(),
+    );
+    let auditions = VoiceAuditionService::new(
+        samples,
+        ownership.clone(),
+        store.clone(),
+        spy.clone(),
+        files,
+    );
+    let screened = screening.screen(request.clone()).await.unwrap();
+    let played = || std::mem::take(&mut *spy.played.lock().unwrap());
+    let before = scene.saved().await;
+    let turn = scene.id(3);
+
+    let heard = auditions.audition(&screened, &turn).await.unwrap();
+    assert_eq!(played(), [(scene.seed.track.clone(), 180_000, 4_000)]);
+    assert_eq!(heard.segment_id(), turn);
+    assert_eq!(
+        (heard.interval().start_ms, heard.interval().duration_ms),
+        (180_000, 4_000)
+    );
+    assert_eq!(heard.request(), &request);
+    assert_eq!(heard.source(), &screened.source);
+    assert_eq!(heard.review_revision(), screened.review.review_revision);
+
+    // Hearing is not confirming; confirmed input is what guarded teaching accepts.
+    assert!(matches!(
+        auditions.confirmed_turn(&heard, false).await,
+        Err(AuditionVoiceSampleError::ConfirmationRequired(_))
+    ));
+    let input = auditions.confirmed_turn(&heard, true).await.unwrap();
+    assert_eq!(input.segment_id, turn);
+    assert!(input.confirmed);
+    // Teaching is held to the file that was heard, even where the library
+    // retained nothing about it.
+    let playback = jesinia_application::PlaybackService::new(store.clone(), spy.clone());
+    let teaching = speaker(&scene.library);
+    teaching
+        .audition_teach_turn(input.clone(), &playback)
+        .await
+        .unwrap();
+    assert_eq!(played(), [(scene.seed.track.clone(), 180_000, 4_000)]);
+    let original = std::fs::read(&scene.seed.path).unwrap();
+    write_audio(&scene.seed.path, &[0..4, 181..184]);
+    assert!(matches!(
+        teaching.audition_teach_turn(input.clone(), &playback).await,
+        Err(jesinia_application::speakers::TeachSpeakerTurnError::Conflict(_))
+    ));
+    assert!(matches!(
+        teaching.teach_turn(input).await,
+        Err(jesinia_application::speakers::TeachSpeakerTurnError::Conflict(_))
+    ));
+    assert!(played().is_empty());
+    std::fs::write(&scene.seed.path, &original).unwrap();
+    // A restored file has a new modification time, so it is measured again.
+    let screened = screening.screen(request.clone()).await.unwrap();
+    let heard = auditions.audition(&screened, &turn).await.unwrap();
+    played();
+
+    // Another turn, source, person or interval plays nothing.
+    for wrong in [scene.id(1), scene.id(4), "no-such-turn".into()] {
+        assert!(matches!(
+            auditions.audition(&screened, &wrong).await,
+            Err(AuditionVoiceSampleError::NotFound(_))
+        ));
+    }
+    let tampered: [fn(&mut ScreenedVoiceReview, &str); 4] = [
+        |s, _| s.review.request.track_id = "another-source".into(),
+        |s, other| s.review.request.profile_id = other.into(),
+        |s, _| s.review.samples[1].clip.interval.start_ms += 1,
+        |s, _| s.source.sha256 = "0".repeat(64),
+    ];
+    for change in tampered {
+        let mut changed = screened.clone();
+        change(&mut changed, &scene.other.id);
+        assert!(auditions.audition(&changed, &turn).await.is_err());
+    }
+    assert!(played().is_empty());
+
+    // Failed playback and a file changed mid-play yield no audition.
+    spy.fail.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        auditions.audition(&screened, &turn).await,
+        Err(AuditionVoiceSampleError::Capability(_))
+    ));
+    spy.fail.store(false, Ordering::SeqCst);
+    let audio = std::fs::read(&scene.seed.path).unwrap();
+    *spy.append.lock().unwrap() = Some(scene.seed.path.clone());
+    assert!(matches!(
+        auditions.audition(&screened, &turn).await,
+        Err(AuditionVoiceSampleError::Conflict(_))
+    ));
+    assert_eq!(played().len(), 2);
+    assert!(auditions.confirmed_turn(&heard, true).await.is_err());
+    std::fs::write(&scene.seed.path, &audio).unwrap();
+    // The same bytes, rewritten, are no longer the measured file.
+    let screened = screening.screen(request.clone()).await.unwrap();
+
+    // Ownership lasts as long as playback, and cancelling ends both.
+    let probe = Arc::new(Probe::default());
+    *spy.hold.lock().unwrap() = Some(probe.clone());
+    let exclusive = async || {
+        ownership
+            .try_acquire(&scene.seed.id, RecordingWorkAccess::Exclusive)
+            .await
+            .unwrap()
+    };
+    let waiter = tokio::spawn({
+        let (auditions, screened, turn) = (auditions.clone(), screened.clone(), turn.clone());
+        async move { auditions.audition(&screened, &turn).await }
+    });
+    probe.entered.notified().await;
+    assert!(exclusive().await.is_none());
+    waiter.abort();
+    assert!(waiter.await.unwrap_err().is_cancelled());
+    assert!(exclusive().await.is_some());
+    *spy.hold.lock().unwrap() = None;
+    played();
+    let heard = auditions.audition(&screened, &turn).await.unwrap();
+
+    // A saved example over the same audio makes the sample stale.
+    scene
+        .library
+        .store
+        .enroll(&jesinia_domain::VoiceExample {
+            id: "synthetic-example".into(),
+            profile_id: scene.other.id.clone(),
+            recording_id: scene.seed.id.clone(),
+            track_id: scene.seed.track.clone(),
+            start_ms: 181_000,
+            end_ms: 185_000,
+            model: "synthetic".into(),
+            revision: "1".into(),
+            capture_domain: "microphone".into(),
+            vector: vec![1.],
+            verified_at: "2026-01-02".into(),
+        })
+        .await
+        .unwrap();
+    played();
+    assert!(matches!(
+        auditions.audition(&screened, &turn).await,
+        Err(AuditionVoiceSampleError::Conflict(_))
+    ));
+    assert!(matches!(
+        auditions.confirmed_turn(&heard, true).await,
+        Err(AuditionVoiceSampleError::Conflict(_))
+    ));
+    // So does another voice detected over it, or a changed assignment.
+    assert!(
+        scene
+            .library
+            .store
+            .remove_example("synthetic-example")
+            .await
+            .unwrap()
+    );
+    let screened = screening.screen(request.clone()).await.unwrap();
+    scene.edit(3, "unknown", None, None).await;
+    assert!(matches!(
+        auditions.audition(&screened, &turn).await,
+        Err(AuditionVoiceSampleError::Conflict(_))
+    ));
+    std::fs::remove_file(&scene.seed.path).unwrap();
+    assert!(auditions.audition(&screened, &turn).await.is_err());
+    assert!(played().is_empty());
+
+    let after = scene.saved().await;
+    assert_eq!(after.1, 0, "no example was taught");
+    assert_eq!(
+        after.0.len(),
+        before.0.len() + 1,
+        "only the edit made above"
+    );
 }

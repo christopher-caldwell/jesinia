@@ -72,7 +72,31 @@ decoding, and its identity (size, time, SHA-256) must be unchanged afterwards. I
 it or the records changed, the request fails. The result keeps that identity and
 the selection revision for 21b2 and 21c to compare again.
 
-Later: 21b2 auditions the exact clip; 21c adds explicit verification and removal.
+## Audition (21b2)
+
+`VoiceAuditionService` plays one sample the user picked from a screened review.
+The turn must be one of that review's samples; nothing else is substituted.
+
+Before playing, under a shared recording lease, it selects again and requires
+the same review revision, the same exact source-local bounds and reviewed
+evidence, and the same measured file identity (path, size, modification time and
+SHA-256). The revision covers the transcript, tracks, speaker runs, corrections
+and this recording's saved voice examples, so a new overlapping example or
+competing voice needs a fresh screening. Only the sample's interval is decoded.
+The lease lasts through playback, and dropping the request stops it.
+
+Everything is checked again after playback. Failed, cancelled or stale playback
+returns nothing. A finished audition records what played, but it confirms
+nothing and saves nothing. `confirmed_turn` needs an explicit confirmation,
+rechecks once more and returns teaching input tied to the SHA-256 of the file
+that was heard; teaching and teaching's own audition refuse any other content.
+
+Each audition and confirmation selects the whole recording again and hashes the
+whole source twice (audition) or once (confirmation). Saving on the writer
+rechecks the assignment, clip and file, but not overlap with other examples, so
+21c must confirm and teach as one action.
+
+Later: 21c adds explicit verification and removal.
 
 ## Verification
 
@@ -90,3 +114,9 @@ short file, undecodable bytes, a source that changes or disappears, and
 ownership held after cancellation. The thresholds have not been tried on real
 speech, room noise or any capture device, and no memory or time measurement was
 taken on a long recording.
+
+Audition was checked with a playback spy over generated audio and a real store,
+ownership and file hashing: a source offset from the meeting clock, other turns,
+source, person, bounds and file identity, failed and cancelled playback, a file
+changed during and after playback, a new voice example and a changed assignment.
+Nothing was played aloud.

@@ -341,7 +341,9 @@ fn revision(
     Ok(format!("{:x}", Sha256::digest(evidence)))
 }
 
+mod audition;
 mod screening;
+pub use audition::*;
 pub use screening::*;
 
 #[cfg(test)]

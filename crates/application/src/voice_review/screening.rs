@@ -87,20 +87,7 @@ impl VoiceScreeningService {
     ) -> Result<ScreenedVoiceReview, ScreenVoiceSamplesError> {
         let unscreened = self.samples.select(input.clone()).await?;
         // Everything the records allow, including turns not yet chosen.
-        let mut eligible: Vec<&str> = unscreened
-            .samples
-            .iter()
-            .map(|sample| sample.segment_id.as_str())
-            .chain(
-                unscreened
-                    .skipped
-                    .iter()
-                    .filter(|(_, reason)| {
-                        matches!(reason, VoiceSkip::TooCloseToSample | VoiceSkip::SampleLimit)
-                    })
-                    .map(|(id, _)| id.as_str()),
-            )
-            .collect();
+        let mut eligible: Vec<&str> = eligible_ids(&unscreened).collect();
         let detail = self
             .samples
             .library
@@ -126,7 +113,9 @@ impl VoiceScreeningService {
         let measured = spread(turns.len(), MAX_SCREENED_TURNS);
         let intervals: Vec<(i64, i64)> = measured.iter().map(|&index| turns[index].0).collect();
 
-        let source = self.identify(track).await?;
+        let source = retained_identity(self.files.as_ref(), track)
+            .await
+            .ok_or_else(source_changed)?;
         lease
             .verify()
             .await
@@ -136,7 +125,7 @@ impl VoiceScreeningService {
         if levels.len() != intervals.len() {
             return Err(CapabilityError::message("audio screening lost a clip").into());
         }
-        if self.identify(track).await? != source {
+        if retained_identity(self.files.as_ref(), track).await.as_ref() != Some(&source) {
             return Err(source_changed());
         }
         lease
@@ -180,31 +169,40 @@ impl VoiceScreeningService {
         }
         Ok(ScreenedVoiceReview { review, source })
     }
+}
 
-    /// The source must exist and match what the library retained about it.
-    async fn identify(
-        &self,
-        track: &AudioTrack,
-    ) -> Result<AudioFileIdentity, ScreenVoiceSamplesError> {
-        let identity = self
-            .files
-            .identify(Path::new(&track.path))
-            .await
-            .map_err(|_| source_changed())?;
-        if track
-            .size_bytes
-            .is_some_and(|size| size != identity.size_bytes)
-            || track
-                .modified_unix_ms
-                .is_some_and(|modified| modified != identity.modified_unix_ms)
-            || track.provenance["content_sha256"]
-                .as_str()
-                .is_some_and(|hash| hash != identity.sha256)
-        {
-            return Err(source_changed());
-        }
-        Ok(identity)
-    }
+/// Turns the records allow, whether chosen or passed over for the spread.
+pub(super) fn eligible_ids(review: &VoiceSampleReview) -> impl Iterator<Item = &str> {
+    let passed_over = review
+        .skipped
+        .iter()
+        .filter(|(_, reason)| {
+            matches!(reason, VoiceSkip::TooCloseToSample | VoiceSkip::SampleLimit)
+        })
+        .map(|(id, _)| id.as_str());
+    review
+        .samples
+        .iter()
+        .map(|sample| sample.segment_id.as_str())
+        .chain(passed_over)
+}
+
+/// The file's identity, if it exists and matches what the library retained.
+pub(super) async fn retained_identity(
+    files: &dyn AudioFileIdentityReader,
+    track: &AudioTrack,
+) -> Option<AudioFileIdentity> {
+    let identity = files.identify(Path::new(&track.path)).await.ok()?;
+    let differs = track
+        .size_bytes
+        .is_some_and(|size| size != identity.size_bytes)
+        || track
+            .modified_unix_ms
+            .is_some_and(|modified| modified != identity.modified_unix_ms)
+        || track.provenance["content_sha256"]
+            .as_str()
+            .is_some_and(|hash| hash != identity.sha256);
+    (!differs).then_some(identity)
 }
 
 /// Up to `limit` indices spread evenly over `count`, keeping both ends.

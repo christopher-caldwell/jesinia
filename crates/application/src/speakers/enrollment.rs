@@ -181,7 +181,7 @@ fn check_teaching_clip(
             "The source interval changed. Listen again before teaching the voice".into(),
         ));
     }
-    if current != input.clip {
+    if current.evidence != input.clip.evidence {
         return Err(EnrollSpeakerError::Conflict(
             "The transcript or speaker analysis changed. Review the turn and confirm the voice again"
                 .into(),
@@ -212,6 +212,9 @@ pub struct ReviewedVoiceClip {
     pub interval: PlayAudioInput,
     source: AudioTrack,
     evidence: ReviewedEvidence,
+    /// Content of the file a finished audition played. When set, only that
+    /// content can be auditioned again or taught.
+    heard_sha256: Option<String>,
 }
 
 /// The retained records a reviewer's decision rested on. Any difference needs a
@@ -225,6 +228,26 @@ struct ReviewedEvidence {
     corrections: Vec<String>,
     /// The shown speaker run for this source, its coverage and its intervals.
     speaker_run: Option<(String, bool, Value)>,
+}
+
+impl ReviewedVoiceClip {
+    pub(crate) fn heard(self, sha256: String) -> Self {
+        Self {
+            heard_sha256: Some(sha256),
+            ..self
+        }
+    }
+
+    fn check_heard(&self, sha256: &str) -> Result<(), EnrollSpeakerError> {
+        if self
+            .heard_sha256
+            .as_deref()
+            .is_some_and(|heard| heard != sha256)
+        {
+            return Err(source_changed());
+        }
+        Ok(())
+    }
 }
 
 impl RecordingDetail {
@@ -323,6 +346,7 @@ impl RecordingDetail {
                 duration_ms,
             },
             source: track.clone(),
+            heard_sha256: None,
         })
     }
 }
@@ -455,9 +479,10 @@ impl SpeakerService {
                 "The reviewed voice source changed".into(),
             ));
         }
-        source_file(self.source_files.as_ref(), &track)
+        let file = source_file(self.source_files.as_ref(), &track)
             .await
             .map_err(teach_error)?;
+        input.clip.check_heard(&file.sha256).map_err(teach_error)?;
         lease.verify().await.map_err(EnrollSpeakerError::from)?;
         playback
             .play_voice_clip(&track, interval.start_ms, interval.duration_ms, lease)
@@ -638,11 +663,11 @@ impl SpeakerService {
             _ => None,
         };
         let heard = match teaching {
-            Some(_) => Some(
-                source_file(self.source_files.as_ref(), &track)
-                    .await?
-                    .sha256,
-            ),
+            Some(teaching) => {
+                let file = source_file(self.source_files.as_ref(), &track).await?;
+                teaching.clip.check_heard(&file.sha256)?;
+                Some(file.sha256)
+            }
             None => None,
         };
         ensure_enrollment_waiter(&cancelled)?;
