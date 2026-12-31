@@ -10,6 +10,8 @@ use std::{
 use tokio::process::Command;
 
 mod conversation;
+mod screening;
+pub use screening::LocalClipScreener;
 
 pub async fn probe(path: &Path) -> Result<Value, CapabilityError> {
     probe_input(path, None).await

@@ -8,6 +8,76 @@ pub const MAX_SAMPLES: usize = 5;
 /// Clips closer together than this likely share noise, position and delivery.
 pub const MIN_SAMPLE_GAP_MS: i64 = 30_000;
 
+/// Levels are measured over windows this long.
+pub const LEVEL_WINDOW_MS: i64 = 20;
+/// The thresholds below are review heuristics, not a measure of speech quality
+/// or of whether a voice can be recognized. Levels are relative to full scale
+/// with any constant offset removed. About -60 dBFS:
+pub const SILENT_RMS: f32 = 0.001;
+/// About -44 dBFS. A window at or above this counts as audible.
+pub const AUDIBLE_RMS: f32 = 0.006;
+pub const MIN_AUDIBLE_MS: i64 = 1_500;
+pub const MIN_AUDIBLE_PERCENT: i64 = 30;
+/// Decoders may round the last few milliseconds away.
+const END_TOLERANCE_MS: i64 = 100;
+
+/// What one pass over the source found inside one clip.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClipLevels {
+    pub decoded_ms: i64,
+    /// False when any decoded sample was not a number.
+    pub finite: bool,
+    /// Root mean square of each full window.
+    pub windows: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AudioRejection {
+    Unreadable,
+    /// The source ends before the clip does.
+    Truncated,
+    Invalid,
+    Silent,
+    TooQuiet,
+    /// Audible only briefly, such as a knock or a single word.
+    MostlyQuiet,
+    /// Beyond the number of turns screened at once.
+    NotScreened,
+}
+
+/// Why a measured clip shouldn't be offered. `None` levels mean the source
+/// could not be decoded.
+pub fn screen_clip(requested_ms: i64, levels: Option<&ClipLevels>) -> Option<AudioRejection> {
+    let Some(levels) = levels else {
+        return Some(AudioRejection::Unreadable);
+    };
+    if !levels.finite
+        || levels
+            .windows
+            .iter()
+            .any(|level| !level.is_finite() || *level < 0.)
+    {
+        return Some(AudioRejection::Invalid);
+    }
+    if levels.decoded_ms + END_TOLERANCE_MS < requested_ms || levels.windows.is_empty() {
+        return Some(AudioRejection::Truncated);
+    }
+    if levels.windows.iter().all(|level| *level < SILENT_RMS) {
+        return Some(AudioRejection::Silent);
+    }
+    let audible = levels
+        .windows
+        .iter()
+        .filter(|level| **level >= AUDIBLE_RMS)
+        .count() as i64;
+    if audible == 0 {
+        return Some(AudioRejection::TooQuiet);
+    }
+    (audible * LEVEL_WINDOW_MS < MIN_AUDIBLE_MS
+        || audible * 100 < levels.windows.len() as i64 * MIN_AUDIBLE_PERCENT)
+        .then_some(AudioRejection::MostlyQuiet)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnAssignment {
     /// The label's correction survives and still names the selected person.
@@ -41,6 +111,8 @@ pub struct VoiceTurn {
     pub competing_speech: bool,
     /// A saved voice example already uses some of this audio.
     pub already_taught: bool,
+    /// Set by acoustic screening; it only ever removes a turn.
+    pub audio: Option<AudioRejection>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -58,6 +130,7 @@ pub enum VoiceSkip {
     TooShort,
     TooLong,
     AlreadyTaught,
+    Audio(AudioRejection),
     /// Too near a chosen sample to add independent evidence.
     TooCloseToSample,
     /// Enough samples were already chosen.
@@ -106,6 +179,9 @@ fn eligible(turn: &VoiceTurn) -> Result<ChosenSample, VoiceSkip> {
     }
     if turn.already_taught {
         return Err(VoiceSkip::AlreadyTaught);
+    }
+    if let Some(rejection) = turn.audio {
+        return Err(VoiceSkip::Audio(rejection));
     }
     Ok(ChosenSample {
         segment_id: turn.segment_id.clone(),
@@ -192,6 +268,7 @@ mod tests {
             detection: TurnDetection::OneVoice("A".into()),
             competing_speech: false,
             already_taught: false,
+            audio: None,
         }
     }
 
@@ -283,5 +360,52 @@ mod tests {
         whole.span = Some((100, 30_100));
         let chosen = &select_voice_samples(&[whole]).samples[0];
         assert_eq!((chosen.start_ms, chosen.end_ms), (100, 30_100));
+    }
+
+    fn levels(audible: usize, level: f32, quiet: usize) -> ClipLevels {
+        let mut windows = vec![level; audible];
+        windows.extend(vec![0.; quiet]);
+        ClipLevels {
+            decoded_ms: (audible + quiet) as i64 * LEVEL_WINDOW_MS,
+            finite: true,
+            windows,
+        }
+    }
+
+    #[test]
+    fn levels_reject_silent_quiet_brief_short_and_invalid_clips() {
+        use AudioRejection::*;
+        let judge = |levels: ClipLevels| screen_clip(4000, Some(&levels));
+        assert_eq!(judge(levels(200, 0.1, 0)), None);
+        assert_eq!(judge(levels(80, 0.01, 120)), None);
+        assert_eq!(judge(levels(200, 0.0005, 0)), Some(Silent));
+        assert_eq!(judge(levels(200, 0.003, 0)), Some(TooQuiet));
+        // A loud knock, and speech filling too little of a long clip.
+        assert_eq!(judge(levels(10, 0.5, 190)), Some(MostlyQuiet));
+        assert_eq!(
+            screen_clip(30_000, Some(&levels(100, 0.1, 1400))),
+            Some(MostlyQuiet)
+        );
+        assert_eq!(judge(levels(100, 0.1, 0)), Some(Truncated));
+        let mut broken = levels(200, 0.1, 0);
+        broken.finite = false;
+        assert_eq!(judge(broken), Some(Invalid));
+        assert_eq!(screen_clip(4000, None), Some(Unreadable));
+    }
+
+    #[test]
+    fn a_rejected_clip_gives_its_place_to_another_across_time() {
+        let mut turns: Vec<_> = (0..8).map(|n| turn(n * 100)).collect();
+        let before = select_voice_samples(&turns);
+        assert_eq!(ids(&before), ["t0000", "t0100", "t0300", "t0500", "t0700"]);
+        turns[3].audio = Some(AudioRejection::Silent);
+        let after = select_voice_samples(&turns);
+        assert_eq!(after.samples.len(), MAX_SAMPLES);
+        assert!(!ids(&after).contains(&"t0300"));
+        assert!(
+            after
+                .skipped
+                .contains(&("t0300".into(), VoiceSkip::Audio(AudioRejection::Silent)))
+        );
     }
 }

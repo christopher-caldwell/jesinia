@@ -1,7 +1,7 @@
 use super::*;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AudioFileIdentity {
     pub path: String,
     pub size_bytes: u64,

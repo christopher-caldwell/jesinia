@@ -814,13 +814,11 @@ async fn an_undo_review_belongs_to_the_selected_source_only() {
     assert_eq!(scene.shown().await, shown);
 }
 
-#[tokio::test]
-async fn choosing_voice_samples_writes_nothing_and_leaves_automatic_candidates_alone() {
+/// Four second turns a minute apart, under one detected voice.
+async fn voiced_scene() -> Scene {
     use jesinia_application::processing::RunWrites;
-    use jesinia_application::voice_review::{SelectVoiceSamplesInput, VoiceSampleService};
 
     let scene = Scene::new().await;
-    // Four second turns a minute apart, under one detected voice.
     sqlx::query("UPDATE tracks SET data=json_set(data,'$.duration_ms',600000,'$.start_offset_ms',0) WHERE id=?1")
         .bind(&scene.seed.track)
         .execute(&scene.library.pool)
@@ -857,6 +855,14 @@ async fn choosing_voice_samples_writes_nothing_and_leaves_automatic_candidates_a
         {"start_ms":0,"end_ms":300_000,"speaker":"A","track_id":scene.seed.track}
     ]});
     scene.library.store.finish(&run, &[]).await.unwrap();
+    scene
+}
+
+#[tokio::test]
+async fn choosing_voice_samples_writes_nothing_and_leaves_automatic_candidates_alone() {
+    use jesinia_application::voice_review::{SelectVoiceSamplesInput, VoiceSampleService};
+
+    let scene = voiced_scene().await;
     let batch = scene.apply().await;
 
     let automatic = async || {
@@ -887,4 +893,176 @@ async fn choosing_voice_samples_writes_nothing_and_leaves_automatic_candidates_a
     assert_eq!((&after.0, after.1), (&before.0, 0));
     assert_eq!(after.2.len(), before.2.len());
     assert_eq!(automatic().await, candidates);
+}
+
+/// Sound in turns 0 and 4, silence in turn 3, and a file that ends inside
+/// turn 4.
+fn write_screened_audio(path: &std::path::Path) {
+    let rate = 8_000u32;
+    let mut wav = Vec::from(&b"RIFF"[..]);
+    let samples = 242 * rate;
+    wav.extend((36 + samples * 2).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    wav.extend(1u16.to_le_bytes());
+    wav.extend(1u16.to_le_bytes());
+    wav.extend(rate.to_le_bytes());
+    wav.extend((rate * 2).to_le_bytes());
+    wav.extend(2u16.to_le_bytes());
+    wav.extend(16u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend((samples * 2).to_le_bytes());
+    for n in 0..samples {
+        let second = n / rate;
+        let loud = !(4..240).contains(&second);
+        let value = if loud && n % 40 < 20 {
+            6_000i16
+        } else if loud {
+            -6_000
+        } else {
+            0
+        };
+        wav.extend(value.to_le_bytes());
+    }
+    std::fs::write(path, wav).unwrap();
+}
+
+/// Runs the real screener, then optionally waits or changes the source.
+#[derive(Default)]
+struct StagedScreener {
+    hold: Option<Arc<Probe>>,
+    append: Option<std::path::PathBuf>,
+}
+
+#[async_trait::async_trait]
+impl jesinia_application::voice_review::ClipScreener for StagedScreener {
+    async fn measure(
+        &self,
+        track: &jesinia_domain::AudioTrack,
+        intervals: &[(i64, i64)],
+    ) -> Result<
+        Vec<Option<jesinia_domain::voice_samples::ClipLevels>>,
+        jesinia_application::CapabilityError,
+    > {
+        let levels = jesinia_infrastructure::audio::LocalClipScreener
+            .measure(track, intervals)
+            .await?;
+        if let Some(probe) = &self.hold {
+            probe.entered.notify_one();
+            probe.resume.notified().await;
+        }
+        if let Some(path) = &self.append {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            file.write_all(&[0, 0]).unwrap();
+        }
+        Ok(levels)
+    }
+}
+
+#[tokio::test]
+async fn screening_drops_unusable_audio_and_refuses_a_changed_source() {
+    use jesinia_application::recording_work::{RecordingWorkAccess, RecordingWorkOwnership};
+    use jesinia_application::voice_review::*;
+    use jesinia_domain::voice_samples::{AudioRejection, VoiceSkip};
+
+    let scene = voiced_scene().await;
+    sqlx::query(
+        "UPDATE tracks SET data=json_remove(data,'$.size_bytes','$.modified_unix_ms',
+         '$.provenance.content_sha256') WHERE id=?1",
+    )
+    .bind(&scene.seed.track)
+    .execute(&scene.library.pool)
+    .await
+    .unwrap();
+    write_screened_audio(&scene.seed.path);
+    let batch = scene.apply().await;
+    let request = SelectVoiceSamplesInput {
+        profile_id: scene.person.id.clone(),
+        recording_id: scene.seed.id.clone(),
+        track_id: scene.seed.track.clone(),
+        batch_id: batch.batch_id.clone(),
+    };
+    let ownership = Arc::new(LocalRecordingWorkOwnership::new(&scene.library.database));
+    let service = |screener: StagedScreener| {
+        let store = scene.library.store.clone();
+        VoiceScreeningService::new(
+            VoiceSampleService::new(store.clone(), store.clone(), store.clone()),
+            ownership.clone(),
+            store,
+            Arc::new(screener),
+            Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
+        )
+    };
+    let before = scene.saved().await;
+    let audio = std::fs::read(&scene.seed.path).unwrap();
+
+    let screened = service(StagedScreener::default())
+        .screen(request.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        screened
+            .review
+            .samples
+            .iter()
+            .map(|s| &s.segment_id)
+            .collect::<Vec<_>>(),
+        [&scene.id(0)]
+    );
+    assert_eq!(
+        screened.review.skipped,
+        [
+            (scene.id(3), VoiceSkip::Audio(AudioRejection::Silent)),
+            (scene.id(4), VoiceSkip::Audio(AudioRejection::Truncated))
+        ]
+    );
+    assert!(
+        screened
+            .review
+            .limits
+            .contains(&VoiceSampleLimit::LevelScreeningOnly)
+    );
+    assert_eq!(screened.source.size_bytes, audio.len() as u64);
+    assert_eq!(std::fs::read(&scene.seed.path).unwrap(), audio);
+
+    // The recording stays owned while decoding outlives its caller.
+    let probe = Arc::new(Probe::default());
+    let held = service(StagedScreener {
+        hold: Some(probe.clone()),
+        append: None,
+    });
+    let input = request.clone();
+    let waiter = tokio::spawn(async move { held.screen(input).await });
+    probe.entered.notified().await;
+    waiter.abort();
+    assert!(waiter.await.unwrap_err().is_cancelled());
+    let exclusive = async || {
+        ownership
+            .try_acquire(&scene.seed.id, RecordingWorkAccess::Exclusive)
+            .await
+            .unwrap()
+    };
+    assert!(exclusive().await.is_none());
+    probe.resume.notify_one();
+    while exclusive().await.is_none() {
+        tokio::task::yield_now().await;
+    }
+
+    // A source that changes during or after screening yields nothing.
+    let changing = service(StagedScreener {
+        hold: None,
+        append: Some(scene.seed.path.clone()),
+    });
+    assert!(matches!(
+        changing.screen(request.clone()).await,
+        Err(ScreenVoiceSamplesError::Conflict(_))
+    ));
+    std::fs::remove_file(&scene.seed.path).unwrap();
+    assert!(matches!(
+        service(StagedScreener::default()).screen(request).await,
+        Err(ScreenVoiceSamplesError::Conflict(_))
+    ));
+    let after = scene.saved().await;
+    assert_eq!((&after.0, after.1), (&before.0, 0), "nothing was written");
 }

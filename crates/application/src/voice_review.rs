@@ -6,7 +6,7 @@ use crate::speakers::{ReviewedVoiceClip, SpeakerQueries};
 use crate::{LibraryQueries, PersistenceError, RecordingDetail};
 use jesinia_domain::reconciliation::{self, SpeakerEvidence};
 use jesinia_domain::voice_samples::{
-    TurnAssignment, TurnDetection, VoiceSkip, VoiceTurn, select_voice_samples,
+    AudioRejection, TurnAssignment, TurnDetection, VoiceSkip, VoiceTurn, select_voice_samples,
 };
 use jesinia_domain::{
     Correction, SpeakerInterval, SpeakerProfile, TrackKind, TranscriptSegment, ValidationError,
@@ -46,6 +46,9 @@ pub enum VoiceSampleLimit {
     SeveralDetectedVoices(usize),
     /// Loudness, silence and noise have not been examined.
     AudioNotScreened,
+    /// Only levels were checked: noise, clipping, music and other voices can
+    /// pass.
+    LevelScreeningOnly,
     /// Some turns carry no time, so speech during a sample could be missed.
     UntimedSpeech,
 }
@@ -100,8 +103,19 @@ impl VoiceSampleService {
             .await?;
         let profiles = self.speakers.profiles().await?;
         let examples = self.speakers.examples(None).await?;
-        select_records(&detail, &labeled, &profiles, &examples, input)
+        select_records(
+            &detail,
+            &labeled,
+            &profiles,
+            &examples,
+            input,
+            &no_screening,
+        )
     }
+}
+
+fn no_screening(_: &str) -> Option<AudioRejection> {
+    None
 }
 
 fn overlaps(a: (i64, i64), b: (i64, i64)) -> bool {
@@ -118,6 +132,7 @@ fn select_records(
     profiles: &[SpeakerProfile],
     examples: &[VoiceExample],
     input: SelectVoiceSamplesInput,
+    screened: &dyn Fn(&str) -> Option<AudioRejection>,
 ) -> Result<VoiceSampleReview, SelectVoiceSamplesError> {
     use corrections::SpeakerOverride;
 
@@ -240,6 +255,7 @@ fn select_records(
             detection,
             competing_speech,
             already_taught,
+            audio: screened(id),
         });
     }
 
@@ -324,6 +340,9 @@ fn revision(
     .map_err(PersistenceError::new)?;
     Ok(format!("{:x}", Sha256::digest(evidence)))
 }
+
+mod screening;
+pub use screening::*;
 
 #[cfg(test)]
 mod tests;

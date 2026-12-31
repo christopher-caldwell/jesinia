@@ -142,7 +142,7 @@ fn people() -> Vec<SpeakerProfile> {
 }
 
 fn select(detail: &RecordingDetail) -> VoiceSampleReview {
-    select_records(detail, &[], &people(), &[], request()).unwrap()
+    select_records(detail, &[], &people(), &[], request(), &no_screening).unwrap()
 }
 
 fn chosen(review: &VoiceSampleReview) -> Vec<&str> {
@@ -233,7 +233,8 @@ fn only_still_assigned_current_turns_are_offered() {
         .corrections
         .push(later("t1", "assign", Some("person")));
     let gone = detail.segments.pop().unwrap();
-    let review = select_records(&detail, &[gone], &people(), &[], request()).unwrap();
+    let review =
+        select_records(&detail, &[gone], &people(), &[], request(), &no_screening).unwrap();
     assert!(review.samples.is_empty());
     assert_eq!(
         skipped(&review),
@@ -298,7 +299,15 @@ fn saved_examples_are_not_offered_again_and_split_voices_are_reported() {
         vector: vec![1.],
         verified_at: "now".into(),
     };
-    let review = select_records(&detail, &[], &people(), &[example], request()).unwrap();
+    let review = select_records(
+        &detail,
+        &[],
+        &people(),
+        &[example],
+        request(),
+        &no_screening,
+    )
+    .unwrap();
     assert_eq!(chosen(&review), ["t1", "t2"]);
     assert_eq!(skipped(&review), [("t0", VoiceSkip::AlreadyTaught)]);
     assert!(
@@ -335,7 +344,7 @@ fn another_persons_source_or_label_is_refused() {
         let mut detail = records();
         let mut input = request();
         change(&mut detail, &mut input);
-        select_records(&detail, &[], &people(), &[], input).unwrap_err()
+        select_records(&detail, &[], &people(), &[], input, &no_screening).unwrap_err()
     };
     use SelectVoiceSamplesError::{Invalid, NotFound};
     assert!(matches!(

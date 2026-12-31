@@ -34,12 +34,45 @@ the label correction ID. The result also has a revision over the records read.
 
 Limits reported with every result: one recording is one session, room and
 microphone position; a single voice is a detection model's prediction; loudness,
-silence and noise are not examined (21b). Several detected voices and turns
+silence and noise are not examined by selection alone (see 21b1). Several detected voices and turns
 without times are reported when present. Speech that was neither transcribed nor
 detected cannot be excluded.
 
-Later: 21b screens for quiet or silent audio and auditions the exact clip; 21c
-adds explicit verification and removal.
+## Acoustic screening (21b1)
+
+`VoiceScreeningService::screen` takes the same request, measures every turn that
+21a allows and chooses again from those whose audio passes, so a rejected turn's
+place goes to another across time. Screening only removes turns. It reads; it
+plays, enrolls and writes nothing.
+
+`ClipScreener` is the application capability. `LocalClipScreener` decodes each
+exact source-local interval with the decoder audition uses (mono 16 kHz),
+forward once from the first clip to the last, keeping one level per 20 ms. Clips
+more than two hours apart are read in a later pass that seeks forward. At most
+600 turns are measured per request, spread over all of them; the rest are
+reported as not screened.
+
+Review heuristics, not measures of speech quality or recognizability. Levels are
+RMS relative to full scale with any constant offset removed:
+
+| Rejection | Rule |
+|---|---|
+| Unreadable | The source cannot be decoded. |
+| Invalid | A decoded sample is not a number. |
+| Truncated | The source ends more than 100 ms before the clip. |
+| Silent | Every window is below about -60 dBFS (0.001). |
+| Too quiet | No window reaches about -44 dBFS (0.006). |
+| Mostly quiet | Audible windows total under 1.5 s or 30% of the clip. |
+
+The downmix of a stereo source with equal channels reads about 3 dB louder.
+
+The request holds shared recording ownership until decoding ends, even if the
+caller goes away. The source must match the retained size, time and hash before
+decoding, and its identity (size, time, SHA-256) must be unchanged afterwards. If
+it or the records changed, the request fails. The result keeps that identity and
+the selection revision for 21b2 and 21c to compare again.
+
+Later: 21b2 auditions the exact clip; 21c adds explicit verification and removal.
 
 ## Verification
 
@@ -50,3 +83,10 @@ or partial detection, existing examples, revision changes and refused requests.
 A SQLite test checks that selection writes nothing and leaves automatic
 candidates the same. No audio, recording or running app was checked, and the
 thresholds have not been measured on real speech.
+
+Screening was checked with generated tones and silence at 8, 16, 44.1 (stereo)
+and 48 kHz: offsets, a brief burst (domain rules), quiet and normal levels, a
+short file, undecodable bytes, a source that changes or disappears, and
+ownership held after cancellation. The thresholds have not been tried on real
+speech, room noise or any capture device, and no memory or time measurement was
+taken on a long recording.
