@@ -253,20 +253,7 @@ impl Workbench {
                 nav.child(item)
             };
         }
-        if !full {
-            return nav;
-        }
-        nav.child(
-            div()
-                .mt_auto()
-                .pt_5()
-                .px_2()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(div().size(px(6.)).rounded_full().bg(rgb(SUCCESS)))
-                .child(caption("Local audio processing")),
-        )
+        nav
     }
     pub(super) fn status_bar(&self, cx: &mut Context<Self>) -> Div {
         let activity = self.activity();
@@ -315,6 +302,34 @@ impl Workbench {
         } else {
             self.status.clone()
         };
+        let status_line = (self.last_error.is_none()
+            && !detail_status.trim().is_empty()
+            && detail_status.trim() != message.trim())
+        .then_some(detail_status);
+        let error = self.last_error.as_deref();
+        let recovery = self.error_recovery();
+        let diagnostic = error.and_then(display::detail);
+        let processing_rows: Vec<_> = self
+            .processing_recordings()
+            .into_iter()
+            .filter_map(|id| {
+                let stage = self.recording_work(id)?.stage;
+                Some((self.recording_title(id), stage))
+            })
+            .collect();
+        let warnings = jesinia_presentation::capture_health::live_warnings(&self.meeting_health());
+        let has_details = self.metrics_path.is_some()
+            || !processing_rows.is_empty()
+            || !warnings.is_empty()
+            || self.capture_setup.saved_warning.is_some()
+            || recovery.is_some()
+            || diagnostic.is_some()
+            || status_line.is_some();
+        // The error banner already offers Details while this row is collapsed.
+        let offer_details = has_details
+            && (self.show_status_details
+                || activity.capture_attention
+                || (recovery.is_none() && diagnostic.is_none()));
         // A short window has one status row, so playback's stop action joins it.
         let short = self.short_window;
         let playing = self.playback_abort.is_some();
@@ -363,12 +378,16 @@ impl Workbench {
                     .gap_2()
                     .child(div().size(px(6.)).rounded_full().bg(rgb(color)))
                     .child(
+                        // The line truncates, so hovering gives the whole status.
                         div()
+                            .id("activity-message")
+                            .debug_selector(|| "activity-message".into())
                             .flex_1()
                             .min_w_0()
                             .text_size(px(11.))
                             .text_color(rgb(MUTED))
                             .truncate()
+                            .tooltip(text_tooltip(message.clone()))
                             .child(message),
                     )
                     .when(playing && short, |row| row.child(stop()))
@@ -410,27 +429,31 @@ impl Workbench {
                                 .child(pill(format!("{jobs} active"), ACCENT)),
                         )
                     })
-                    .child(
-                        quiet(
-                            "activity-details",
-                            if self.show_status_details {
-                                "Hide details"
-                            } else if activity.capture_attention {
-                                "Recording details"
-                            } else {
-                                "Details"
-                            },
+                    .when(offer_details, |row| {
+                        row.child(
+                            quiet(
+                                "activity-details",
+                                if self.show_status_details {
+                                    "Hide details"
+                                } else if activity.capture_attention {
+                                    "Recording details"
+                                } else {
+                                    "Details"
+                                },
+                            )
+                            .debug_selector(|| "activity-details".into())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_status_details = !this.show_status_details;
+                                cx.notify();
+                            })),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_status_details = !this.show_status_details;
-                            cx.notify();
-                        })),
-                    ),
+                    }),
             );
-        if self.show_status_details {
+        if self.show_status_details && has_details {
             status = status.child(
                 div()
                     .id("activity-detail-body")
+                    .debug_selector(|| "activity-detail-body".into())
                     .max_h(px(if short { 44. } else { 140. }))
                     .overflow_y_scroll()
                     .map(|body| {
@@ -449,15 +472,12 @@ impl Workbench {
                             self.render_peak_ms, self.heartbeat_max_ms
                         )))
                     })
-                    .children(self.processing_recordings().into_iter().filter_map(|id| {
-                        let stage = self.recording_work(id)?.stage;
-                        Some(caption(format!("{} · {stage}", self.recording_title(id))))
-                    }))
                     .children(
-                        jesinia_presentation::capture_health::live_warnings(&self.meeting_health())
+                        processing_rows
                             .into_iter()
-                            .map(supporting),
+                            .map(|(title, stage)| caption(format!("{title} · {stage}"))),
                     )
+                    .children(warnings.into_iter().map(supporting))
                     .when_some(
                         self.capture_setup.saved_warning.as_ref(),
                         |body, (id, warning)| {
@@ -467,7 +487,17 @@ impl Workbench {
                                 })
                         },
                     )
-                    .child(self.last_error.clone().unwrap_or(detail_status)),
+                    .when_some(recovery, |body, text| {
+                        body.child(supporting(text).debug_selector(|| "error-recovery".into()))
+                    })
+                    .when_some(diagnostic, |body, text| {
+                        body.child(
+                            supporting(text)
+                                .whitespace_normal()
+                                .debug_selector(|| "error-diagnostic".into()),
+                        )
+                    })
+                    .when_some(status_line, |body, text| body.child(text)),
             );
         }
         status
@@ -475,6 +505,7 @@ impl Workbench {
     pub(super) fn error_banner(&self, cx: &mut Context<Self>) -> Div {
         let error = self.last_error.as_deref().unwrap_or_default();
         let summary = display::problem(error);
+        let has_details = display::detail(error).is_some() || self.error_recovery().is_some();
         let short = self.short_window;
         div()
             .flex_shrink_0()
@@ -493,6 +524,7 @@ impl Workbench {
             .child(
                 div()
                     .id("error-text")
+                    .debug_selector(|| "error-text".into())
                     .flex_1()
                     .map(|text| {
                         if short {
@@ -511,18 +543,24 @@ impl Workbench {
                     )
                     .child(supporting(summary).text_color(rgb(TEXT))),
             )
+            .when(has_details, |banner| {
+                banner.child(
+                    quiet("error-details", "Details")
+                        .debug_selector(|| "error-details".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_status_details = true;
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
-                quiet("error-details", "Details").on_click(cx.listener(|this, _, _, cx| {
-                    this.show_status_details = true;
-                    cx.notify();
-                })),
-            )
-            .child(
-                quiet("dismiss-error", "Dismiss").on_click(cx.listener(|this, _, _, cx| {
-                    this.last_error = None;
-                    this.show_status_details = false;
-                    cx.notify();
-                })),
+                quiet("dismiss-error", "Dismiss")
+                    .debug_selector(|| "dismiss-error".into())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.last_error = None;
+                        this.show_status_details = false;
+                        cx.notify();
+                    })),
             )
     }
     pub(super) fn confirmation(&self, cx: &mut Context<Self>) -> Div {

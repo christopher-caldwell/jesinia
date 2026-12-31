@@ -26,6 +26,7 @@ pub const PROSE_WIDTH: f32 = 680.;
 const LIBRARY_LIST_WIDTH: f32 = 266.;
 const SIDEBAR_RAIL_WIDTH: f32 = 44.;
 pub const PICKER_WIDTH: f32 = 220.;
+pub const TOOLTIP_WIDTH: f32 = 200.;
 const STACK_BELOW: f32 = 520.;
 /// Below this window height, chrome gives its room to content.
 pub const SHORT_BELOW: f32 = 600.;
@@ -430,14 +431,23 @@ pub fn single_library_pane(width: Pixels, collapsed: bool) -> bool {
     width - sidebar_width(width, collapsed) < px(748.)
 }
 
+/// Shared tooltip width, capped to leave a small margin inside the viewport.
+pub fn tooltip_max_width(window: &Window) -> Pixels {
+    (window.viewport_size().width - px(8.))
+        .min(px(TOOLTIP_WIDTH))
+        .max(px(1.))
+}
+
 struct TextTooltip(String);
 impl Render for TextTooltip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         content_surface()
             .debug_selector(|| "text-tooltip".into())
             .shadow_md()
             .px_2()
             .py_1()
+            .max_w(tooltip_max_width(window))
+            .whitespace_normal()
             .text_color(rgb(TEXT))
             .text_size(px(12.))
             .child(self.0.clone())
