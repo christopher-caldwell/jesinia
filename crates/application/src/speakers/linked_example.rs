@@ -3,7 +3,6 @@
 //! Which turns may be taken together is the caller's rule, not this write's.
 use super::*;
 use crate::audio_locations::AudioFileIdentityReader;
-use jesinia_domain::corrections::{resolve, speaker_decision};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone)]
@@ -131,14 +130,16 @@ fn check_turns(detail: &RecordingDetail, write: &LinkedExample) -> Result<(), Li
             .iter()
             .find(|segment| segment.id == turn.segment_id)
             .ok_or_else(changed)?;
-        let attributed = resolve(&segment.id, &detail.corrections).speaker
-            == Some(SpeakerOverride::Profile(example.profile_id.clone()));
-        let decided = speaker_decision(&segment.id, &detail.corrections)
-            .is_some_and(|decision| decision.id == turn.decision_id);
+        let stands = super::assign_teach::decision_still_stands(
+            detail,
+            &segment.id,
+            &turn.decision_id,
+            &example.profile_id,
+        );
         let inside = segment.track_id.as_ref() == Some(&example.track_id)
             && crate::reliable_local_bounds(segment, &write.track)
                 .is_some_and(|(start, end)| start >= example.start_ms && end <= example.end_ms);
-        if !(attributed && decided && inside) {
+        if !(stands && inside) {
             return Err(changed());
         }
     }

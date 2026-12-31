@@ -4,7 +4,6 @@ use super::linked_example::JoinGuard;
 use super::*;
 use crate::recording_work::{RecordingWorkLease, finish_recording_work};
 use crate::voice_review::{competing_speech, other_source_voices};
-use jesinia_domain::corrections::{resolve, speaker_decision};
 use jesinia_domain::reconciliation::{SpeakerEvidence, reconcile};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -51,9 +50,7 @@ pub(super) fn joined_interval(
             .iter()
             .position(|segment| segment.id == id)
             .ok_or(TeachingSkip::NotCurrent)?;
-        if speaker_decision(id, &detail.corrections).map(|c| &c.id) != Some(&member.decision_id)
-            || resolve(id, &detail.corrections).speaker
-                != Some(SpeakerOverride::Profile(profile_id.into()))
+        if !super::assign_teach::decision_still_stands(detail, id, &member.decision_id, profile_id)
         {
             return Err(TeachingSkip::AssignmentChanged);
         }

@@ -133,6 +133,32 @@ async fn text_edits_reopening_and_restating_keep_it_and_nothing_revives_it() {
 }
 
 #[tokio::test]
+async fn a_later_same_person_decision_blocks_a_stale_joined_write_even_after_undo() {
+    for turn in BOTH {
+        let scene = Scene::assigned().await;
+        let write = scene.joined(&BOTH).await;
+        scene.assign(turn, &scene.person).await;
+        scene.service.undo(turn).await.unwrap();
+        assert!(
+            matches!(scene.refused(&write).await, LinkedExampleError::Conflict(_)),
+            "{turn}"
+        );
+        assert!(scene.saved().await.is_empty(), "{turn}");
+    }
+
+    // Text edits and their undo leave the reviewed decisions standing.
+    let scene = Scene::assigned().await;
+    let write = scene.joined(&BOTH).await;
+    scene.correct(SECOND, "text", None, Some("New words")).await;
+    scene.service.undo(SECOND).await.unwrap();
+    assert!(matches!(
+        scene.store.save_linked_example(&write).await.unwrap(),
+        LinkedSave::Saved(_)
+    ));
+    assert_eq!(scene.saved().await, rows("joined"));
+}
+
+#[tokio::test]
 async fn duplicates_and_hand_verification_never_take_each_other_over() {
     let scene = Scene::assigned().await;
     scene.join().await;

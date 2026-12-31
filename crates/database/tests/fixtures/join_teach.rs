@@ -271,6 +271,105 @@ async fn a_failed_join_keeps_both_names_and_either_row_can_retry_it() {
 }
 
 #[tokio::test]
+async fn a_later_same_person_decision_on_another_contributor_blocks_a_joined_retry() {
+    let scene = detected(&PAIR).await;
+    *scene.engine.fail.lock().unwrap() = true;
+    let result = run(&scene, &[TURN, "next"]).await;
+    *scene.engine.fail.lock().unwrap() = false;
+    scene
+        .service
+        .correct(CorrectSegmentInput {
+            segment_id: "next".into(),
+            profile_id: Some(scene.person.clone()),
+            text: None,
+            action: "assign".into(),
+        })
+        .await
+        .unwrap();
+    scene.service.undo("next").await.unwrap();
+    assert!(matches!(
+        scene
+            .service
+            .retry_teaching(&retry_for(&result, TURN))
+            .await,
+        TeachingOutcome::Skipped(TeachingSkip::AssignmentChanged)
+    ));
+    assert_eq!(scene.examples().await, 0);
+    assert_eq!(total_named(&scene).await, 4);
+}
+
+#[tokio::test]
+async fn a_same_person_decision_during_joined_extraction_is_refused_by_the_writer() {
+    let scene = detected(&PAIR).await;
+    let result = run_during(&scene, async |_| {
+        scene
+            .service
+            .correct(CorrectSegmentInput {
+                segment_id: "next".into(),
+                profile_id: Some(scene.person.clone()),
+                text: None,
+                action: "assign".into(),
+            })
+            .await
+            .unwrap();
+        scene.service.undo("next").await.unwrap();
+    })
+    .await;
+    assert_eq!(scene.examples().await, 0);
+    assert!(matches!(
+        teaching(&result, TURN),
+        TeachingOutcome::Retryable { .. }
+    ));
+    assert!(matches!(
+        scene
+            .service
+            .retry_teaching(&retry_for(&result, TURN))
+            .await,
+        TeachingOutcome::Skipped(TeachingSkip::AssignmentChanged)
+    ));
+    assert_eq!(scene.examples().await, 0);
+}
+
+#[tokio::test]
+async fn text_edits_and_unrelated_decisions_keep_a_joined_retry() {
+    let scene = detected(&[PAIR[0], PAIR[1], ("last", 9000, 10_000)]).await;
+    *scene.engine.fail.lock().unwrap() = true;
+    let result = run(&scene, &[TURN, "next"]).await;
+    *scene.engine.fail.lock().unwrap() = false;
+    scene
+        .service
+        .correct(CorrectSegmentInput {
+            segment_id: "next".into(),
+            profile_id: None,
+            text: Some("New words".into()),
+            action: "text".into(),
+        })
+        .await
+        .unwrap();
+    scene.service.undo("next").await.unwrap();
+    scene
+        .service
+        .correct(CorrectSegmentInput {
+            segment_id: "last".into(),
+            profile_id: Some(scene.other.clone()),
+            text: None,
+            action: "assign".into(),
+        })
+        .await
+        .unwrap();
+    scene.service.undo("last").await.unwrap();
+    let example = saved_id(
+        scene
+            .service
+            .retry_teaching(&retry_for(&result, TURN))
+            .await,
+    );
+    assert_eq!(scene.examples().await, 1);
+    assert_eq!(links(&scene).await, ["next", TURN].map(String::from));
+    assert_eq!(scene.store.examples(None).await.unwrap()[0].id, example);
+}
+
+#[tokio::test]
 async fn edits_and_undo_during_extraction_save_no_joined_example() {
     for action in ["reassign", "undo"] {
         let scene = detected(&PAIR).await;

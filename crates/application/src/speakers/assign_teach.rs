@@ -289,6 +289,41 @@ fn turn_changed() -> AssignSpeakerError {
     AssignSpeakerError::Conflict("This turn changed after it was shown. Review it again".into())
 }
 
+/// Whether `decision_id` is still the surviving speaker decision for
+/// `profile_id`, with no later speaker decision on the turn even one later
+/// undone or naming the same person. Text edits and decisions on other turns
+/// leave it standing.
+pub(super) fn decision_still_stands(
+    detail: &RecordingDetail,
+    segment_id: &str,
+    decision_id: &str,
+    profile_id: &str,
+) -> bool {
+    if speaker_decision(segment_id, &detail.corrections).map(|decision| decision.id.as_str())
+        != Some(decision_id)
+        || resolve(segment_id, &detail.corrections).speaker
+            != Some(SpeakerOverride::Profile(profile_id.to_owned()))
+    {
+        return false;
+    }
+    let Some(position) = detail
+        .corrections
+        .iter()
+        .position(|correction| correction.segment_id == segment_id && correction.id == decision_id)
+    else {
+        return false;
+    };
+    !detail.corrections[position + 1..]
+        .iter()
+        .filter(|correction| correction.segment_id == segment_id)
+        .any(|correction| {
+            matches!(
+                correction.action.as_str(),
+                "assign" | "unknown" | "reject" | "group"
+            )
+        })
+}
+
 /// The assignment, checked and saved by one writer.
 #[async_trait]
 pub(super) trait AssignmentWriter: Send + Sync {
@@ -384,11 +419,7 @@ impl SpeakerService {
         let Some(segment) = detail.segments.iter().find(|s| s.id == segment_id) else {
             return TeachingOutcome::Skipped(TeachingSkip::NotCurrent);
         };
-        if speaker_decision(segment_id, &detail.corrections).map(|c| &c.id)
-            != Some(&retry.decision_id)
-            || resolve(segment_id, &detail.corrections).speaker
-                != Some(SpeakerOverride::Profile(retry.profile_id.clone()))
-        {
+        if !decision_still_stands(&detail, segment_id, &retry.decision_id, &retry.profile_id) {
             return TeachingOutcome::Skipped(TeachingSkip::AssignmentChanged);
         }
         if !retry.turn.still_shows(&detail, segment) {
