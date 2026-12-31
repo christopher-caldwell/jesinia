@@ -145,8 +145,16 @@ enum Update {
         jesinia_application::jobs::ProcessingRecoveryReport,
         Vec<ProcessingRun>,
     ),
-    Suggestions(String, Vec<SpeakerSuggestion>),
-    SuggestionReview(SpeakerSuggestionReview),
+    Suggestions(
+        suggestion_summary::RequestToken,
+        anyhow::Result<Vec<SpeakerSuggestion>>,
+    ),
+    /// The flag says whether the task saved something.
+    SuggestionReview(
+        suggestion_summary::RequestToken,
+        bool,
+        anyhow::Result<Box<SpeakerSuggestionReview>>,
+    ),
     SourceLabel(Box<source_label_view::Change>),
     SourceLabelSaved(Box<source_label_view::Outcome>),
     SourceLabelHistory(Box<source_label_history::Change>),
@@ -161,7 +169,7 @@ enum Update {
     /// Nothing was started: the saved settings differ from those on screen.
     RecordingSettingsChanged(Box<AudioPreferences>),
     RecognitionStatus(Result<Box<jesinia_application::settings::MeetingRecognitionStatus>, String>),
-    SuggestionSummary(String, u64, Result<suggestion_summary::Summary, String>),
+    SuggestionSummary(u64, Result<suggestion_summary::Summary, String>),
     RecognitionSaved(Result<AudioPreferences, (String, Option<AudioPreferences>)>),
     Captured(Result<SavedMeeting, String>, u64),
     MeetingReminderChanged(String),
@@ -650,22 +658,20 @@ impl Workbench {
                                 this.status = format!("{} interrupted tasks recovered · {} active · {} need review",report.interrupted.len(),report.active.len(),report.unmanaged.len());
                                 cx.notify(); return;
                             }
-                            Update::SuggestionSummary(recording, revision, result) => {
-                                this.receive_suggestion_summary(recording, revision, result);
+                            Update::SuggestionSummary(request, result) => {
+                                this.receive_suggestion_summary(request, result);
                                 cx.notify();
                                 return;
                             }
-                            Update::Suggestions(recording, suggestions) => {
-                                if this.requested_recording.as_deref() == Some(recording.as_str()) {this.suggestions=suggestions;}
+                            Update::Suggestions(token, result) => {
+                                let failed = result.is_err();
+                                this.receive_comparisons(token, result);
+                                if failed { cx.notify(); return; }
                             }
-                            Update::SuggestionReview(review) => {
-                                if this.requested_recording.as_deref() == Some(review.suggestion.recording_id.as_str()) {
-                                    let id=review.suggestion.recording_id.clone();
-                                    if let Some(row)=this.suggestions.iter_mut().find(|r|r.id==review.suggestion.id){*row=review.suggestion.clone();}else{this.suggestions.push(review.suggestion.clone());}
-                                    this.suggestion_review=Some(review);
-                                    let library=this.library.clone();
-                                    this.task("Reloading current transcript",async move {Ok(Update::detail(library.show(&id).await?))},cx);
-                                }
+                            Update::SuggestionReview(token, wrote, result) => {
+                                let failed = result.is_err();
+                                this.receive_review(token, wrote, result, cx);
+                                if failed { cx.notify(); return; }
                             }
                             Update::SpeakerAssigned(navigation, detail) => {
                                 if this.navigation_generation == navigation {
@@ -2834,6 +2840,7 @@ impl Workbench {
             }
         };
         let service = self.speakers.clone();
+        let token = self.next_review_request();
         self.task(
             "Comparing voices locally; no enrollment",
             async move {
@@ -2847,7 +2854,9 @@ impl Workbench {
                     })
                     .await?;
                 Ok(Update::SuggestionReview(
-                    service.review_suggestion(&suggestion.id).await?,
+                    token,
+                    true,
+                    Ok(Box::new(service.review_suggestion(&suggestion.id).await?)),
                 ))
             },
             cx,
@@ -2855,12 +2864,15 @@ impl Workbench {
     }
     fn resolve_review(&mut self, input: ResolveSuggestionInput, cx: &mut Context<Self>) {
         let service = self.speakers.clone();
+        let token = self.next_review_request();
         self.task(
             "Saving reversible identity decision; no enrollment",
             async move {
                 service.resolve_suggestion(input.clone()).await?;
                 Ok(Update::SuggestionReview(
-                    service.review_suggestion(&input.id).await?,
+                    token,
+                    true,
+                    Ok(Box::new(service.review_suggestion(&input.id).await?)),
                 ))
             },
             cx,
@@ -2985,18 +2997,7 @@ impl Workbench {
                 button("load-suggestions", "Show saved comparisons")
                     .self_start()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let service = this.speakers.clone();
-                        let id = recording_id.clone();
-                        this.task(
-                            "Reading saved comparison evidence",
-                            async move {
-                                Ok(Update::Suggestions(
-                                    id.clone(),
-                                    service.suggestions(Some(&id)).await?,
-                                ))
-                            },
-                            cx,
-                        );
+                        this.read_comparisons(recording_id.clone(), cx);
                     })),
             );
         for suggestion in self.suggestions.iter().rev().take(20) {
@@ -3018,19 +3019,7 @@ impl Workbench {
                     ),
                 )
                 .self_start()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let service = this.speakers.clone();
-                    let id = id.clone();
-                    this.task(
-                        "Reading comparison and covered speech",
-                        async move {
-                            Ok(Update::SuggestionReview(
-                                service.review_suggestion(&id).await?,
-                            ))
-                        },
-                        cx,
-                    );
-                })),
+                .on_click(cx.listener(move |this, _, _, cx| this.read_review(id.clone(), cx))),
             );
         }
         if self.suggestions.len() > 20 {

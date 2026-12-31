@@ -504,6 +504,15 @@ fn from_settings_to_suggestion(floor: &'static str, reference_source: &str, expe
         return;
     }
     assert!(shown(&mut visual, "accept-comparison"));
+    late_replies_change_nothing(&cx, &view, &runtime, &suggestion.id);
+    settled(&cx, &view);
+    // Back to the real result before going on.
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| view.open(meeting.clone(), window, cx));
+    });
+    settled(&cx, &view);
+    click(&mut visual, "review-suggestion-0");
+    settled(&cx, &view);
 
     // An explicit Unknown is the user's decision, and the suggestion can't undo it.
     let segment = detail().segments[0].id.clone();
@@ -550,6 +559,69 @@ fn from_settings_to_suggestion(floor: &'static str, reference_source: &str, expe
         ("assign", Some("alex"))
     );
     assert_eq!(runtime.block_on(store.examples(None)).unwrap().len(), 1);
+}
+
+/// Delivers replies by hand, in the order a slow read could.
+fn late_replies_change_nothing(
+    cx: &TestAppContext,
+    view: &Entity<Workbench>,
+    runtime: &tokio::runtime::Runtime,
+    id: &str,
+) {
+    let speakers = cx.update(|cx| view.read(cx).speakers.clone());
+    let older = runtime.block_on(speakers.review_suggestion(id)).unwrap();
+    let mut newer = older.clone();
+    newer.suggestion.id = "newer".into();
+    let shown_review = |view: &Workbench| {
+        view.suggestion_review
+            .as_ref()
+            .map(|review| review.suggestion.id.clone())
+    };
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            // B was asked for after A, and A answers last.
+            let first = view.next_review_request();
+            let second = view.next_review_request();
+            view.receive_review(second, false, Ok(Box::new(newer.clone())), cx);
+            view.receive_review(first, false, Ok(Box::new(older.clone())), cx);
+            assert_eq!(shown_review(view).as_deref(), Some("newer"));
+
+            // A late saved decision keeps its write without taking the page.
+            let saving = view.next_review_request();
+            view.next_review_request();
+            view.receive_review(saving, true, Ok(Box::new(older.clone())), cx);
+            assert_eq!(shown_review(view).as_deref(), Some("newer"));
+            assert!(
+                view.suggestions
+                    .iter()
+                    .any(|row| row.id == older.suggestion.id)
+            );
+
+            // Back, then a reply for the page that was left.
+            let left = view.next_review_request();
+            view.navigate(Area::Library, cx);
+            view.receive_review(left, false, Ok(Box::new(older.clone())), cx);
+            assert_eq!(shown_review(view).as_deref(), Some("newer"));
+
+            // The analysis was replaced while its result was being read.
+            let replaced = view.next_review_request();
+            let plan = view.detail.as_mut().unwrap().analysis.as_mut().unwrap();
+            let current = std::mem::replace(&mut plan.as_mut().unwrap().id, "restarted".into());
+            view.receive_review(replaced, false, Ok(Box::new(older.clone())), cx);
+            assert_eq!(shown_review(view).as_deref(), Some("newer"));
+            let plan = view.detail.as_mut().unwrap().analysis.as_mut().unwrap();
+            plan.as_mut().unwrap().id = current;
+
+            // A summary read that a refresh superseded, successful or not.
+            let (superseded, ..) = view.suggestion_summary.latest();
+            view.suggestion_summary_outdated();
+            view.receive_suggestion_summary(superseded, Ok((vec![older.clone()], vec![])));
+            view.receive_suggestion_summary(superseded, Err("late failure".into()));
+            let (_, results, error) = view.suggestion_summary.latest();
+            assert_eq!((results, error), (0, None));
+            cx.notify();
+        })
+    });
 }
 
 #[test]

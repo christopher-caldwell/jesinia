@@ -3,6 +3,7 @@
 use super::*;
 use jesinia_application::speakers::{SpeakerSuggestion, SpeakerSuggestionReview};
 use jesinia_domain::recognition::IdentityDecision;
+use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub(super) struct View {
@@ -12,6 +13,27 @@ pub(super) struct View {
     reviews: Vec<SpeakerSuggestionReview>,
     people: Vec<SpeakerProfile>,
     error: Option<String>,
+    /// The latest summary read, review request and comparison list read.
+    request: u64,
+    review_request: u64,
+    list_request: u64,
+}
+
+/// What an asynchronous reply was asked for.
+#[derive(Debug, PartialEq)]
+pub(super) struct RequestToken {
+    request: u64,
+    navigation: u64,
+    recording: Option<String>,
+    analysis: Option<String>,
+}
+
+#[cfg(test)]
+impl View {
+    /// The latest read's number, how many results it holds, and any error.
+    pub(super) fn latest(&self) -> (u64, usize, Option<&str>) {
+        (self.request, self.reviews.len(), self.error.as_deref())
+    }
 }
 
 pub(super) type Summary = (Vec<SpeakerSuggestionReview>, Vec<SpeakerProfile>);
@@ -60,6 +82,40 @@ pub(super) fn person_name<'a>(people: &'a [SpeakerProfile], id: &str) -> &'a str
         .map_or("Deleted profile", |person| person.name.as_str())
 }
 
+/// Where a source's interval falls in the meeting, if the source is lined up.
+fn meeting_time(track: Option<&AudioTrack>, start_ms: i64, end_ms: i64) -> Option<(i64, i64)> {
+    let offset = track?.meeting_offset_ms()?;
+    Some((offset.checked_add(start_ms)?, offset.checked_add(end_ms)?))
+}
+
+/// The reviews of one plan in meeting order. Sources that aren't lined up come
+/// last, by their own audio.
+fn in_meeting_order<'a>(
+    reviews: &'a [SpeakerSuggestionReview],
+    saved_by_plan: &BTreeMap<String, String>,
+    tracks: &[AudioTrack],
+) -> Vec<(&'a SpeakerSuggestionReview, Option<(i64, i64)>)> {
+    let mut ordered: Vec<_> = reviews
+        .iter()
+        .filter(|review| saved_by_plan.values().any(|id| *id == review.suggestion.id))
+        .map(|review| {
+            let saved = &review.suggestion;
+            let track = tracks.iter().find(|track| track.id == saved.track_id);
+            (review, meeting_time(track, saved.start_ms, saved.end_ms))
+        })
+        .collect();
+    ordered.sort_by_key(|(review, time)| {
+        let saved = &review.suggestion;
+        (
+            time.is_none(),
+            time.map(|(start, _)| start),
+            &saved.track_id,
+            saved.start_ms,
+        )
+    });
+    ordered
+}
+
 pub(super) fn reason_for(suggestion: &SpeakerSuggestion) -> Option<String> {
     let recognition = suggestion.recognition.as_ref()?;
     suggestion.decision.suggested_profile.is_none().then(|| {
@@ -87,29 +143,35 @@ impl Workbench {
 
     /// Names may have changed while the reader was away.
     pub(super) fn suggestion_summary_outdated(&mut self) {
-        self.suggestion_summary.read_revision = None;
+        let view = &mut self.suggestion_summary;
+        view.read_revision = None;
+        view.request += 1;
+        view.reviews.clear();
+        view.error = None;
     }
 
     fn read_suggestion_summary(&mut self, cx: &mut Context<Self>) {
         let Some(detail) = &self.detail else { return };
         let recording = detail.recording.id.clone();
-        if self.suggestion_summary.recording.as_ref() != Some(&recording) {
-            self.suggestion_summary.reviews.clear();
-            self.suggestion_summary.error = None;
-        }
-        self.suggestion_summary.recording = Some(recording.clone());
         let ids: Vec<String> = match &detail.analysis {
             Ok(Some(plan)) if plan.recognition.is_some() => {
                 plan.suggestions.values().cloned().collect()
             }
             _ => vec![],
         };
+        let view = &mut self.suggestion_summary;
+        // Every read supersedes the ones before it, including an empty one.
+        view.request += 1;
+        view.error = None;
+        if view.recording.as_ref() != Some(&recording) || ids.is_empty() {
+            view.reviews.clear();
+        }
+        view.recording = Some(recording);
         if ids.is_empty() {
-            self.suggestion_summary.reviews.clear();
             return;
         }
+        let request = view.request;
         let service = self.speakers.clone();
-        let revision = self.meeting_work.reader_revision;
         self.quiet_task(
             async move {
                 let read = async {
@@ -117,17 +179,10 @@ impl Workbench {
                     for id in ids {
                         reviews.push(service.review_suggestion(&id).await?);
                     }
-                    reviews.sort_by_key(|review| {
-                        (
-                            review.suggestion.start_ms,
-                            review.suggestion.track_id.clone(),
-                        )
-                    });
                     anyhow::Ok((reviews, service.profiles().await?))
                 };
                 Ok(Update::SuggestionSummary(
-                    recording,
-                    revision,
+                    request,
                     read.await.map_err(|error| error.to_string()),
                 ))
             },
@@ -137,17 +192,13 @@ impl Workbench {
 
     pub(super) fn receive_suggestion_summary(
         &mut self,
-        recording: String,
-        revision: u64,
+        request: u64,
         result: Result<Summary, String>,
     ) {
-        // A newer read is on its way.
-        if self.suggestion_summary.recording.as_ref() != Some(&recording)
-            || self.meeting_work.reader_revision != revision
-        {
+        let view = &mut self.suggestion_summary;
+        if view.request != request {
             return;
         }
-        let view = &mut self.suggestion_summary;
         match result {
             Ok((reviews, people)) => {
                 view.reviews = reviews;
@@ -161,36 +212,148 @@ impl Workbench {
         }
     }
 
-    /// Opens the existing comparison review on one saved result.
-    fn review_from_transcript(&mut self, id: String, cx: &mut Context<Self>) {
-        let Some(recording) = self.detail.as_ref().map(|d| d.recording.id.clone()) else {
-            return;
-        };
-        self.speaker_mode = SpeakerMode::Comparisons;
-        self.suggestion_review = None;
-        self.replacement_profile = None;
-        self.navigate(Area::Speakers, cx);
+    /// The analysis the open recording currently shows.
+    fn shown_analysis(&self) -> Option<&str> {
+        match &self.detail.as_ref()?.analysis {
+            Ok(Some(plan)) => Some(&plan.id),
+            _ => None,
+        }
+    }
+
+    fn request_token(&self, request: u64) -> RequestToken {
+        RequestToken {
+            request,
+            navigation: self.navigation_generation,
+            recording: self.requested_recording.clone(),
+            analysis: self.shown_analysis().map(str::to_owned),
+        }
+    }
+
+    /// Supersedes any comparison review still being read or saved.
+    pub(super) fn next_review_request(&mut self) -> RequestToken {
+        self.suggestion_summary.review_request += 1;
+        self.request_token(self.suggestion_summary.review_request)
+    }
+
+    fn next_list_request(&mut self) -> RequestToken {
+        self.suggestion_summary.list_request += 1;
+        self.request_token(self.suggestion_summary.list_request)
+    }
+
+    fn still_wanted(&self, token: &RequestToken, latest: u64) -> bool {
+        *token == self.request_token(latest)
+    }
+
+    pub(super) fn read_comparisons(&mut self, recording: String, cx: &mut Context<Self>) {
+        let token = self.next_list_request();
         let service = self.speakers.clone();
         self.task(
-            "Reading comparison and covered speech",
+            "Reading saved comparison evidence",
             async move {
                 Ok(Update::Suggestions(
-                    recording.clone(),
-                    service.suggestions(Some(&recording)).await?,
+                    token,
+                    service
+                        .suggestions(Some(&recording))
+                        .await
+                        .map_err(Into::into),
                 ))
             },
             cx,
         );
+    }
+
+    pub(super) fn read_review(&mut self, id: String, cx: &mut Context<Self>) {
+        let token = self.next_review_request();
         let service = self.speakers.clone();
         self.task(
             "Reading comparison and covered speech",
             async move {
                 Ok(Update::SuggestionReview(
-                    service.review_suggestion(&id).await?,
+                    token,
+                    false,
+                    service
+                        .review_suggestion(&id)
+                        .await
+                        .map(Box::new)
+                        .map_err(Into::into),
                 ))
             },
             cx,
         );
+    }
+
+    pub(super) fn receive_comparisons(
+        &mut self,
+        token: RequestToken,
+        result: anyhow::Result<Vec<SpeakerSuggestion>>,
+    ) {
+        if !self.still_wanted(&token, self.suggestion_summary.list_request) {
+            return;
+        }
+        match result {
+            Ok(suggestions) => self.suggestions = suggestions,
+            Err(error) => self.show_task_error(&error),
+        }
+    }
+
+    /// A reply is shown only if nothing has replaced its request. What was
+    /// saved (`wrote`) stays saved, and the recording is reread either way.
+    pub(super) fn receive_review(
+        &mut self,
+        token: RequestToken,
+        wrote: bool,
+        result: anyhow::Result<Box<SpeakerSuggestionReview>>,
+        cx: &mut Context<Self>,
+    ) {
+        let wanted = self.still_wanted(&token, self.suggestion_summary.review_request);
+        let review = match result {
+            Ok(review) => *review,
+            Err(error) => {
+                if wanted {
+                    self.show_task_error(&error);
+                }
+                return;
+            }
+        };
+        let recording = review.suggestion.recording_id.clone();
+        if self.requested_recording.as_ref() != Some(&recording) || !(wanted || wrote) {
+            return;
+        }
+        let saved = &review.suggestion;
+        match self.suggestions.iter_mut().find(|row| row.id == saved.id) {
+            // An older reply never takes a saved decision back off the list.
+            Some(row) if row.resolutions.len() > saved.resolutions.len() => {}
+            Some(row) => *row = saved.clone(),
+            None => self.suggestions.push(saved.clone()),
+        }
+        if wanted {
+            self.suggestion_review = Some(review);
+        }
+        let library = self.library.clone();
+        self.task(
+            "Reloading current transcript",
+            async move { Ok(Update::detail(library.show(&recording).await?)) },
+            cx,
+        );
+    }
+
+    /// Opens the existing comparison review on one saved result of the analysis
+    /// now shown.
+    fn review_from_transcript(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(detail) = &self.detail else { return };
+        let current = matches!(&detail.analysis, Ok(Some(plan))
+            if plan.suggestions.values().any(|saved| *saved == id));
+        if !current {
+            return;
+        }
+        let recording = detail.recording.id.clone();
+        self.speaker_mode = SpeakerMode::Comparisons;
+        self.suggestion_review = None;
+        self.replacement_profile = None;
+        // First, so that the replies belong to the page being opened.
+        self.navigate(Area::Speakers, cx);
+        self.read_comparisons(recording, cx);
+        self.read_review(id, cx);
     }
 
     pub(super) fn suggestion_summary(
@@ -250,11 +413,14 @@ impl Workbench {
                 "The analysis didn’t finish, so some voices may be missing. See Processing.".into(),
             ));
         }
-        for (index, review) in view
-            .reviews
-            .iter()
+        let reviews = if view.recording.as_ref() == Some(&detail.recording.id) {
+            view.reviews.as_slice()
+        } else {
+            &[]
+        };
+        for (index, (review, time)) in in_meeting_order(reviews, &plan.suggestions, &detail.tracks)
+            .into_iter()
             .enumerate()
-            .filter(|_| view.recording.as_ref() == Some(&detail.recording.id))
         {
             let suggestion = &review.suggestion;
             let source = detail
@@ -300,6 +466,13 @@ impl Workbench {
                     )
                 });
             let id = suggestion.id.clone();
+            let when = match time {
+                Some((start, end)) => format!("{source} · {}", clock::range(start, end)),
+                None => format!(
+                    "{source} · {} in this source’s audio. Its place in the meeting is unknown.",
+                    clock::range(suggestion.start_ms, suggestion.end_ms)
+                ),
+            };
             card = card.child(
                 div()
                     .flex()
@@ -314,10 +487,7 @@ impl Workbench {
                             .flex()
                             .flex_col()
                             .child(label(heading))
-                            .child(caption(format!(
-                                "{source} · {}",
-                                clock::range(suggestion.start_ms, suggestion.end_ms)
-                            )))
+                            .child(caption(when))
                             .children(reason_for(suggestion).map(caption))
                             .children(evidence.map(caption))
                             .children(state.map(caption)),
@@ -341,8 +511,73 @@ impl Workbench {
 
 #[cfg(test)]
 mod tests {
-    use super::no_name_reason;
-    use jesinia_domain::recognition::{IdentityCandidate, IdentityDecision};
+    use super::{SpeakerSuggestionReview, in_meeting_order, no_name_reason};
+    use jesinia_domain::{
+        AudioTrack, TrackKind,
+        recognition::{IdentityCandidate, IdentityDecision},
+    };
+
+    fn review(id: &str, track: &str, start_ms: i64) -> SpeakerSuggestionReview {
+        serde_json::from_value(serde_json::json!({
+            "review_revision": "r",
+            "eligible_segments": [],
+            "suggestion": {
+                "id": id, "recording_id": "meeting", "track_id": track,
+                "start_ms": start_ms, "end_ms": start_ms + 4000,
+                "model": "m", "revision": "1",
+                "policy": {"minimum_score": 0.8, "minimum_margin": 0.1, "minimum_examples": 1},
+                "decision": {"suggested_profile": null, "candidates": [], "reason": "unknown_tied_candidates"},
+                "created_at": "2026-01-01T00:00:00Z"
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn results_are_placed_and_ordered_by_meeting_time() {
+        let track = |id: &str, kind, start_offset_ms| AudioTrack {
+            id: id.into(),
+            recording_id: "meeting".into(),
+            kind,
+            path: "synthetic".into(),
+            start_offset_ms,
+            sample_rate: None,
+            duration_ms: Some(120_000),
+            available: true,
+            size_bytes: None,
+            modified_unix_ms: None,
+            provenance: serde_json::Value::Null,
+        };
+        let tracks = [
+            track("microphone", TrackKind::Microphone, Some(60_000)),
+            track("system", TrackKind::System, Some(5_000)),
+            track("loose", TrackKind::System, None),
+        ];
+        // Source-local order is the reverse of meeting order.
+        let reviews = [
+            review("unaligned", "loose", 0),
+            review("microphone", "microphone", 1_000),
+            review("system", "system", 20_000),
+            review("replaced-analysis", "system", 0),
+        ];
+        let saved = ["unaligned", "microphone", "system"]
+            .map(|id| (format!("candidate-{id}"), id.to_owned()))
+            .into();
+        let placed: Vec<_> = in_meeting_order(&reviews, &saved, &tracks)
+            .into_iter()
+            .map(|(review, time)| (review.suggestion.id.as_str(), time))
+            .collect();
+        assert_eq!(
+            placed,
+            [
+                ("system", Some((25_000, 29_000))),
+                ("microphone", Some((61_000, 65_000))),
+                ("unaligned", None),
+            ]
+        );
+        // Playback still addresses the source's own audio.
+        assert_eq!(reviews[2].suggestion.start_ms, 20_000);
+    }
 
     #[test]
     fn every_abstention_says_why() {
