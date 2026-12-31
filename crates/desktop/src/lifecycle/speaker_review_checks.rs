@@ -65,6 +65,17 @@ impl Opened {
 }
 
 fn open(fixture: tempfile::TempDir, bundle: crate::ImportBundle) -> Opened {
+    open_with_people(fixture, bundle, &[], None)
+}
+
+/// People, and who is Me, are saved before launch.
+fn open_with_people(
+    fixture: tempfile::TempDir,
+    bundle: crate::ImportBundle,
+    people: &[(&str, &str)],
+    me: Option<&str>,
+) -> Opened {
+    use jesinia_application::speakers::SpeakerWrites;
     let root = fixture.path();
     let bridge = helper(root);
     let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
@@ -72,6 +83,19 @@ fn open(fixture: tempfile::TempDir, bundle: crate::ImportBundle) -> Opened {
     runtime.block_on(async {
         let store = SqliteStore::new(open_existing(&root.join("jesinia.db")).await.unwrap());
         store.import(&bundle).await.unwrap();
+        for (id, name) in people {
+            store
+                .create_profile(&jesinia_domain::SpeakerProfile {
+                    id: (*id).into(),
+                    name: (*name).into(),
+                    created_at: "2026-01-01".into(),
+                })
+                .await
+                .unwrap();
+        }
+        if let Some(id) = me {
+            assert!(store.mark_me(id).await.unwrap());
+        }
     });
     let reservation =
         jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, root)
@@ -766,4 +790,105 @@ fn playback_stops_only_when_a_selection_change_hides_the_playing_row() {
     }
     std::fs::remove_file(hold).unwrap();
     app.settle();
+}
+
+#[test]
+fn the_reader_marks_me_from_startup_and_follows_switch_rename_and_deletion() {
+    use jesinia_application::speakers::{CorrectSegmentInput, RenameSpeakerInput};
+    let bundle = transcript(ID, 3);
+    let ids: Vec<String> = bundle.segments.iter().map(|s| s.id.clone()).collect();
+    let mut app = open_with_people(
+        tempfile::tempdir().unwrap(),
+        bundle,
+        &[("alex", "Alex Fixture"), ("sam", "Sam Fixture")],
+        Some("alex"),
+    );
+    let (runtime, speakers, library) = app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        (
+            view.runtime.clone(),
+            view.speakers.clone(),
+            view.library.clone(),
+        )
+    });
+    let wait_for_me = |app: &Opened, id: &str| {
+        until(&app.cx, |_| {
+            app.cx
+                .update(|cx| app.view.read(cx).me == Some(Some(id.to_owned())))
+        });
+    };
+    // People has not been visited.
+    wait_for_me(&app, "alex");
+    for (row, profile) in [(0, "alex"), (1, "sam")] {
+        runtime
+            .block_on(speakers.correct(CorrectSegmentInput {
+                segment_id: ids[row].clone(),
+                profile_id: Some(profile.into()),
+                text: None,
+                action: "assign".into(),
+            }))
+            .unwrap();
+    }
+    let detail = runtime.block_on(library.show(ID)).unwrap();
+    app.cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.receive_detail(crate::reader::Document::new(detail));
+            cx.notify();
+        })
+    });
+    let choice = |row: usize, person: &str| leak(format!("assign-me-{}-{person}", ids[row]));
+
+    app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
+    app.click("segments-view");
+    assert!(app.shown("segment-me-0"));
+    assert!(!app.shown("segment-me-1"));
+    app.click("reading-view");
+    assert!(app.shown("reading-me-0"));
+    assert!(!app.shown("reading-me-1"));
+    app.click("speaker-review-view");
+    app.click("review-filter-confirmed");
+    assert!(app.shown("review-me-0"));
+    assert!(app.shown("review-state-0-Confirmed"));
+    assert!(!app.shown("review-me-1"));
+    app.click(leak(format!("review-identify-{}", ids[0])));
+    assert!(app.shown(choice(0, "alex")));
+    assert!(!app.shown(choice(0, "sam")));
+
+    runtime.block_on(speakers.mark_me("sam")).unwrap();
+    app.cx
+        .update(|cx| app.view.update(cx, |view, cx| view.load_me(cx)));
+    wait_for_me(&app, "sam");
+    assert!(!app.shown("review-me-0"));
+    assert!(app.shown("review-me-1"));
+    assert!(app.shown(choice(0, "sam")));
+    assert!(!app.shown(choice(0, "alex")));
+
+    let refresh_people = |app: &Opened| {
+        app.cx
+            .update(|cx| app.view.update(cx, |view, cx| view.refresh_profiles(cx)));
+        app.settle();
+    };
+    // A person actually named Me isn't labelled twice.
+    runtime
+        .block_on(speakers.rename(RenameSpeakerInput {
+            id: "sam".into(),
+            name: "Me".into(),
+        }))
+        .unwrap();
+    refresh_people(&app);
+    assert!(!app.shown("review-me-1"));
+    assert!(!app.shown(choice(0, "sam")));
+
+    runtime
+        .block_on(speakers.rename(RenameSpeakerInput {
+            id: "sam".into(),
+            name: "Sam Again".into(),
+        }))
+        .unwrap();
+    refresh_people(&app);
+    assert!(app.shown("review-me-1"));
+    runtime.block_on(speakers.delete("sam")).unwrap();
+    refresh_people(&app);
+    assert!(!app.shown("review-me-1"));
+    assert!(!app.shown("review-me-0"));
 }

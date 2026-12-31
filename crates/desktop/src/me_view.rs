@@ -1,6 +1,7 @@
 //! The one person the user marked as themselves. A label only: nothing here
 //! enrolls, recognizes or attributes a voice.
 use super::*;
+use jesinia_domain::corrections::SpeakerOverride;
 
 impl Workbench {
     /// Reads Me again. A read still on its way no longer applies.
@@ -25,17 +26,51 @@ impl Workbench {
         if generation != self.me_generation {
             return;
         }
-        match me {
-            Ok(me) => self.me = Some(me),
+        let me = match me {
+            Ok(me) => Some(me),
             Err(error) => {
-                self.me = None;
                 self.last_error = Some(error);
+                None
             }
+        };
+        if me != self.me {
+            self.me = me;
+            // The mark can change how a transcript row wraps.
+            self.reset_reader_rows(false);
+            self.reset_paragraph_rows(false);
         }
     }
 
     pub(super) fn is_me(&self, profile_id: &str) -> bool {
         matches!(&self.me, Some(Some(me)) if me == profile_id)
+    }
+
+    /// Whether this person's name needs the Me mark beside it. A name that is
+    /// already "Me" says so itself.
+    pub(super) fn marks_me(&self, profile_id: &str, name: &str) -> bool {
+        self.is_me(profile_id) && !name.trim().eq_ignore_ascii_case("me")
+    }
+
+    /// The name for use inside a sentence.
+    pub(super) fn named_with_me(&self, profile_id: &str, name: &str) -> String {
+        if self.marks_me(profile_id, name) {
+            format!("{name} (Me)")
+        } else {
+            name.into()
+        }
+    }
+
+    /// Whether a transcript row's confirmed speaker needs the mark. Suggested,
+    /// imported and anonymous names never do.
+    pub(super) fn row_marks_me(&self, detail: &reader::Document, index: usize) -> bool {
+        matches!(
+            &detail.row_corrections[index].speaker,
+            Some(SpeakerOverride::Profile(id))
+                if self
+                    .profiles
+                    .iter()
+                    .any(|person| person.id == *id && self.marks_me(id, &person.name))
+        )
     }
 
     fn change_me(&mut self, profile_id: String, mark: bool, cx: &mut Context<Self>) {
@@ -61,11 +96,9 @@ impl Workbench {
         let id = person.id.clone();
         if self.is_me(&person.id) {
             return panel
-                .child(
-                    div()
-                        .debug_selector(|| "person-me".into())
-                        .child(pill("Me", MUTED)),
-                )
+                .when(self.marks_me(&person.id, &person.name), |panel| {
+                    panel.child(me_mark("person-me".into()))
+                })
                 .child(
                     supporting(
                         "Me is only a label. To teach your voice, add a voice example below from a recording where you are speaking alone.",
@@ -86,7 +119,7 @@ impl Workbench {
         panel
             .when_some(current, |panel, other| {
                 panel.child(
-                    supporting(format!("Me is currently {}.", other.name)).whitespace_normal(),
+                    supporting(format!("{} is marked as you.", other.name)).whitespace_normal(),
                 )
             })
             .child(gated(
@@ -102,5 +135,22 @@ impl Workbench {
                 .on_click(cx.listener(move |this, _, _, cx| this.change_me(id.clone(), true, cx))),
                 self.busy_blocker(),
             ))
+    }
+}
+
+/// The compact mark shown beside the designated person's name.
+pub(super) fn me_mark(selector: String) -> Div {
+    div()
+        .flex_shrink_0()
+        .debug_selector(move || selector)
+        .child(pill("Me", MUTED))
+}
+
+/// What assistive technology hears for a name and its mark.
+pub(super) fn spoken_name(name: &str, me: bool) -> String {
+    if me {
+        format!("{name}, marked as Me")
+    } else {
+        name.into()
     }
 }

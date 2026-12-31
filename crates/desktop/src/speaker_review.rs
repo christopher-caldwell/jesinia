@@ -90,6 +90,7 @@ impl ReviewFilter {
 #[derive(Clone, Debug)]
 pub(super) struct PendingSuggestion {
     pub(super) id: String,
+    pub(super) profile: String,
     pub(super) name: String,
     pub(super) segments: usize,
 }
@@ -628,6 +629,7 @@ impl Workbench {
         let state = self.review_state(detail, index);
         let (speaker, _, color) = self.speaker_caption(detail, segment, index);
         let (tag, tag_color) = state.tag();
+        let me = self.row_marks_me(detail, index);
         let source = detail.source_name(segment.track_id.as_deref());
         let time = if detail.timing_confidence(index) == "source_local_only" {
             "Source only".into()
@@ -747,6 +749,9 @@ impl Workbench {
                     })
                     .child(
                         div()
+                            .id(("review-speaker", index))
+                            .role(Role::Label)
+                            .aria_label(me_view::spoken_name(&speaker, me))
                             .min_w_0()
                             .max_w_full()
                             .text_size(px(13.))
@@ -754,6 +759,9 @@ impl Workbench {
                             .text_color(rgb(color))
                             .child(speaker),
                     )
+                    .when(me, |line| {
+                        line.child(me_view::me_mark(format!("review-me-{index}")))
+                    })
                     .child(
                         div()
                             .debug_selector(move || format!("review-state-{index}-{state:?}"))
@@ -784,7 +792,7 @@ impl Workbench {
                     .gap_2()
                     .child(caption(format!(
                         "Possible match: {}. This suggestion covers {covered}.",
-                        suggestion.name
+                        self.named_with_me(&suggestion.profile, &suggestion.name)
                     )))
                     .child(gated(
                         format!("review-suggested-{id}"),

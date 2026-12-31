@@ -2891,6 +2891,8 @@ fn prepare_desktop(
                             // Read-only checks, so the status menu is right
                             // before the Dictation page has been opened.
                             this.refresh_dictation_requirements(cx);
+                            // The reader marks Me without People being visited.
+                            this.load_me(cx);
                             // System Settings and device changes happen elsewhere.
                             cx.observe_window_activation(window, |this, window, cx| {
                                 if window.is_window_active() {

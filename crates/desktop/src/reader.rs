@@ -409,6 +409,14 @@ impl Workbench {
             },
             ReadingVoice::Group(label) => (format!("Group: {label}"), MUTED, false),
         };
+        let me = matches!(
+            &paragraph.voice,
+            ReadingVoice::Profile(id)
+                if self
+                    .profiles
+                    .iter()
+                    .any(|person| person.id == *id && self.marks_me(id, &person.name))
+        );
         let names_source = matches!(
             paragraph.voice,
             ReadingVoice::SourceOnly | ReadingVoice::Anonymous(_)
@@ -484,11 +492,19 @@ impl Workbench {
                                         .items_center()
                                         .gap_2()
                                         .child(
-                                            caption(label)
+                                            caption(label.clone())
+                                                .id(("reading-speaker", index))
+                                                .role(Role::Label)
+                                                .aria_label(me_view::spoken_name(&label, me))
                                                 .text_color(rgb(color))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .min_w_0(),
                                         )
+                                        .when(me, |header| {
+                                            header.child(me_view::me_mark(format!(
+                                                "reading-me-{index}"
+                                            )))
+                                        })
                                         .when(confirmed, |header| {
                                             header.child(status_tag("Confirmed", SUCCESS))
                                         })
