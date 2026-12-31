@@ -1879,8 +1879,8 @@ func captureStartupSelfTest(_ directory: URL) async throws -> [String] {
         return condition()
     }
 
-    func listed(_ id: AudioDeviceID, _ uid: String, isDefault: Bool = false) -> [String: Any] {
-        ["device_id": id, "uid": uid, "name": "Shared name", "is_default": isDefault]
+    func listed(_ id: AudioDeviceID, _ uid: String, isDefault: Bool = false, name: String? = nil) -> [String: Any] {
+        ["device_id": id, "uid": uid, "name": name ?? ("Synthetic " + uid), "is_default": isDefault]
     }
     struct Run { let folder: URL; let report: [String: Any]; let probe: CaptureProbe; let seconds: Double }
     final class Sources: @unchecked Sendable {
@@ -1999,9 +1999,16 @@ func captureStartupSelfTest(_ directory: URL) async throws -> [String] {
     sources = Sources()
     result = try await run("delayed-success", sources: sources, onStart: { [sources] writer in
         Thread.sleep(forTimeInterval: 0.5); sources.microphoneFeed.start { speak(writer) }
+    }, configure: { [sources] environment in
+        environment.microphone.devices = {
+            let started = sources.probe?.index("microphone_started") != nil
+            return [listed(2, "input", name: started ? "Renamed synthetic input" : "Synthetic input")]
+        }
     }, stopWhen: afterHealth { ($0["microphone"] as? [String: Any])?["first_buffer_ready"] as? Bool == true })
     let offset = track(result, "microphone")["startOffsetMs"] as? Int ?? -1
     try require(result.probe.named("microphone_started").first?["effective_microphone_uid"] as? String == "input"
+        && result.probe.named("microphone_started").first?["effective_microphone_name"] as? String == "Synthetic input"
+        && result.report["effectiveMicrophoneName"] as? String == "Synthetic input"
         && result.report["effectiveMicrophoneUID"] as? String == "input" && offset >= 450 && offset < 3000
         && written(result, "microphone") > 0 && frames(result, "microphone") > 0
         && track(result, "microphone")["terminal_code"] is NSNull && systemSaved(result)
@@ -2102,9 +2109,9 @@ func captureStartupSelfTest(_ directory: URL) async throws -> [String] {
             && (event["microphone"] as? [String: Any])?["first_buffer_ready"] as? Bool == true
     }
     func failover(_ run: Run) -> [String: Any] { run.report["microphoneFailover"] as? [String: Any] ?? [:] }
-    func usedBackup(_ run: Run, _ sources: Sources) -> Bool {
+    func usedBackup(_ run: Run, _ sources: Sources, name: String = "Synthetic backup") -> Bool {
         sources.backupStarts == 1 && run.report["requestedMicrophoneUID"] as? String == "input"
-            && run.report["effectiveMicrophoneUID"] as? String == "backup" && run.report["effectiveMicrophoneName"] as? String == "Shared name"
+            && run.report["effectiveMicrophoneUID"] as? String == "backup" && run.report["effectiveMicrophoneName"] as? String == name
             && run.report["backupMicrophoneUID"] as? String == "backup" && failover(run)["backup_microphone_uid"] as? String == "backup"
             && health(run, "microphone", "backup_microphone") != nil && health(run, "microphone", "startup_failed") == nil
             && health(run, "microphone", "stalled") == nil && health(run, "microphone", "format_changed") == nil
@@ -2264,7 +2271,7 @@ func captureStartupSelfTest(_ directory: URL) async throws -> [String] {
             sources = Sources()
             let name = "paths-\(preferredDirect)-\(fallbackDirect)-\(preferredFirst)"
             result = try await run(name, sources: sources, onStart: { _ in throw failure("synthetic failure") }, configure: {
-                let pair = [listed(2, "input"), listed(3, "backup")]
+                let pair = [listed(2, "input", name: "Shared name"), listed(3, "backup", name: "Shared name")]
                 let inputs = [listed(4, "unconfigured", isDefault: true)] + (preferredFirst ? pair : pair.reversed())
                 $0.microphone.devices = { inputs }
                 $0.microphone.traits = { id in
@@ -2272,7 +2279,7 @@ func captureStartupSelfTest(_ directory: URL) async throws -> [String] {
                         : InputTraits(transport: kAudioDeviceTransportTypeUSB, channels: 2)
                 }
             }, backup: "backup", onBackup: deliverBackup(sources), stopWhen: backupReady)
-            try require(usedBackup(result, sources) && sources.opened == [
+            try require(usedBackup(result, sources, name: "Shared name") && sources.opened == [
                 (preferredDirect ? "direct" : "engine") + ":input", (fallbackDirect ? "direct" : "engine") + ":backup",
             ], name + ": \(sources.opened) \(result.report)")
         }

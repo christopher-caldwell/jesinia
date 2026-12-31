@@ -153,7 +153,7 @@ case "$1" in
         test "$command" = stop
         cp "$root/fixture.wav" "$dir/microphone-raw.caf"
         printf '{"schema":"com.parakeet.local.capture","schemaVersion":1,"meeting":{"id":"%s"}}\n' "$(basename "$dir")" > "$dir/manifest.json"
-        echo '{"requestedMicrophoneUID":"fixture-mic","requestedSystemAudio":false,"sourceAlignment":{"microphone":{"startOffsetMs":0,"sampleRate":16000,"writtenFrameCount":16000,"timelineFrameCount":16000,"droppedBuffers":0,"gaps":[],"errors":[],"firstBufferReceived":true}}}' > "$dir/meeting-recording-metadata.json"
+        echo '{"requestedMicrophoneUID":"fixture-mic","effectiveMicrophoneUID":"fixture-mic","effectiveMicrophoneName":"Saved synthetic microphone","requestedSystemAudio":false,"sourceAlignment":{"microphone":{"startOffsetMs":0,"sampleRate":16000,"writtenFrameCount":16000,"timelineFrameCount":16000,"droppedBuffers":0,"gaps":[],"errors":[],"firstBufferReceived":true}}}' > "$dir/meeting-recording-metadata.json"
         echo '{"event":"completed"}'
         ;;
     *) exit 1 ;;
@@ -543,6 +543,15 @@ fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
         && track.kind == jesinia_domain::TrackKind::System
         && track.meeting_offset_ms().is_none()));
     let document = jesinia_presentation::Document::new(detail);
+    let system = document
+        .tracks
+        .iter()
+        .find(|track| track.available)
+        .unwrap();
+    assert_eq!(
+        crate::library::audio_source_details(system),
+        "0:01 · Timing unresolved"
+    );
     for message in [
         "storage ran low",
         "Microphone audio is unavailable",
@@ -584,6 +593,12 @@ fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
         .unwrap()
         .unwrap();
     assert!(detail.recording.metadata["capture"]["stop_reason"].is_null());
+    let microphone = &detail.tracks[0];
+    assert_eq!(
+        crate::library::audio_source_name(&detail.recording, microphone),
+        "Saved synthetic microphone"
+    );
+    assert_eq!(crate::library::audio_source_details(microphone), "0:01");
     assert!(
         jesinia_presentation::Document::new(detail)
             .capture_warnings

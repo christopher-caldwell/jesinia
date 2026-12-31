@@ -87,3 +87,13 @@ Unit checks cover round trips up to `i64::MAX` milliseconds, hour boundaries, in
 - No audio playback, live window or visual check.
 - The Compare voices request itself needs a voice model and was not run; it reads the same fields through the same range check as the tested People playback.
 - Transcript reading timestamps, processing progress and recovery diagnostics keep their earlier formats.
+
+## Issue 15a — Historical capture device in Audio & sources
+
+A native recording's microphone row shows the device name saved alongside the effective input UID. The view reads recording metadata only. Older recordings, external imports and captures without usable name evidence retain the generic source label. A report that explicitly records no microphone stays authoritative. On recovery, the latest binding event supplies the device when the report contains no effective-input fields. When the report identifies a device but omits its name, only an event for the same UID can supply that name. A switch with no completed backup startup clears the earlier binding.
+
+Source rows show source type, saved device name where available, duration and problems such as missing audio or unresolved timing. File details holds the selected source's sample rate and routine alignment status. The work uses the existing capture metadata and leaves capture routing and timing decisions alone.
+
+Synthetic verification passed on the local Apple Silicon Mac. The native capture-health self-test verified the primary and backup names with simulated devices, including a device name change after startup and separate devices with identical names. Eight capture recovery integration tests passed, including event-only recovery, a switch without a bound backup, matching and conflicting report/event UIDs, and explicit null report fields. The desktop and startup suites passed 76 tests with two ignored desktop tests. Seven presentation tests passed, including missing and blank names, legacy and external import fallback, and a zero-frame source. The desktop synthetic capture test checks the saved source name and duration through the normal saved-recording path. Scoped Clippy with warnings denied and the format check passed. The first offline Rust link attempt needed the existing cached ONNX Runtime archive explicitly selected through `ORT_LIB_PATH`.
+
+The native self-test used disposable synthetic audio and simulated routing. Live hardware, real recordings and rendered appearance were not verified. The temporary Swift build and fixtures were removed. The existing lane cache was retained for review.

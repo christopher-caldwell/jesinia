@@ -62,6 +62,25 @@ pub(super) fn track_name(kind: &TrackKind) -> &'static str {
         TrackKind::File => "Audio file",
     }
 }
+pub(super) fn audio_source_name<'a>(recording: &'a Recording, track: &AudioTrack) -> &'a str {
+    jesinia_presentation::capture_health::recorded_microphone_name(recording, track)
+        .unwrap_or_else(|| track_name(&track.kind))
+}
+
+pub(super) fn audio_source_details(track: &AudioTrack) -> String {
+    let mut details = track
+        .duration_ms
+        .filter(|duration| *duration >= 0)
+        .map_or_else(
+            || "Duration unknown".into(),
+            |duration| time_label(Some(duration)),
+        );
+    if track.available && track.meeting_offset_ms().is_none() {
+        details.push_str(" · Timing unresolved");
+    }
+    details
+}
+
 pub(super) fn time_label(ms: Option<i64>) -> String {
     match ms {
         Some(ms) if ms >= 0 => {
@@ -2213,9 +2232,10 @@ impl Workbench {
         for track in &detail.tracks {
             let id = track.id.clone();
             let selected = self.selected_track.as_deref() == Some(id.as_str());
+            let source_name = audio_source_name(&detail.recording, track).to_owned();
             view = view.child(
                 button(format!("source-{id}"), "")
-                    .accessibility_label(format!("Select {}", track_name(&track.kind)))
+                    .accessibility_label(format!("Select {source_name}"))
                     .aria_selected(selected)
                     .w_full()
                     .justify_start()
@@ -2237,30 +2257,25 @@ impl Workbench {
                             .flex_col()
                             .gap_1()
                             .child(track_name(&track.kind))
-                            .child(caption(format!(
-                                "{} · {} · {}",
-                                time_label(track.duration_ms),
-                                track
-                                    .sample_rate
-                                    .map(|r| format!("{} Hz", r))
-                                    .unwrap_or("Rate unknown".into()),
-                                if track.meeting_offset_ms().is_some() {
-                                    "Aligned to recording"
-                                } else {
-                                    "Timing unresolved"
-                                }
-                            ))),
+                            .when_some(
+                                jesinia_presentation::capture_health::recorded_microphone_name(
+                                    &detail.recording,
+                                    track,
+                                ),
+                                |labels, name| labels.child(caption(name.to_owned())),
+                            )
+                            .child(caption(audio_source_details(track))),
                     )
-                    .child(pill(
-                        if track.intentional_removal_plan_id().is_some() {
-                            "Audio removed"
-                        } else if track.available {
-                            "Saved source"
-                        } else {
-                            "Source missing"
-                        },
-                        if track.available { SUCCESS } else { WARNING },
-                    ))
+                    .when(!track.available, |row| {
+                        row.child(pill(
+                            if track.intentional_removal_plan_id().is_some() {
+                                "Audio removed"
+                            } else {
+                                "Source missing"
+                            },
+                            WARNING,
+                        ))
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.selected_track.as_ref() != Some(&id) {
                             this.reset_playback_position(window, cx);
@@ -2277,7 +2292,7 @@ impl Workbench {
             .as_ref()
             .and_then(|id| detail.tracks.iter().find(|t| &t.id == id))
         {
-            view=view.child(div().mt_2().flex().flex_col().gap_2().child(caption(format!("Selected source: {}",track_name(&track.kind))))
+            view=view.child(div().mt_2().flex().flex_col().gap_2().child(caption(format!("Selected source: {}",audio_source_name(&detail.recording, track))))
                 .when(track.available, |panel| panel.child(self.transcription_action(detail, Some(track), if source_count > 1 { "Transcribe this source" } else { "Transcribe" }, cx)))
                 .child(div().flex().flex_wrap().gap_2()
                     .child(gated("diarize-source",button("diarize-source","Detect speakers").on_click(cx.listener(|this,_,_,cx|this.process(true,false,cx))),Self::source_blocker(track).or_else(||self.busy_blocker())))
@@ -2352,6 +2367,8 @@ impl Workbench {
             if self.show_location_tools {
                 view=view.child(div().p_4().bg(rgb(PANEL)).rounded_lg().flex().flex_col().gap_2()
                     .child(caption(track.path.clone()))
+                    .child(caption(track.sample_rate.map_or_else(|| "Sample rate unknown".into(), |rate| format!("{rate} Hz"))))
+                    .when(track.meeting_offset_ms().is_some(), |panel| panel.child(caption("Aligned to recording")))
                     .child(button("fingerprint-audio","Save content fingerprint").self_start().on_click(cx.listener(|this,_,_,cx|this.fingerprint_audio(cx))))
                     .child(caption("A moved file must be byte-identical. Relinking updates this library only."))
                     .child(field(&self.relink_path))
