@@ -291,8 +291,11 @@ impl LocalPlayback {
         })
         .await
         .map_err(CapabilityError::new)??;
+        let playback_timeout = Duration::from_secs(35).max(
+            Duration::from_millis(duration_ms.max(0) as u64).saturating_add(Duration::from_secs(5)),
+        );
         let result = tokio::time::timeout(
-            Duration::from_secs(35),
+            playback_timeout,
             Command::new("/usr/bin/afplay")
                 .arg(&scratch.0)
                 .kill_on_drop(true)

@@ -349,6 +349,57 @@ fn library_speaker_and_processing_controls_say_why_they_are_disabled() {
         })
     };
     edit_line(&cx);
+    // Inline segment playback uses the segment's own original source and exact
+    // source-local timing, and explains the same audio and timing blockers.
+    assert!(!shown(&mut visual, "blocked:play-segment-timed"));
+    bounds(&mut visual, "play-segment-timed");
+    show(&cx, &|detail| {
+        detail
+            .tracks
+            .iter_mut()
+            .for_each(|track| track.available = false)
+    });
+    hover_explains(&mut visual, "play-segment-timed", "reason:AudioMissing");
+    show(&cx, &|detail| {
+        for track in &mut detail.tracks {
+            track.available = false;
+            track.path.clear();
+            track.provenance = serde_json::json!({"intentional_removal_plan_id":"fixture"});
+        }
+    });
+    hover_explains(&mut visual, "play-segment-timed", "reason:AudioRemoved");
+    show(&cx, &|detail| {
+        detail
+            .tracks
+            .iter_mut()
+            .for_each(|track| track.start_offset_ms = None)
+    });
+    hover_explains(&mut visual, "play-segment-timed", "reason:AudioNotAligned");
+    show(&cx, &|detail| {
+        for segment in &mut detail.segments {
+            segment.start_ms = None;
+            segment.end_ms = None;
+            segment.evidence = serde_json::json!({});
+        }
+    });
+    hover_explains(&mut visual, "play-segment-timed", "reason:NoSpeechTiming");
+    show(&cx, &|detail| {
+        detail
+            .tracks
+            .iter_mut()
+            .for_each(|track| track.start_offset_ms = None);
+        for segment in &mut detail.segments {
+            segment.start_ms = None;
+            segment.end_ms = None;
+            segment.evidence = serde_json::json!({
+                "timing_space": "track_local_only",
+                "local_start_ms": 0,
+                "local_end_ms": 500
+            });
+        }
+    });
+    assert!(!shown(&mut visual, "blocked:play-segment-timed"));
+    show(&cx, &|_| {});
     hover_explains(&mut visual, "undo-timed", "reason:NothingToUndo");
     visual.update(|window, cx| {
         view.update(cx, |view, cx| {

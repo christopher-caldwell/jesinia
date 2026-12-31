@@ -1,0 +1,136 @@
+//! Inline playback of one transcript segment from its original source.
+//!
+//! The reusable control is shared by segment editing now and speaker review
+//! later. Playback always resolves the exact source-local interval through the
+//! application playback service, so existing source offsets, leases,
+//! cancellation and end-of-clip stopping apply.
+use super::*;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SegmentPlayback {
+    recording: String,
+    segment: String,
+    completed: bool,
+}
+
+impl SegmentPlayback {
+    pub(super) fn new(recording: String, segment: String) -> Self {
+        Self {
+            recording,
+            segment,
+            completed: false,
+        }
+    }
+
+    fn matches(&self, recording: &str, segment: &str) -> bool {
+        self.recording == recording && self.segment == segment
+    }
+
+    pub(super) fn completed(&self) -> bool {
+        self.completed
+    }
+
+    fn complete(&mut self, recording: &str, segment: &str) {
+        if self.matches(recording, segment) {
+            self.completed = true;
+        }
+    }
+}
+
+impl Workbench {
+    /// One inline Play / Replay / Stop action for a segment's original source.
+    /// Callers choose the element id so editing and later review can keep
+    /// distinct testable controls while sharing exact availability and state.
+    pub(super) fn segment_playback_control(
+        &self,
+        detail: &reader::Document,
+        segment: &TranscriptSegment,
+        id: String,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let recording = detail.recording.id.clone();
+        let segment_id = segment.id.clone();
+        let state = self
+            .segment_playback
+            .as_ref()
+            .filter(|state| state.matches(&recording, &segment_id));
+        let playing = self.playback_abort.is_some() && state.is_some_and(|state| !state.completed);
+        let replay = state.is_some_and(|state| state.completed());
+        let blocker = if playing {
+            None
+        } else {
+            Self::segment_playback_blocker(detail, segment)
+        };
+        let (label, accessibility_label) = if playing {
+            ("Stop", "Stop playing segment")
+        } else if replay {
+            ("Replay", "Replay segment from its original source")
+        } else {
+            ("Play", "Play segment from its original source")
+        };
+        let play_recording = recording.clone();
+        let play_segment = segment_id;
+        let control = button(id.clone(), label)
+            .accessibility_label(accessibility_label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if playing {
+                    this.stop_playback(cx);
+                } else {
+                    this.play_segment_from_source(play_recording.clone(), play_segment.clone(), cx);
+                }
+            }));
+        gated(id, control, blocker)
+    }
+
+    fn play_segment_from_source(
+        &mut self,
+        recording: String,
+        segment: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.update_installing {
+            return;
+        }
+        self.stop_playback(cx);
+        self.segment_playback = Some(SegmentPlayback::new(recording.clone(), segment.clone()));
+        let service = self.playback.clone();
+        let request = PlaySegmentInput {
+            recording_id: recording.clone(),
+            segment_id: segment.clone(),
+        };
+        let played_recording = recording;
+        let played_segment = segment;
+        let label = "Playing segment from original source";
+        self.playback_label = label.into();
+        let future = async move {
+            service.play_segment(request).await?;
+            Ok::<Update, anyhow::Error>(Update::SegmentPlayed(played_recording, played_segment))
+        };
+        self.launch(label, Box::pin(future), WorkKind::Playback, cx);
+    }
+
+    pub(super) fn finish_segment_playback(&mut self, recording: &str, segment: &str) {
+        if let Some(playback) = &mut self.segment_playback {
+            playback.complete(recording, segment);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SegmentPlayback;
+
+    #[test]
+    fn completion_only_applies_to_the_same_segment_and_stays_replayable() {
+        let mut playback = SegmentPlayback::new("r".into(), "s".into());
+        assert!(!playback.completed());
+        playback.complete("other", "s");
+        assert!(!playback.completed());
+        playback.complete("r", "other");
+        assert!(!playback.completed());
+        playback.complete("r", "s");
+        assert!(playback.completed());
+        playback.complete("r", "s");
+        assert!(playback.completed());
+    }
+}

@@ -783,7 +783,7 @@ impl Workbench {
         }
         let service = self.playback.clone();
         self.playback_task(
-            "Playing source audio · up to 30 seconds",
+            "Playing source audio",
             async move {
                 service
                     .play_segment(PlaySegmentInput {
@@ -2090,7 +2090,7 @@ impl Workbench {
             }
         }
         if editing {
-            body = body.child(self.segment_editor(segment, correction, cx));
+            body = body.child(self.segment_editor(detail, segment, correction, cx));
         }
         if self.show_timing_details {
             let estimated = detail.row_word_indices[index]
@@ -2152,6 +2152,7 @@ impl Workbench {
     }
     fn segment_editor(
         &self,
+        detail: &reader::Document,
         segment: &TranscriptSegment,
         correction: &corrections::CorrectionState,
         cx: &mut Context<Self>,
@@ -2210,6 +2211,20 @@ impl Workbench {
             .flex()
             .flex_col()
             .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(self.segment_playback_control(
+                        detail,
+                        segment,
+                        format!("play-segment-{id}"),
+                        cx,
+                    ))
+                    .child(caption("Plays only this segment from its original source.")),
+            )
             .child(people)
             .child(caption(
                 "Assign after listening. Use Teach this voice to save a separate voice example.",
