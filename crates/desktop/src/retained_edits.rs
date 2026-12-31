@@ -105,7 +105,7 @@ impl Workbench {
                 {
                     return;
                 }
-                state.overflow_open = false;
+                state.actions_open = false;
                 state.retained.close();
                 state.retained.panel = Some(RetainedPanel {
                     scope: scope.clone(),

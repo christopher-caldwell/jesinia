@@ -1,4 +1,4 @@
-//! Delete recording… from the Actions row and the Library row menu, on
+//! Delete recording… from the recording actions menu and the Library row menu, on
 //! synthetic recordings.
 use super::availability_checks::shown;
 use super::transcript_review_checks::{bounds, click, context, open_actions, press};

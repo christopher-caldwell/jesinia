@@ -1421,7 +1421,8 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
     }
 
     use transcript_review_checks::{
-        bounds, capture, click, compact, context, current_matches_cli, open_actions, press,
+        bounds, capture, click, close_actions, compact, context, current_matches_cli, open_actions,
+        press,
     };
 
     const RECORDING: &str = "source-fixture";
@@ -1832,6 +1833,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
         "blocked:next-preview"
     ));
     header_checks::actions_hold_still(&mut visual);
+    header_checks::play_button_is_outside_the_scrubber(&mut visual);
     header_checks::restore_waits_for_preview(&cx, &view, &mut visual);
     compact(&mut visual, &view, 560., false, 76.);
     // An enabled hint stays, and gives way to the reason while blocked.
@@ -1846,11 +1848,14 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
         })
     };
     loading(true);
-    for control in [
+    availability_checks::hover_explains(
+        &mut visual,
         "refresh-transcript-options",
-        "accept-preview",
-        "next-preview",
-    ] {
+        "reason:LoadingTranscript",
+    );
+    assert!(!availability_checks::shown(&mut visual, "text-tooltip"));
+    close_actions(&mut visual);
+    for control in ["accept-preview", "next-preview"] {
         availability_checks::hover_explains(&mut visual, control, "reason:LoadingTranscript");
         assert!(!availability_checks::shown(&mut visual, "text-tooltip"));
     }
@@ -1859,7 +1864,6 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
         &mut visual,
         "blocked:accept-preview"
     ));
-    open_actions(&mut visual, "next-preview");
     click(&mut visual, "next-preview");
     query(&|view| {
         view.transcript_review
@@ -2971,6 +2975,16 @@ fn desktop_imports_and_follows_conversation_until_manual_scroll_and_stop() {
         gpui::Modifiers::none(),
     );
     query(&|view| view.conversation.running && view.conversation.progress.position_ms > 5300);
+    // Pause retains the seek, and Play resumes from that position.
+    click(&mut visual, "play-conversation");
+    query(&|view| !view.conversation.running && !view.busy());
+    let retained = cx.update(|cx| view.read(cx).conversation.seek.read(cx).value().end());
+    assert!(
+        retained > 750.,
+        "the seek should keep the paused position: {retained}"
+    );
+    click(&mut visual, "play-conversation");
+    query(&|view| view.conversation.running && view.conversation.progress.position_ms > 5000);
 
     cx.update(|cx| view.update(cx, |view, cx| view.navigate(Area::Dictation, cx)));
     click(&mut visual, "stop-playback");

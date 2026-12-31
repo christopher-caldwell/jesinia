@@ -44,14 +44,29 @@ pub(crate) fn press(visual: &mut VisualTestContext, key: &str) {
     visual.simulate_event(gpui::KeyUpEvent { keystroke });
 }
 
-/// Opens the recording actions, and More when `control` didn't fit the row.
+/// Opens the recording actions menu, when it isn't already open.
 #[track_caller]
 pub(crate) fn open_actions(visual: &mut VisualTestContext, control: &'static str) {
-    click(visual, "recording-actions");
     visual.update(|window, cx| window.draw(cx).clear(cx));
-    if visual.debug_bounds(control).is_none() {
-        click(visual, "more-actions");
+    if visual.debug_bounds("recording-actions-menu").is_none() {
+        click(visual, "recording-actions");
+        visual.update(|window, cx| window.draw(cx).clear(cx));
     }
+    assert!(
+        visual.debug_bounds(control).is_some(),
+        "missing {control} in the recording actions menu"
+    );
+}
+
+/// Dismisses the recording actions menu with the keyboard.
+#[track_caller]
+pub(crate) fn close_actions(visual: &mut VisualTestContext) {
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    if visual.debug_bounds("recording-actions-menu").is_some() {
+        press(visual, "escape");
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    assert!(visual.debug_bounds("recording-actions-menu").is_none());
 }
 
 pub(crate) fn compact(

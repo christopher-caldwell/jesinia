@@ -1,6 +1,8 @@
 use super::*;
 use crate::library::{RecordingTab, time_label, track_name};
+use gpui_base::ElementExt as _;
 use jesinia_application::transcripts::*;
+use std::{cell::Cell, rc::Rc};
 
 const PAGE_SIZE: u32 = 40;
 
@@ -11,9 +13,8 @@ pub(super) struct TranscriptReview {
     pub(super) loading: bool,
     pub(super) writing: bool,
     pub(super) actions_open: bool,
-    /// The actions that don't fit the row, shown over the reader.
-    pub(super) overflow_open: bool,
     actions_focus: FocusHandle,
+    actions_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub(super) inspection: Option<TranscriptInspection>,
     pub(super) feedback: Option<String>,
     pub(super) retained: retained_edits::RetainedEdits,
@@ -38,8 +39,8 @@ impl TranscriptReview {
             loading: false,
             writing: false,
             actions_open: false,
-            overflow_open: false,
             actions_focus: cx.focus_handle(),
+            actions_bounds: Rc::new(Cell::new(Bounds::default())),
             inspection: None,
             feedback: None,
             retained: retained_edits::RetainedEdits::default(),
@@ -58,7 +59,6 @@ impl TranscriptReview {
         self.offset = 0;
         self.loading = false;
         self.actions_open = false;
-        self.overflow_open = false;
         self.inspection = None;
         self.feedback = None;
         self.retained.close();
@@ -86,11 +86,6 @@ impl TranscriptReview {
         self.feedback.as_deref()
     }
 }
-
-const ACTION_HEIGHT: f32 = 30.;
-const ACTION_GAP: f32 = 4.;
-const TOGGLE_WIDTH: f32 = 96.;
-const MORE_WIDTH: f32 = 80.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Decision {
@@ -423,8 +418,8 @@ impl Workbench {
         }
         let state = &mut self.transcript_review;
         state.writing = true;
-        // More must not return over the tabs once the question is answered.
-        state.overflow_open = false;
+        // Actions must not return over the tabs once the question is answered.
+        state.actions_open = false;
         state.retained.close();
         state.feedback = None;
         state.generation += 1;
@@ -471,7 +466,7 @@ impl Workbench {
 
     pub(super) fn dismiss_transcript_overlay(&mut self) {
         self.clear_transcript_confirmation();
-        self.transcript_review.overflow_open = false;
+        self.transcript_review.actions_open = false;
         self.transcript_review.retained.close();
         self.transcript_review.review_origin = None;
     }
@@ -561,6 +556,7 @@ impl Workbench {
                     if let Some(request) = &request
                         && this.proposed_transcript_decision(action).as_ref() == Some(request)
                     {
+                        this.transcript_review.actions_open = false;
                         this.transcript_review.confirmation_origin = Some(origin.clone());
                         this.confirm_action =
                             Some(shell::ConfirmAction::Transcript(request.clone()));
@@ -571,7 +567,7 @@ impl Workbench {
         gated(id, button, blocker)
     }
 
-    /// Escape closes More first, then the actions, and returns to the toggle.
+    /// Escape closes the actions menu and returns to its trigger.
     pub(super) fn close_recording_actions(
         &mut self,
         window: &mut Window,
@@ -581,109 +577,55 @@ impl Workbench {
         if self.area != Area::Library || !state.actions_open {
             return false;
         }
-        if state.overflow_open {
-            state.overflow_open = false;
-        } else {
-            state.actions_open = false;
-        }
+        state.actions_open = false;
         state.actions_focus.focus(window, cx);
         cx.notify();
         true
     }
 
-    /// The Actions toggle and, once open, what fits beside it. The rest sits
-    /// behind More, over the reader, so playback never moves.
-    pub(super) fn transcript_actions(&self, shown: bool, cx: &mut Context<Self>) -> Div {
-        let row = div()
-            .debug_selector(|| "recording-actions-row".into())
-            .relative()
-            .h(px(if self.short_window {
-                28.
-            } else {
-                ACTION_HEIGHT
-            }))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(ACTION_GAP));
-        if !shown {
-            return row;
-        }
+    /// One menu in the header, immediately after Export. Opening it lays the
+    /// list over the reader without moving playback or the tabs.
+    pub(super) fn transcript_actions_menu(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.transcript_review;
         let open = state.actions_open;
-        let toggle = button(
-            "recording-actions",
-            if open { "Actions ‹" } else { "Actions ›" },
-        )
-        .accessibility_label(if open { "Hide actions" } else { "Show actions" })
-        .track_focus(&state.actions_focus)
-        .w(px(TOGGLE_WIDTH))
-        .justify_center()
-        .text_color(rgb(ACCENT))
-        .border_color(rgb(ACCENT))
-        .on_click(cx.listener(|this, _, window, cx| {
-            let state = &mut this.transcript_review;
-            // Escape works straight after a click too.
-            state.actions_focus.focus(window, cx);
-            state.actions_open = !state.actions_open;
-            state.overflow_open = false;
-            if state.actions_open {
-                this.check_recording_folder(cx);
-            }
-            cx.notify();
-        }));
-        let row = row.child(transcript_control("recording-actions", toggle));
-        if !open {
-            return row;
-        }
-
-        let mut actions = self.recording_actions(cx);
-        let padding = if self.short_window { 24. } else { 40. };
-        let room = f32::from(self.group_width) - padding - TOGGLE_WIDTH - ACTION_GAP;
-        let total = actions
-            .iter()
-            .map(|(width, _)| width + ACTION_GAP)
-            .sum::<f32>()
-            - ACTION_GAP;
-        let mut fitting = actions.len();
-        if total > room {
-            let mut used = MORE_WIDTH;
-            fitting = actions
-                .iter()
-                .take_while(|(width, _)| {
-                    used += width + ACTION_GAP;
-                    used <= room
-                })
-                .count();
-        }
-        let rest = actions.split_off(fitting);
-        let slot =
-            |(width, action): (f32, AnyElement)| div().w(px(width)).flex_shrink_0().child(action);
-        let row = row.children(actions.into_iter().map(slot));
-        if rest.is_empty() {
-            return row;
-        }
-        let more = button("more-actions", "More…")
-            .accessibility_label("More recording actions")
-            .w(px(MORE_WIDTH))
-            .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.transcript_review.overflow_open = !this.transcript_review.overflow_open;
+        let bounds = state.actions_bounds.clone();
+        let toggle = quiet("recording-actions", "Actions")
+            .accessibility_label(if open {
+                "Hide recording actions"
+            } else {
+                "Show recording actions"
+            })
+            .track_focus(&state.actions_focus)
+            .when(open, |button| {
+                button.bg(rgb(ELEVATED)).text_color(rgb(TEXT))
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                let state = &mut this.transcript_review;
+                // Escape works straight after a click too.
+                state.actions_focus.focus(window, cx);
+                state.actions_open = !state.actions_open;
+                if state.actions_open {
+                    this.check_recording_folder(cx);
+                }
                 cx.notify();
             }));
-        // A dialog or a question takes over; the list returns with it gone.
-        let listed =
-            state.overflow_open && self.confirm_action.is_none() && !self.recording_audio.is_open();
-        row.child(transcript_control("more-actions", more))
-            .when(listed, |row| {
-                row.child(deferred(
+        let control = transcript_control("recording-actions", toggle)
+            .on_prepaint(move |rect, _, _| bounds.set(rect));
+        let listed = open
+            && self.confirm_action.is_none()
+            && !self.recording_audio.is_open()
+            && !state.retained.is_open();
+        div().relative().child(control).when(listed, |slot| {
+            slot.child(
+                deferred(
                     div()
-                        .debug_selector(|| "more-actions-list".into())
+                        .debug_selector(|| "recording-actions-menu".into())
                         .absolute()
-                        .top(px(ACTION_HEIGHT + 4.))
-                        .left(px(TOGGLE_WIDTH + ACTION_GAP))
+                        .top(px(30.))
+                        .right(px(0.))
                         .occlude()
-                        .p_2()
+                        .w(px(280.))
+                        .p_1()
                         .flex()
                         .flex_col()
                         .gap_1()
@@ -692,13 +634,22 @@ impl Workbench {
                         .border_color(rgb(BORDER))
                         .rounded_md()
                         .shadow_lg()
-                        .children(rest.into_iter().map(slot)),
-                ))
-            })
+                        .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            let trigger = this.transcript_review.actions_bounds.get();
+                            if !trigger.contains(&event.position) {
+                                this.transcript_review.actions_open = false;
+                                cx.notify();
+                            }
+                        }))
+                        .children(self.recording_actions(cx)),
+                )
+                .with_priority(2),
+            )
+        })
     }
 
-    /// Each action with the width it keeps, most important first.
-    fn recording_actions(&self, cx: &mut Context<Self>) -> Vec<(f32, AnyElement)> {
+    /// Each action, most important first, in the header menu.
+    fn recording_actions(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let state = &self.transcript_review;
         let mut actions = self.recording_folder_buttons(cx);
         if state.inspection.as_ref().is_some_and(|inspection| {
@@ -707,47 +658,53 @@ impl Workbench {
                 RestoreOriginalReadiness::Ready | RestoreOriginalReadiness::PreviewPending
             )
         }) {
-            actions.push((
-                130.,
+            actions.push(
                 self.transcript_decision_button(Decision::Restore, cx)
                     .into_any_element(),
-            ));
+            );
         }
         if let Some(detail) = &self.detail {
             let recording = detail.recording.id.clone();
             let title = display::title(&detail.recording);
-            let manage = quiet("recording-audio-actions", "Manage audio and transcript…").on_click(
-                cx.listener(move |this, _, window, cx| {
-                    this.transcript_review.overflow_open = false;
+            let manage = quiet("recording-audio-actions", "Manage audio and transcript…")
+                .w_full()
+                .justify_start()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.transcript_review.actions_open = false;
                     this.open_recording_audio(recording.clone(), title.clone(), window, cx);
-                }),
+                }));
+            actions.push(
+                transcript_control("recording-audio-actions", manage)
+                    .w_full()
+                    .into_any_element(),
             );
-            actions.push((
-                210.,
-                transcript_control("recording-audio-actions", manage).into_any_element(),
-            ));
         }
-        let reload = quiet("refresh-transcript-options", "Reload saved transcript").on_click(
-            cx.listener(|this, _, _, cx| {
+        let reload = quiet("refresh-transcript-options", "Reload saved transcript")
+            .w_full()
+            .justify_start()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.transcript_review.actions_open = false;
                 if let Some(id) = this.requested_recording.clone() {
                     this.meeting_recording_changed(id, cx);
                 }
-            }),
-        );
-        actions.push((
-            170.,
+            }));
+        actions.push(
             div()
                 .id("refresh-transcript-hint")
+                .w_full()
                 .tooltip(text_tooltip(
                     "Reload changes saved by processing or another window",
                 ))
-                .child(gated(
-                    "refresh-transcript-options",
-                    reload,
-                    self.transcript_io_blocker(),
-                ))
+                .child(
+                    gated(
+                        "refresh-transcript-options",
+                        reload,
+                        self.transcript_io_blocker(),
+                    )
+                    .w_full(),
+                )
                 .into_any_element(),
-        ));
+        );
         for (scope, control) in [
             (
                 RetainedCorrectionScope::BeforeRestore,
@@ -759,7 +716,7 @@ impl Workbench {
             ),
         ] {
             if let Some(review) = self.retained_review_button(scope, control, cx) {
-                actions.push((160., review.into_any_element()));
+                actions.push(review.into_any_element());
             }
         }
         // Last, so it sits apart from the everyday actions.
@@ -767,15 +724,18 @@ impl Workbench {
             let recording = detail.recording.id.clone();
             let title = display::title(&detail.recording);
             let delete = quiet("delete-recording", "Delete recording…")
-                .text_color(rgb(WARNING))
+                .w_full()
+                .justify_start()
+                .text_color(rgb(DANGER))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.transcript_review.overflow_open = false;
+                    this.transcript_review.actions_open = false;
                     this.open_recording_deletion(recording.clone(), title.clone(), window, cx);
                 }));
-            actions.push((
-                140.,
-                gated("delete-recording", delete, self.deletion_entry_blocker()).into_any_element(),
-            ));
+            actions.push(
+                gated("delete-recording", delete, self.deletion_entry_blocker())
+                    .w_full()
+                    .into_any_element(),
+            );
         }
         actions
     }
