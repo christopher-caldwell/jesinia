@@ -1503,6 +1503,7 @@ impl Workbench {
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.recording_tab = tab;
+                    this.source_label.dismiss_confirmation();
                     this.dismiss_transcript_overlay();
                     if tab == RecordingTab::Preview
                         && let Some(id) = this.requested_recording.clone()

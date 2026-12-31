@@ -1,5 +1,5 @@
-//! Choosing what to label on one audio source and reviewing the preview. This
-//! form only reads; nothing is saved from here.
+//! Choosing what to label on one audio source, reviewing the preview and saving
+//! it. Only the confirmation writes, and only what was reviewed.
 use super::*;
 use jesinia_application::source_labels::*;
 use jesinia_domain::source_labels::{SkipReason, SourceLabelTarget, TimeException, VoiceSample};
@@ -27,6 +27,15 @@ pub(super) struct View {
     pub(super) group_name: Entity<InputState>,
     pub(super) except_start: Entity<InputState>,
     pub(super) except_end: Entity<InputState>,
+    /// A confirmed label is being written; no other may be submitted.
+    applying: bool,
+    pub(super) saved: Option<Saved>,
+}
+
+pub(super) struct Saved {
+    recording: String,
+    track: String,
+    message: String,
 }
 
 pub(super) struct Form {
@@ -43,6 +52,8 @@ pub(super) struct Form {
     pub(super) confirmed: BTreeSet<String>,
     pub(super) preview: Option<SourceLabelPreview>,
     pub(super) running: bool,
+    /// The reviewer asked to save the preview and hasn't answered yet.
+    pub(super) confirming: bool,
     error: Option<String>,
     /// The retained records moved on from what is shown.
     pub(super) stale: bool,
@@ -55,9 +66,33 @@ pub(super) struct Form {
     evidence: String,
 }
 
+impl Form {
+    fn refused(&mut self, failure: Failure) {
+        // Voices heard against older records can't stay confirmed.
+        if failure.stale {
+            self.stale = true;
+            self.confirmed.clear();
+            self.detected.clear();
+            self.samples.clear();
+        }
+        self.error = Some(failure.message);
+    }
+}
+
 pub(super) struct Change {
     generation: u64,
     result: Result<SourceLabelPreview, Failure>,
+}
+
+/// How a confirmed label ended, with enough to report it wherever the reviewer
+/// has gone since.
+pub(super) struct Outcome {
+    generation: u64,
+    recording: String,
+    track: String,
+    title: String,
+    name: String,
+    result: Result<usize, Failure>,
 }
 
 struct Failure {
@@ -74,12 +109,21 @@ impl View {
             group_name: input(window, cx, "", "Group name, e.g. Meeting room"),
             except_start: input(window, cx, "", "m:ss"),
             except_end: input(window, cx, "", "m:ss"),
+            applying: false,
+            saved: None,
         }
     }
 
     pub(super) fn close(&mut self) {
         self.generation += 1;
         self.form = None;
+        self.saved = None;
+    }
+
+    pub(super) fn dismiss_confirmation(&mut self) {
+        if let Some(form) = self.form.as_mut() {
+            form.confirming = false;
+        }
     }
 
     pub(super) fn is_open_for(&self, recording: &str, track: &str) -> bool {
@@ -94,6 +138,7 @@ impl View {
         if let Some(form) = self.form.as_mut() {
             form.preview = None;
             form.running = false;
+            form.confirming = false;
             form.error = None;
             form.stale = false;
             form.result_page = 0;
@@ -219,6 +264,7 @@ impl Workbench {
                 confirmed: Default::default(),
                 preview: None,
                 running: false,
+                confirming: false,
                 error: None,
                 stale: false,
                 #[cfg(test)]
@@ -344,23 +390,121 @@ impl Workbench {
                 form.samples = preview.selection.samples.clone();
                 form.preview = Some(preview);
             }
-            Err(failure) => {
-                // Voices heard against older records can't stay confirmed.
-                if failure.stale {
-                    form.stale = true;
-                    form.confirmed.clear();
-                    form.detected.clear();
-                    form.samples.clear();
+            Err(failure) => form.refused(failure),
+        }
+    }
+
+    pub(super) fn confirm_source_label(&mut self, cx: &mut Context<Self>) {
+        if self.source_label.applying || self.source_label_request(cx).is_err() {
+            return;
+        }
+        let Some(form) = self.source_label.form.as_ref() else {
+            return;
+        };
+        let Some(preview) = form
+            .preview
+            .as_ref()
+            .filter(|preview| form.confirming && !preview.selection.proposed.is_empty())
+        else {
+            return;
+        };
+        let input = ApplySourceLabelInput {
+            request: preview.request.clone(),
+            review_revision: preview.review_revision.clone(),
+            confirmed: true,
+        };
+        let recording = form.recording.clone();
+        let track = form.track.clone();
+        let title = self.labeled_recording_title();
+        let name = self.label_target_name(&preview.request.target);
+        let generation = self.source_label.generation;
+        let service = self.source_label.service.clone();
+        self.source_label.applying = true;
+        self.task(
+            "Saving source label",
+            async move {
+                Ok(Update::SourceLabelSaved(Box::new(Outcome {
+                    generation,
+                    recording,
+                    track,
+                    title,
+                    name,
+                    result: service
+                        .apply(input)
+                        .await
+                        .map(|batch| batch.turns.len())
+                        .map_err(|error| Failure {
+                            stale: matches!(error, ApplySourceLabelError::Conflict(_)),
+                            message: error.to_string(),
+                        }),
+                })))
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn finish_source_label(&mut self, outcome: Outcome, cx: &mut Context<Self>) {
+        self.source_label.applying = false;
+        let current = outcome.generation == self.source_label.generation;
+        match outcome.result {
+            Ok(count) => {
+                let message = format!("Labeled {count} turns as {}", outcome.name);
+                if self
+                    .source_label
+                    .is_open_for(&outcome.recording, &outcome.track)
+                {
+                    self.source_label.close();
                 }
-                form.error = Some(failure.message);
+                self.status = format!("{message} in {}", outcome.title);
+                // Only the recording on screen is read again, never swapped.
+                if self.requested_recording.as_ref() == Some(&outcome.recording) {
+                    self.reload_labeled_recording(outcome.recording.clone(), cx);
+                }
+                self.source_label.saved = Some(Saved {
+                    recording: outcome.recording,
+                    track: outcome.track,
+                    message,
+                });
+            }
+            Err(failure) => {
+                match self.source_label.form.as_mut().filter(|_| current) {
+                    Some(form) => {
+                        form.confirming = false;
+                        form.preview = None;
+                        form.refused(failure);
+                    }
+                    None => {
+                        self.last_error = Some(format!(
+                            "The label for {} wasn’t saved: {}",
+                            outcome.title, failure.message
+                        ));
+                    }
+                }
+                self.status = "The source label wasn’t saved".into();
             }
         }
     }
 
-    fn reload_labeled_recording(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.detail.as_ref().map(|d| d.recording.id.clone()) else {
-            return;
-        };
+    fn labeled_recording_title(&self) -> String {
+        self.detail
+            .as_ref()
+            .map(|detail| display::title(&detail.recording))
+            .unwrap_or_default()
+    }
+
+    fn label_target_name(&self, target: &SourceLabelTarget) -> String {
+        match target {
+            SourceLabelTarget::Person { profile_id, .. } => self
+                .profiles
+                .iter()
+                .find(|profile| &profile.id == profile_id)
+                .map(|profile| profile.name.clone())
+                .unwrap_or_else(|| "a saved person".into()),
+            SourceLabelTarget::Group { label } => format!("Group: {label}"),
+        }
+    }
+
+    fn reload_labeled_recording(&mut self, id: String, cx: &mut Context<Self>) {
         let library = self.library.clone();
         let navigation = self.navigation_generation;
         self.task(
@@ -513,11 +657,14 @@ impl Workbench {
         detail: &reader::Document,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        let form = self.source_label.form.as_ref()?;
-        if form.recording != detail.recording.id
-            || self.selected_track.as_ref() != Some(&form.track)
-        {
-            return None;
+        let Some(form) = self.source_label.form.as_ref().filter(|form| {
+            form.recording == detail.recording.id
+                && self.selected_track.as_ref() == Some(&form.track)
+        }) else {
+            return self.source_label_saved(detail, cx);
+        };
+        if self.source_label.applying {
+            return Some(div().child(caption("Saving label…")));
         }
         let turns: Vec<&TranscriptSegment> = detail
             .segments
@@ -537,7 +684,7 @@ impl Workbench {
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Label this source"))
             .child(
                 caption(
-                    "A source label doesn’t teach or match voices. This is a preview; nothing is saved yet.",
+                    "A source label doesn’t teach or match voices. Nothing is saved until you confirm.",
                 )
                 .whitespace_normal(),
             );
@@ -782,7 +929,8 @@ impl Workbench {
                     let blocker = (!available)
                         .then_some(Blocker::AudioMissing)
                         .or_else(|| at.is_none().then_some(Blocker::NoSpeechTiming));
-                    let hear = format!("label-voice-hear-{}", sample.segment_id);
+                    // Two voices can share one sample turn.
+                    let hear = format!("label-voice-hear-{number}-{}", sample.segment_id);
                     entry = entry.child(gated(
                         hear.clone(),
                         quiet(
@@ -815,6 +963,29 @@ impl Workbench {
                 blocker,
             )),
         );
+        if form.confirming
+            && let Some(preview) = &form.preview
+        {
+            panel = panel.child(self.source_label_confirmation(detail, form, preview, cx));
+        } else if let Some(preview) = &form.preview {
+            let count = preview.selection.proposed.len();
+            let blocker = (count == 0)
+                .then_some(Blocker::NothingToLabel)
+                .or_else(|| self.source_label_request(cx).err())
+                .or_else(|| self.busy_blocker());
+            panel = panel.child(div().flex().flex_wrap().child(gated(
+                "label-apply",
+                primary("label-apply", format!("Label {count} turns…")).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        if let Some(form) = this.source_label.form.as_mut() {
+                            form.confirming = true;
+                        }
+                        cx.notify();
+                    },
+                )),
+                blocker,
+            )));
+        }
         if form.running {
             panel = panel.child(caption("Previewing…"));
         }
@@ -822,19 +993,144 @@ impl Workbench {
             panel = panel.child(inline_error("The preview wasn’t made.", error.clone()));
         }
         if form.stale {
-            panel = panel.child(
-                div().flex().flex_wrap().child(gated(
-                    "label-reload",
-                    button("label-reload", "Reload recording")
-                        .on_click(cx.listener(|this, _, _, cx| this.reload_labeled_recording(cx))),
-                    self.busy_blocker(),
+            panel = panel.child(div().flex().flex_wrap().child(gated(
+                "label-reload",
+                button("label-reload", "Reload recording").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        let id = this.detail.as_ref().map(|d| d.recording.id.clone());
+                        if let Some(id) = id {
+                            this.reload_labeled_recording(id, cx);
+                        }
+                    },
                 )),
-            );
+                self.busy_blocker(),
+            )));
         }
         if let Some(preview) = &form.preview {
             panel = panel.child(self.source_label_result(detail, form, preview, cx));
         }
         Some(panel)
+    }
+
+    fn source_label_confirmation(
+        &self,
+        detail: &reader::Document,
+        form: &Form,
+        preview: &SourceLabelPreview,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let count = preview.selection.proposed.len();
+        let source = detail
+            .tracks
+            .iter()
+            .find(|track| track.id == form.track)
+            .map(|track| library::track_name(&track.kind))
+            .unwrap_or("Audio source");
+        let target = match &preview.request.target {
+            SourceLabelTarget::Person { .. } => format!(
+                "Person: {}",
+                self.label_target_name(&preview.request.target)
+            ),
+            SourceLabelTarget::Group { .. } => format!(
+                "{} (not a saved person)",
+                self.label_target_name(&preview.request.target)
+            ),
+        };
+        let scope = match &preview.request.scope {
+            SourceLabelScope::WholeSource => "Whole source".to_string(),
+            SourceLabelScope::Turns(ids) => format!("{} chosen turns", ids.len()),
+        };
+        let left_out = preview
+            .request
+            .exceptions
+            .iter()
+            .map(|e| clock::range(e.start_ms, e.end_ms))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut view = div()
+            .debug_selector(|| "label-confirmation".into())
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(ACCENT))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .min_w_0()
+            .child(label(format!("Label {count} turns?")))
+            .child(
+                supporting(format!("{} · {source}", self.labeled_recording_title()))
+                    .whitespace_normal(),
+            )
+            .child(supporting(target).whitespace_normal())
+            .child(caption(format!(
+                "{scope} · {} skipped",
+                preview.selection.skipped.len()
+            )));
+        if !left_out.is_empty() {
+            view = view.child(caption(format!("Left out: {left_out}")).whitespace_normal());
+        }
+        for (reason, count) in &preview.skipped_counts {
+            view = view.child(caption(format!("{count} · {}", reason_label(*reason))));
+        }
+        view.child(
+            caption("This labels these transcript turns only. It doesn’t teach or match voices.")
+                .whitespace_normal(),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(gated(
+                    "label-confirm",
+                    primary("label-confirm", format!("Label {count} turns"))
+                        .on_click(cx.listener(|this, _, _, cx| this.confirm_source_label(cx))),
+                    self.busy_blocker(),
+                ))
+                .child(div().debug_selector(|| "label-cancel".into()).child(
+                    button("label-cancel", "Cancel").on_click(cx.listener(|this, _, _, cx| {
+                        this.source_label.dismiss_confirmation();
+                        cx.notify();
+                    })),
+                )),
+        )
+    }
+
+    /// What was just saved from this source, and how to take it back.
+    fn source_label_saved(&self, detail: &reader::Document, cx: &mut Context<Self>) -> Option<Div> {
+        let saved = self.source_label.saved.as_ref().filter(|saved| {
+            saved.recording == detail.recording.id
+                && self.selected_track.as_ref() == Some(&saved.track)
+        })?;
+        Some(
+            div()
+                .debug_selector(|| "label-saved".into())
+                .flex()
+                .flex_col()
+                .gap_2()
+                .min_w_0()
+                .child(status_tag(saved.message.clone(), SUCCESS))
+                .child(
+                    supporting(
+                        "To take it back, use Undo latest correction on each labeled line in the Transcript.",
+                    )
+                    .whitespace_normal(),
+                )
+                .child(
+                    div().flex().flex_wrap().child(
+                        div().debug_selector(|| "label-show-transcript".into()).child(
+                            button("label-show-transcript", "Show transcript").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.recording_tab = library::RecordingTab::Transcript;
+                                    this.reset_reader_rows(true);
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                    ),
+                ),
+        )
     }
 
     fn source_label_result(

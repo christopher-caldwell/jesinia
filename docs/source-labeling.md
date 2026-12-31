@@ -153,8 +153,8 @@ warnings denied, offline SQLx metadata and formatting passed.
 ## Desktop form and preview (20c1)
 
 Library, Audio & sources, **Label this source…** opens the form for the selected
-original source (not the mixed playback file). It only reads: there is no apply
-or undo control yet.
+original source (not the mixed playback file). Previewing only reads; saving is
+described under 20c2.
 
 - Nothing is preselected. The reviewer chooses a saved person or a group name,
   then the whole source or chosen Current turns (20 per page, with playback).
@@ -189,3 +189,35 @@ button plays, speaker detection and a correction changing without a reload, and
 that the form saves no corrections. Application tests cover sample choice and
 what counts as changed evidence.
 Playback of these turns, a running app and a real recording were not checked.
+
+## Desktop confirmation and save (20c2)
+
+**Label N turns…** appears under a preview and is disabled when the preview
+proposes nothing. It opens a confirmation naming the recording and source, the
+person or group, the turn count, the scope, skipped counts by reason, left-out
+times, and that nothing teaches or matches voices. Nothing is written until
+**Label N turns** there; **Cancel** writes nothing.
+
+- The confirmed request and review revision are the previewed ones, sent to the
+  existing atomic apply. If the retained records changed, nothing is saved, voice
+  confirmations are removed and **Reload recording** is offered.
+- Editing the request, changing source, recording, tab or area, or a change to
+  the records on screen withdraws the confirmation.
+- Only one label can be in flight. Once submitted it completes even if the
+  reviewer moves on. The current screen is never replaced with another
+  recording; a failure that no longer has a form is reported as the last error.
+- After saving, the recording is read again and the source shows what was
+  labeled, with **Show transcript**.
+
+Undo for now is per turn: **Undo latest correction** on each labeled line in the
+Transcript. Reviewing and undoing a whole batch, including after reopening, is
+not in the desktop yet (20c3).
+
+Each voice sample button is identified by voice and turn, since two voices can
+share one sample turn.
+
+Verified with a second synthetic GPUI test in the same file: cancel, withdrawn
+confirmation, refusal after an outside correction, double submit, person and
+group saves, no voice examples created, reopening, opening another recording
+during a save, a source without detection and a shared sample. A running app, a
+real recording and audible playback were not checked.

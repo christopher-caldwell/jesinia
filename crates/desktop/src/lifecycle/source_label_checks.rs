@@ -5,7 +5,7 @@ use super::transcript_review_checks::{bounds, click, context};
 use super::*;
 use crate::library::RecordingTab;
 use gpui::px;
-use jesinia_application::speakers::SpeakerWrites;
+use jesinia_application::speakers::{SpeakerQueries, SpeakerWrites};
 use jesinia_application::{LibraryQueries, LibraryWrites, processing::RunWrites};
 use jesinia_domain::source_labels::SkipReason;
 use jesinia_domain::{AudioTrack, Correction, ProcessingRun, SpeakerProfile, TrackKind};
@@ -49,7 +49,6 @@ async fn seed(store: &SqliteStore, root: &Path) {
         segment.evidence = serde_json::json!({"local_start_ms":start,"local_end_ms":start + 1000});
     }
     store.import(&bundle).await.unwrap();
-    // The first twenty turns are one voice and the other five another.
     detect(store, "label-voices", "A", "B").await;
     store
         .create_profile(&SpeakerProfile {
@@ -61,7 +60,17 @@ async fn seed(store: &SqliteStore, root: &Path) {
         .unwrap();
 }
 
+/// Replace the microphone's speaker detection: one voice for the first twenty
+/// turns and another for the rest.
 async fn detect(store: &SqliteStore, id: &str, first: &str, rest: &str) {
+    let intervals = serde_json::json!([
+        {"start_ms":0,"end_ms":39_500,"speaker":first,"track_id":"label-mic"},
+        {"start_ms":39_500,"end_ms":50_000,"speaker":rest,"track_id":"label-mic"},
+    ]);
+    detect_intervals(store, id, intervals).await;
+}
+
+async fn detect_intervals(store: &SqliteStore, id: &str, intervals: serde_json::Value) {
     let mut run = ProcessingRun {
         id: id.into(),
         recording_id: ID.into(),
@@ -78,10 +87,7 @@ async fn detect(store: &SqliteStore, id: &str, first: &str, rest: &str) {
     store.start(&run).await.unwrap();
     run.status = "completed".into();
     run.completed_at = Some("2026-01-01".into());
-    run.result = serde_json::json!({"intervals":[
-        {"start_ms":0,"end_ms":39_500,"speaker":first,"track_id":"label-mic"},
-        {"start_ms":39_500,"end_ms":50_000,"speaker":rest,"track_id":"label-mic"},
-    ]});
+    run.result = serde_json::json!({ "intervals": intervals });
     store.finish(&run, &[]).await.unwrap();
 }
 
@@ -214,7 +220,7 @@ fn source_label_form_previews_without_saving() {
         })
     };
     assert_eq!(
-        heard(&mut visual, "label-voice-hear-turn-00").as_deref(),
+        heard(&mut visual, "label-voice-hear-0-turn-00").as_deref(),
         Some("turn-00")
     );
 
@@ -229,9 +235,9 @@ fn source_label_form_previews_without_saving() {
     preview(&mut visual);
     assert_eq!(counts(), Some((0, 25)));
     // The left-out start of the recording is never offered as a sample.
-    assert!(!shows(&mut visual, "label-voice-hear-turn-00"));
+    assert!(!shows(&mut visual, "label-voice-hear-0-turn-00"));
     assert_eq!(
-        heard(&mut visual, "label-voice-hear-turn-02").as_deref(),
+        heard(&mut visual, "label-voice-hear-0-turn-02").as_deref(),
         Some("turn-02")
     );
     choose(&mut visual, "label-voice-0");
@@ -254,9 +260,9 @@ fn source_label_form_previews_without_saving() {
     // Both voices are in scope, so the person needs confirming again.
     assert_eq!(counts(), Some((0, 2)));
     // Nor is an earlier turn of the same voice that wasn't chosen.
-    assert!(!shows(&mut visual, "label-voice-hear-turn-00"));
+    assert!(!shows(&mut visual, "label-voice-hear-0-turn-00"));
     assert_eq!(
-        heard(&mut visual, "label-voice-hear-turn-05").as_deref(),
+        heard(&mut visual, "label-voice-hear-0-turn-05").as_deref(),
         Some("turn-05")
     );
     choose(&mut visual, "label-voice-0");
@@ -381,4 +387,278 @@ fn visual_update(
     edit: impl FnOnce(&mut gpui::Window, &mut gpui::App),
 ) {
     window.update(cx, |_, window, cx| edit(window, cx)).unwrap();
+}
+
+#[test]
+fn source_label_is_saved_only_when_confirmed() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let bridge = helper(root);
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    fixture_library(root, &runtime);
+    let store = runtime.block_on(async {
+        let store = SqliteStore::new(open_existing(&root.join("jesinia.db")).await.unwrap());
+        seed(&store, root).await;
+        store.import(&transcript("label-other", 3)).await.unwrap();
+        store
+    });
+    let reservation =
+        jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, root)
+            .unwrap();
+    let (_events, launch) = prepare_desktop(
+        root.to_path_buf(),
+        runtime.clone(),
+        reservation,
+        #[cfg(feature = "performance")]
+        None,
+        #[cfg(not(feature = "performance"))]
+        (),
+        bridge.into(),
+        None,
+        false,
+    )
+    .unwrap();
+    let cx = context();
+    cx.update(|cx| launch(cx, false));
+    let (window, view) = cx.update(|cx| {
+        let desktop = cx.global::<Desktop>();
+        (desktop.window, desktop.view.clone())
+    });
+    let mut visual = VisualTestContext::from_window(window, &cx);
+    visual.simulate_resize(gpui::size(px(1100.), px(6000.)));
+    let settle = || {
+        until(&cx, |_| {
+            cx.update(|cx| {
+                let view = view.read(cx);
+                view.detail.is_some() && !view.busy()
+            })
+        })
+    };
+    let shows = |visual: &mut VisualTestContext, selector: &'static str| {
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.debug_bounds(selector).is_some()
+    };
+    let choose = |visual: &mut VisualTestContext, selector: &'static str| {
+        visual.run_until_parked();
+        click(visual, selector);
+        visual.run_until_parked();
+    };
+    let open = |visual: &mut VisualTestContext, id: &str, track: &str| {
+        cx.update(|cx| view.update(cx, |view, cx| view.open_recording(id.into(), cx)));
+        settle();
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.recording_tab = RecordingTab::Audio;
+                view.selected_track = Some(track.into());
+                cx.notify();
+            })
+        });
+        visual.run_until_parked();
+    };
+    let preview = |visual: &mut VisualTestContext| {
+        choose(visual, "label-preview");
+        settle();
+        visual.run_until_parked();
+    };
+    let person_preview = |visual: &mut VisualTestContext| {
+        preview(visual);
+        choose(visual, "label-voice-0");
+        preview(visual);
+    };
+    let type_name = |visual: &mut VisualTestContext, text: &str| {
+        visual.update(|window, cx| {
+            let input = view.read(cx).source_label.group_name.clone();
+            input.read(cx).focus_handle(cx).focus(window, cx);
+        });
+        visual.simulate_input(text);
+        visual.run_until_parked();
+    };
+    let confirm = |visual: &mut VisualTestContext| {
+        choose(visual, "label-confirm");
+        settle();
+        visual.run_until_parked();
+    };
+    let saved = || {
+        runtime
+            .block_on(store.detail(ID))
+            .unwrap()
+            .unwrap()
+            .corrections
+    };
+
+    open(&mut visual, ID, "label-mic");
+    choose(&mut visual, "label-source");
+    choose(&mut visual, "label-person");
+    choose(&mut visual, "label-person-person");
+    choose(&mut visual, "label-whole");
+    person_preview(&mut visual);
+    assert!(saved().is_empty(), "a preview saves nothing");
+
+    // Asking and then cancelling saves nothing.
+    choose(&mut visual, "label-apply");
+    assert!(shows(&mut visual, "label-confirmation"));
+    assert!(saved().is_empty());
+    choose(&mut visual, "label-cancel");
+    assert!(!shows(&mut visual, "label-confirmation"));
+    assert!(saved().is_empty());
+
+    // Changing the selection or leaving the screen withdraws the question.
+    choose(&mut visual, "label-apply");
+    choose(&mut visual, "label-chosen");
+    assert!(!shows(&mut visual, "label-confirmation"));
+    assert!(!shows(&mut visual, "label-apply"));
+    choose(&mut visual, "label-whole");
+    person_preview(&mut visual);
+    choose(&mut visual, "label-apply");
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.navigate(crate::Area::Speakers, cx);
+            view.navigate(crate::Area::Library, cx);
+        })
+    });
+    settle();
+    assert!(!shows(&mut visual, "label-confirmation"));
+
+    // Records changed after the review: confirming is refused.
+    assert!(
+        runtime
+            .block_on(store.correct(
+                &Correction {
+                    id: "label-elsewhere".into(),
+                    segment_id: "turn-03".into(),
+                    profile_id: None,
+                    replacement_text: None,
+                    action: "unknown".into(),
+                    created_at: "2026-01-02".into(),
+                    batch: None,
+                },
+                0,
+            ))
+            .unwrap()
+    );
+    choose(&mut visual, "label-apply");
+    confirm(&mut visual);
+    assert_eq!(saved().len(), 1);
+    cx.update(|cx| {
+        let form = view.read(cx).source_label.form.as_ref().unwrap();
+        assert!(form.stale && !form.confirming && form.preview.is_none());
+        assert!(form.confirmed.is_empty() && form.samples.is_empty());
+    });
+    choose(&mut visual, "label-reload");
+    settle();
+
+    // Submitting twice saves the reviewed turns once.
+    person_preview(&mut visual);
+    choose(&mut visual, "label-apply");
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.confirm_source_label(cx);
+            view.confirm_source_label(cx);
+        })
+    });
+    settle();
+    visual.run_until_parked();
+    let after = saved();
+    assert_eq!(after.len(), 20);
+    let labeled: Vec<_> = after.iter().filter(|c| c.batch.is_some()).collect();
+    assert_eq!(labeled.len(), 19);
+    let batch = &labeled[0].batch.as_ref().unwrap().id;
+    assert!(labeled.iter().all(|c| c.action == "assign"
+        && c.profile_id.as_deref() == Some("person")
+        && &c.batch.as_ref().unwrap().id == batch));
+    assert!(
+        runtime.block_on(store.examples(None)).unwrap().is_empty(),
+        "a label is not a voice example"
+    );
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(view.source_label.form.is_none());
+        assert_eq!(view.detail.as_ref().unwrap().corrections.len(), 20);
+    });
+    assert!(shows(&mut visual, "label-saved"));
+    choose(&mut visual, "label-show-transcript");
+    cx.update(|cx| assert!(view.read(cx).recording_tab == RecordingTab::Transcript));
+
+    // Reopened, the saved labels are kept and nothing is left to propose.
+    open(&mut visual, ID, "label-mic");
+    assert!(!shows(&mut visual, "label-saved"));
+    choose(&mut visual, "label-source");
+    choose(&mut visual, "label-person");
+    choose(&mut visual, "label-person-person");
+    choose(&mut visual, "label-whole");
+    person_preview(&mut visual);
+    assert!(shows(&mut visual, "blocked:label-apply"));
+    cx.update(|cx| {
+        let form = view.read(cx).source_label.form.as_ref().unwrap();
+        let preview = form.preview.as_ref().unwrap();
+        assert!(preview.selection.proposed.is_empty());
+        assert_eq!(preview.skipped_counts[&SkipReason::ManualAssignment], 19);
+    });
+
+    // A group saved while another recording is opened leaves that one on screen.
+    choose(&mut visual, "label-group");
+    type_name(&mut visual, "Synthetic room");
+    choose(&mut visual, "label-chosen");
+    choose(&mut visual, "label-turns-next");
+    choose(&mut visual, "label-turn-turn-22");
+    preview(&mut visual);
+    choose(&mut visual, "label-apply");
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.confirm_source_label(cx);
+            view.open_recording("label-other".into(), cx);
+        })
+    });
+    settle();
+    visual.run_until_parked();
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.detail.as_ref().unwrap().recording.id, "label-other");
+        assert!(view.source_label.form.is_none());
+    });
+    let after = saved();
+    assert_eq!(after.len(), 21);
+    assert_eq!(after.iter().filter(|c| c.action == "group").count(), 1);
+
+    // A source without speaker detection has no voice samples and can be labeled.
+    open(&mut visual, ID, "label-system");
+    choose(&mut visual, "label-source");
+    choose(&mut visual, "label-group");
+    type_name(&mut visual, "Far end");
+    choose(&mut visual, "label-whole");
+    preview(&mut visual);
+    cx.update(|cx| {
+        let form = view.read(cx).source_label.form.as_ref().unwrap();
+        assert!(form.samples.is_empty() && form.detected.is_empty());
+    });
+    choose(&mut visual, "label-apply");
+    confirm(&mut visual);
+    assert_eq!(saved().len(), 22);
+    assert!(shows(&mut visual, "label-saved"));
+
+    // Two voices whose only sample is the same turn each keep a working button.
+    runtime.block_on(detect_intervals(
+        &store,
+        "label-voices-shared",
+        serde_json::json!([
+            {"start_ms":48_000,"end_ms":48_400,"speaker":"C","track_id":"label-mic"},
+            {"start_ms":48_500,"end_ms":49_000,"speaker":"D","track_id":"label-mic"},
+        ]),
+    ));
+    open(&mut visual, ID, "label-mic");
+    choose(&mut visual, "label-source");
+    choose(&mut visual, "label-person");
+    choose(&mut visual, "label-person-person");
+    choose(&mut visual, "label-chosen");
+    choose(&mut visual, "label-turns-next");
+    choose(&mut visual, "label-turn-turn-24");
+    preview(&mut visual);
+    assert!(shows(&mut visual, "label-voice-hear-0-turn-24"));
+    choose(&mut visual, "label-voice-hear-1-turn-24");
+    settle();
+    cx.update(|cx| {
+        let form = view.read(cx).source_label.form.as_ref().unwrap();
+        assert_eq!(form.heard.as_deref(), Some("turn-24"));
+    });
 }

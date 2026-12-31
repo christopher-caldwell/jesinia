@@ -131,6 +131,7 @@ enum Update {
     Suggestions(String, Vec<SpeakerSuggestion>),
     SuggestionReview(SpeakerSuggestionReview),
     SourceLabel(Box<source_label_view::Change>),
+    SourceLabelSaved(Box<source_label_view::Outcome>),
     Settings(Vec<gestures::Shortcut>, Vec<PromptProfile>),
     Devices(Result<serde_json::Value, String>),
     DictationRequirements {
@@ -528,6 +529,11 @@ impl Workbench {
                             Update::ConversationFinished(progress) => this.conversation_finished(progress, cx),
                             Update::RecordingAudio(change) => this.apply_recording_audio(*change, cx),
                             Update::SourceLabel(change) => this.apply_source_label_preview(*change),
+                            Update::SourceLabelSaved(outcome) => {
+                                this.finish_source_label(*outcome, cx);
+                                cx.notify();
+                                return;
+                            }
                             Update::Clusters(review) => {
                                 if this.requested_recording.as_deref()==Some(review.recording_id.as_str()) && this.selected_track.as_deref()==Some(review.track_id.as_str()) {
                                     let id=review.recording_id.clone();this.cluster_review=Some(review);this.selected_clusters.clear();
