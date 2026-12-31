@@ -41,6 +41,7 @@ mod ui;
 #[cfg(target_os = "macos")]
 mod updates;
 mod voice_examples;
+mod voice_sample_view;
 use availability::{Blocker, gated};
 use capture_recovery::DictationCaptureEvent;
 use gpui::{div, prelude::*, px, rgb, size, *};
@@ -148,6 +149,7 @@ enum Update {
     SourceLabel(Box<source_label_view::Change>),
     SourceLabelSaved(Box<source_label_view::Outcome>),
     SourceLabelHistory(Box<source_label_history::Change>),
+    VoiceSamples(Box<voice_sample_view::Change>),
     Settings(Vec<gestures::Shortcut>, Vec<PromptProfile>),
     Devices(Result<serde_json::Value, String>),
     DictationRequirements {
@@ -192,6 +194,7 @@ struct Workbench {
     bulk_deletion: bulk_deletion::View,
     source_label: source_label_view::View,
     source_label_history: source_label_history::View,
+    voice_samples: voice_sample_view::View,
     cleanup: Arc<jesinia_application::cleanup::CleanupService<SqliteStore, SqliteStore>>,
     cleanup_reviews: Vec<jesinia_application::cleanup::CleanupReview>,
     cleanup_selected: Option<jesinia_application::cleanup::CleanupReview>,
@@ -475,6 +478,7 @@ impl Workbench {
     fn stop_playback(&mut self, cx: &mut Context<Self>) {
         self.playing_source = None;
         self.conversation.stop();
+        self.voice_samples.discard_audition();
         if let Some(handle) = self.playback_abort.take() {
             handle.abort();
             self.playback_generation += 1;
@@ -601,7 +605,14 @@ impl Workbench {
                             Update::Examples(generation, profile_id, examples) => {
                                 this.receive_examples(generation, &profile_id, examples)
                             }
+                            Update::VoiceSamples(change) => {
+                                if this.apply_voice_samples(*change, cx) {
+                                    cx.notify();
+                                    return;
+                                }
+                            }
                             Update::ExamplesChanged(profile_id) => {
+                                this.voice_examples_changed(cx);
                                 if this.selected_profile.as_ref() == Some(&profile_id) {
                                     this.load_examples(cx);
                                 }
@@ -911,6 +922,7 @@ impl Workbench {
         self.recording_audio.close();
         self.source_label.close();
         self.source_label_history.close();
+        self.voice_samples.close();
         self.advance_navigation();
         if matches!(
             self.confirm_action,
@@ -1924,6 +1936,22 @@ struct DesktopCapture {
     speech: Option<Arc<dyn SpeechProcessing>>,
 }
 
+/// Stand-ins for the audio device, level decoding and the embedding model.
+#[cfg(test)]
+#[derive(Clone)]
+struct TestVoice {
+    player: Arc<dyn AudioPlayback>,
+    screener: Arc<dyn jesinia_application::voice_review::ClipScreener>,
+    embeddings: Arc<dyn VoiceEmbeddings>,
+    models: Arc<dyn LocalModels>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Read once by the desktop this test thread prepares next.
+    static TEST_VOICE: std::cell::RefCell<Option<TestVoice>> = const { std::cell::RefCell::new(None) };
+}
+
 impl From<PathBuf> for DesktopCapture {
     fn from(bridge: PathBuf) -> Self {
         Self {
@@ -2038,16 +2066,50 @@ fn prepare_desktop(
             Arc::new(jesinia_infrastructure::native::LocalTranscriptSnapshots::new(root.clone())),
             recording_work.clone(),
         );
+    let voice_engine: Arc<dyn VoiceEmbeddings> = engine.clone();
+    let voice_models: Arc<dyn LocalModels> = models.clone();
+    let player: Arc<dyn AudioPlayback> = Arc::new(LocalPlayback::new(
+        root.join("playback"),
+        adapters.bridge.clone(),
+    ));
+    let audition_player = player.clone();
+    let screener: Arc<dyn jesinia_application::voice_review::ClipScreener> =
+        Arc::new(jesinia_infrastructure::audio::LocalClipScreener);
+    #[cfg(test)]
+    let (voice_engine, voice_models, audition_player, screener) = match TEST_VOICE.take() {
+        Some(voice) => (voice.embeddings, voice.models, voice.player, voice.screener),
+        None => (voice_engine, voice_models, audition_player, screener),
+    };
+    let audio_identity = Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity);
     let speakers = Arc::new(SpeakerService::new(
         store.clone(),
         store.clone(),
         store.clone(),
-        engine.clone(),
-        models.clone(),
+        voice_engine,
+        voice_models,
         store.clone(),
         recording_work.clone(),
-        Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
+        audio_identity.clone(),
     ));
+    let voice_samples = jesinia_application::voice_review::VoiceSampleService::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+    );
+    let voice_screening = jesinia_application::voice_review::VoiceScreeningService::new(
+        voice_samples.clone(),
+        recording_work.clone(),
+        store.clone(),
+        screener,
+        audio_identity.clone(),
+    );
+    let voice_auditions = jesinia_application::voice_review::VoiceAuditionService::new(
+        voice_samples,
+        recording_work.clone(),
+        store.clone(),
+        audition_player,
+        audio_identity,
+    );
     let ownership = Arc::new(
         jesinia_infrastructure::jobs::FileProcessingOwnership::for_database(
             &root.join("jesinia.db"),
@@ -2082,13 +2144,7 @@ fn prepare_desktop(
         store.clone(),
         Arc::new(AuthorizedCli),
     ));
-    let playback = Arc::new(PlaybackService::new(
-        store.clone(),
-        Arc::new(LocalPlayback::new(
-            root.join("playback"),
-            adapters.bridge.clone(),
-        )),
-    ));
+    let playback = Arc::new(PlaybackService::new(store.clone(), player));
     let (events, requests) = tokio::sync::mpsc::unbounded_channel();
     let capture_events = events.clone();
     let capture_discovery_priority = Arc::new(CaptureDiscoveryPriority::default());
@@ -2393,6 +2449,10 @@ fn prepare_desktop(
                             ),
                             source_label_history: source_label_history::View::new(
                                 source_labels.clone(),
+                            ),
+                            voice_samples: voice_sample_view::View::new(
+                                voice_screening,
+                                voice_auditions,
                             ),
                             source_label: source_label_view::View::new(source_labels, window, cx),
                             recording_audio: recording_audio::View::new(

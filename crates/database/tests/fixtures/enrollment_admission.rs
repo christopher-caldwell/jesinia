@@ -217,6 +217,18 @@ impl RecordingEnrollmentStore<Unit> for EnrollmentWrites {
         self.store.held_detail(unit, recording).await
     }
 
+    async fn held_labeled_segments(
+        &self,
+        unit: &mut Unit,
+        recording: &str,
+    ) -> Result<Vec<jesinia_domain::TranscriptSegment>, PersistenceError> {
+        self.store.held_labeled_segments(unit, recording).await
+    }
+
+    async fn held_examples(&self, unit: &mut Unit) -> Result<Vec<VoiceExample>, PersistenceError> {
+        self.store.held_examples(unit).await
+    }
+
     async fn insert_recording_example(
         &self,
         unit: &mut Unit,

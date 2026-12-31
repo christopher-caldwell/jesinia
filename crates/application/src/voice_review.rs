@@ -56,6 +56,9 @@ pub enum VoiceSampleLimit {
 #[derive(Debug, Clone, PartialEq)]
 pub struct VoiceSampleReview {
     pub request: SelectVoiceSamplesInput,
+    /// The person's saved name when this was read. A reviewer confirms this
+    /// name, so renaming the person changes the revision.
+    pub person_name: String,
     /// Changes when anything this selection read changes.
     pub review_revision: String,
     pub speaker_run_id: Option<String>,
@@ -137,12 +140,12 @@ fn select_records(
     use corrections::SpeakerOverride;
 
     let missing = |id: &str| SelectVoiceSamplesError::NotFound(id.into());
-    if !profiles
+    let person_name = profiles
         .iter()
-        .any(|profile| profile.id == input.profile_id)
-    {
-        return Err(missing(&input.profile_id));
-    }
+        .find(|profile| profile.id == input.profile_id)
+        .ok_or_else(|| missing(&input.profile_id))?
+        .name
+        .clone();
     let track = detail
         .tracks
         .iter()
@@ -291,7 +294,8 @@ fn select_records(
         limits.push(VoiceSampleLimit::UntimedSpeech);
     }
     Ok(VoiceSampleReview {
-        review_revision: revision(detail, examples, &input)?,
+        review_revision: revision(detail, examples, &input, &person_name)?,
+        person_name,
         speaker_run_id: run.map(|run| run.run.id.clone()),
         request: input,
         samples,
@@ -305,6 +309,7 @@ fn revision(
     detail: &RecordingDetail,
     examples: &[VoiceExample],
     input: &SelectVoiceSamplesInput,
+    person_name: &str,
 ) -> Result<String, PersistenceError> {
     use sha2::{Digest, Sha256};
 
@@ -323,7 +328,8 @@ fn revision(
         .collect();
     used.sort();
     let evidence = serde_json::to_vec(&(
-        "voice-samples-v1",
+        "voice-samples-v2",
+        person_name,
         (
             &input.profile_id,
             &input.recording_id,
@@ -341,7 +347,9 @@ fn revision(
     Ok(format!("{:x}", Sha256::digest(evidence)))
 }
 
+mod audition;
 mod screening;
+pub use audition::*;
 pub use screening::*;
 
 #[cfg(test)]

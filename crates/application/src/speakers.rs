@@ -132,6 +132,7 @@ impl SpeakerService {
         E: enrollment::EnrollmentTransactions
             + enrollment::RecordingEnrollmentStore<E::Unit>
             + SuggestionDecisionStore<E::Unit>
+            + ReviewedCorrectionStore<E::Unit>
             + 'static,
     {
         let admission = RecordingWorkAdmission::new(ownership, enrollment.clone());

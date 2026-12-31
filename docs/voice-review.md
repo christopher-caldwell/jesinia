@@ -72,7 +72,82 @@ decoding, and its identity (size, time, SHA-256) must be unchanged afterwards. I
 it or the records changed, the request fails. The result keeps that identity and
 the selection revision for 21b2 and 21c to compare again.
 
-Later: 21b2 auditions the exact clip; 21c adds explicit verification and removal.
+## Audition (21b2)
+
+`VoiceAuditionService` plays one sample the user picked from a screened review.
+The turn must be one of that review's samples; nothing else is substituted.
+Only screening can make a screened review and it can't be changed afterwards, so
+selection from records alone, which hasn't listened to anything, can't be passed
+off as screened.
+
+Before playing, under a shared recording lease, it selects again and requires
+the same review revision, the same exact source-local bounds and reviewed
+evidence, and the same measured file identity (path, size, modification time and
+SHA-256). The revision covers the transcript, tracks, speaker runs, corrections
+and this recording's saved voice examples, so a new overlapping example or
+competing voice needs a fresh screening. Only the sample's interval is decoded.
+The lease lasts through playback, and dropping the request stops it.
+
+Everything is checked again after playback. Failed, cancelled or stale playback
+returns nothing. A finished audition records what played, but it confirms
+nothing and saves nothing.
+
+Each audition selects the whole recording again and hashes the whole source
+twice.
+
+## Confirmed teaching (21c1)
+
+`SpeakerService::teach_audition` takes one finished audition and an explicit
+confirmation, and teaches that sample to the person it was screened for. No
+other input names the person, turn or interval. The audition can't be copied, so
+it is used up by the attempt, refused or not; listening again makes another.
+An audition can't be turned into ordinary teaching input.
+
+It uses the existing enrollment path and writer. Before extraction, after it,
+and inside the SQLite writer that saves, the records must still give the same
+review revision and still allow the turn: the saved person, the Current
+transcript, the label batch and assignment, speaker detection, competing speech
+and existing examples. The source must still be the measured file, byte for
+byte. Any difference, including an example saved in the meantime by another
+request, saves nothing and reports a conflict. It never returns an existing
+example as if it were new. The two checks outside the save also briefly take the
+writer, so they read one consistent state.
+
+So one saved example ends the other auditions of that recording: screen again
+before teaching the next sample. Removing the example with the existing removal
+operation restores the earlier records, and a new listen can teach the turn. An
+audition that was never used and was made before that example was saved matches
+those records again too; it still needs its own explicit confirmation.
+
+Ordinary manual teaching is unchanged. It still accepts a turn the user picks in
+the transcript, without screening or the overlap rules above.
+
+## Desktop review (21c2)
+
+In Audio & sources, each saved person label under Saved source labels offers
+Review voice samples. The person is the one that label names. The panel lists
+the screened clips with their recording times and words, with Play clip, Skip
+and a save button that states the person is speaking alone. Save stays disabled
+until that clip has played to the end, and saves only that clip.
+
+The panel shows only the name read with the screened samples, and that name is
+part of the review revision: after a rename, the earlier screening, audition and
+save are refused, including at the writer. Save applies only to the label, turn
+and revision its button was drawn with.
+
+At most one audition is held. Another playback, a stopped or failed clip, a
+skip, a save, leaving the tab, area, source or recording, closing the panel,
+changed records, and added or removed examples all drop it, and a result that
+arrives afterwards is ignored. Examples are removed with the existing People
+controls; an open panel then screens again and needs a new listen.
+
+Only the spread of samples screening chose is offered; skipping one does not
+bring in a replacement. There is no group enrollment and nothing saves on its
+own.
+
+Desktop checks use a synthetic label, player, level screener and embedding
+model. Nothing was played, and the panel has not been reviewed by a person on
+screen.
 
 ## Verification
 
@@ -90,3 +165,17 @@ short file, undecodable bytes, a source that changes or disappears, and
 ownership held after cancellation. The thresholds have not been tried on real
 speech, room noise or any capture device, and no memory or time measurement was
 taken on a long recording.
+
+Audition was checked with a playback spy over generated audio and a real store,
+ownership and file hashing: a source offset from the meeting clock, other turns
+and another person, a silent turn that records alone would offer, failed and cancelled playback, a file
+changed during and after playback, a new voice example and a changed assignment.
+Compile-fail examples cover building or changing a screened
+review. Nothing was played aloud.
+
+Confirmed teaching was checked with a synthetic embedding model, a real store
+and file hashing: refused confirmation, changes before and during extraction, an
+example saved after the last check outside the writer, two auditions racing to
+save, two saves released together at the writer, a label, timing, speaker run or
+Current change made after the last earlier check, and removal followed by
+teaching again. No real model or speech was used.

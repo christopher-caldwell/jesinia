@@ -34,6 +34,8 @@ mod source_label_history_checks;
 mod title_edit_checks;
 #[path = "transcript_review_checks.rs"]
 pub(crate) mod transcript_review_checks;
+#[path = "voice_sample_checks.rs"]
+mod voice_sample_checks;
 
 use super::*;
 use crate::{

@@ -80,6 +80,7 @@ impl Workbench {
     ) {
         if generation == self.profiles_generation {
             self.show_people(profiles);
+            self.voice_people_changed(cx);
             self.load_examples(cx);
         }
     }
@@ -99,6 +100,7 @@ impl Workbench {
             self.person_form = None;
         }
         self.show_people(profiles);
+        self.voice_people_changed(cx);
         // Another change may have finished first, so read the list once more.
         self.refresh_profiles(cx);
     }
