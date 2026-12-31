@@ -608,7 +608,13 @@ impl Workbench {
         )
     }
 
-    pub(super) fn rematch_panel(&self, detail: &reader::Document, cx: &mut Context<Self>) -> Div {
+    /// The Re-identify controls, and what earlier passes found. Only the first
+    /// takes input, so the second may scroll when the window is short.
+    pub(super) fn rematch_panel(
+        &self,
+        detail: &reader::Document,
+        cx: &mut Context<Self>,
+    ) -> (Div, Option<Stateful<Div>>) {
         let recording = &detail.recording.id;
         let mut actions = div().flex().flex_wrap().items_center().gap_2();
         actions = match &self.rematch.running {
@@ -690,14 +696,17 @@ impl Workbench {
         });
         let snapshots: Vec<_> = snapshots.collect();
         let saved = !snapshots.is_empty();
-        div()
-            .flex_shrink_0()
+        let shown = note.is_some() || !next.is_empty() || saved;
+        let details = div()
+            .id("rematch-details")
+            .debug_selector(|| "rematch-details".into())
+            .min_h(px(32.))
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_1()
             .px_5()
-            .py_1()
-            .child(actions)
+            .pb_1()
             .children(note)
             .children(next.into_iter().map(|(selector, step)| {
                 div()
@@ -709,6 +718,7 @@ impl Workbench {
                 panel.child(caption(
                     "Snapshots from when each comparison ran. Later changes aren't shown, and nothing was assigned.",
                 ))
-            })
+            });
+        (actions, shown.then_some(details))
     }
 }

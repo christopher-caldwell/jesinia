@@ -2337,3 +2337,95 @@ fn a_stale_batch_button_names_neither_another_person_nor_another_selection() {
     assert_eq!(saved(), 0);
     assert_eq!(armed(&app), None);
 }
+
+/// The selector is inside the window and within the review column.
+fn reachable(app: &mut Opened, selector: &'static str) {
+    let review = bounds(&mut app.visual, "speaker-review");
+    let viewport = app.visual.update(|window, _| window.viewport_size());
+    let rect = bounds(&mut app.visual, selector);
+    assert!(
+        rect.left() >= review.left()
+            && rect.right() <= review.right() + px(1.)
+            && rect.top() >= review.top()
+            && rect.bottom() <= review.bottom().min(viewport.height) + px(1.),
+        "{viewport:?}: {selector} {rect:?} leaves {review:?}"
+    );
+}
+
+#[test]
+fn short_and_narrow_review_keeps_controls_and_rows_reachable() {
+    let mut app = open_voices(true, true);
+    suggested(&mut app);
+    // A second pass gives both snapshots.
+    reidentify(&mut app);
+    wait_live(&mut app, &[("row-0", true)]);
+    app.click("review-select-row-0");
+    app.click("review-select-row-1");
+
+    for (width, height) in [(560., 420.), (560., 600.), (900., 420.)] {
+        app.visual
+            .simulate_resize(gpui::size(px(width), px(height)));
+        app.visual.run_until_parked();
+        for selector in [
+            "rematch-start",
+            "review-filter-open",
+            "review-filter-unknown",
+            "review-selection",
+            "review-clear-selection",
+            "rematch-details",
+        ] {
+            reachable(&mut app, selector);
+        }
+        let rows = bounds(&mut app.visual, "review-list");
+        assert!(rows.size.height >= px(47.), "{width}x{height}: {rows:?}");
+
+        // Tabbing through the window brings each focused row's controls into
+        // the list.
+        app.click("review-filter-open");
+        let mut visited = std::collections::HashSet::new();
+        for _ in 0..80 {
+            app.visual.dispatch_action(crate::NextFocus);
+            app.visual.update(|window, cx| window.draw(cx).clear(cx));
+            let focused = app.visual.update(|window, cx| {
+                let review = &app.view.read(cx).speaker_review;
+                (0..review.rows.len()).find(|&item| {
+                    let id = ["row-0", "row-1"][review.rows[item]];
+                    review
+                        .row_focus
+                        .get(id)
+                        .is_some_and(|focus| focus.contains_focused(window, cx))
+                })
+            });
+            let Some(item) = focused else { continue };
+            visited.insert(item);
+            let (row, list) = app.cx.update(|cx| {
+                let list = &app.view.read(cx).speaker_review.list;
+                (list.bounds_for_item(item), list.viewport_bounds())
+            });
+            let row = row.expect("the focused row is measured");
+            assert!(
+                row.bottom() <= list.bottom() + px(1.) && row.bottom() > list.top(),
+                "{width}x{height}: row {item} {row:?} is outside {list:?}"
+            );
+        }
+        assert_eq!(visited.len(), 2, "{width}x{height}");
+    }
+
+    // The selection alone: choosing and confirming stay in the window.
+    app.click("review-selection");
+    app.click("batch-person-person");
+    let commit = leak(format!(
+        "batch-commit-{}",
+        app.cx
+            .update(|cx| app.view.read(cx).batch_naming.armed_choice())
+            .unwrap()
+    ));
+    for selector in [
+        "review-back-to-queue",
+        "review-clear-selection",
+        "batch-person-person",
+        commit,
+    ] {
+        reachable(&mut app, selector);
+    }
+}

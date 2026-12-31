@@ -111,6 +111,8 @@ pub(super) struct SpeakerReview {
     pub(super) counts: [usize; 7],
     suggestions: Rc<HashMap<String, PendingSuggestion>>,
     pub(super) list: ListState,
+    /// Each shown row's controls, to bring the focused one into view.
+    pub(super) row_focus: HashMap<String, FocusHandle>,
     /// The row "Next" last moved to.
     pub(super) current: Option<String>,
     /// A just rejected or restored row, shown until the filter changes.
@@ -140,6 +142,7 @@ impl SpeakerReview {
             counts: [0; 7],
             suggestions: Default::default(),
             list: ListState::new(0, ListAlignment::Top, px(300.)),
+            row_focus: Default::default(),
             current: None,
             kept: None,
             entry: None,
@@ -158,6 +161,7 @@ impl SpeakerReview {
         self.counts = [0; 7];
         self.suggestions = Default::default();
         self.list.reset(0);
+        self.row_focus.clear();
         self.current = None;
         self.kept = None;
         self.entry = None;
@@ -498,25 +502,20 @@ impl Workbench {
 
     pub(super) fn review_content(&self, detail: &reader::Document, cx: &mut Context<Self>) -> Div {
         let review = &self.speaker_review;
-        let filters = div()
-            .flex_shrink_0()
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .px_5()
-            .py_1()
-            .children(ReviewFilter::ALL.into_iter().zip(review.counts).map(
-                |((filter, id, label), count)| {
-                    let source = review.source.clone();
-                    div().debug_selector(move || id.into()).child(
-                        choice(id, format!("{label} {count}"), review.filter == filter).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.set_review_filter(filter, source.clone(), cx)
-                            }),
-                        ),
-                    )
-                },
-            ));
+        let filters: Vec<_> = ReviewFilter::ALL
+            .into_iter()
+            .zip(review.counts)
+            .map(|((filter, id, label), count)| {
+                let source = review.source.clone();
+                div().debug_selector(move || id.into()).child(
+                    choice(id, format!("{label} {count}"), review.filter == filter).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.set_review_filter(filter, source.clone(), cx)
+                        }),
+                    ),
+                )
+            })
+            .collect();
         let sources: Vec<_> = detail
             .tracks
             .iter()
@@ -527,20 +526,16 @@ impl Workbench {
                     .any(|segment| segment.track_id.as_ref() == Some(&track.id))
             })
             .collect();
-        let source_filters =
-            (sources.len() > 1).then(|| {
-                let choices =
-                    std::iter::once((None, "All sources".to_owned())).chain(sources.iter().map(
-                        |track| (Some(track.id.clone()), detail.source_name(Some(&track.id))),
-                    ));
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .px_5()
-                    .pb_1()
-                    .children(choices.enumerate().map(|(n, (source, label))| {
+        let source_filters: Vec<_> =
+            if sources.len() > 1 {
+                std::iter::once((None, "All sources".to_owned()))
+                    .chain(
+                        sources.iter().map(|track| {
+                            (Some(track.id.clone()), detail.source_name(Some(&track.id)))
+                        }),
+                    )
+                    .enumerate()
+                    .map(|(n, (source, label))| {
                         let filter = review.filter;
                         let selected = review.source == source;
                         div()
@@ -550,8 +545,11 @@ impl Workbench {
                                     this.set_review_filter(filter, source.clone(), cx)
                                 }),
                             ))
-                    }))
-            });
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let selected_only = review.selected_only;
         let count = self.selected_segments().map_or(0, HashSet::len);
         let selection = (count > 0 || review.selected_dropped > 0 || selected_only).then(|| {
@@ -621,9 +619,13 @@ impl Workbench {
                     let Some(&index) = rows.get(i) else {
                         return div().into_any_element();
                     };
-                    if detail.segments.get(index).is_none() {
+                    let Some(segment) = detail.segments.get(index) else {
                         return div().into_any_element();
-                    }
+                    };
+                    this.speaker_review
+                        .row_focus
+                        .entry(segment.id.clone())
+                        .or_insert_with(|| cx.focus_handle());
                     div()
                         .w_full()
                         .px_5()
@@ -637,20 +639,90 @@ impl Workbench {
             .pb_5()
             .into_any_element()
         };
-        div()
+        let short = self.short_window;
+        let mut view = div()
             .debug_selector(|| "speaker-review".into())
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
-            .when(!selected_only, |view| {
-                view.child(self.rematch_panel(detail, cx))
-                    .child(filters)
-                    .children(source_filters)
-            })
-            .children(selection)
+            .overflow_hidden();
+        if !selected_only {
+            let (actions, details) = self.rematch_panel(detail, cx);
+            let controls = || {
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .px_5()
+            };
+            // A short window has no room for a line per group of controls.
+            view = if short {
+                view.child(
+                    controls()
+                        .child(actions)
+                        .children(filters)
+                        .children(source_filters),
+                )
+                .children(details)
+            } else {
+                view.child(controls().py_1().child(actions))
+                    .children(details)
+                    .child(controls().py_1().children(filters))
+                    .when(!source_filters.is_empty(), |view| {
+                        view.child(controls().pb_1().children(source_filters))
+                    })
+            };
+        }
+        view.children(selection)
             .child(self.batch_panel(&detail.recording.id, cx))
-            .child(body)
+            // The rows keep some height however much sits above them.
+            .child(
+                div()
+                    .debug_selector(|| "review-list".into())
+                    .flex_1()
+                    .min_h(px(if short { 48. } else { 96. }))
+                    .flex()
+                    .flex_col()
+                    .child(body),
+            )
+    }
+
+    /// Tab can move to a row's controls while they are outside the list.
+    pub(super) fn reveal_focused_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.showing_review() {
+            return;
+        }
+        let review = &self.speaker_review;
+        let Some(detail) = &self.detail else {
+            return;
+        };
+        let Some(item) = review.rows.iter().position(|&index| {
+            detail
+                .segments
+                .get(index)
+                .and_then(|segment| review.row_focus.get(&segment.id))
+                .is_some_and(|handle| handle.contains_focused(window, cx))
+        }) else {
+            return;
+        };
+        let view = review.list.viewport_bounds();
+        // The controls end the row, so its bottom edge is what has to show.
+        let shown = review.list.bounds_for_item(item).is_some_and(|row| {
+            row.bottom() <= view.bottom() + px(1.) && row.bottom() >= view.top() + px(40.)
+        });
+        if shown {
+            return;
+        }
+        review.list.scroll_to(ListOffset {
+            item_ix: item + 1,
+            offset_in_item: px(0.),
+        });
+        review.list.scroll_by(-view.size.height);
+        self.suspend_playback_follow(cx);
+        cx.notify();
     }
 
     fn review_queue_row(
@@ -706,6 +778,9 @@ impl Workbench {
             "Identify speaker"
         };
         let actions = div()
+            .when_some(self.speaker_review.row_focus.get(&id), |actions, focus| {
+                actions.track_focus(focus)
+            })
             .flex()
             .flex_wrap()
             .items_center()
