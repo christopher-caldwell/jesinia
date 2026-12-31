@@ -6,8 +6,11 @@ track and timing, retained runs, and correction history. The review and submit
 paths share segment eligibility. An accept or replacement targets a covered
 Current segment with consistent source timing and no existing human speaker
 decision, including explicit Unknown. Undo checks the original segment and
-requires its suggestion correction to remain at the top of that segment's
-history.
+requires its suggestion correction to be the newest surviving correction on that
+segment. Undo events cancel earlier edits in last-in, first-out order, so a later
+edit that was undone does not block it. A live newer edit, including Unknown,
+does, and so does an already-undone suggestion correction. Each of these changes
+still needs a fresh review.
 
 The desktop action carries the revision and replacement profile from the
 rendered review. A successful action displays the resulting review. A conflict
@@ -55,3 +58,11 @@ scripts/cargo test --offline -p jesinia-database --test content_preview suggesti
 The final synthetic run of the application, database, CLI and desktop crates
 passed 438 tests with 3 ignored. The CLI tests used a simulated native bridge.
 Scoped Clippy with warnings denied, offline SQLx metadata and formatting passed.
+
+A later fix made suggestion undo use the domain correction history. Its
+regression failed before the change. It covers accept and replace with single and
+nested later edits that were undone, a stale review, live newer text, assignment
+and Unknown edits, and an already-undone suggestion correction. Earlier
+corrected text survives and no voice example is added. The domain, application
+and database suites then passed 380 tests with 1 ignored, and scoped Clippy and
+formatting passed. The CLI and desktop suites were linted but not rerun.

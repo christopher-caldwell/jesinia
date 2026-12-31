@@ -1,5 +1,6 @@
 //! Suggestion decisions checked and saved by one writer.
 use super::*;
+use jesinia_domain::corrections::{CorrectionEventState, CorrectionHistory};
 
 /// Suggestion records read and appended through the same exclusive unit that
 /// guards enrollment, so a decision cannot rest on records another writer is
@@ -192,21 +193,19 @@ fn decide(
                 .iter()
                 .filter(|correction| &correction.segment_id == segment_id)
                 .collect();
-            if history.last().map(|c| &c.id) != Some(correction_id) {
+            // Newest surviving edits first. Later edits that were undone no
+            // longer cover the suggestion's correction.
+            let mut scan = CorrectionHistory::default();
+            let mut active = history
+                .iter()
+                .rev()
+                .filter(|event| scan.visit(event) == CorrectionEventState::Kept);
+            if active.next().map(|c| &c.id) != Some(correction_id) {
                 return Err(ResolveSuggestionError::Conflict(
                     "newer transcript corrections exist; inspect and undo those first".into(),
                 ));
             }
-            let mut active = Vec::new();
-            for event in &history {
-                if event.action == "undo" {
-                    active.pop();
-                } else {
-                    active.push(event);
-                }
-            }
-            active.pop();
-            let prior = active.last();
+            let prior = active.next();
             correction = Some((
                 Correction {
                     id: new_id(),

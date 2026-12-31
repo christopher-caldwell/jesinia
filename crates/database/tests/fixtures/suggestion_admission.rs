@@ -368,3 +368,122 @@ async fn a_failed_suggestion_correction_leaves_no_decision() {
     service.resolve_suggestion(input).await.unwrap();
     assert_eq!(scene.saved().await.0.len(), 1);
 }
+
+impl Scene {
+    async fn edit_text(&self, text: &str) {
+        plain(&self.library)
+            .correct(CorrectSegmentInput {
+                segment_id: self.segment(),
+                profile_id: None,
+                text: Some(text.into()),
+                action: "text".into(),
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn undo_edit(&self) {
+        plain(&self.library).undo(&self.segment()).await.unwrap();
+    }
+
+    async fn resolved(&self) -> jesinia_domain::corrections::CorrectionState {
+        jesinia_domain::corrections::resolve(
+            &self.segment(),
+            &self
+                .library
+                .store
+                .corrections(&self.segment())
+                .await
+                .unwrap(),
+        )
+    }
+
+    /// A reviewed decision on top of an earlier corrected text.
+    async fn decided(action: Action) -> Self {
+        let scene = Self::new().await;
+        scene.edit_text("Earlier corrected words").await;
+        plain(&scene.library)
+            .resolve_suggestion(scene.reviewed(action).await)
+            .await
+            .unwrap();
+        scene
+    }
+
+    async fn assert_undo_refused(&self, input: ResolveSuggestionInput, case: &str) {
+        let before = self.saved().await;
+        let result = plain(&self.library).resolve_suggestion(input).await;
+        assert!(
+            matches!(result, Err(ResolveSuggestionError::Conflict(_))),
+            "{case}: {result:?}"
+        );
+        assert_eq!(self.saved().await, before, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn suggestion_undo_follows_the_surviving_correction_after_later_edits_are_undone() {
+    use jesinia_domain::corrections::SpeakerOverride;
+
+    for action in [Action::Accept, Action::Replace] {
+        // One later edit, then two nested edits, each fully undone.
+        for nested in [false, true] {
+            let scene = Scene::decided(action).await;
+            let stale = scene.reviewed(Action::Undo).await;
+            scene.edit_text("Later words").await;
+            if nested {
+                scene.correct("unknown", None).await;
+                scene.undo_edit().await;
+                assert!(scene.resolved().await.speaker.is_some());
+                // The later text edit is still live above the decision.
+                let partly = scene.reviewed(Action::Undo).await;
+                scene.assert_undo_refused(partly, "partly undone").await;
+            }
+            scene.undo_edit().await;
+            scene.assert_undo_refused(stale, "stale review").await;
+
+            plain(&scene.library)
+                .resolve_suggestion(scene.reviewed(Action::Undo).await)
+                .await
+                .unwrap_or_else(|error| panic!("{action:?} nested {nested}: {error}"));
+            let state = scene.resolved().await;
+            assert_eq!(state.text.as_deref(), Some("Earlier corrected words"));
+            assert_eq!(state.speaker, None);
+            let (resolutions, _, examples) = scene.saved().await;
+            assert_eq!((resolutions.len(), examples), (2, 0));
+        }
+
+        for edit in ["unknown", "assign", "text"] {
+            let scene = Scene::decided(action).await;
+            match edit {
+                "unknown" => scene.correct("unknown", None).await,
+                "assign" => scene.correct("assign", Some(scene.other.id.clone())).await,
+                _ => scene.edit_text("Live newer words").await,
+            }
+            let live = scene.reviewed(Action::Undo).await;
+            scene.assert_undo_refused(live, edit).await;
+            if edit == "unknown" {
+                assert_eq!(
+                    scene.resolved().await.speaker,
+                    Some(SpeakerOverride::Unknown)
+                );
+            }
+        }
+
+        // The decision's own correction was already undone in the transcript,
+        // with and without an edit and its undo afterwards.
+        for edited_again in [false, true] {
+            let scene = Scene::decided(action).await;
+            scene.undo_edit().await;
+            if edited_again {
+                scene.edit_text("Words after the undo").await;
+                scene.undo_edit().await;
+            }
+            let gone = scene.reviewed(Action::Undo).await;
+            scene.assert_undo_refused(gone, "already undone").await;
+            assert_eq!(
+                scene.resolved().await.text.as_deref(),
+                Some("Earlier corrected words")
+            );
+        }
+    }
+}
