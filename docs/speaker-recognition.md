@@ -8,6 +8,25 @@ In the transcript editor, assign the turn to a person and choose **Teach this vo
 
 Embeddings record exact weights revision, runtime/backend, preprocessing version and capture domain. Matching compares examples in the same vector space and capture domain. WeSpeaker averages compatible similarities per profile. Repeated enrollment of an identical interval and model is idempotent. Matching counts overlapping references on the same source once. The explicit policy requires a minimum score, separation from the next identity, and verified evidence. Otherwise the result is Unknown. CLI and desktop summaries expose dimensions and provenance without embedding vectors.
 
+## Suggestion strictness
+
+Meeting suggestions stay off until **Turn on suggestions** is pressed. The setup form starts on **Cautious**. Each named choice is minimum similarity / separation / lone-candidate floor, with two verified recordings per person.
+
+| Voice model | Cautious | Balanced | More suggestions |
+| --- | --- | --- | --- |
+| WeSpeaker (both speakrs builds) | 0.65 / 0.10 / 0.70 | 0.575 / 0.075 / 0.625 | not offered |
+| ReDimNet2 B2 | 0.60 / 0.10 / 0.65 | 0.55 / 0.05 / 0.60 | 0.525 / 0.05 / 0.55 |
+
+These are cautious engineering choices, not calibrated values or probabilities. Their basis is the [public evaluation](speaker-recognition-evaluation-results.md):
+
+- WeSpeaker values are above the floors frozen on its development session (0.4 to 0.475). ReDimNet2 values start from its frozen floors: **More suggestions** uses the 0.525 file floor, Balanced the 0.55 microphone floor with 0.05 separation.
+- At those frozen floors WeSpeaker made wrong assignments on held-out audio. In the desktop replay it scored a familiar speaker 0.777 and an unfamiliar one 0.558. Every offered WeSpeaker choice leaves the second Unknown, alone or ahead of weaker competitors. WeSpeaker has no **More suggestions**, because a minimum above 0.558 leaves no useful step below Balanced. This rejects one recorded score; it does not show that other strangers score lower. Custom values can be set lower.
+- ReDimNet2 scored the same intervals 0.663 and 0.049.
+- Results keep no scores for the wrong assignments, so it is not shown that any choice would have prevented them.
+- Separation of 0.10 and the steps between choices are judgment, not measurement. How many genuine voices each choice leaves Unknown on real meetings has not been measured.
+
+**Custom** takes explicit values. Typed and saved values belong to the model and revision they were entered for, and return when that one is selected again.
+
 ## ReDimNet2 pilot
 
 In **Settings → Models → Voice matching**, download ReDimNet2 B2, expand its card and choose **Use for voice matching**. In **Speakers**, use **Use with ReDimNet2** beside a previously verified example to extract a new embedding from its exact source clip. Both vectors remain available for their respective models. Teaching a new example from the transcript uses the selected model. The same actions are available through `models install redimnet2-b2`, `models select-embedding redimnet2-b2`, and `speakers rebuild-example EXAMPLE_ID`.

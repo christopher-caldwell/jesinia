@@ -289,7 +289,7 @@ impl MeetingRecognitionSettingsService {
                 .audio_preferences()
                 .await
                 .map_err(SaveAudioPreferencesError::Persistence)?;
-            preferences.meeting_recognition = None;
+            preferences.turn_recognition_off();
             if let Some(saved) = self.writes.save_audio_preferences(&preferences).await? {
                 return Ok(saved);
             }

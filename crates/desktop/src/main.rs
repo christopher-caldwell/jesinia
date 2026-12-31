@@ -1216,6 +1216,7 @@ impl Render for Workbench {
         // A replaced or dismissed error takes its recovery text with it.
         self.failure_recovery
             .take_if(|(error, _)| self.last_error.as_ref() != Some(&*error));
+        self.sync_recognition_fields(window, cx);
         if self.update_installing {
             return div()
                 .id("installing-update")

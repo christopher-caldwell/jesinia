@@ -1592,3 +1592,13 @@ People lists count verified examples and distinct recordings, profiles state rea
 List counts come from a grouped query over person and distinct recording ID that decodes no voice vectors, refreshed with the list and after examples are saved or removed. A profile reads only its own examples.
 
 Passed on synthetic data: four Presentation tests, one Database count test, 22 desktop People tests (no, one and many recordings at 1100 and 640 points) and the voice-sample teaching test, plus workspace Clippy with warnings denied. The refresh after teaching a single transcript turn has no test. The full workspace suite, the native app, VoiceOver, a large library and human review were not exercised.
+
+## Speaker suggestion opt-in (speaker review item 2, December 31, 2026)
+
+One action turns suggestions on with a named [strictness choice](speaker-recognition.md#suggestion-strictness), initially Cautious. Custom numbers are optional and flat within the panel. Turning off, or turning speaker identification off, keeps the values without turning anything on.
+
+Named choices show the recording count. Only Custom shows raw scores. The combined review passed 24 checks, including 16 desktop tests, four presentation tests, three domain tests and one database test. They cover one-click opt-in, saved preferences, legacy custom values, model changes and simulated revision changes. The restart fixture uses seeded preferences. Both named WeSpeaker choices rejected the recorded unfamiliar score of 0.558 alone and against weaker competitors.
+
+The reader checks also cover original-source playback, draft protection when opening a different row through Edit or Identify speaker, and a single percentage labeled as time overlap in Details. The CLI explanation is unchanged.
+
+Not exercised: real models, real recordings, a signed app, VoiceOver or a person's review. No accuracy claim follows from synthetic vectors.
