@@ -12,6 +12,8 @@ mod dictation_setup_checks;
 mod folder_action_checks;
 #[path = "header_checks.rs"]
 mod header_checks;
+#[path = "loop_checks.rs"]
+mod loop_checks;
 #[path = "model_assistance_checks.rs"]
 mod model_assistance_checks;
 #[path = "people_checks.rs"]
