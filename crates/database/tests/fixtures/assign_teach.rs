@@ -141,6 +141,11 @@ impl Scene {
         self.service.examples(None).await.unwrap().len()
     }
 
+    /// Speaker detection for the second source, on the meeting clock.
+    async fn detect_second(&self, intervals: serde_json::Value) {
+        self.publish("second-detection", "second", intervals).await;
+    }
+
     async fn detect(&self, speakers: &[&str]) {
         let intervals: Vec<_> = speakers
             .iter()
@@ -148,8 +153,12 @@ impl Scene {
                 json!({"start_ms":3000,"end_ms":10000,"speaker":speaker,"track_id":"track"})
             })
             .collect();
+        self.publish("detection", "track", json!(intervals)).await;
+    }
+
+    async fn publish(&self, id: &str, track: &str, intervals: serde_json::Value) {
         let mut run = ProcessingRun {
-            id: "detection".into(),
+            id: id.into(),
             recording_id: "r".into(),
             kind: "diarization".into(),
             model: "test".into(),
@@ -157,7 +166,7 @@ impl Scene {
             status: "running".into(),
             started_at: "now".into(),
             completed_at: None,
-            configuration: json!({"track":{"id":"track"},"request":{}}),
+            configuration: json!({"track":{"id":track},"request":{}}),
             result: json!({}),
             error: None,
         };
@@ -400,5 +409,71 @@ async fn overlap_published_during_extraction_teaches_nothing() {
     assert!(matches!(
         scene.service.retry_teaching(&retry).await,
         TeachingOutcome::Skipped(TeachingSkip::SeveralVoices)
+    ));
+}
+
+/// A microphone recorded alongside the turn's source.
+fn second_source(offset_ms: Option<i64>) -> impl FnOnce(&mut ImportBundle) {
+    move |fixture| {
+        let mut second = fixture.tracks[0].clone();
+        second.id = "second".into();
+        second.kind = TrackKind::Microphone;
+        second.start_offset_ms = offset_ms;
+        fixture.tracks.push(second);
+    }
+}
+
+fn voice(start_ms: i64, end_ms: i64, track: &str) -> serde_json::Value {
+    json!([{"start_ms":start_ms,"end_ms":end_ms,"speaker":"a","track_id":track}])
+}
+
+#[tokio::test]
+async fn unusable_detection_on_another_source_keeps_the_label_and_teaches_nothing() {
+    for (offset_ms, intervals) in [
+        // Unreadable, outside the source, naming another source, and on a
+        // source that has no place on the meeting clock.
+        (Some(2800), json!("damaged")),
+        (Some(2800), voice(9000, 90_000, "second")),
+        (Some(2800), voice(9000, 10_000, "track")),
+        (None, voice(9000, 10_000, "second")),
+    ] {
+        let scene = Scene::with(second_source(offset_ms)).await;
+        scene.detect_second(intervals.clone()).await;
+        let result = scene.name().await;
+        assert_eq!(
+            skipped(&result),
+            TeachingSkip::OtherSourceUnverifiable,
+            "{intervals}"
+        );
+        assert_eq!((scene.corrections().await, scene.examples().await), (1, 0));
+        assert_eq!(*scene.engine.calls.lock().unwrap(), 0);
+    }
+
+    // Readable detection elsewhere in time does not block teaching.
+    let scene = Scene::with(second_source(Some(2800))).await;
+    scene.detect_second(voice(9000, 10_000, "second")).await;
+    assert!(matches!(
+        scene.name().await.teaching,
+        TeachingOutcome::Saved(_)
+    ));
+}
+
+#[tokio::test]
+async fn damage_published_during_extraction_is_caught_by_the_final_writer() {
+    let scene = Scene::with(second_source(Some(2800))).await;
+    let result = scene
+        .name_during(async || scene.detect_second(json!("damaged")).await)
+        .await;
+    let TeachingOutcome::Retryable { reason, .. } = &result.teaching else {
+        panic!("{:?}", result.teaching)
+    };
+    assert!(
+        reason.contains(TeachingSkip::OtherSourceUnverifiable.explanation()),
+        "{reason}"
+    );
+    assert_eq!((scene.corrections().await, scene.examples().await), (1, 0));
+    assert!(matches!(
+        scene.service.retry_teaching(&retry_of(&result)).await,
+        TeachingOutcome::Skipped(TeachingSkip::OtherSourceUnverifiable)
     ));
 }

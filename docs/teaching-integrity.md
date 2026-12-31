@@ -47,7 +47,7 @@ Application only; no screen or command calls it yet. Ordinary corrections still 
 - `TeachingOutcome` is `Saved`, `AlreadyPresent`, `Skipped(TeachingSkip)` or `Retryable { retry, reason }`.
 - `SpeakerService::retry_teaching(&retry)` never writes a correction. It applies only while the same decision stands and the turn and source are unchanged. A later text edit does not block it. A later speaker decision does, even one naming the same person.
 
-Nobody has to listen on this path, so it is stricter than teaching from a reviewed clip. It also skips a turn that other speech overlaps, and audio already verified for someone else. Both are checked again when the example is written. Without speaker detection, a turn can still teach, and speech that has no timing can't be checked. A retry is held in memory and is lost when the app closes.
+Nobody has to listen on this path, so it is stricter than teaching from a reviewed clip. It also skips a turn that other speech overlaps, a turn that can't be shown to be alone because another source's speaker detection is damaged or can't be placed in time, and audio already verified for someone else. All three are checked again when the example is written. Without speaker detection, a turn can still teach, and speech that has no timing can't be checked. A retry is held in memory and is lost when the app closes.
 
 ## Verification
 

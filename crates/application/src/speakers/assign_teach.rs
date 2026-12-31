@@ -96,6 +96,8 @@ pub enum TeachingSkip {
     DamagedDetection,
     SeveralVoices,
     OverlappingSpeech,
+    /// Another source's speaker detection can't rule out overlap.
+    OtherSourceUnverifiable,
     /// Someone else's verified example uses some of this audio.
     VerifiedForSomeoneElse,
     NotCurrent,
@@ -114,6 +116,10 @@ impl TeachingSkip {
             Self::DamagedDetection => "Speaker detection for this source is damaged.",
             Self::SeveralVoices => "More than one voice was detected in this turn.",
             Self::OverlappingSpeech => "Other speech overlaps this turn.",
+            Self::OtherSourceUnverifiable => {
+                "Speaker detection for another source is damaged or can't be placed in time, \
+                 so overlapping speech can't be ruled out."
+            }
             Self::VerifiedForSomeoneElse => {
                 "This audio is already a verified example of someone else."
             }
@@ -148,8 +154,11 @@ pub(super) fn unsafe_to_teach(
         .iter()
         .find(|segment| segment.id == segment_id)?;
     let others = other_source_voices(detail, &clip.track_id);
-    if competing_speech(detail, segment, &others) {
+    if competing_speech(detail, segment, &others.spans) {
         return Some(TeachingSkip::OverlappingSpeech);
+    }
+    if others.unverifiable {
+        return Some(TeachingSkip::OtherSourceUnverifiable);
     }
     let end_ms = clip.start_ms + clip.duration_ms;
     examples
