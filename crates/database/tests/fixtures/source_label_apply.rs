@@ -1,4 +1,6 @@
 use super::*;
+use jesinia_application::speakers::SpeakerQueries;
+use jesinia_application::{LibraryService, RecordingSource};
 use jesinia_domain::corrections::{SpeakerOverride, resolve, surviving};
 
 /// Turns in the order the synthetic recording holds them.
@@ -72,6 +74,36 @@ impl Scene {
 
     async fn undo_edit(&self, turn: usize) {
         speaker(&self.library).undo(&self.id(turn)).await.unwrap();
+    }
+
+    fn group_request(&self, label: &str) -> PreviewSourceLabelInput {
+        PreviewSourceLabelInput {
+            target: SourceLabelTarget::Group {
+                label: label.into(),
+            },
+            ..self.request()
+        }
+    }
+
+    async fn confirm(&self, request: PreviewSourceLabelInput) -> ApplySourceLabelInput {
+        let preview = service(&self.library).preview(request).await.unwrap();
+        ApplySourceLabelInput {
+            request: preview.request,
+            review_revision: preview.review_revision,
+            confirmed: true,
+        }
+    }
+
+    /// The recording as readers and exports see it, after reopening the file.
+    async fn reopened(&self) -> (LibraryService, Vec<SpeakerProfile>) {
+        let store = Arc::new(SqliteStore::new(
+            open_existing(&self.library.database).await.unwrap(),
+        ));
+        let profiles = store.profiles().await.unwrap();
+        (
+            LibraryService::new(store.clone(), store, Arc::new(NoSource)),
+            profiles,
+        )
     }
 
     fn request(&self) -> PreviewSourceLabelInput {
@@ -262,7 +294,7 @@ async fn a_confirmed_label_writes_only_proposed_turns_and_undoes_after_reopening
 }
 
 #[tokio::test]
-async fn unconfirmed_group_empty_and_stale_labels_save_nothing() {
+async fn unconfirmed_empty_and_stale_labels_save_nothing() {
     let scene = Scene::new().await;
     let service = service(&scene.library);
     let reviewed = scene.reviewed().await;
@@ -273,21 +305,6 @@ async fn unconfirmed_group_empty_and_stale_labels_save_nothing() {
     assert!(matches!(
         service.apply(input).await,
         Err(ApplySourceLabelError::ConfirmationRequired(_))
-    ));
-    let mut group = scene.request();
-    group.target = SourceLabelTarget::Group {
-        label: "Synthetic room".into(),
-    };
-    let preview = service.preview(group.clone()).await.unwrap();
-    assert!(matches!(
-        service
-            .apply(ApplySourceLabelInput {
-                request: group,
-                review_revision: preview.review_revision,
-                confirmed: true,
-            })
-            .await,
-        Err(ApplySourceLabelError::Invalid(_))
     ));
     // A revision reviewed for one request does not confirm another.
     let mut input = reviewed.clone();
@@ -513,4 +530,186 @@ async fn batch_undo_refuses_an_edit_made_before_the_writer() {
             .is_err()
     );
     assert_eq!(scene.saved().await, changed);
+}
+
+struct NoSource;
+
+#[async_trait::async_trait]
+impl RecordingSource for NoSource {
+    async fn discover(
+        &self,
+        _: &std::path::Path,
+    ) -> Result<jesinia_application::Discovery, CapabilityError> {
+        Err(CapabilityError::message("unused"))
+    }
+    async fn import_file(
+        &self,
+        _: &std::path::Path,
+    ) -> Result<jesinia_domain::ImportBundle, CapabilityError> {
+        Err(CapabilityError::message("unused"))
+    }
+    async fn inspect_tracks(
+        &self,
+        _: &[AudioTrack],
+    ) -> Result<Vec<serde_json::Value>, CapabilityError> {
+        Err(CapabilityError::message("unused"))
+    }
+}
+
+#[tokio::test]
+async fn a_group_label_round_trips_apart_from_a_person_of_the_same_name_and_undoes() {
+    let scene = Scene::new().await;
+    // Turn 1 belongs to a person who has the group's name.
+    let name = "Other synthetic voice";
+    let before = scene.shown().await;
+    let (_, _, payloads) = scene.saved().await;
+    let profiles_before = scene.library.store.profiles().await.unwrap().len();
+    let batch = service(&scene.library)
+        .apply(scene.confirm(scene.group_request(name)).await)
+        .await
+        .unwrap();
+
+    let group = SpeakerOverride::Group(name.into());
+    let shown = scene.shown().await;
+    assert_eq!(
+        shown[0],
+        (Some(group.clone()), Some("Corrected words".into()))
+    );
+    assert_eq!(shown[3], (Some(group), None));
+    for protected in [1, 2, 4] {
+        assert_eq!(shown[protected], before[protected]);
+    }
+    assert_eq!(scene.saved().await.2, payloads);
+    assert_eq!(
+        scene.library.store.profiles().await.unwrap().len(),
+        profiles_before
+    );
+
+    let (library, profiles) = scene.reopened().await;
+    let id = &scene.seed.id;
+    let jsonl = library.export_jsonl(id, &profiles).await.unwrap();
+    let turns: Vec<serde_json::Value> = jsonl
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(turns[0]["speaker"], format!("Group: {name}"));
+    assert_eq!(turns[0]["speaker_kind"], "group");
+    assert_eq!(turns[0]["text"], "Corrected words");
+    assert_eq!(turns[1]["speaker"], name);
+    assert!(turns[1].get("speaker_kind").is_none());
+    assert_eq!(turns[2]["speaker"], "Unknown");
+    let xml = library.export_xml(id, &profiles).await.unwrap();
+    assert_eq!(xml.matches("speaker_kind=\"group\"").count(), 2);
+    assert!(xml.contains(&format!("speaker=\"Group: {name}\"")));
+    assert!(xml.contains(&format!("speaker=\"{name}\"")));
+    let markdown = library.export_markdown(id).await.unwrap();
+    assert_eq!(markdown.matches(&format!("Group: {name}: ")).count(), 2);
+    assert!(markdown.contains(&format!("Group: {name}: Corrected words")));
+
+    // A later label, for a person or a group, leaves group turns alone.
+    for request in [scene.request(), scene.group_request("Another room")] {
+        let preview = service(&scene.library).preview(request).await.unwrap();
+        assert!(preview.selection.proposed.is_empty());
+    }
+
+    // Text edits keep the label and block the batch until undone.
+    scene.edit(3, "text", None, Some("Edited later")).await;
+    assert_eq!(
+        scene.shown().await[3].0,
+        Some(SpeakerOverride::Group(name.into()))
+    );
+    assert!(matches!(
+        service(&scene.library)
+            .review_undo(id, &batch.batch_id)
+            .await,
+        Err(ReviewSourceLabelUndoError::Conflict(_))
+    ));
+    scene.undo_edit(3).await;
+    service(&scene.library)
+        .undo(scene.reviewed_undo(&batch).await)
+        .await
+        .unwrap();
+    assert_eq!(scene.shown().await, before);
+    assert_eq!(scene.saved().await.1, 0);
+}
+
+#[tokio::test]
+async fn a_group_label_is_refused_when_stale_and_saves_nothing_on_failure() {
+    let scene = Scene::new().await;
+    let service = service(&scene.library);
+    let input = scene.confirm(scene.group_request("Room")).await;
+    let before = scene.saved().await;
+    // The reviewed revision belongs to one label.
+    let mut renamed = input.clone();
+    renamed.request.target = SourceLabelTarget::Group {
+        label: "Another room".into(),
+    };
+    assert!(matches!(
+        service.apply(renamed).await,
+        Err(ApplySourceLabelError::Conflict(_))
+    ));
+    let mut multiline = scene.group_request("Room\nextra");
+    multiline.exceptions.clear();
+    assert!(service.preview(multiline).await.is_err());
+    sqlx::query(
+        "CREATE TRIGGER refuse_correction BEFORE INSERT ON corrections
+         WHEN NEW.segment_id LIKE '%-3' BEGIN SELECT RAISE(ABORT,'synthetic failure'); END",
+    )
+    .execute(&scene.library.pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        service.apply(input.clone()).await,
+        Err(ApplySourceLabelError::Persistence(_))
+    ));
+    assert_eq!(scene.saved().await, before);
+    sqlx::query("DROP TRIGGER refuse_correction")
+        .execute(&scene.library.pool)
+        .await
+        .unwrap();
+    scene.edit(3, "unknown", None, None).await;
+    let changed = scene.saved().await;
+    assert!(matches!(
+        service.apply(input).await,
+        Err(ApplySourceLabelError::Conflict(_))
+    ));
+    assert_eq!(scene.saved().await, changed);
+}
+
+#[tokio::test]
+async fn a_group_labeled_turn_cannot_teach_a_voice() {
+    let library = Library::new().await;
+    let (_, seed, voice) = setup(&library).await;
+    let (input, _) = teaching(&library, &seed, &voice).await;
+    let labels = service(&library);
+    let preview = labels
+        .preview(PreviewSourceLabelInput {
+            recording_id: seed.id.clone(),
+            track_id: seed.track.clone(),
+            target: SourceLabelTarget::Group {
+                label: "Synthetic voice".into(),
+            },
+            scope: SourceLabelScope::WholeSource,
+            exceptions: vec![],
+        })
+        .await
+        .unwrap();
+    labels
+        .apply(ApplySourceLabelInput {
+            request: preview.request,
+            review_revision: preview.review_revision,
+            confirmed: true,
+        })
+        .await
+        .unwrap();
+    let speaker = speaker(&library);
+    // Neither an earlier review nor a fresh clip of a group turn can teach.
+    let (fresh, _) = teaching(&library, &seed, &voice).await;
+    for request in [input, fresh] {
+        assert!(matches!(
+            speaker.teach_turn(request).await,
+            Err(TeachSpeakerTurnError::Conflict(_))
+        ));
+    }
+    assert!(speaker.examples(None).await.unwrap().is_empty());
 }

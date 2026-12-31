@@ -127,9 +127,12 @@ pub fn select_turns(
             Some(confirmed_voices)
         }
         SourceLabelTarget::Group { label } => {
-            if label.trim().is_empty() || label.chars().count() > 500 || label.contains('\0') {
+            if label.trim().is_empty()
+                || label.chars().count() > 500
+                || label.chars().any(char::is_control)
+            {
                 return Err(ValidationError(
-                    "a group label must contain 1–500 characters and no NUL".into(),
+                    "a group label must contain 1–500 characters on one line".into(),
                 ));
             }
             None
@@ -143,7 +146,9 @@ pub fn select_turns(
         }
         match turn.speaker {
             Some(SpeakerOverride::Unknown) => return Err(SkipReason::ExplicitUnknown),
-            Some(SpeakerOverride::Profile(_)) => return Err(SkipReason::ManualAssignment),
+            Some(SpeakerOverride::Profile(_) | SpeakerOverride::Group(_)) => {
+                return Err(SkipReason::ManualAssignment);
+            }
             None => {}
         }
         let detected = turn

@@ -2,8 +2,8 @@
 
 Labeling one original audio source of one recording is previewed first, then
 applied to the previewed Current turns and undone as one batch. There is no
-command or screen yet, only person labels can be saved, and no voice example is
-read, created or changed. Previewing saves nothing.
+command or source-label form yet, and no voice example is read, created or
+changed. Previewing saves nothing.
 
 ## Request
 
@@ -58,7 +58,7 @@ correction history, and the retained speaker runs.
 
 `apply` takes the previewed request, its revision and an explicit confirmation.
 Under `BEGIN IMMEDIATE` it reads the recording and profiles, repeats the preview
-and requires the same revision. It refuses a group target and an empty proposed
+and requires the same revision. It refuses an empty proposed
 set. It then appends one assignment per proposed turn, carrying that turn's
 effective text, and commits them together. Segment payloads, the original
 transcript and skipped turns are not written.
@@ -67,6 +67,30 @@ Each saved correction carries `batch: {id, size}` inside its existing record.
 There is no separate batch table, so transcript and recording deletion remove the
 membership with the corrections. Other corrections have no such field and are
 stored as before. The result lists the exact segment and correction IDs.
+
+## Group labels
+
+A group label is saved as a correction with action `group` and no profile. Its
+text is `batch.group` on that correction, so it is stored nowhere else and is
+deleted with the correction. No profile or voice example is created. A label is
+1–500 characters on one line.
+
+It is its own human decision, apart from a person, a detected voice and explicit
+Unknown. It survives text edits, and later source labels and voice suggestions
+leave the turn alone. A group turn cannot teach a voice. An individual speaker
+assignment or Unknown can still replace it, and undoing that brings it back.
+
+| Where | Shown as |
+| --- | --- |
+| Desktop reader and saved history | `Group: <label>`, without the Confirmed tag |
+| CLI reader | `speaker_provenance` kind `manual_group` with `label` |
+| JSONL and XML export | speaker `Group: <label>` and `speaker_kind` `group` |
+| Markdown export and meeting assistance transcript | `Group: <label>` |
+
+A person with the same name appears without the prefix or `speaker_kind`. Meeting
+assistance includes the label in its transcript as it does speaker names. A build
+from before this change does not know the `group` action and shows such a turn
+with its earlier speaker state, so it does not protect the label.
 
 ## Batch undo
 
@@ -90,8 +114,6 @@ turns can still be undone one at a time.
   detection marked it as a second voice.
 - A source with no speaker detection has no competing evidence to skip on. The
   reviewer's scope is all that limits a person label there.
-- Group labels cannot be saved yet. They need their own storage and display, and
-  are never represented as speaker profiles.
 - Batch IDs are only found on the retained corrections. There is no list of
   batches yet.
 - Deleting the labeled profile leaves those turns Unknown, as for any
@@ -113,11 +135,17 @@ scripts/cargo test --offline -p jesinia-database --test content_preview source_l
 ```
 
 Apply and undo tests on disposable SQLite libraries cover protected, excepted and
-text-edited turns, unchanged payloads, undo after reopening, unconfirmed, group,
+text-edited turns, unchanged payloads, undo after reopening, unconfirmed,
 empty and stale requests, changes made before the writer, a failure on the second
 insert of both apply and undo, a second writer waiting, and later, undone and
 uncovered edits.
 
-The domain, application, database, CLI and desktop suites passed 488 tests with
-3 ignored, using a simulated native bridge for the CLI. Clippy with warnings
-denied, offline SQLx metadata and formatting passed.
+Group tests cover reopening, all three exports, a person of the same name,
+protection from later labels, suggestions and teaching, a changed label, a failed
+insert, a stale review and undo. A presentation test covers the reader decision,
+and the narrow-width desktop test includes a long group label. No running app was
+inspected by eye.
+
+The domain, application, presentation, database, CLI and desktop suites passed
+502 tests with 3 ignored, using a simulated native bridge for the CLI. Clippy with
+warnings denied, offline SQLx metadata and formatting passed.

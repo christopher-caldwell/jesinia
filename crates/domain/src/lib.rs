@@ -231,6 +231,10 @@ pub struct CorrectionBatch {
     pub id: String,
     /// How many corrections the action saved.
     pub size: usize,
+    /// The label of a mixed source, on `group` corrections only. It names no
+    /// person and no detected voice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -155,6 +155,7 @@ impl Document {
                 ReaderSpeaker::ManualProfile { profile_id }
             }
             Some(SpeakerOverride::Unknown) => ReaderSpeaker::ManualUnknown,
+            Some(SpeakerOverride::Group(label)) => ReaderSpeaker::ManualGroup { label },
             None => {
                 let segment = &self.segments[index];
                 let imported = segment.run_id.starts_with("import:");

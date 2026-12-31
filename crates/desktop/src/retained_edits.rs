@@ -450,11 +450,13 @@ impl Workbench {
 
     fn retained_history_view(&self, history: &RetainedCorrectionHistory) -> Div {
         let speaker = match &history.resolved.speaker {
-            Some(SpeakerOverride::Profile(_)) => {
-                history.speaker_name.as_deref().unwrap_or("Saved profile")
-            }
-            Some(SpeakerOverride::Unknown) => "Unknown · saved override",
-            None => "No saved speaker override",
+            Some(SpeakerOverride::Profile(_)) => history
+                .speaker_name
+                .clone()
+                .unwrap_or_else(|| "Saved profile".into()),
+            Some(SpeakerOverride::Group(name)) => format!("Group: {name}"),
+            Some(SpeakerOverride::Unknown) => "Unknown · saved override".into(),
+            None => "No saved speaker override".into(),
         };
         let mut view = div()
             .flex()
@@ -500,6 +502,15 @@ impl Workbench {
                         .speaker_name
                         .as_deref()
                         .unwrap_or("profile unavailable")
+                ),
+                "group" => format!(
+                    "Labeled as group: {}",
+                    event
+                        .correction
+                        .batch
+                        .as_ref()
+                        .and_then(|batch| batch.group.as_deref())
+                        .unwrap_or("label unavailable")
                 ),
                 "text" => "Edited text".into(),
                 _ => "Saved correction".into(),

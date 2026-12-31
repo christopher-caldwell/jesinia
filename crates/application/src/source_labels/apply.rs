@@ -1,4 +1,4 @@
-//! Applying a reviewed person label and undoing it, each checked and saved by
+//! Applying a reviewed person or group label and undoing it, each checked and saved by
 //! one writer. No voice example is read or created.
 use super::*;
 use crate::speakers::{
@@ -81,8 +81,9 @@ where
             .await?
             .ok_or_else(|| ApplySourceLabelError::NotFound(recording_id.clone()))?;
         let profiles = self.held_profiles(&mut unit).await?;
-        let SourceLabelTarget::Person { profile_id, .. } = input.request.target.clone() else {
-            return Err(group_unsupported().into());
+        let (action, profile_id, group) = match input.request.target.clone() {
+            SourceLabelTarget::Person { profile_id, .. } => ("assign", Some(profile_id), None),
+            SourceLabelTarget::Group { label } => ("group", None, Some(label)),
         };
         let preview = preview_records(&detail, &profiles, input.request).map_err(apply_error)?;
         if preview.review_revision != input.review_revision {
@@ -97,6 +98,7 @@ where
         let membership = CorrectionBatch {
             id: new_id(),
             size: proposed.len(),
+            group,
         };
         let created_at = now();
         let mut turns = Vec::with_capacity(proposed.len());
@@ -104,10 +106,10 @@ where
             let correction = Correction {
                 id: new_id(),
                 segment_id: turn.segment_id.clone(),
-                profile_id: Some(profile_id.clone()),
+                profile_id: profile_id.clone(),
                 // Corrections carry the effective text, which search reads.
                 replacement_text: corrections::resolve(&turn.segment_id, &detail.corrections).text,
-                action: "assign".into(),
+                action: action.into(),
                 created_at: created_at.clone(),
                 batch: Some(membership.clone()),
             };
@@ -173,10 +175,6 @@ where
         unit.commit().await?;
         Ok(review.batch)
     }
-}
-
-fn group_unsupported() -> ValidationError {
-    ValidationError("group labels can be previewed but not saved yet".into())
 }
 
 fn apply_error(error: PreviewSourceLabelError) -> ApplySourceLabelError {

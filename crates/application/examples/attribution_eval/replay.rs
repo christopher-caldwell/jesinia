@@ -199,7 +199,9 @@ pub fn report(
                 Decision::Attribute { .. } => total.attribute += 1,
                 Decision::Tentative { .. } => total.tentative += 1,
                 Decision::Abstain { .. } => total.abstain += 1,
-                Decision::HumanNamed | Decision::HumanUnknown => total.human += 1,
+                Decision::HumanNamed | Decision::HumanUnknown | Decision::HumanGroup => {
+                    total.human += 1
+                }
             }
             // A different abstention explanation is not a different decision.
             let same = match (decision, &row.decisions[&Policy::Current]) {

@@ -230,7 +230,7 @@ fn source_qualified_speakers_and_reasons_fit_narrow_readers() {
     fixture_library(root, &runtime);
     runtime.block_on(async {
         let store = SqliteStore::new(open_existing(&root.join("jesinia.db")).await.unwrap());
-        store.import(&transcript(ID, 2)).await.unwrap();
+        store.import(&transcript(ID, 3)).await.unwrap();
     });
     let reservation =
         jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, root)
@@ -299,6 +299,20 @@ fn source_qualified_speakers_and_reasons_fit_narrow_readers() {
             voice(1400, 2000, 1),
         ],
     );
+    // A group label is not a person, even with a long name.
+    detail.corrections.push(jesinia_domain::Correction {
+        id: "group-label".into(),
+        segment_id: detail.segments[2].id.clone(),
+        profile_id: None,
+        replacement_text: None,
+        action: "group".into(),
+        created_at: "now".into(),
+        batch: Some(jesinia_domain::CorrectionBatch {
+            id: "batch".into(),
+            size: 1,
+            group: Some("Synthetic mixed room with several unnamed participants".into()),
+        }),
+    });
     assert_eq!(
         crate::reader::Document::new(detail.clone())
             .anonymous_speaker_label(Some("second"), "second:SPEAKER_00"),
@@ -319,6 +333,7 @@ fn source_qualified_speakers_and_reasons_fit_narrow_readers() {
         for selector in [
             "speaker-label-0",
             "speaker-label-1",
+            "speaker-label-2",
             "speaker-explanation-1",
         ] {
             let rect = bounds(&mut visual, selector);
@@ -332,6 +347,7 @@ fn source_qualified_speakers_and_reasons_fit_narrow_readers() {
         for (label, text) in [
             ("speaker-label-0", "current-segment-0"),
             ("speaker-label-1", "current-segment-1"),
+            ("speaker-label-2", "current-segment-2"),
         ] {
             let (label, text) = (bounds(&mut visual, label), bounds(&mut visual, text));
             assert!(

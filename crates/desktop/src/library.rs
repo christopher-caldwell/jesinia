@@ -1844,6 +1844,7 @@ impl Workbench {
                 }
             }
             Some(SpeakerOverride::Unknown) => ("Unknown · reviewed".into(), false, WARNING),
+            Some(SpeakerOverride::Group(name)) => (format!("Group: {name}"), false, MUTED),
             None => match detail.speaker_provenance(index) {
                 jesinia_application::playback::ReaderSpeaker::ImportedUnverified { label } => {
                     (format!("{label} · unverified"), false, WARNING)

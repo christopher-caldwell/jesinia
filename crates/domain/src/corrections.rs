@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 pub enum SpeakerOverride {
     Profile(String),
     Unknown,
+    /// Several people share this source. Not an identity.
+    Group(String),
 }
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct CorrectionState {
@@ -50,6 +52,14 @@ impl CorrectionHistory {
                         .profile_id
                         .clone()
                         .map_or(SpeakerOverride::Unknown, SpeakerOverride::Profile),
+                ),
+                // A group record without its label stays a protected decision.
+                "group" => Some(
+                    revision
+                        .batch
+                        .as_ref()
+                        .and_then(|batch| batch.group.clone())
+                        .map_or(SpeakerOverride::Unknown, SpeakerOverride::Group),
                 ),
                 _ => None,
             };
@@ -137,6 +147,25 @@ mod tests {
                 .unwrap()
                 .batch
                 .is_none()
+        );
+    }
+    #[test]
+    fn a_group_label_is_its_own_decision_and_survives_text_edits() {
+        let mut group = r("group", None, None);
+        group.batch = Some(crate::CorrectionBatch {
+            id: "batch".into(),
+            size: 1,
+            group: Some("Room".into()),
+        });
+        let mut history = vec![group, r("text", None, Some("words"))];
+        assert_eq!(
+            resolve("segment", &history).speaker,
+            Some(SpeakerOverride::Group("Room".into()))
+        );
+        history[0].batch = None;
+        assert_eq!(
+            resolve("segment", &history).speaker,
+            Some(SpeakerOverride::Unknown)
         );
     }
     #[test]

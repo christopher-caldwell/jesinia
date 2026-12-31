@@ -183,4 +183,18 @@ mod tests {
             assert_eq!(doc.speaker_explanation(row), None);
         }
     }
+
+    #[test]
+    fn a_group_label_is_a_human_decision_that_is_neither_person_nor_unknown() {
+        let doc = document(json!([{
+            "id":"turns","segment_id":"turns","profile_id":null,"replacement_text":null,
+            "action":"group","created_at":"2020-01-01T00:00:00Z",
+            "batch":{"id":"batch","size":1,"group":"Room"}
+        }]));
+        assert_eq!(
+            serde_json::to_value(doc.speaker_provenance(2)).unwrap(),
+            json!({"kind":"manual_group","label":"Room"})
+        );
+        assert_eq!(doc.speaker_explanation(2), None);
+    }
 }

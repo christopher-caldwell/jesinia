@@ -488,3 +488,52 @@ async fn suggestion_undo_follows_the_surviving_correction_after_later_edits_are_
         }
     }
 }
+
+#[tokio::test]
+async fn a_group_labeled_turn_is_not_offered_to_a_voice_suggestion() {
+    use jesinia_application::source_labels::*;
+    use jesinia_domain::source_labels::SourceLabelTarget;
+
+    let scene = Scene::new().await;
+    let reviewed = scene.reviewed(Action::Accept).await;
+    let labels = SourceLabelService::new(
+        scene.library.store.clone(),
+        scene.library.store.clone(),
+        scene.library.store.clone(),
+    );
+    let preview = labels
+        .preview(PreviewSourceLabelInput {
+            recording_id: scene.seed.id.clone(),
+            track_id: scene.seed.track.clone(),
+            target: SourceLabelTarget::Group {
+                label: "Synthetic room".into(),
+            },
+            scope: SourceLabelScope::WholeSource,
+            exceptions: vec![],
+        })
+        .await
+        .unwrap();
+    labels
+        .apply(ApplySourceLabelInput {
+            request: preview.request,
+            review_revision: preview.review_revision,
+            confirmed: true,
+        })
+        .await
+        .unwrap();
+    let before = scene.saved().await;
+    let service = plain(&scene.library);
+    assert!(
+        service
+            .review_suggestion(SUGGESTION)
+            .await
+            .unwrap()
+            .eligible_segments
+            .iter()
+            .all(|segment| segment.id != scene.segment())
+    );
+    for input in [reviewed, scene.reviewed(Action::Accept).await] {
+        assert!(service.resolve_suggestion(input).await.is_err());
+    }
+    assert_eq!(scene.saved().await, before);
+}

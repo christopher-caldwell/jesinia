@@ -366,9 +366,17 @@ impl PlaybackService {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReaderSpeaker<'a> {
-    ManualProfile { profile_id: &'a str },
+    ManualProfile {
+        profile_id: &'a str,
+    },
     ManualUnknown,
-    ImportedUnverified { label: &'a str },
+    /// A mixed source the person labeled. Not a person or a detected voice.
+    ManualGroup {
+        label: &'a str,
+    },
+    ImportedUnverified {
+        label: &'a str,
+    },
     AnonymousModel,
     Unknown,
 }

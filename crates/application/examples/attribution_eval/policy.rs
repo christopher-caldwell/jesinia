@@ -58,6 +58,7 @@ pub enum Decision {
     /// A person already decided. The profile is deliberately not reported.
     HumanNamed,
     HumanUnknown,
+    HumanGroup,
 }
 
 #[derive(Debug, Serialize)]
@@ -89,6 +90,7 @@ pub fn evaluate(detail: &mut RecordingDetail) -> Vec<Row> {
                     let decision = match &human {
                         Some(SpeakerOverride::Profile(_)) => Decision::HumanNamed,
                         Some(SpeakerOverride::Unknown) => Decision::HumanUnknown,
+                        Some(SpeakerOverride::Group(_)) => Decision::HumanGroup,
                         None => decide(policy, segment, attribution, &intervals, &words),
                     };
                     (policy, decision)

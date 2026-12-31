@@ -510,6 +510,7 @@ impl LibraryService {
         Ok(())
     }
     pub async fn export_markdown(&self, id: &str) -> Result<String, ExportMarkdownError> {
+        use jesinia_domain::corrections::SpeakerOverride;
         let d = self.show(id).await?;
         let mut text = format!(
             "# {}\n\nRecording: {}\n\n",
@@ -520,8 +521,9 @@ impl LibraryService {
             let correction = jesinia_domain::corrections::resolve(&segment.id, &d.corrections);
             let words = correction.text.as_deref().unwrap_or(&segment.text);
             let speaker = match correction.speaker.as_ref() {
-                Some(jesinia_domain::corrections::SpeakerOverride::Profile(id)) => id.as_str(),
-                _ => "Unknown",
+                Some(SpeakerOverride::Profile(id)) => id.clone(),
+                Some(SpeakerOverride::Group(label)) => format!("Group: {label}"),
+                Some(SpeakerOverride::Unknown) | None => "Unknown".into(),
             };
             let time = segment
                 .start_ms

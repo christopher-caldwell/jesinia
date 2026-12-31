@@ -737,6 +737,7 @@ impl Transcript {
                 }
                 let speaker = match correction.speaker {
                     Some(SpeakerOverride::Unknown) => "Unknown speaker".into(),
+                    Some(SpeakerOverride::Group(label)) => format!("Group: {label}"),
                     Some(SpeakerOverride::Profile(id)) => names
                         .get(id.as_str())
                         .copied()
