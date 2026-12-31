@@ -45,6 +45,7 @@ fn bulk_deletion_review_stays_bound_to_the_selection_and_deletes_nothing() {
     )
     .unwrap();
     let cx = context();
+    let _release = crate::lifecycle::desktop_tests::release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, view) = cx.update(|cx| {
         let desktop = cx.global::<Desktop>();

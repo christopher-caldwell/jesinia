@@ -37,6 +37,7 @@ fn long_transcript_is_one_continuous_list_that_keeps_its_place() {
     )
     .unwrap();
     let cx = context();
+    let _release = crate::lifecycle::desktop_tests::release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, view) = cx.update(|cx| {
         let desktop = cx.global::<Desktop>();
@@ -249,6 +250,7 @@ fn source_qualified_speakers_and_reasons_fit_narrow_readers() {
     )
     .unwrap();
     let cx = context();
+    let _release = crate::lifecycle::desktop_tests::release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, view) = cx.update(|cx| {
         let desktop = cx.global::<Desktop>();

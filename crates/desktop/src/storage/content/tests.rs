@@ -150,6 +150,7 @@ fn desktop_content_retention_reviews_current_evidence_and_preserves_draft() {
     )
     .unwrap();
     let cx = context();
+    let _release = crate::lifecycle::desktop_tests::release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, workbench) = cx.update(|cx| cx.global::<Desktop>().test_handles());
     let mut visual = VisualTestContext::from_window(window, &cx);
@@ -561,6 +562,7 @@ fn desktop_automatic_retention_upgrades_preview_only_then_enables_from_saved_pre
     )
     .unwrap();
     let cx = context();
+    let _release = crate::lifecycle::desktop_tests::release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, workbench) = cx.update(|cx| cx.global::<Desktop>().test_handles());
     let mut visual = VisualTestContext::from_window(window, &cx);

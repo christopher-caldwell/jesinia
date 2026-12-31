@@ -52,6 +52,7 @@ fn recording_and_dictation_controls_say_why_they_are_disabled() {
     )
     .unwrap();
     let cx = context();
+    let _release = crate::lifecycle::desktop_tests::release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, view) = cx.update(|cx| {
         let desktop = cx.global::<Desktop>();
@@ -271,6 +272,7 @@ fn library_speaker_and_processing_controls_say_why_they_are_disabled() {
     )
     .unwrap();
     let cx = context();
+    let _release = crate::lifecycle::desktop_tests::release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, view) = cx.update(|cx| {
         let desktop = cx.global::<Desktop>();
@@ -473,6 +475,7 @@ fn processing_scratch_controls_say_why_they_are_disabled() {
     )
     .unwrap();
     let cx = context();
+    let _release = crate::lifecycle::desktop_tests::release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, view) = cx.update(|cx| {
         let desktop = cx.global::<Desktop>();

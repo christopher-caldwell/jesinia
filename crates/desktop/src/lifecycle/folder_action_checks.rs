@@ -76,6 +76,7 @@ fn explicit_library_folder_actions_publish_and_guard_platform_effects() {
     )
     .unwrap();
     let cx = context();
+    let _release = crate::lifecycle::desktop_tests::release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, view) = cx.update(|cx| {
         let desktop = cx.global::<Desktop>();

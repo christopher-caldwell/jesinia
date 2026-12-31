@@ -65,6 +65,7 @@ fn rename_selects_the_title_and_keeps_edits_until_saved_or_cancelled() {
     )
     .unwrap();
     let cx = context();
+    let _release = crate::lifecycle::desktop_tests::release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, view) = cx.update(|cx| {
         let desktop = cx.global::<Desktop>();

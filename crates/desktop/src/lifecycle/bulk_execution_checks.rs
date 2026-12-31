@@ -42,6 +42,7 @@ fn confirmed_bulk_deletion_is_bound_to_what_was_reviewed_and_reports_each_record
     )
     .unwrap();
     let cx = context();
+    let _release = crate::lifecycle::desktop_tests::release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, view) = cx.update(|cx| {
         let desktop = cx.global::<Desktop>();

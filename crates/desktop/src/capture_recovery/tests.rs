@@ -108,6 +108,7 @@ fn interrupted_capture_startup_busy_review_and_scoped_import() {
     // A live owner hides even trusted fixture sessions. Startup remains ready.
     {
         let cx = TestAppContext::single();
+        let _release = crate::lifecycle::desktop_tests::release_on_drop(&cx);
         let (_events, (_, view)) = launch(&cx);
         wait(&cx, &view, active);
         cx.update(|cx| {
@@ -120,6 +121,7 @@ fn interrupted_capture_startup_busy_review_and_scoped_import() {
     drop(lease);
 
     let cx = TestAppContext::single();
+    let _release = crate::lifecycle::desktop_tests::release_on_drop(&cx);
     let (_events, (window, view)) = launch(&cx);
     wait(&cx, &view, |view| view.capture_recovery.count() == 1);
     cx.update(|cx| {
@@ -367,6 +369,7 @@ fn capture_discovery_retries_missed_work_and_skips_saved_hidden_holds() {
     });
     worker_parked.recv_timeout(Duration::from_secs(8)).unwrap();
     let cx = TestAppContext::single();
+    let _release = crate::lifecycle::desktop_tests::release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, owner) = cx.update(|cx| cx.global::<Desktop>().test_handles());
     cx.simulate_window_visibility_change(window, WindowVisibility::Hidden);

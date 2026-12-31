@@ -189,9 +189,9 @@ esac
 /// global and the window hold it, and with it that fixture's runtime and database
 /// connections, for as long as the test process runs. This doesn't quit the app:
 /// `TestAppContext::quit` blocks on the test scheduler and can deadlock.
-pub(super) struct ReleaseOnDrop(TestAppContext);
+pub(crate) struct ReleaseOnDrop(TestAppContext);
 
-pub(super) fn release_on_drop(cx: &TestAppContext) -> ReleaseOnDrop {
+pub(crate) fn release_on_drop(cx: &TestAppContext) -> ReleaseOnDrop {
     ReleaseOnDrop(cx.clone())
 }
 
@@ -202,6 +202,10 @@ impl Drop for ReleaseOnDrop {
             return;
         }
         self.0.update(|cx| {
+            // A launch that never happened, or a test that already let go.
+            if !cx.has_global::<Desktop>() {
+                return;
+            }
             let window = cx.global::<Desktop>().window;
             cx.remove_global::<Desktop>();
             let _ = window.update(cx, |_, window, _| window.remove_window());
@@ -308,6 +312,7 @@ fn shared_controls_survive_hidden_close_reopen_and_preserve_quit_settlement() {
         "start\n"
     );
     let cx = TestAppContext::single();
+    let _release = release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, owner) = cx.update(|cx| {
         let desktop = cx.global::<Desktop>();
@@ -507,6 +512,7 @@ fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
     )
     .unwrap();
     let cx = TestAppContext::single();
+    let _release = release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, owner) = cx.update(|cx| {
         let desktop = cx.global::<Desktop>();
@@ -749,6 +755,7 @@ fn silent_startup_uses_prerequisites_and_acknowledged_listener_state() {
     )
     .unwrap();
     let cx = TestAppContext::single();
+    let _release = release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     cx.run_until_parked();
     assert_eq!(read(&cx).dictation, DictationStatus::Off);
@@ -998,6 +1005,7 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
         };
     let (events, launch) = prepare();
     let cx = TestAppContext::single();
+    let _release = release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, owner) = cx.update(|cx| {
         let desktop = cx.global::<Desktop>();
@@ -1313,6 +1321,7 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
 
     let (_, launch) = prepare();
     let reopened = TestAppContext::single();
+    let _release_reopened = release_on_drop(&reopened);
     reopened.update(|cx| launch(cx, false));
     let c_run = next_run(&reopened, &mut started);
     assert_eq!(c_run.recording_id, c.id);
@@ -1459,6 +1468,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
         .1
     };
     let cx = context();
+    let _release = release_on_drop(&cx);
     let launch = prepare();
     cx.update(|cx| launch(cx, false));
     let (window, view) = cx.update(|cx| {
@@ -2386,6 +2396,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
     );
 
     let reopened = context();
+    let _release_reopened = release_on_drop(&reopened);
     let launch = prepare();
     reopened.update(|cx| launch(cx, false));
     let (window, view) = reopened.update(|cx| {
@@ -2610,6 +2621,7 @@ fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_aft
         .1
     };
     let cx = context();
+    let _release = release_on_drop(&cx);
     let launch = prepare();
     cx.update(|cx| launch(cx, false));
     let (window, view) = cx.update(|cx| {
@@ -2738,6 +2750,7 @@ fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_aft
     wait();
 
     let reopened = context();
+    let _release_reopened = release_on_drop(&reopened);
     let launch = prepare();
     reopened.update(|cx| launch(cx, false));
     let (window, view) = reopened.update(|cx| {
@@ -2825,6 +2838,7 @@ fn desktop_imports_and_follows_conversation_until_manual_scroll_and_stop() {
     .unwrap()
     .1;
     let cx = context();
+    let _release = release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, view) = cx.update(|cx| {
         let desktop = cx.global::<Desktop>();
@@ -3019,6 +3033,7 @@ fn desktop_delete_recording_and_transcript_for_meeting_and_dictation() {
     .unwrap()
     .1;
     let cx = context();
+    let _release = release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, view) = cx.update(|cx| {
         let desktop = cx.global::<Desktop>();
