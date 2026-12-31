@@ -108,6 +108,16 @@ struct EnrollmentWrites {
 }
 
 #[async_trait::async_trait]
+impl jesinia_application::source_labels::LabeledSegmentQueries for EnrollmentWrites {
+    async fn batch_labeled_segments(
+        &self,
+        recording_id: &str,
+    ) -> Result<Vec<jesinia_domain::TranscriptSegment>, PersistenceError> {
+        self.store.batch_labeled_segments(recording_id).await
+    }
+}
+
+#[async_trait::async_trait]
 impl ReviewedCorrectionStore<Unit> for EnrollmentWrites {
     async fn held_profiles(
         &self,

@@ -10,6 +10,8 @@ mod reader_benchmark;
 mod reader_checks;
 #[path = "source_label_checks.rs"]
 mod source_label_checks;
+#[path = "source_label_history_checks.rs"]
+mod source_label_history_checks;
 #[path = "title_edit_checks.rs"]
 mod title_edit_checks;
 #[path = "transcript_review_checks.rs"]

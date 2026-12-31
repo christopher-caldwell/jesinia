@@ -40,6 +40,7 @@ impl Workbench {
     pub(super) fn navigate(&mut self, area: Area, cx: &mut Context<Self>) {
         self.recording_audio.close();
         self.source_label.dismiss_confirmation();
+        self.source_label_history.dismiss_review();
         self.navigation_generation += 1;
         self.dismiss_transcript_overlay();
         if matches!(self.confirm_action, Some(ConfirmAction::TeachVoice(_))) {
@@ -737,6 +738,7 @@ impl Workbench {
         let anchor = self.reader_anchor();
         self.reader_matches = d.matching(&self.transcript_query);
         self.source_label.detail_changed(&d);
+        self.source_label_history.detail_changed(&d);
         self.detail = Some(d);
         self.reset_reader_rows(false);
         self.restore_reader_anchor(anchor, row);

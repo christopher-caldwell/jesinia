@@ -361,6 +361,7 @@ impl Workbench {
             if self.requested_recording.as_deref() == Some(&change.recording) {
                 self.requested_recording = None;
                 self.source_label.close();
+                self.source_label_history.close();
                 self.detail = None;
                 self.editing_segment = None;
                 self.editing_title = false;

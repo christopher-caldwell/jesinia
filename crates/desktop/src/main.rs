@@ -27,6 +27,7 @@ mod recording_audio;
 mod retained_edits;
 mod settings_view;
 mod shell;
+mod source_label_history;
 mod source_label_view;
 mod speaker_view;
 mod startup;
@@ -132,6 +133,7 @@ enum Update {
     SuggestionReview(SpeakerSuggestionReview),
     SourceLabel(Box<source_label_view::Change>),
     SourceLabelSaved(Box<source_label_view::Outcome>),
+    SourceLabelHistory(Box<source_label_history::Change>),
     Settings(Vec<gestures::Shortcut>, Vec<PromptProfile>),
     Devices(Result<serde_json::Value, String>),
     DictationRequirements {
@@ -171,6 +173,7 @@ struct Workbench {
     content_storage: storage::ContentStorage,
     recording_audio: recording_audio::View,
     source_label: source_label_view::View,
+    source_label_history: source_label_history::View,
     cleanup: Arc<jesinia_application::cleanup::CleanupService<SqliteStore, SqliteStore>>,
     cleanup_reviews: Vec<jesinia_application::cleanup::CleanupReview>,
     cleanup_selected: Option<jesinia_application::cleanup::CleanupReview>,
@@ -689,14 +692,24 @@ impl Workbench {
                                     return;
                                 }
                             }
+                            Update::SourceLabelHistory(change) => {
+                                if this.apply_source_label_history(*change, cx) {
+                                    cx.notify();
+                                    return;
+                                }
+                            }
                             Update::Detail(d) => {
                                 this.receive_detail(d);
+                                this.refresh_source_label_history(cx);
                                 this.wake_automatic_retention();
                             },
                             Update::OpenDetail(navigation, result) => {
                                 if this.navigation_generation == navigation {
                                     match result {
-                                        Ok(detail) => this.receive_detail(detail),
+                                        Ok(detail) => {
+                                            this.receive_detail(detail);
+                                            this.refresh_source_label_history(cx);
+                                        }
                                         Err(error) => this.last_error = Some(error.to_string()),
                                     }
                                 }
@@ -833,6 +846,7 @@ impl Workbench {
         });
         self.recording_audio.close();
         self.source_label.close();
+        self.source_label_history.close();
         self.navigation_generation += 1;
         if matches!(
             self.confirm_action,
@@ -2270,6 +2284,9 @@ fn prepare_desktop(
                             ),
                             storage,
                             content_storage,
+                            source_label_history: source_label_history::View::new(
+                                source_labels.clone(),
+                            ),
                             source_label: source_label_view::View::new(source_labels, window, cx),
                             recording_audio: recording_audio::View::new(
                                 recording_audio,

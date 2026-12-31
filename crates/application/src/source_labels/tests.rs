@@ -465,3 +465,60 @@ fn voice_samples_come_only_from_turns_the_preview_counted() {
     let shared = sample(&records, input);
     assert_eq!((shared.segment_id.as_str(), shared.alone), ("t0", false));
 }
+
+fn labeled(id: &str, segment: &str, batch: &str, group: Option<&str>) -> Correction {
+    Correction {
+        id: id.into(),
+        segment_id: segment.into(),
+        profile_id: group.is_none().then(|| "person".into()),
+        replacement_text: None,
+        action: if group.is_some() { "group" } else { "assign" }.into(),
+        created_at: id.into(),
+        batch: Some(jesinia_domain::CorrectionBatch {
+            id: batch.into(),
+            size: 2,
+            group: group.map(str::to_owned),
+        }),
+    }
+}
+
+#[test]
+fn saved_batches_are_listed_newest_first_with_what_protects_them() {
+    let mut records = shown();
+    records.corrections = vec![
+        labeled("c0", "t0", "first", Some("Room")),
+        labeled("c1", "t1", "first", Some("Room")),
+        labeled("c2", "t2", "second", Some("Room")),
+        labeled("c3", "t3", "second", Some("Room")),
+    ];
+    let listed = history::batches(&records, &[], &profiles(), "mic");
+    assert_eq!(
+        listed.iter().map(|b| &b.batch_id[..]).collect::<Vec<_>>(),
+        ["second", "first"]
+    );
+    assert!(listed.iter().all(|batch| batch.can_undo()));
+    assert!(history::batches(&records, &[], &profiles(), "system").is_empty());
+
+    records
+        .corrections
+        .push(correction("t0", "text", None, Some("edited")));
+    records
+        .corrections
+        .push(correction("t1", "undo", None, None));
+    let first = &history::batches(&records, &[], &profiles(), "mic")[1];
+    assert_eq!(first.count(BatchTurnState::ChangedSince), 1);
+    assert_eq!(first.count(BatchTurnState::Undone), 1);
+    assert!(!first.can_undo());
+
+    // Turns that left the Current transcript are still found on their source.
+    let replaced: Vec<_> = records.segments.drain(2..).collect();
+    let second = &history::batches(&records, &replaced, &profiles(), "mic")[0];
+    assert_eq!(second.count(BatchTurnState::NotCurrent), 2);
+    assert!(!second.can_undo());
+
+    // A person who is no longer saved has no name to show.
+    records.corrections = vec![labeled("c0", "t0", "gone", None)];
+    let gone = &history::batches(&records, &[], &[], "mic")[0];
+    assert_eq!(gone.target, SourceLabelBatchTarget::Person { name: None });
+    assert!(!gone.can_undo(), "one of its two corrections is missing");
+}

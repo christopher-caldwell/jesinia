@@ -267,7 +267,23 @@ async fn a_confirmed_label_writes_only_proposed_turns_and_undoes_after_reopening
     let reopened = Arc::new(SqliteStore::new(
         open_existing(&scene.library.database).await.unwrap(),
     ));
-    let service = SourceLabelService::new(reopened.clone(), reopened.clone(), reopened);
+    let service = SourceLabelService::new(reopened.clone(), reopened.clone(), reopened.clone());
+    let evidence = source_evidence(&detail, &scene.seed.track).unwrap();
+    let listed = service
+        .batches(&scene.seed.id, &scene.seed.track, &evidence)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].batch_id, batch.batch_id);
+    assert!(listed[0].can_undo());
+    let labeled_segments = reopened
+        .batch_labeled_segments(&scene.seed.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        labeled_segments.iter().map(|s| &s.id).collect::<Vec<_>>(),
+        [&scene.id(0), &scene.id(3)]
+    );
     let review = service
         .review_undo(&scene.seed.id, &batch.batch_id)
         .await

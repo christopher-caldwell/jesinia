@@ -87,6 +87,22 @@ impl RecordingListEntryQueries for SqliteStore {
     }
 }
 #[async_trait]
+impl jesinia_application::source_labels::LabeledSegmentQueries for SqliteStore {
+    async fn batch_labeled_segments(
+        &self,
+        recording_id: &str,
+    ) -> Result<Vec<TranscriptSegment>, PersistenceError> {
+        sqlx::query_file!("src/library/batch_labeled_segments.sql", recording_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(PersistenceError::new)?
+            .iter()
+            .map(|row| decode(&row.data))
+            .collect()
+    }
+}
+
+#[async_trait]
 impl LibraryQueries for SqliteStore {
     async fn list(&self, search: Option<&str>) -> Result<Vec<Recording>, PersistenceError> {
         sqlx::query_file_as!(RecordingRow, "src/library/list.sql", search)

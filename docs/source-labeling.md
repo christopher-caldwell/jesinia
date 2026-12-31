@@ -209,10 +209,6 @@ times, and that nothing teaches or matches voices. Nothing is written until
 - After saving, the recording is read again and the source shows what was
   labeled, with **Show transcript**.
 
-Undo for now is per turn: **Undo latest correction** on each labeled line in the
-Transcript. Reviewing and undoing a whole batch, including after reopening, is
-not in the desktop yet (20c3).
-
 Each voice sample button is identified by voice and turn, since two voices can
 share one sample turn.
 
@@ -221,3 +217,36 @@ confirmation, refusal after an outside correction, double submit, person and
 group saves, no voice examples created, reopening, opening another recording
 during a save, a source without detection and a shared sample. A running app, a
 real recording and audible playback were not checked.
+
+## Desktop batch undo (20c3)
+
+Once the recording has a saved source label, Audio & sources offers **Saved
+source labels · Undo…** for the selected source. The list opens by itself after a
+save. It is read from the retained corrections by recording, source and batch ID
+(`SourceLabelService::batches`), so labels with the same name stay separate and
+turns that left the Current transcript are still counted on their source.
+
+Each entry shows the person or group, when it was saved, the turn count and the
+time span, newest first. **Review undo…** shows the affected turns with their
+times and text; only **Undo N labels** writes, through the existing atomic
+`review_undo` and `undo`. Each turn returns to its earlier label. Voice examples
+are not changed.
+
+- A batch is undone only whole. Turns edited since, already undone, no longer
+  Current or no longer retained disable it with that reason; newer edits are
+  never reverted. The remaining lines can be undone one at a time.
+- A person who is no longer saved is shown as such. The undo still works.
+- The list and the review are refused if the retained records differ from those
+  on screen (`batches` and `review_undo_shown` compare `source_evidence`), with
+  **Reload recording**. The writer checks the review revision again.
+- Navigation, a tab change or a change to the records withdraws the review. Only
+  one undo can be in flight; it completes if the reviewer moves on, without
+  replacing the recording then on screen.
+
+Verified with synthetic tests only: application tests for listing and every
+protection, a database test for reading a batch after reopening, and a GPUI test
+(`lifecycle/source_label_history_checks.rs`) for the list after saving and
+reopening, two groups of one name, cancel, navigation, a newer edit, double
+confirmation, a removed person, another recording opened during an undo and
+760 px. A replaced transcript was checked only in application tests. A running
+app and a real recording were not checked.

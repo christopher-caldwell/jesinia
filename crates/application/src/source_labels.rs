@@ -15,7 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 mod apply;
+mod history;
 pub use apply::*;
+pub use history::*;
 
 /// The turns the reviewer chose to label. There is no default scope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +57,7 @@ pub struct SourceLabelService {
     library: Arc<dyn LibraryQueries>,
     speakers: Arc<dyn SpeakerQueries>,
     writer: Arc<dyn apply::SourceLabelWriter>,
+    labeled: Arc<dyn LabeledSegmentQueries>,
 }
 
 impl SourceLabelService {
@@ -67,11 +70,13 @@ impl SourceLabelService {
         E: EnrollmentTransactions
             + RecordingEnrollmentStore<E::Unit>
             + ReviewedCorrectionStore<E::Unit>
+            + LabeledSegmentQueries
             + 'static,
     {
         Self {
             library,
             speakers,
+            labeled: writer.clone(),
             writer,
         }
     }

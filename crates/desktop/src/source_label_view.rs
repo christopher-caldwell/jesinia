@@ -460,6 +460,11 @@ impl Workbench {
                 if self.requested_recording.as_ref() == Some(&outcome.recording) {
                     self.reload_labeled_recording(outcome.recording.clone(), cx);
                 }
+                // Its undo is reviewed in the list, opened once reloaded.
+                if self.requested_recording.as_ref() == Some(&outcome.recording) {
+                    self.source_label_history
+                        .open_for(outcome.recording.clone(), outcome.track.clone());
+                }
                 self.source_label.saved = Some(Saved {
                     recording: outcome.recording,
                     track: outcome.track,
@@ -504,7 +509,7 @@ impl Workbench {
         }
     }
 
-    fn reload_labeled_recording(&mut self, id: String, cx: &mut Context<Self>) {
+    pub(super) fn reload_labeled_recording(&mut self, id: String, cx: &mut Context<Self>) {
         let library = self.library.clone();
         let navigation = self.navigation_generation;
         self.task(
@@ -1112,22 +1117,20 @@ impl Workbench {
                 .min_w_0()
                 .child(status_tag(saved.message.clone(), SUCCESS))
                 .child(
-                    supporting(
-                        "To take it back, use Undo latest correction on each labeled line in the Transcript.",
-                    )
-                    .whitespace_normal(),
+                    supporting("To take it back, choose Review undo under Saved source labels.")
+                        .whitespace_normal(),
                 )
                 .child(
                     div().flex().flex_wrap().child(
-                        div().debug_selector(|| "label-show-transcript".into()).child(
-                            button("label-show-transcript", "Show transcript").on_click(
+                        div()
+                            .debug_selector(|| "label-show-transcript".into())
+                            .child(button("label-show-transcript", "Show transcript").on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.recording_tab = library::RecordingTab::Transcript;
                                     this.reset_reader_rows(true);
                                     cx.notify();
                                 }),
-                            ),
-                        ),
+                            )),
                     ),
                 ),
         )

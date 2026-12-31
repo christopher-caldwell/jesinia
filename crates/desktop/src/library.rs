@@ -1504,6 +1504,7 @@ impl Workbench {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.recording_tab = tab;
                     this.source_label.dismiss_confirmation();
+                    this.source_label_history.dismiss_review();
                     this.dismiss_transcript_overlay();
                     if tab == RecordingTab::Preview
                         && let Some(id) = this.requested_recording.clone()
@@ -2310,6 +2311,7 @@ impl Workbench {
                         }
                         if this.selected_track.as_ref() != Some(&id) {
                             this.source_label.close();
+                            this.source_label_history.close();
                         }
                         this.selected_track = Some(id.clone());
                         this.cluster_review = None;
@@ -2359,6 +2361,32 @@ impl Workbench {
                     .self_start(),
                 );
                 view = view.children(self.source_label_panel(detail, cx));
+                if detail.corrections.iter().any(|c| c.batch.is_some()) {
+                    let source = track.id.clone();
+                    let showing = self.source_label_history.open.is_some();
+                    view = view.child(
+                        div().flex().flex_wrap().child(
+                            div()
+                                .debug_selector(|| "label-history-toggle".into())
+                                .child(
+                                    button(
+                                        "label-history-toggle",
+                                        if showing {
+                                            "Hide saved source labels"
+                                        } else {
+                                            "Saved source labels · Undo…"
+                                        },
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.toggle_source_label_history(source.clone(), cx)
+                                        },
+                                    )),
+                                ),
+                        ),
+                    );
+                    view = view.children(self.source_label_history_panel(detail, cx));
+                }
             }
             view = view.when(track.available, |view| {
                 view.child(self.source_playback_bar(track, cx)).child(

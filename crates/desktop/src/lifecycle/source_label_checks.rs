@@ -12,7 +12,7 @@ use jesinia_domain::{AudioTrack, Correction, ProcessingRun, SpeakerProfile, Trac
 
 const ID: &str = "label-checks";
 
-async fn seed(store: &SqliteStore, root: &Path) {
+pub(super) async fn seed(store: &SqliteStore, root: &Path) {
     let mut bundle = transcript(ID, 26);
     bundle.tracks = [
         ("label-mic", TrackKind::Microphone),
