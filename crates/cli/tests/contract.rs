@@ -2188,7 +2188,8 @@ async fn conversation_playback_imports_read_only_and_sends_aligned_audio_offline
                     created_at: jesinia_application::now(),
                     batch: None,
                 },
-                0
+                0,
+                None
             )
             .await
             .unwrap()
@@ -3519,7 +3520,8 @@ async fn explicit_folder_access_snapshots_corrected_current() {
                     replacement_text: Some("Corrected synthetic turn".into()),
                     created_at: "2026-01-01T00:00:01Z".into(),
                 },
-                0
+                0,
+                None
             )
             .await
             .unwrap()
@@ -3572,7 +3574,8 @@ async fn explicit_folder_access_snapshots_corrected_current() {
                     replacement_text: Some(" ".into()),
                     created_at: "2026-01-01T00:00:02Z".into(),
                 },
-                1
+                1,
+                None
             )
             .await
             .unwrap()
@@ -3694,7 +3697,8 @@ async fn snapshot_access_holds_removal_out_and_rejects_stale_or_cancelled_work()
                                 replacement_text: None,
                                 created_at: "2026-01-01T00:00:01Z".into(),
                             },
-                            0
+                            0,
+                            None
                         )
                         .await
                         .unwrap()

@@ -28,6 +28,16 @@ from the original review to compare against before embedding. The final streamed
 fingerprint holds the database writer and adds time proportional to source size.
 The fixtures do not measure that cost on long recordings.
 
+## Where taught evidence comes from
+
+An example taught from a transcript turn, including an auditioned sample, saves that turn and the correction that named the person, in the same writer as the example. Migration 0029 adds these two columns. A rebuilt vector copies them from the example it rebuilds, and the rebuild fails if that example has gone.
+
+Every saved correction works out who the turn now belongs to and, in the same transaction, deletes examples taught from it for anyone else. This covers edits, undo, comparison decisions and source-label apply and undo. Text changes, restating the same person and edits to other turns keep the evidence. A stale or failed correction saves neither. Restoring an assignment does not restore the evidence; teach it again.
+
+Examples verified by hand and examples saved before 0029 have no source and are never linked afterwards or retired this way. Teaching a clip that is already saved returns it unchanged. Verifying a taught clip by hand removes its source. A clip already taught from one turn stays tied to that turn when another turn with the same interval is taught.
+
+Replacing or deleting a transcript is not a change of attribution and retires nothing. Retired examples are deleted without a separate history. The reader does not yet say that evidence was retired.
+
 ## Verification
 
 The synthetic SQLite race fixture pauses the worker during embedding or before

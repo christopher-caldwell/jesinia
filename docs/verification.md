@@ -1592,3 +1592,7 @@ People lists count verified examples and distinct recordings, profiles state rea
 List counts come from a grouped query over person and distinct recording ID that decodes no voice vectors, refreshed with the list and after examples are saved or removed. A profile reads only its own examples.
 
 Passed on synthetic data: four Presentation tests, one Database count test, 22 desktop People tests (no, one and many recordings at 1100 and 640 points) and the voice-sample teaching test, plus workspace Clippy with warnings denied. The refresh after teaching a single transcript turn has no test. The full workspace suite, the native app, VoiceOver, a large library and human review were not exercised.
+
+## Taught evidence follows its speaker decision (December 31, 2026)
+
+Backend only; see [teaching integrity](teaching-integrity.md). Schema 29. Synthetic SQLite tests cover reopen, duplicates, hand verification, rebuild, reassign, unknown, reject, undo, source-label undo, comparison undo, unrelated and text edits, and stale and refused writes. The full workspace suite (770 passed, 9 ignored) and Clippy with warnings denied passed; CLI tests used a locally built native helper. No UI, native app, real model, real recording or upgrade of a real library was exercised.

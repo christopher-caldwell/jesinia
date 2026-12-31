@@ -525,6 +525,7 @@ async fn playback_processing_enrollment_and_saved_text_dependencies_are_scoped()
                 batch: None,
             },
             0,
+            None,
         )
         .await
         .unwrap();

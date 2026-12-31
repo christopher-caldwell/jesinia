@@ -365,6 +365,7 @@ async fn complete_inventory_counts_late_scoped_evidence_and_distinguishes_true_z
                     batch: None,
                 },
                 offset,
+                None,
             )
             .await
             .unwrap();

@@ -149,7 +149,8 @@ fn explicit_library_folder_actions_publish_and_guard_platform_effects() {
                         action: "text".into(),
                         created_at: jesinia_application::now(),
                     },
-                    0
+                    0,
+                    None
                 )
                 .await
                 .unwrap()

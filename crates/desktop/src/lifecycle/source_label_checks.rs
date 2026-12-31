@@ -362,6 +362,7 @@ fn source_label_form_previews_without_saving() {
                     batch: None,
                 },
                 0,
+                None
             ))
             .unwrap()
     );
@@ -537,6 +538,7 @@ fn source_label_is_saved_only_when_confirmed() {
                     batch: None,
                 },
                 0,
+                None
             ))
             .unwrap()
     );

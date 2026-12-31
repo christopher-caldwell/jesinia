@@ -133,6 +133,7 @@ async fn native_whole_and_transcript_reviews_bind_distinct_exact_manifests() {
                 batch: None,
             },
             0,
+            None,
         )
         .await
         .unwrap();

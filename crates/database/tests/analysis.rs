@@ -856,6 +856,7 @@ async fn new_analysis_archives_receipt_and_keeps_corrections_and_original_runs()
                 batch: None,
             },
             0,
+            None,
         )
         .await
         .unwrap();
@@ -1480,6 +1481,7 @@ async fn staged_analysis_runs_embeddings_without_changing_current_attribution_or
                 batch: None,
             },
             0,
+            None,
         )
         .await
         .unwrap();
@@ -1902,7 +1904,8 @@ async fn notes_follow_effective_current_after_staging_decisions_attribution_and_
                     created_at: now(),
                     batch: None,
                 },
-                0
+                0,
+                None
             )
             .await
             .unwrap()
@@ -1967,7 +1970,8 @@ async fn notes_follow_effective_current_after_staging_decisions_attribution_and_
                     created_at: now(),
                     batch: None,
                 },
-                0
+                0,
+                None
             )
             .await
             .unwrap()
@@ -2768,6 +2772,7 @@ async fn explicit_restart_compares_current_references_with_the_saved_recipe() {
                 batch: None,
             },
             0,
+            None,
         )
         .await
         .unwrap();

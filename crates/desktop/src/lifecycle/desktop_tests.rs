@@ -1582,7 +1582,8 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                         created_at: jesinia_application::now(),
                         batch: None,
                     },
-                    0
+                    0,
+                    None
                 )
                 .await
                 .unwrap()
@@ -2097,7 +2098,8 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                             created_at: jesinia_application::now(),
                             batch: None,
                         },
-                        sequence
+                        sequence,
+                        None
                     )
                     .await
                     .unwrap()
@@ -2116,7 +2118,8 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                             created_at: jesinia_application::now(),
                             batch: None,
                         },
-                        sequence
+                        sequence,
+                        None
                     )
                     .await
                     .unwrap()
@@ -2135,7 +2138,8 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                             created_at: jesinia_application::now(),
                             batch: None,
                         },
-                        0
+                        0,
+                        None
                     )
                     .await
                     .unwrap()
@@ -2403,7 +2407,8 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                         created_at: jesinia_application::now(),
                         batch: None,
                     },
-                    1
+                    1,
+                    None
                 )
                 .await
                 .unwrap()

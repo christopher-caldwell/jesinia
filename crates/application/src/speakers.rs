@@ -2,7 +2,7 @@ use super::*;
 use crate::audio_locations::{AudioFileIdentity, AudioFileIdentityReader};
 use crate::processing::{EmbeddingRequest, VoiceEmbeddings};
 use crate::recording_work::{RecordingWorkAdmission, RecordingWorkError, RecordingWorkOwnership};
-use jesinia_domain::corrections::SpeakerOverride;
+use jesinia_domain::corrections::{SpeakerOverride, profile_after};
 mod enrollment;
 pub use enrollment::*;
 mod suggestion_decision;
@@ -115,10 +115,13 @@ pub trait SpeakerWrites: Send + Sync {
     async fn delete_profile(&self, id: &str) -> Result<bool, PersistenceError>;
     async fn enroll(&self, example: &VoiceExample) -> Result<(), PersistenceError>;
     async fn remove_example(&self, id: &str) -> Result<bool, PersistenceError>;
+    /// Appends at the expected revision and, in the same write, retires examples
+    /// taught from this turn for anyone but `attributed`. False saves nothing.
     async fn correct(
         &self,
         correction: &Correction,
         expected_revision: usize,
+        attributed: Option<&str>,
     ) -> Result<bool, PersistenceError>;
 }
 /// Presentation/CLI projection deliberately excludes biometric vector contents.
@@ -451,7 +454,12 @@ impl SpeakerService {
             created_at: now(),
             batch: None,
         };
-        if !self.writes.correct(&c, previous.len()).await? {
+        let attributed = profile_after(&previous, &c);
+        if !self
+            .writes
+            .correct(&c, previous.len(), attributed.as_deref())
+            .await?
+        {
             return Err(CorrectSegmentError::Conflict(
                 "Another correction was saved; reread before applying this change".into(),
             ));
@@ -489,7 +497,12 @@ impl SpeakerService {
             created_at: now(),
             batch: None,
         };
-        if !self.writes.correct(&c, history.len()).await? {
+        let attributed = profile_after(&history, &c);
+        if !self
+            .writes
+            .correct(&c, history.len(), attributed.as_deref())
+            .await?
+        {
             return Err(UndoCorrectionError::Conflict(
                 "Correction history changed; reread before undoing".into(),
             ));

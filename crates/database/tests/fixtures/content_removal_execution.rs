@@ -492,7 +492,7 @@ async fn actual_recording_writers_and_automatic_claims_observe_the_fence() {
             })
             .await,
     );
-    rejected(library.store.correct(&edit, 0).await);
+    rejected(library.store.correct(&edit, 0, None).await);
     rejected(library.store.enroll(&example(&recording)).await);
     let mut misbound = example(&recording);
     misbound.recording_id = unrelated.id.clone();
@@ -1077,6 +1077,7 @@ async fn delete_transcript_refuses_a_new_file_link_and_allows_fresh_explicit_pro
                 batch: None,
             },
             0,
+            None,
         )
         .await
         .unwrap();

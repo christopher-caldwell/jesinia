@@ -344,7 +344,6 @@ async fn verify_upgrade(stop_at_9: bool) {
     create_empty(&path).await.unwrap();
     let pool = open_existing(&path).await.unwrap();
     apply_through(&pool, 8).await;
-    let store = SqliteStore::new(pool.clone());
     for (id, sources, imported) in [
         ("mixed", &["mic", "sys", "playback"][..], true),
         ("whole", &["mic", "sys"], false),
@@ -466,15 +465,12 @@ async fn verify_upgrade(stop_at_9: bool) {
     blank_text.text = "\t\u{00a0}\u{3000}".into();
     seed_segment(&pool, &blank_text).await;
 
-    for (index, row) in [
+    for row in [
         edit("import-unknown", "mixed-import", "unknown", None),
         edit("import-text", "mixed-import", "text", Some("retained edit")),
         edit("current-text", "mix-new-text", "text", Some("visible edit")),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        assert!(store.correct(&row, usize::from(index == 1)).await.unwrap());
+    ] {
+        seed_correction(&pool, &row).await;
     }
     let before = evidence(&pool).await;
     type UpgradeExpectation = (
@@ -1142,14 +1138,14 @@ async fn new_library_publishes_membership_and_edits_atomically() {
     );
 
     let unknown = edit("manual-unknown", "new-m-text", "unknown", None);
-    assert!(store.correct(&unknown, 0).await.unwrap());
+    assert!(store.correct(&unknown, 0, None).await.unwrap());
     let text = edit(
         "manual-text",
         "new-m-text",
         "text",
         Some("saved original edit"),
     );
-    assert!(!store.correct(&text, 0).await.unwrap());
+    assert!(!store.correct(&text, 0, None).await.unwrap());
     assert_eq!(state(&pool, "new").await, (2, 1, false, false));
     sqlx::query(
         "CREATE TRIGGER fail_correction_context BEFORE UPDATE ON transcript_state
@@ -1159,13 +1155,13 @@ async fn new_library_publishes_membership_and_edits_atomically() {
     .execute(&pool)
     .await
     .unwrap();
-    assert!(store.correct(&text, 1).await.is_err());
+    assert!(store.correct(&text, 1, None).await.is_err());
     assert_eq!(state(&pool, "new").await, (2, 1, false, false));
     sqlx::query("DROP TRIGGER fail_correction_context")
         .execute(&pool)
         .await
         .unwrap();
-    assert!(store.correct(&text, 1).await.unwrap());
+    assert!(store.correct(&text, 1, None).await.unwrap());
     assert_eq!(state(&pool, "new").await, (3, 2, false, false));
     assert_eq!(state(&pool, "atomic").await, (0, 0, false, false));
     pool.close().await;
@@ -1232,7 +1228,7 @@ async fn new_library_publishes_membership_and_edits_atomically() {
         .unwrap();
     let mut assignment = edit("assignment", "experimental-mic-text", "assign", None);
     assignment.profile_id = Some("synthetic-person".into());
-    assert!(store.correct(&assignment, 0).await.unwrap());
+    assert!(store.correct(&assignment, 0, None).await.unwrap());
     assert_eq!(state(&reopened, "new").await, (4, 3, false, false));
     assert!(store.delete_profile("synthetic-person").await.unwrap());
     assert_eq!(state(&reopened, "new").await, (5, 3, false, false));
@@ -1401,3 +1397,16 @@ mod transcript_candidates;
 
 #[path = "fixtures/transcript_decisions.rs"]
 mod transcript_decisions;
+
+/// Saves a correction the way any library version stores it. The current
+/// adapter also expects columns that older fixtures do not have yet.
+async fn seed_correction(pool: &SqlitePool, correction: &Correction) {
+    sqlx::query("INSERT INTO corrections(id,segment_id,profile_id,data) VALUES(?1,?2,?3,?4)")
+        .bind(&correction.id)
+        .bind(&correction.segment_id)
+        .bind(&correction.profile_id)
+        .bind(serde_json::to_string(correction).unwrap())
+        .execute(pool)
+        .await
+        .unwrap();
+}

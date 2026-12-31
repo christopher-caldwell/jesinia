@@ -1,6 +1,5 @@
 use jesinia_application::{
     LibraryQueries, LibraryWrites,
-    speakers::SpeakerWrites,
     storage::{
         StoragePolicyWrites, StorageQueries,
         content::{audio::ContentAudioQueries, *},
@@ -70,23 +69,32 @@ async fn seed(pool: &SqlitePool) {
         })
         .await
         .unwrap();
-    assert!(
-        store
-            .correct(
-                &Correction {
-                    id: "synthetic-correction".into(),
-                    segment_id: "synthetic-original".into(),
-                    profile_id: None,
-                    replacement_text: Some("Corrected fixture wording.".into()),
-                    action: "unknown".into(),
-                    created_at: "2026-12-22T12:00:00Z".into(),
-                    batch: None,
-                },
-                0
-            )
-            .await
-            .unwrap()
-    );
+    seed_correction(
+        pool,
+        &Correction {
+            id: "synthetic-correction".into(),
+            segment_id: "synthetic-original".into(),
+            profile_id: None,
+            replacement_text: Some("Corrected fixture wording.".into()),
+            action: "unknown".into(),
+            created_at: "2026-12-22T12:00:00Z".into(),
+            batch: None,
+        },
+    )
+    .await;
+}
+
+/// Saves a correction the way any library version stores it. The current
+/// adapter also expects columns that older fixtures do not have yet.
+async fn seed_correction(pool: &SqlitePool, correction: &Correction) {
+    sqlx::query("INSERT INTO corrections(id,segment_id,profile_id,data) VALUES(?1,?2,?3,?4)")
+        .bind(&correction.id)
+        .bind(&correction.segment_id)
+        .bind(&correction.profile_id)
+        .bind(serde_json::to_string(correction).unwrap())
+        .execute(pool)
+        .await
+        .unwrap();
 }
 
 async fn create_library(path: &Path) -> SqlitePool {
@@ -206,7 +214,7 @@ async fn populated_schema_13_changes_only_through_explicit_additive_migration() 
             }
         );
         let verified = jesinia_database::verify(&path).await.unwrap();
-        assert_eq!(verified["schema_version"], 28);
+        assert_eq!(verified["schema_version"], 29);
         assert_eq!(verified["integrity"], "ok");
         pool.close().await;
     }

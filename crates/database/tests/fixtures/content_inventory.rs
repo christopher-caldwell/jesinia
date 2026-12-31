@@ -129,6 +129,7 @@ async fn scoped_inventory_counts_replaced_and_derived_content_without_projecting
                     "c3" => 2,
                     _ => 3,
                 },
+                None,
             )
             .await
             .unwrap();
@@ -313,6 +314,7 @@ async fn legacy_snapshot_and_bounded_members_remain_distinct_from_external_inspe
                 batch: None,
             },
             0,
+            None,
         )
         .await
         .unwrap();
