@@ -70,6 +70,21 @@ Unsupported people cannot be suggested and do not waive the floor, but they stil
 
 Without recognition, saved plans have the same shape as before. A build that predates this field ignores it: it would finalize such a plan without comparisons, or resume an existing analysis receipt under the older reference rules.
 
+### Restarting after references change
+
+`MeetingService::restart_recognition` is the only way to replace a stopped pinned analysis while keeping the meeting's settings. No CLI command or desktop control calls it yet, and resume, finalization and manual new runs never do.
+
+```rust
+restart_recognition(RestartRecognitionInput { recording_id, expected_analysis_id })
+    -> Result<MeetingAnalysis, RestartRecognitionError>
+```
+
+`expected_analysis_id` is the `id` from `MeetingAnalysisService::show`. The call takes finalization and analysis ownership and writes nothing unless all of these hold: the meeting's transcription completed with a recognition recipe; the saved analysis has that ID, is not completed and matches the recipe; its sources and all three pinned models are unchanged; and none of its jobs is still marked running.
+
+It creates a new analysis from the saved recipe and the references verified now, whether or not they changed. Matching transcripts and finished speaker runs are reused. The replaced analysis moves to `analysis_history`, and its suggestions and review decisions stay. Once the new analysis completes, the meeting is no longer pending and finalizing it again changes nothing. If it stops instead, finalization resumes the new analysis, or it can be restarted using its new ID.
+
+`kind()` reports `not_found`, `conflict`, `persistence`, `capability` or `invalid_input`. An `Analysis` error keeps the analysis kinds, including `model` for an unavailable model and `incomplete` when the new analysis was saved but stopped.
+
 ## Verification and limits
 
 Twelve new tests exercise actual SQLite, external SQL, filesystem identity and ownership with deterministic inference. They cover anonymous defaults, compatible synthetic identities, Unknown, explicit policy conflict, partial-source publication, manual job retry/correlation, resume, orphan recovery, caller abort, typed cancellation, source/model changes, archived recipes/corrections and automatic after-Stop failures. An additional CLI contract test verifies read-only behavior, complete thresholds and opt-in preference dependencies. These tests do not prove acoustic quality or actual capture.

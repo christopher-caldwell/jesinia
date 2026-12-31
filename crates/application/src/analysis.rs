@@ -319,9 +319,102 @@ impl MeetingAnalysisService {
             self.identity.clone(),
             self.ownership.clone(),
         );
-        tokio::spawn(async move { driver.drive(input, recipe).await })
+        tokio::spawn(async move { driver.drive(input, recipe, None).await })
             .await
             .map_err(CapabilityError::new)?
+    }
+    /// Replaces the unfinished analysis `expected_analysis_id` with a new one
+    /// under the same recipe. The caller owns the meeting's finalization.
+    pub(crate) async fn restart_pinned(
+        &self,
+        recording_id: String,
+        recipe: AnalysisRecipe,
+        expected_analysis_id: String,
+    ) -> Result<MeetingAnalysis, AnalyzeMeetingError> {
+        let driver = Self::new(
+            self.queries.clone(),
+            self.writes.clone(),
+            self.processing.clone(),
+            self.speakers.clone(),
+            self.models.clone(),
+            self.identity.clone(),
+            self.ownership.clone(),
+        );
+        let input = AnalyzeMeetingInput {
+            recording_id,
+            matching_policy: None,
+            new_run: true,
+        };
+        tokio::spawn(async move {
+            driver
+                .drive(input, Some(recipe), Some(expected_analysis_id))
+                .await
+        })
+        .await
+        .map_err(CapabilityError::new)?
+    }
+    /// Everything a restart needs to be true before it may write anything.
+    async fn check_restart(
+        &self,
+        detail: &RecordingDetail,
+        prior: Option<&MeetingAnalysis>,
+        recipe: &AnalysisRecipe,
+        expected_analysis_id: &str,
+    ) -> Result<(), AnalyzeMeetingError> {
+        let conflict = |message: &str| Err(AnalyzeMeetingError::Conflict(message.into()));
+        let Some(prior) = prior.filter(|p| p.id == expected_analysis_id) else {
+            return conflict("the saved analysis changed; reload before restarting recognition");
+        };
+        if prior.status == "completed" {
+            return conflict("this analysis already completed; there is nothing to restart");
+        }
+        if recipe.recognition.is_none()
+            || prior.recognition != recipe.recognition
+            || prior.asr != recipe.asr
+            || prior.diarization != recipe.diarization
+        {
+            return conflict(
+                "the saved analysis was not made with this meeting's recognition plan",
+            );
+        }
+        if detail
+            .runs
+            .iter()
+            .any(|r| r.status == "running" && r.configuration["meeting_analysis_id"] == prior.id)
+        {
+            return conflict("a job of this analysis is unfinished; recover it before restarting");
+        }
+        let tracks: Vec<_> = detail
+            .tracks
+            .iter()
+            .filter(|track| track.kind != TrackKind::Playback)
+            .collect();
+        if tracks.len() != prior.sources.len() {
+            return conflict("the recording's sources changed since this analysis");
+        }
+        for source in &prior.sources {
+            let Some(track) = tracks.iter().find(|t| t.id == source.track.id) else {
+                return conflict("the recording's sources changed since this analysis");
+            };
+            if !track.available
+                || json!(track) != json!(source.track)
+                || self.check_source(track).await? != source.sha256
+            {
+                return conflict("the recording's sources changed since this analysis");
+            }
+        }
+        for (model, category) in [
+            (Some(&prior.asr), "asr"),
+            (Some(&prior.diarization), "diarization"),
+            (prior.embedding.as_ref(), "embedding"),
+        ] {
+            if let Some(model) = model
+                && self.pin(&model.id, category).await? != *model
+            {
+                return conflict("a model pinned by this meeting changed; restore it to restart");
+            }
+        }
+        Ok(())
     }
     async fn save(
         &self,
@@ -359,6 +452,7 @@ impl MeetingAnalysisService {
         &self,
         input: AnalyzeMeetingInput,
         recipe: Option<AnalysisRecipe>,
+        restart_of: Option<String>,
     ) -> Result<MeetingAnalysis, AnalyzeMeetingError> {
         if let Some(p) = &input.matching_policy {
             p.validate()?;
@@ -373,6 +467,10 @@ impl MeetingAnalysisService {
             .await?
             .ok_or_else(|| AnalyzeMeetingError::NotFound(input.recording_id.clone()))?;
         let prior = read_plan(&d.recording)?;
+        if let (Some(expected), Some(recipe)) = (&restart_of, &recipe) {
+            self.check_restart(&d, prior.as_ref(), recipe, expected)
+                .await?;
+        }
         let mut plan = if let Some(plan) = prior.as_ref().filter(|_| !input.new_run) {
             if input
                 .matching_policy
@@ -484,6 +582,11 @@ impl MeetingAnalysisService {
                 return Err(AnalyzeMeetingError::Conflict(
                     "recording already has a transcript candidate; resume its workflow or discard it explicitly".into(),
                 ));
+            }
+            if let Some(replaced) = prior.as_ref().filter(|_| restart_of.is_some()) {
+                for source in &mut sources {
+                    source.diarization = reusable_diarization(&d, replaced, source);
+                }
             }
             let id = new_id();
             let publication_group = PublicationGroup {
@@ -902,6 +1005,37 @@ impl MeetingAnalysisService {
         self.checkpoint_publication(plan).await?;
         Ok(())
     }
+}
+/// A speaker run of the replaced analysis that still describes this source and
+/// transcript, including one whose checkpoint was lost.
+fn reusable_diarization(
+    detail: &RecordingDetail,
+    replaced: &MeetingAnalysis,
+    source: &AnalysisSource,
+) -> Option<String> {
+    let transcription = source.transcription.as_ref()?;
+    let saved = replaced
+        .sources
+        .iter()
+        .find(|old| old.track.id == source.track.id)?
+        .diarization
+        .as_ref();
+    detail
+        .runs
+        .iter()
+        .rev()
+        .find(|run| {
+            saved.map_or(
+                run.configuration["meeting_analysis_id"] == replaced.id,
+                |id| run.id == *id,
+            ) && run.status == "completed"
+                && run.kind == "diarization"
+                && run.model == replaced.diarization.id
+                && run.model_revision == replaced.diarization.revision
+                && run.configuration["track"] == json!(source.track)
+                && run.configuration["attribution_transcription_run_id"] == json!(transcription)
+        })
+        .map(|run| run.id.clone())
 }
 fn suggestion_id(plan: &MeetingAnalysis, candidate: &EnrollmentCandidate) -> String {
     stable_id(

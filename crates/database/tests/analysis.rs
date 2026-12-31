@@ -5,8 +5,8 @@ use discard_preview::discard_preview;
 
 use async_trait::async_trait;
 use jesinia_application::{
-    analysis::*, audio_locations::*, capture::*, meeting::*, processing::*, processing_control::*,
-    speakers::*, *,
+    analysis::*, audio_locations::*, capture::*, jobs::ProcessingOwnership, meeting::*,
+    processing::*, processing_control::*, speakers::*, *,
 };
 use jesinia_database::*;
 use jesinia_domain::{
@@ -2697,4 +2697,255 @@ async fn a_new_analysis_after_changed_references_keeps_earlier_results() {
         stale.id
     );
     assert!(f.meeting().pending().await.unwrap().is_empty());
+}
+
+impl Fixture {
+    async fn restart(&self, analysis: &str) -> Result<MeetingAnalysis, RestartRecognitionError> {
+        self.meeting()
+            .restart_recognition(RestartRecognitionInput {
+                recording_id: "r".into(),
+                expected_analysis_id: analysis.into(),
+            })
+            .await
+    }
+    /// Everything a refused restart must leave alone.
+    async fn saved_state(&self) -> serde_json::Value {
+        let detail = self.store.detail("r").await.unwrap().unwrap();
+        json!([
+            detail.recording.metadata,
+            detail.runs,
+            detail.segments,
+            detail.corrections,
+            receipts(self).await,
+            self.store.examples(None).await.unwrap(),
+        ])
+    }
+}
+/// Stops after one receipt, loses its checkpoint and then removes a reference.
+async fn stale_pinned_analysis() -> (Fixture, MeetingAnalysis) {
+    let (f, _) = pinned_two_candidates().await;
+    f.engine.fail_embedding.store(2, Ordering::SeqCst);
+    record_pinned(&f).await.unwrap_err();
+    let saved = saved_analysis(&f).await;
+    let mut lost = saved.clone();
+    lost.suggestions.clear();
+    assert!(f.store.replace_analysis(Some(&saved), &lost).await.unwrap());
+    f.store.remove_example("mic-3").await.unwrap();
+    f.engine.fail_embedding.store(0, Ordering::SeqCst);
+    resume(&f).await.unwrap_err();
+    let stale = saved_analysis(&f).await;
+    (f, stale)
+}
+
+#[tokio::test]
+async fn explicit_restart_compares_current_references_with_the_saved_recipe() {
+    let (f, stale) = stale_pinned_analysis().await;
+    let segment = f.store.detail("r").await.unwrap().unwrap().segments[0]
+        .id
+        .clone();
+    f.store
+        .correct(
+            &Correction {
+                id: "correction".into(),
+                segment_id: segment,
+                profile_id: None,
+                replacement_text: Some("Human words".into()),
+                action: "text".into(),
+                created_at: now(),
+                batch: None,
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    let before = f.store.detail("r").await.unwrap().unwrap();
+    let first = receipts(&f).await;
+    let inference = f.engine.calls.lock().unwrap().len();
+    *f.models.embedding.lock().unwrap() = Some("other-embedding".into());
+    f.choose_meeting_model(Some("asr-later"));
+
+    let next = f.restart(&stale.id).await.unwrap();
+    assert_ne!(next.id, stale.id);
+    assert_eq!(next.status, "completed");
+    assert_eq!(next.recognition, Some(recognition()));
+    assert_eq!(next.matching_policy, Some(recognition().policy));
+    assert_ne!(next.reference_evidence, stale.reference_evidence);
+    // Valid transcription and speaker runs are reused.
+    assert_eq!(f.engine.calls.lock().unwrap().len(), inference);
+    for (new, old) in next.sources.iter().zip(&stale.sources) {
+        assert_eq!(new.transcription, old.transcription);
+        assert_eq!(new.diarization, old.diarization);
+    }
+    let all = receipts(&f).await;
+    assert_eq!(all.as_array().unwrap().len(), 3);
+    assert_eq!(all[0], first[0]);
+    assert!(
+        f.engine
+            .embedded_with
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|m| m == "embed")
+    );
+    let after = f.store.detail("r").await.unwrap().unwrap();
+    assert_eq!(json!(after.runs), json!(before.runs));
+    assert_eq!(json!(after.segments), json!(before.segments));
+    assert_eq!(json!(after.corrections), json!(before.corrections));
+    assert_eq!(
+        after.recording.metadata["analysis_history"][0],
+        json!(stale)
+    );
+    assert!(f.meeting().pending().await.unwrap().is_empty());
+
+    // Finalizing again, and a repeated request, change nothing.
+    let state = f.saved_state().await;
+    resume(&f).await.unwrap();
+    resume(&f).await.unwrap();
+    for id in [&stale.id, &next.id] {
+        assert!(matches!(
+            f.restart(id).await,
+            Err(RestartRecognitionError::Analysis(
+                AnalyzeMeetingError::Conflict(_)
+            ))
+        ));
+    }
+    assert_eq!(f.saved_state().await, state);
+    assert_eq!(f.engine.embeddings.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn restart_refusals_write_nothing() {
+    let (f, stale) = stale_pinned_analysis().await;
+    let state = f.saved_state().await;
+    assert!(f.restart("another-analysis").await.is_err());
+    assert!(matches!(
+        f.meeting()
+            .restart_recognition(RestartRecognitionInput {
+                recording_id: "missing".into(),
+                expected_analysis_id: stale.id.clone(),
+            })
+            .await,
+        Err(RestartRecognitionError::NotFound(_))
+    ));
+    // A recording with references but no meeting plan.
+    assert!(
+        f.meeting()
+            .restart_recognition(RestartRecognitionInput {
+                recording_id: "r2".into(),
+                expected_analysis_id: stale.id.clone(),
+            })
+            .await
+            .is_err()
+    );
+    let plan: MeetingFinalization = serde_json::from_value(
+        f.store
+            .detail("r")
+            .await
+            .unwrap()
+            .unwrap()
+            .recording
+            .metadata["meeting_finalization"]
+            .clone(),
+    )
+    .unwrap();
+    let lease = f.ownership.try_acquire(&plan.id).await.unwrap().unwrap();
+    assert!(matches!(
+        f.restart(&stale.id).await,
+        Err(RestartRecognitionError::Conflict(_))
+    ));
+    drop(lease);
+    *f.models.revision.lock().unwrap() = "2".into();
+    assert!(f.restart(&stale.id).await.is_err());
+    *f.models.revision.lock().unwrap() = "1".into();
+    let path = f.tmp.path().join("mic");
+    let original = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"replaced").unwrap();
+    assert!(f.restart(&stale.id).await.is_err());
+    assert_eq!(f.saved_state().await, state);
+    assert_eq!(f.engine.embeddings.load(Ordering::SeqCst), 2);
+    std::fs::write(&path, original).unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_restart_can_be_resumed_or_restarted_again() {
+    for restart_again in [false, true] {
+        let (f, stale) = stale_pinned_analysis().await;
+        f.engine.fail_embedding.store(4, Ordering::SeqCst);
+        assert!(f.restart(&stale.id).await.is_err());
+        let failed = saved_analysis(&f).await;
+        assert_ne!(failed.id, stale.id);
+        assert_eq!(failed.status, "failed");
+        assert_eq!(f.meeting().pending().await.unwrap().len(), 1);
+        assert!(f.restart(&stale.id).await.is_err());
+        assert_eq!(json!(saved_analysis(&f).await), json!(failed));
+        let saved = receipts(&f).await;
+
+        f.engine.fail_embedding.store(0, Ordering::SeqCst);
+        if restart_again {
+            assert_ne!(f.restart(&failed.id).await.unwrap().id, failed.id);
+        } else {
+            resume(&f).await.unwrap();
+            assert_eq!(saved_analysis(&f).await.id, failed.id);
+        }
+        let all = receipts(&f).await;
+        // One receipt from each attempt, plus the retry's own.
+        assert_eq!(saved.as_array().unwrap().len(), 2);
+        let expected = if restart_again { 4 } else { 3 };
+        assert_eq!(all.as_array().unwrap().len(), expected);
+        assert_eq!(all[0], saved[0]);
+        assert_eq!(all[1], saved[1]);
+        assert!(f.meeting().pending().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn restart_reuses_finished_speaker_runs_even_without_their_checkpoint() {
+    for lost_checkpoint in [false, true] {
+        let (f, _) = pinned_two_candidates().await;
+        *f.engine.fail.lock().unwrap() = Some("system:diari".into());
+        record_pinned(&f).await.unwrap_err();
+        let mut failed = saved_analysis(&f).await;
+        let finished = failed.sources[0].diarization.clone().unwrap();
+        if lost_checkpoint {
+            let saved = failed.clone();
+            failed.sources[0].diarization = None;
+            assert!(
+                f.store
+                    .replace_analysis(Some(&saved), &failed)
+                    .await
+                    .unwrap()
+            );
+        }
+        *f.engine.fail.lock().unwrap() = None;
+        let inference = f.engine.calls.lock().unwrap().len();
+        let next = f.restart(&failed.id).await.unwrap();
+        assert_eq!(next.sources[0].diarization, Some(finished));
+        assert_eq!(
+            f.engine.calls.lock().unwrap()[inference..],
+            [("system".to_string(), "diari".to_string())]
+        );
+        assert!(f.meeting().pending().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn restart_refuses_a_meeting_that_did_not_opt_in() {
+    let f = Fixture::new(false, false).await;
+    *f.engine.fail.lock().unwrap() = Some("system:diari".into());
+    let input = RecordMeetingInput {
+        recognition: None,
+        ..native_meeting_input(false, true)
+    };
+    f.meeting()
+        .record(input, Arc::new(AtomicBool::new(true)))
+        .await
+        .unwrap_err();
+    let failed = saved_analysis(&f).await;
+    let state = f.saved_state().await;
+    *f.engine.fail.lock().unwrap() = None;
+    assert!(matches!(
+        f.restart(&failed.id).await,
+        Err(RestartRecognitionError::Conflict(_))
+    ));
+    assert_eq!(f.saved_state().await, state);
 }
