@@ -18,6 +18,8 @@ const SIDECAR_BYTES: u64 = 1024 * 1024;
 const SOURCE_HASH_BYTES: u64 = 32 * 1024 * 1024;
 mod folder;
 pub use folder::LocalRecordingFolders;
+mod publish;
+pub use publish::LocalTranscriptSnapshots;
 mod snapshot;
 use snapshot::{SnapshotEntry, snapshot_entry};
 
@@ -160,7 +162,7 @@ impl Scan {
         let snapshots = snapshot::NAMES.iter().filter(|name| {
             matches!(
                 snapshot_entry(&directory, name, device, &session),
-                SnapshotEntry::Owned
+                SnapshotEntry::Owned(_)
             )
         });
         let samples = KNOWN
@@ -705,7 +707,7 @@ pub(crate) fn inspect_exact_capture(
     let mut snapshots = Vec::new();
     for name in snapshot::NAMES {
         match snapshot_entry(&folder, name, library.root_identity.device, session) {
-            SnapshotEntry::Owned => snapshots.push(name),
+            SnapshotEntry::Owned(_) => snapshots.push(name),
             SnapshotEntry::NotStarted(left) => {
                 session_stamp.update(format!("{name}{:?}", stamp(&left)));
             }

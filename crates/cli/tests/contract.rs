@@ -3355,3 +3355,42 @@ async fn a_snapshot_changed_after_review_stops_the_reviewed_deletion() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_published_transcript_snapshot_is_removed_by_later_deletion() {
+    use jesinia_application::{
+        capture::CaptureSessionId, recording_folder::FolderIdentity, transcript_snapshot::*,
+    };
+    use std::os::unix::fs::MetadataExt;
+    let library = FinderLibrary::new().await;
+    let writer =
+        jesinia_infrastructure::native::LocalTranscriptSnapshots::new(library.root.clone());
+    for kind in ["delete-transcript", "delete-recording"] {
+        let capture = library.capture(true).await;
+        let info = std::fs::metadata(&capture.folder).unwrap();
+        let name = capture.folder.file_name().unwrap().to_str().unwrap();
+        let target = TranscriptSnapshotTarget {
+            session: CaptureSessionId::parse(name).unwrap(),
+            folder: FolderIdentity {
+                device: info.dev(),
+                inode: info.ino(),
+            },
+        };
+        // Twice, so the second replaces the first.
+        for body in ["{\"text\":\"one\"}\n", "{\"text\":\"two\"}\n"] {
+            let staged = writer.stage(target.clone(), body.into()).await.unwrap();
+            staged.publish().await.unwrap();
+        }
+        assert_eq!(library.unrecognized(&capture.id).await, (false, false));
+        let review = library.review(kind, &capture.id);
+        assert_eq!(review["status"], "reviewed", "{review}");
+        let (code, receipt) = library.decide(kind, "confirm", &capture.id, &review);
+        assert_eq!(code, 0, "{receipt}");
+        assert_eq!(receipt["data"]["status"], "deleted", "{receipt}");
+        assert!(!capture.folder.join(SNAPSHOT).exists());
+        assert!(!capture.folder.join(SNAPSHOT_TEMP).exists());
+        for audio in &capture.audio {
+            assert_eq!(audio.exists(), kind == "delete-transcript");
+        }
+    }
+}

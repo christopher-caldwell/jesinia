@@ -12,7 +12,9 @@ use std::{
 
 mod inventory;
 pub(crate) use inventory::inspect_exact_capture;
-pub use inventory::{LocalCaptureSourceInspection, LocalRecordingFolders};
+pub use inventory::{
+    LocalCaptureSourceInspection, LocalRecordingFolders, LocalTranscriptSnapshots,
+};
 
 const MANIFEST: &str = "manifest.json";
 const REPORT: &str = "meeting-recording-metadata.json";

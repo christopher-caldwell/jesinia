@@ -4,7 +4,8 @@
 //! nothing: the file must also begin with the header for the same session and
 //! recording. A writer must make that header durable in the temporary file
 //! before it writes any transcript content.
-use crate::capture::CaptureSessionId;
+use crate::{CapabilityError, capture::CaptureSessionId, recording_folder::FolderIdentity};
+use async_trait::async_trait;
 
 /// The published snapshot, directly inside a capture folder.
 pub const TRANSCRIPT_SNAPSHOT_FILE: &str = "current-transcript.jsonl";
@@ -51,6 +52,54 @@ pub fn classify_transcript_snapshot(
         TRANSCRIPT_SNAPSHOT_TEMPORARY_FILE if header.starts_with(start) => NotStarted,
         _ => Unowned,
     }
+}
+
+/// The capture folder an earlier check resolved. An adapter derives the path
+/// from its own selected library and refuses a different directory.
+#[derive(Debug, Clone)]
+pub struct TranscriptSnapshotTarget {
+    pub session: CaptureSessionId,
+    pub folder: FolderIdentity,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TranscriptSnapshotFileError {
+    #[error("Another copy of this transcript is being written. Try again.")]
+    Busy,
+    #[error("The recording folder changed. Try again.")]
+    FolderChanged,
+    #[error("The recording folder contains a file Jesinia cannot safely use or replace.")]
+    Occupied,
+    #[error("The transcript file changed while it was written. Try again.")]
+    Changed,
+    #[error("The transcript file couldn’t be written.")]
+    Failed(#[source] CapabilityError),
+}
+
+/// Writing in two steps lets the caller confirm, between them, that what it
+/// rendered is still current.
+///
+/// The adapter doesn't exclude content removal. The caller holds shared
+/// recording work, and has checked the removal fence, from before `stage`
+/// until after `publish`. Run both steps inside a job that retains the guard
+/// even if its requesting UI task is cancelled. Adapter filesystem calls may
+/// outlive the future waiting for them.
+#[async_trait]
+pub trait TranscriptSnapshotFiles: Send + Sync {
+    /// Durably write the header and then `body` to the temporary name. Nothing
+    /// published changes. Only one staged snapshot per folder exists at a time.
+    async fn stage(
+        &self,
+        target: TranscriptSnapshotTarget,
+        body: Vec<u8>,
+    ) -> Result<Box<dyn StagedTranscriptSnapshot>, TranscriptSnapshotFileError>;
+}
+
+/// Dropping this without publishing attempts to remove the unchanged temporary file.
+#[async_trait]
+pub trait StagedTranscriptSnapshot: Send {
+    /// Atomically replace the published snapshot.
+    async fn publish(self: Box<Self>) -> Result<(), TranscriptSnapshotFileError>;
 }
 
 #[cfg(test)]

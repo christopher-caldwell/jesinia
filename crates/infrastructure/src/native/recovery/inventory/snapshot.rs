@@ -7,7 +7,7 @@ pub(super) const NAMES: [&str; 2] = [TRANSCRIPT_SNAPSHOT_FILE, TRANSCRIPT_SNAPSH
 
 pub(super) enum SnapshotEntry {
     Absent,
-    Owned,
+    Owned(EvidenceFile),
     /// Left in place. The signature binds a review to what it saw.
     NotStarted(Metadata),
     Unowned,
@@ -39,7 +39,7 @@ pub(super) fn snapshot_entry(
         return Unowned;
     }
     match content(&file.file, name, session) {
-        Ok(TranscriptSnapshotContent::Owned) => Owned,
+        Ok(TranscriptSnapshotContent::Owned) => Owned(file),
         Ok(TranscriptSnapshotContent::NotStarted) => NotStarted(file.metadata),
         _ => Unowned,
     }

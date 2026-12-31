@@ -1,6 +1,6 @@
 # Recording folder
 
-**Show in Finder** and **Copy Path** will point an agent or a person at one recording's folder. So far there is a read-only resolver (issue 10a) and removal coverage for a transcript snapshot (10c). Nothing writes a snapshot yet, and nothing in the app or CLI uses the resolver.
+**Show in Finder** and **Copy Path** will point an agent or a person at one recording's folder. So far there is a read-only resolver (issue 10a), removal coverage for a transcript snapshot (10c) and the file adapter that publishes one (10d1). No use case renders a transcript into it yet, and nothing in the app or CLI uses the resolver or the adapter.
 
 ## Resolver
 
@@ -57,6 +57,16 @@ The header is not a signature. Someone who knows both IDs can write it, and Jesi
 
 An interrupted writer can leave the short temporary file behind, including after the recording is deleted. It holds no transcript content. A header damaged by a crash, such as zeros, blocks deletion until someone removes the file by hand.
 
+## Publishing
+
+`application::transcript_snapshot::TranscriptSnapshotFiles` is implemented by `infrastructure::native::LocalTranscriptSnapshots`. It takes the session and the folder identity an earlier resolve returned, never a path, and writes in two steps so the caller can check in between that its rendering is still current.
+
+`stage` opens the capture folder without following links, requires the same directory, and takes a non-blocking lock on it. The lock creates no file; a second writer is told the folder is busy. It refuses a published name that isn't absent or owned. It creates the temporary file with mode 0600, writes and syncs the header and the folder, then writes and syncs the body. A temporary file left by an interrupted write is replaced only if its complete header proves ownership. An empty file or a partial header is left in place and blocks another write. The inventory also refuses aliases, unknown entries and truncated listings.
+
+`publish` checks the folder, the temporary file and the published name again. With no earlier snapshot it renames without replacing. With one, it swaps the two names, confirms that the file swapped out is the one it saw, swaps back if not, and then removes the old copy. Dropping a staged write removes its temporary file while that file is still the writer's own.
+
+A change between a check and the unlink that follows it can't be ruled out. The caller must exclude content removal and retain that guard even if the UI stops waiting, since filesystem calls may continue on a blocking thread.
+
 ## Lifecycle constraints
 
 - **Unrecognized names block deletion.** Any unknown entry in a capture folder, apart from the Finder file and owned snapshot above, makes exact review incomplete, so **Delete recording** and transcript deletion are refused.
@@ -69,7 +79,7 @@ An interrupted writer can leave the short temporary file behind, including after
 
 ## Recommended next slices
 
-1. **Writer (10d).** Only on an explicit **Show in Finder** or **Copy Path**. Hold shared recording work for the whole write and check the removal fence, including an interrupted deletion: a snapshot first written after a review is not in that review and would survive its retry. Refuse either name unless it is absent or owned. Create the temporary file new with mode 0600, write the header and `fsync` it before any transcript content, write the existing JSONL export, `fsync` and rename over only the published name. Put the selection and correction revisions and generation time after line 1, and reread revisions before renaming.
+1. **Writer use case (10d2).** Only on an explicit **Show in Finder** or **Copy Path**. Hold shared recording work from before `stage` until after `publish` and check the removal fence, including an interrupted deletion: a snapshot first written after a review is not in that review and would survive its retry. Resolve the folder and revalidate it. After line 1 write a generated-file notice, the title and recording time, the generation time, selection and correction provenance and the existing JSONL export of Current; no Preview, vectors, secrets or source paths. Without Current text, report it explicitly and ensure an older snapshot cannot be presented as current. Reread the revisions between `stage` and `publish`.
 2. **Actions and wording (10e).** Say the file is a snapshot from when the button was pressed. Later edits don't update it until it is pressed again. Replace standalone **Copy transcript** only when both actions work, and keep **Export**. For recordings without a folder, show the reason and leave **Export** as the way out.
 
 A snapshot needs no import or recovery change because it uses new names: folder import reads only the manifest, report and `transcript.json`. That expectation should be tested with the writer.
