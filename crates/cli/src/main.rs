@@ -608,6 +608,8 @@ enum Speakers {
     ResolveSuggestion {
         id: String,
         #[arg(long)]
+        review_revision: String,
+        #[arg(long)]
         action: String,
         #[arg(long)]
         segment: Option<String>,
@@ -2103,6 +2105,7 @@ async fn execute(
             }
             Speakers::ResolveSuggestion {
                 id,
+                review_revision,
                 action,
                 segment,
                 profile,
@@ -2110,6 +2113,7 @@ async fn execute(
                 speakers
                     .resolve_suggestion(ResolveSuggestionInput {
                         id,
+                        review_revision,
                         action,
                         segment_id: segment,
                         profile_id: profile,

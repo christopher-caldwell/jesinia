@@ -507,16 +507,46 @@ pub struct SuggestionResolution {
 #[derive(Debug, Clone)]
 pub struct ResolveSuggestionInput {
     pub id: String,
+    pub review_revision: String,
     pub action: String,
     pub segment_id: Option<String>,
     pub profile_id: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpeakerSuggestionReview {
+    pub review_revision: String,
     pub suggestion: SpeakerSuggestion,
     pub eligible_segments: Vec<TranscriptSegment>,
 }
 operation_error!(ReviewSuggestionError,sources{Persistence:PersistenceError=>"persistence"},values{NotFound=>"not_found"});
+fn suggestion_review_revision(
+    suggestion: &SpeakerSuggestion,
+    detail: &RecordingDetail,
+) -> Result<String, PersistenceError> {
+    use sha2::{Digest, Sha256};
+
+    let source = detail
+        .tracks
+        .iter()
+        .find(|track| track.id == suggestion.track_id);
+    let segments: Vec<_> = detail
+        .segments
+        .iter()
+        .filter(|segment| segment.track_id.as_ref() == Some(&suggestion.track_id))
+        .collect();
+    let evidence = serde_json::to_vec(&(
+        "suggestion-review-v1",
+        suggestion,
+        detail.transcript_revision,
+        source,
+        segments,
+        &detail.runs,
+        &detail.corrections,
+    ))
+    .map_err(PersistenceError::new)?;
+    Ok(format!("{:x}", Sha256::digest(evidence)))
+}
+
 fn covered_by_suggestion(
     segment: &TranscriptSegment,
     detail: &RecordingDetail,
@@ -527,25 +557,46 @@ fn covered_by_suggestion(
     {
         return false;
     }
-    let offset = detail
-        .tracks
-        .iter()
-        .find(|t| t.id == suggestion.track_id)
-        .and_then(AudioTrack::meeting_offset_ms);
-    let start = segment.evidence["local_start_ms"].as_i64().or_else(|| {
-        segment
-            .start_ms
-            .zip(offset)
-            .and_then(|(t, o)| t.checked_sub(o))
-    });
-    let end = segment.evidence["local_end_ms"].as_i64().or_else(|| {
-        segment
-            .end_ms
-            .zip(offset)
-            .and_then(|(t, o)| t.checked_sub(o))
-    });
-    matches!((start,end),(Some(start),Some(end)) if start>=suggestion.start_ms && end<=suggestion.end_ms && end>start)
+    let Some(track) = detail.tracks.iter().find(|track| {
+        track.id == suggestion.track_id && track.recording_id == suggestion.recording_id
+    }) else {
+        return false;
+    };
+    let Some(offset) = track.meeting_offset_ms() else {
+        return false;
+    };
+    let Some((start, end)) = crate::segment_local_bounds(segment, track) else {
+        return false;
+    };
+    start >= suggestion.start_ms
+        && start >= 0
+        && end > start
+        && end <= suggestion.end_ms
+        && track.duration_ms.is_none_or(|duration| end <= duration)
+        && start
+            .checked_add(offset)
+            .is_some_and(|time| Some(time) == segment.start_ms)
+        && end
+            .checked_add(offset)
+            .is_some_and(|time| Some(time) == segment.end_ms)
+        && ["local_start_ms", "local_end_ms"].iter().all(|key| {
+            segment
+                .evidence
+                .get(key)
+                .is_none_or(|value| value.is_null() || value.is_i64())
+        })
 }
+fn suggestion_can_assign(
+    segment: &TranscriptSegment,
+    detail: &RecordingDetail,
+    suggestion: &SpeakerSuggestion,
+) -> bool {
+    covered_by_suggestion(segment, detail, suggestion)
+        && jesinia_domain::corrections::resolve(&segment.id, &detail.corrections)
+            .speaker
+            .is_none()
+}
+
 operation_error!(ListSuggestionsError,sources{Persistence:PersistenceError=>"persistence"},values{});
 operation_error!(ResolveSuggestionError,sources{Persistence:PersistenceError=>"persistence",Invalid:ValidationError=>"invalid_input"},values{NotFound=>"not_found",Conflict=>"conflict"});
 impl SpeakerService {
@@ -568,10 +619,11 @@ impl SpeakerService {
         let eligible_segments = detail
             .segments
             .iter()
-            .filter(|s| covered_by_suggestion(s, &detail, &suggestion))
+            .filter(|s| suggestion_can_assign(s, &detail, &suggestion))
             .cloned()
             .collect();
         Ok(SpeakerSuggestionReview {
+            review_revision: suggestion_review_revision(&suggestion, &detail)?,
             suggestion,
             eligible_segments,
         })
@@ -594,6 +646,16 @@ impl SpeakerService {
             .suggestion(&input.id)
             .await?
             .ok_or_else(|| ResolveSuggestionError::NotFound(input.id.clone()))?;
+        let detail = self
+            .library
+            .detail(&suggestion.recording_id)
+            .await?
+            .ok_or_else(|| ResolveSuggestionError::NotFound(suggestion.recording_id.clone()))?;
+        if suggestion_review_revision(&suggestion, &detail)? != input.review_revision {
+            return Err(ResolveSuggestionError::Conflict(
+                "Comparison evidence changed. Reopen the comparison and review it again".into(),
+            ));
+        }
         let latest = suggestion.resolutions.last();
         if input.action != "undo" && latest.is_some_and(|r| r.action != "undo") {
             return Err(ResolveSuggestionError::Conflict(
@@ -635,28 +697,26 @@ impl SpeakerService {
                     "acceptance requires an explicitly chosen transcript segment".into(),
                 )
             })?;
-            let segment = self
-                .queries
-                .segment(segment_id)
-                .await?
-                .ok_or_else(|| ResolveSuggestionError::NotFound(segment_id.clone()))?;
-            if segment.recording_id != suggestion.recording_id
-                || segment.track_id.as_ref() != Some(&suggestion.track_id)
-            {
+            let segment = detail
+                .segments
+                .iter()
+                .find(|segment| &segment.id == segment_id)
+                .ok_or_else(|| {
+                    ResolveSuggestionError::Conflict(
+                        "The selected segment is no longer Current".into(),
+                    )
+                })?;
+            if !suggestion_can_assign(segment, &detail, &suggestion) {
                 return Err(ValidationError(
-                    "segment must belong to the suggested recording and source".into(),
+                    "Choose a covered Current segment without an existing speaker decision".into(),
                 )
                 .into());
             }
-            let detail = self
-                .library
-                .detail(&suggestion.recording_id)
-                .await?
-                .ok_or_else(|| ResolveSuggestionError::NotFound(suggestion.recording_id.clone()))?;
-            if !covered_by_suggestion(&segment, &detail, &suggestion) {
-                return Err(ValidationError("suggestion evidence must cover the entire selected segment; listen and use a separate manual assignment for other intervals".into()).into());
-            }
-            let history = self.queries.corrections(segment_id).await?;
+            let history: Vec<_> = detail
+                .corrections
+                .iter()
+                .filter(|correction| &correction.segment_id == segment_id)
+                .collect();
             expected_correction = history.len();
             correction = Some(Correction {
                 id: new_id(),
@@ -672,7 +732,19 @@ impl SpeakerService {
             if let (Some(correction_id), Some(segment_id)) =
                 (&latest.correction_id, &latest.segment_id)
             {
-                let history = self.queries.corrections(segment_id).await?;
+                if !detail.segments.iter().any(|segment| {
+                    &segment.id == segment_id
+                        && covered_by_suggestion(segment, &detail, &suggestion)
+                }) {
+                    return Err(ResolveSuggestionError::Conflict(
+                        "The comparison segment is no longer covered in Current".into(),
+                    ));
+                }
+                let history: Vec<_> = detail
+                    .corrections
+                    .iter()
+                    .filter(|correction| &correction.segment_id == segment_id)
+                    .collect();
                 if history.last().map(|c| &c.id) != Some(correction_id) {
                     return Err(ResolveSuggestionError::Conflict(
                         "newer transcript corrections exist; inspect and undo those first".into(),

@@ -2618,16 +2618,7 @@ impl Workbench {
             cx,
         );
     }
-    fn resolve_review(&mut self, action: &str, segment_id: Option<String>, cx: &mut Context<Self>) {
-        let Some(review) = &self.suggestion_review else {
-            return;
-        };
-        let input = ResolveSuggestionInput {
-            id: review.suggestion.id.clone(),
-            action: action.into(),
-            segment_id,
-            profile_id: self.selected_profile.clone(),
-        };
+    fn resolve_review(&mut self, input: ResolveSuggestionInput, cx: &mut Context<Self>) {
         let service = self.speakers.clone();
         self.task(
             "Saving reversible identity decision; no enrollment",
@@ -2900,24 +2891,37 @@ impl Workbench {
                     );
                 })),
         );
+        let resolution = |action: &str, segment_id: Option<String>| ResolveSuggestionInput {
+            id: suggestion.id.clone(),
+            review_revision: review.review_revision.clone(),
+            action: action.into(),
+            segment_id,
+            profile_id: self.selected_profile.clone(),
+        };
         if resolved {
+            let undo = resolution("undo", None);
             return panel.child(
                 button("undo-comparison", "Undo comparison decision")
                     .self_start()
-                    .on_click(cx.listener(|this, _, _, cx| this.resolve_review("undo", None, cx))),
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.resolve_review(undo.clone(), cx)),
+                    ),
             );
         }
+        let reject = resolution("reject", None);
         panel = panel.child(
             button("reject-comparison", "Reject this comparison")
                 .self_start()
-                .on_click(cx.listener(|this, _, _, cx| this.resolve_review("reject", None, cx))),
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.resolve_review(reject.clone(), cx)),
+                ),
         );
         if review.eligible_segments.is_empty() {
-            panel=panel.child("This clip doesn’t cover a full transcript segment. Choose a longer clip or change the speaker in the transcript.");
+            panel=panel.child("There are no covered Current segments without a speaker decision. You can edit assignments in the transcript.");
         }
         for segment in &review.eligible_segments {
-            let accept = segment.id.clone();
-            let replace = segment.id.clone();
+            let accept = resolution("accept", Some(segment.id.clone()));
+            let replace = resolution("replace", Some(segment.id.clone()));
             let mut row = div()
                 .p_3()
                 .flex()
@@ -2937,9 +2941,9 @@ impl Workbench {
                         "I listened — confirm speaker",
                     )
                     .self_start()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.resolve_review("accept", Some(accept.clone()), cx)
-                    })),
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.resolve_review(accept.clone(), cx)),
+                    ),
                 );
             }
             if self.selected_profile.is_some() {
@@ -2956,9 +2960,9 @@ impl Workbench {
                         ),
                     )
                     .self_start()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.resolve_review("replace", Some(replace.clone()), cx)
-                    })),
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.resolve_review(replace.clone(), cx)),
+                    ),
                 );
             }
             panel = panel.child(row);

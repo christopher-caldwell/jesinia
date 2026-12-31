@@ -687,6 +687,38 @@ async fn suggestion_resolution_is_durable_atomic_and_never_enrolls_predictions()
             .len(),
         1
     );
+    let original_review = service.review_suggestion(&s.id).await.unwrap();
+    service
+        .correct(CorrectSegmentInput {
+            segment_id: "segment".into(),
+            profile_id: None,
+            text: None,
+            action: "unknown".into(),
+        })
+        .await
+        .unwrap();
+    let unknown_review = service.review_suggestion(&s.id).await.unwrap();
+    assert!(unknown_review.eligible_segments.is_empty());
+    let accept = |review_revision| ResolveSuggestionInput {
+        id: s.id.clone(),
+        review_revision,
+        action: "accept".into(),
+        segment_id: Some("segment".into()),
+        profile_id: None,
+    };
+    assert!(
+        service
+            .resolve_suggestion(accept(unknown_review.review_revision))
+            .await
+            .is_err()
+    );
+    service.undo("segment").await.unwrap();
+    assert!(matches!(
+        service
+            .resolve_suggestion(accept(original_review.review_revision.clone()))
+            .await,
+        Err(ResolveSuggestionError::Conflict(_))
+    ));
     let mut narrow = s.clone();
     narrow.id = "narrow-comparison".into();
     narrow.start_ms = 300;
@@ -704,6 +736,11 @@ async fn suggestion_resolution_is_durable_atomic_and_never_enrolls_predictions()
     assert!(
         service
             .resolve_suggestion(ResolveSuggestionInput {
+                review_revision: service
+                    .review_suggestion(&narrow.id)
+                    .await
+                    .unwrap()
+                    .review_revision,
                 id: narrow.id,
                 action: "accept".into(),
                 segment_id: Some("segment".into()),
@@ -713,17 +750,51 @@ async fn suggestion_resolution_is_durable_atomic_and_never_enrolls_predictions()
             .is_err()
     );
     assert_eq!(service.suggestions(Some("r")).await.unwrap().len(), 2);
+    let before_run = service.review_suggestion(&s.id).await.unwrap();
+    let mut speaker_run = ProcessingRun {
+        id: "suggestion-speaker-run".into(),
+        recording_id: "r".into(),
+        kind: "diarization".into(),
+        model: "fixture".into(),
+        model_revision: "1".into(),
+        status: "running".into(),
+        started_at: "now".into(),
+        completed_at: None,
+        configuration: json!({"track":{"id":"track"},"request":{}}),
+        result: json!({}),
+        error: None,
+    };
+    store.start(&speaker_run).await.unwrap();
+    speaker_run.status = "completed".into();
+    speaker_run.result = json!({"intervals":[]});
+    store.finish(&speaker_run, &[]).await.unwrap();
+    assert!(matches!(
+        service
+            .resolve_suggestion(accept(before_run.review_revision))
+            .await,
+        Err(ResolveSuggestionError::Conflict(_))
+    ));
+    assert!(
+        store
+            .suggestion(&s.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .resolutions
+            .is_empty()
+    );
+    let fresh_review = service.review_suggestion(&s.id).await.unwrap();
     service
-        .resolve_suggestion(ResolveSuggestionInput {
-            id: s.id.clone(),
-            action: "accept".into(),
-            segment_id: Some("segment".into()),
-            profile_id: None,
-        })
+        .resolve_suggestion(accept(fresh_review.review_revision.clone()))
         .await
         .unwrap();
     assert_eq!(
-        store.corrections("segment").await.unwrap()[0]
+        store
+            .corrections("segment")
+            .await
+            .unwrap()
+            .last()
+            .unwrap()
             .profile_id
             .as_deref(),
         Some("person")
@@ -732,6 +803,11 @@ async fn suggestion_resolution_is_durable_atomic_and_never_enrolls_predictions()
     service
         .resolve_suggestion(ResolveSuggestionInput {
             id: s.id.clone(),
+            review_revision: service
+                .review_suggestion(&s.id)
+                .await
+                .unwrap()
+                .review_revision,
             action: "undo".into(),
             segment_id: None,
             profile_id: None,
@@ -778,8 +854,19 @@ async fn suggestion_resolution_is_durable_atomic_and_never_enrolls_predictions()
             .len(),
         2
     );
+    assert!(matches!(
+        service
+            .resolve_suggestion(accept(fresh_review.review_revision))
+            .await,
+        Err(ResolveSuggestionError::Conflict(_))
+    ));
     service
         .resolve_suggestion(ResolveSuggestionInput {
+            review_revision: service
+                .review_suggestion(&s.id)
+                .await
+                .unwrap()
+                .review_revision,
             id: s.id,
             action: "reject".into(),
             segment_id: None,
