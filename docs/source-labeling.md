@@ -1,8 +1,9 @@
-# Source labeling preview
+# Source labeling
 
-Issue 20a previews labeling one original audio source of one recording. It reads
-Current and saves nothing. There is no apply step, command or screen yet, and no
-voice example is read, created or changed.
+Labeling one original audio source of one recording is previewed first, then
+applied to the previewed Current turns and undone as one batch. There is no
+command or screen yet, only person labels can be saved, and no voice example is
+read, created or changed. Previewing saves nothing.
 
 ## Request
 
@@ -51,9 +52,34 @@ be missing from part of the source.
 
 `review_revision` binds the request (target, scope, sorted exceptions), the
 recording's transcript revision, the source, its Current turns and their
-correction history, and the retained speaker runs. A later apply step (20b) must
-recompute it and the selection on the SQLite writer, keep replacement text, and
-record the label so that it can be reversed.
+correction history, and the retained speaker runs.
+
+## Apply
+
+`apply` takes the previewed request, its revision and an explicit confirmation.
+Under `BEGIN IMMEDIATE` it reads the recording and profiles, repeats the preview
+and requires the same revision. It refuses a group target and an empty proposed
+set. It then appends one assignment per proposed turn, carrying that turn's
+effective text, and commits them together. Segment payloads, the original
+transcript and skipped turns are not written.
+
+Each saved correction carries `batch: {id, size}` inside its existing record.
+There is no separate batch table, so transcript and recording deletion remove the
+membership with the corrections. Other corrections have no such field and are
+stored as before. The result lists the exact segment and correction IDs.
+
+## Batch undo
+
+`review_undo` can run at any later time, including after reopening the library.
+It returns the batch's exact correction IDs and a revision over its turns, their
+histories and the transcript revision. `undo` requires that revision and a
+confirmation, repeats the review on the writer and appends one undo per turn.
+
+The batch is undone only whole. Every saved correction must be on a Current turn
+and be that turn's newest surviving edit, using the domain's last-in, first-out
+history. A later text or speaker edit blocks the batch until it is undone. A turn
+already undone on its own, or replaced in Current, blocks it too. The remaining
+turns can still be undone one at a time.
 
 ## Limits
 
@@ -64,7 +90,14 @@ record the label so that it can be reversed.
   detection marked it as a second voice.
 - A source with no speaker detection has no competing evidence to skip on. The
   reviewer's scope is all that limits a person label there.
-- Group labels are not stored anywhere yet.
+- Group labels cannot be saved yet. They need their own storage and display, and
+  are never represented as speaker profiles.
+- Batch IDs are only found on the retained corrections. There is no list of
+  batches yet.
+- Deleting the labeled profile leaves those turns Unknown, as for any
+  assignment.
+- The writer is held while the recording is read, hashed and each correction
+  inserted. That cost has not been measured on long recordings.
 
 ## Verification
 
@@ -79,6 +112,12 @@ scripts/cargo test --offline -p jesinia-application source_labels -- --test-thre
 scripts/cargo test --offline -p jesinia-database --test content_preview source_label -- --test-threads=2
 ```
 
-The domain, application and database suites passed 388 tests with 1 ignored.
-Formatting passed, as did Clippy with warnings denied on those three crates, the
-CLI and desktop. The CLI and desktop tests were not rerun.
+Apply and undo tests on disposable SQLite libraries cover protected, excepted and
+text-edited turns, unchanged payloads, undo after reopening, unconfirmed, group,
+empty and stale requests, changes made before the writer, a failure on the second
+insert of both apply and undo, a second writer waiting, and later, undone and
+uncovered edits.
+
+The domain, application, database, CLI and desktop suites passed 488 tests with
+3 ignored, using a simulated native bridge for the CLI. Clippy with warnings
+denied, offline SQLx metadata and formatting passed.

@@ -80,6 +80,7 @@ async fn seed(pool: &SqlitePool) {
                     replacement_text: Some("Corrected fixture wording.".into()),
                     action: "unknown".into(),
                     created_at: "2026-12-22T12:00:00Z".into(),
+                    batch: None,
                 },
                 0
             )

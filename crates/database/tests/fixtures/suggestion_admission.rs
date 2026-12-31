@@ -212,6 +212,7 @@ fn paused(
             store: library.store.clone(),
             hold: before,
             hold_checked: checked,
+            hold_correction: None,
         }),
         Arc::new(LocalRecordingWorkOwnership::new(&library.database)),
         Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),

@@ -803,6 +803,7 @@ async fn new_analysis_archives_receipt_and_keeps_corrections_and_original_runs()
                 replacement_text: Some("Human words".into()),
                 action: "text".into(),
                 created_at: now(),
+                batch: None,
             },
             0,
         )
@@ -1422,6 +1423,7 @@ async fn staged_analysis_runs_embeddings_without_changing_current_attribution_or
                 replacement_text: Some("Manual Current text".into()),
                 action: "text".into(),
                 created_at: now(),
+                batch: None,
             },
             0,
         )
@@ -1844,6 +1846,7 @@ async fn notes_follow_effective_current_after_staging_decisions_attribution_and_
                     replacement_text: Some("Corrected original text".into()),
                     action: "assign".into(),
                     created_at: now(),
+                    batch: None,
                 },
                 0
             )
@@ -1908,6 +1911,7 @@ async fn notes_follow_effective_current_after_staging_decisions_attribution_and_
                     replacement_text: None,
                     action: "unknown".into(),
                     created_at: now(),
+                    batch: None,
                 },
                 0
             )

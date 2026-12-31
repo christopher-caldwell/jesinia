@@ -104,6 +104,7 @@ fn correction(
         replacement_text: text.map(str::to_owned),
         action: action.into(),
         created_at: "now".into(),
+        batch: None,
     }
 }
 

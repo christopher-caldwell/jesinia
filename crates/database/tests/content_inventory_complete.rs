@@ -362,6 +362,7 @@ async fn complete_inventory_counts_late_scoped_evidence_and_distinguishes_true_z
                     replacement_text: Some("long-correction-marker".into()),
                     action: action.into(),
                     created_at: THEN.into(),
+                    batch: None,
                 },
                 offset,
             )

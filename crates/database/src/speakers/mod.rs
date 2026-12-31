@@ -1,8 +1,9 @@
 use super::*;
 use async_trait::async_trait;
 use jesinia_application::speakers::{
-    EnrollmentTransactions, EnrollmentUnit, RecordingEnrollmentStore, SpeakerQueries,
-    SpeakerSuggestion, SpeakerWrites, SuggestionDecisionStore, SuggestionResolution,
+    EnrollmentTransactions, EnrollmentUnit, RecordingEnrollmentStore, ReviewedCorrectionStore,
+    SpeakerQueries, SpeakerSuggestion, SpeakerWrites, SuggestionDecisionStore,
+    SuggestionResolution,
 };
 #[async_trait]
 impl SpeakerQueries for SqliteStore {
@@ -260,6 +261,38 @@ impl RecordingEnrollmentStore<SqliteEnrollmentUnit> for SqliteStore {
 }
 
 #[async_trait]
+impl ReviewedCorrectionStore<SqliteEnrollmentUnit> for SqliteStore {
+    async fn held_profiles(
+        &self,
+        unit: &mut SqliteEnrollmentUnit,
+    ) -> Result<Vec<SpeakerProfile>, PersistenceError> {
+        profile_records(&mut unit.transaction).await
+    }
+
+    async fn insert_held_correction(
+        &self,
+        unit: &mut SqliteEnrollmentUnit,
+        c: &Correction,
+        expected_revision: usize,
+    ) -> Result<bool, PersistenceError> {
+        let data = encode(c)?;
+        let expected_revision = expected_revision as i64;
+        let result = sqlx::query_file!(
+            "src/speakers/correct.sql",
+            c.id,
+            c.segment_id,
+            c.profile_id,
+            data,
+            expected_revision
+        )
+        .execute(&mut *unit.transaction)
+        .await
+        .map_err(PersistenceError::new)?;
+        Ok(result.rows_affected() == 1)
+    }
+}
+
+#[async_trait]
 impl SuggestionDecisionStore<SqliteEnrollmentUnit> for SqliteStore {
     async fn held_suggestion(
         &self,
@@ -267,13 +300,6 @@ impl SuggestionDecisionStore<SqliteEnrollmentUnit> for SqliteStore {
         id: &str,
     ) -> Result<Option<SpeakerSuggestion>, PersistenceError> {
         suggestion_record(&mut unit.transaction, id).await
-    }
-
-    async fn held_profiles(
-        &self,
-        unit: &mut SqliteEnrollmentUnit,
-    ) -> Result<Vec<SpeakerProfile>, PersistenceError> {
-        profile_records(&mut unit.transaction).await
     }
 
     async fn insert_resolution(
@@ -289,28 +315,6 @@ impl SuggestionDecisionStore<SqliteEnrollmentUnit> for SqliteStore {
             r.id,
             r.suggestion_id,
             r.profile_id,
-            data,
-            expected_revision
-        )
-        .execute(&mut *unit.transaction)
-        .await
-        .map_err(PersistenceError::new)?;
-        Ok(result.rows_affected() == 1)
-    }
-
-    async fn insert_suggestion_correction(
-        &self,
-        unit: &mut SqliteEnrollmentUnit,
-        c: &Correction,
-        expected_revision: usize,
-    ) -> Result<bool, PersistenceError> {
-        let data = encode(c)?;
-        let expected_revision = expected_revision as i64;
-        let result = sqlx::query_file!(
-            "src/speakers/correct.sql",
-            c.id,
-            c.segment_id,
-            c.profile_id,
             data,
             expected_revision
         )

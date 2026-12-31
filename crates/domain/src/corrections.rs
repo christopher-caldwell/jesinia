@@ -66,6 +66,19 @@ impl CorrectionHistory {
     }
 }
 
+/// One segment's surviving edits, newest first. `history` is oldest first.
+pub fn surviving<'a>(
+    segment_id: &'a str,
+    history: &'a [Correction],
+) -> impl Iterator<Item = &'a Correction> {
+    let mut scan = CorrectionHistory::default();
+    history
+        .iter()
+        .rev()
+        .filter(move |revision| revision.segment_id == segment_id)
+        .filter(move |revision| scan.visit(revision) == CorrectionEventState::Kept)
+}
+
 pub fn resolve(segment_id: &str, history: &[Correction]) -> CorrectionState {
     let mut resolved = CorrectionHistory::default();
     for revision in history
@@ -88,6 +101,7 @@ mod tests {
             replacement_text: text.map(str::to_owned),
             action: action.into(),
             created_at: "fixture".into(),
+            batch: None,
         }
     }
     #[test]
@@ -113,6 +127,17 @@ mod tests {
         history.push(r("undo", None, None));
         assert!(!resolve("segment", &history).can_undo);
         assert!(resolve("segment", &history).speaker.is_none());
+    }
+    #[test]
+    fn batch_membership_is_absent_from_other_corrections() {
+        let stored = serde_json::to_value(r("assign", Some("person"), None)).unwrap();
+        assert!(stored.get("batch").is_none());
+        assert!(
+            serde_json::from_value::<Correction>(stored)
+                .unwrap()
+                .batch
+                .is_none()
+        );
     }
     #[test]
     fn text_alone_does_not_claim_identity_and_other_segments_do_not_leak() {

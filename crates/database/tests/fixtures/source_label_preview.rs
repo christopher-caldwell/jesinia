@@ -2,6 +2,9 @@ use super::*;
 use jesinia_application::source_labels::*;
 use jesinia_domain::source_labels::SourceLabelTarget;
 
+#[path = "source_label_apply.rs"]
+mod source_label_apply;
+
 #[tokio::test]
 async fn a_source_label_preview_writes_nothing_and_notices_restored_records() {
     let library = Library::new().await;
@@ -12,7 +15,11 @@ async fn a_source_label_preview_writes_nothing_and_notices_restored_records() {
         Arc::new(Probe::default()),
         None,
     );
-    let service = SourceLabelService::new(library.store.clone(), library.store.clone());
+    let service = SourceLabelService::new(
+        library.store.clone(),
+        library.store.clone(),
+        library.store.clone(),
+    );
     let request = |seed: &Seed| PreviewSourceLabelInput {
         recording_id: seed.id.clone(),
         track_id: seed.track.clone(),

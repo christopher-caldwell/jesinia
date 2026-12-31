@@ -1464,6 +1464,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                         replacement_text: Some("Corrected original".into()),
                         action: "unknown".into(),
                         created_at: jesinia_application::now(),
+                        batch: None,
                     },
                     0
                 )
@@ -1972,6 +1973,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                             replacement_text: (sequence > 0)
                                 .then(|| format!("Retained revision {sequence}")),
                             created_at: jesinia_application::now(),
+                            batch: None,
                         },
                         sequence
                     )
@@ -1990,6 +1992,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                             action: action.into(),
                             replacement_text: (sequence == 0).then(|| "Undone wording".into()),
                             created_at: jesinia_application::now(),
+                            batch: None,
                         },
                         sequence
                     )
@@ -2008,6 +2011,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                             action: "text".into(),
                             replacement_text: Some("Other saved edit".into()),
                             created_at: jesinia_application::now(),
+                            batch: None,
                         },
                         0
                     )
@@ -2274,6 +2278,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                         replacement_text: Some("Corrected original".into()),
                         action: "text".into(),
                         created_at: jesinia_application::now(),
+                        batch: None,
                     },
                     1
                 )

@@ -1,6 +1,8 @@
-//! Read-only preview of labeling one source of one recording. Nothing is saved,
-//! and no voice example is read or created.
-use crate::speakers::SpeakerQueries;
+//! Labeling one source of one recording: a read-only preview, then a confirmed
+//! apply and batch undo. No voice example is read or created.
+use crate::speakers::{
+    EnrollmentTransactions, RecordingEnrollmentStore, ReviewedCorrectionStore, SpeakerQueries,
+};
 use crate::{LibraryQueries, PersistenceError, RecordingDetail};
 use jesinia_domain::source_labels::{
     SkipReason, SourceLabelSelection, SourceLabelTarget, SourceTurn, TimeException, select_turns,
@@ -11,6 +13,9 @@ use jesinia_domain::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+mod apply;
+pub use apply::*;
 
 /// The turns the reviewer chose to label. There is no default scope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,11 +54,26 @@ operation_error!(PreviewSourceLabelError,sources{Persistence:PersistenceError=>"
 pub struct SourceLabelService {
     library: Arc<dyn LibraryQueries>,
     speakers: Arc<dyn SpeakerQueries>,
+    writer: Arc<dyn apply::SourceLabelWriter>,
 }
 
 impl SourceLabelService {
-    pub fn new(library: Arc<dyn LibraryQueries>, speakers: Arc<dyn SpeakerQueries>) -> Self {
-        Self { library, speakers }
+    pub fn new<E>(
+        library: Arc<dyn LibraryQueries>,
+        speakers: Arc<dyn SpeakerQueries>,
+        writer: Arc<E>,
+    ) -> Self
+    where
+        E: EnrollmentTransactions
+            + RecordingEnrollmentStore<E::Unit>
+            + ReviewedCorrectionStore<E::Unit>
+            + 'static,
+    {
+        Self {
+            library,
+            speakers,
+            writer,
+        }
     }
 
     pub async fn preview(
@@ -67,6 +87,44 @@ impl SourceLabelService {
             .ok_or_else(|| PreviewSourceLabelError::NotFound(input.recording_id.clone()))?;
         let profiles = self.speakers.profiles().await?;
         preview_records(&detail, &profiles, input)
+    }
+
+    /// Save a previewed person label. The preview is repeated on the writer.
+    pub async fn apply(
+        &self,
+        input: ApplySourceLabelInput,
+    ) -> Result<SourceLabelBatch, ApplySourceLabelError> {
+        if !input.confirmed {
+            return Err(ApplySourceLabelError::ConfirmationRequired(
+                "Confirm the previewed turns before labeling them".into(),
+            ));
+        }
+        self.writer.apply_checked(input).await
+    }
+
+    pub async fn review_undo(
+        &self,
+        recording_id: &str,
+        batch_id: &str,
+    ) -> Result<SourceLabelUndoReview, ReviewSourceLabelUndoError> {
+        let detail = self
+            .library
+            .detail(recording_id)
+            .await?
+            .ok_or_else(|| ReviewSourceLabelUndoError::NotFound(recording_id.into()))?;
+        apply::undo_review(&detail, batch_id)
+    }
+
+    pub async fn undo(
+        &self,
+        input: UndoSourceLabelInput,
+    ) -> Result<SourceLabelBatch, UndoSourceLabelError> {
+        if !input.confirmed {
+            return Err(UndoSourceLabelError::ConfirmationRequired(
+                "Confirm the turns before undoing their label".into(),
+            ));
+        }
+        self.writer.undo_checked(input).await
     }
 }
 

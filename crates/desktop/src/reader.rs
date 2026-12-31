@@ -157,6 +157,7 @@ mod tests {
             replacement_text: Some("Corrected wording".into()),
             action: "text".into(),
             created_at: "fixture".into(),
+            batch: None,
         }];
         let prepared = Document::new(raw.clone());
         assert_eq!(&*prepared.matching("CORRECTED"), &[0]);
@@ -170,6 +171,7 @@ mod tests {
             replacement_text: None,
             action: "undo".into(),
             created_at: "fixture".into(),
+            batch: None,
         });
         let refreshed = Document::new(raw);
         assert_eq!(&*refreshed.matching("original"), &[0]);

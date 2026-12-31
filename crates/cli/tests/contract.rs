@@ -2186,6 +2186,7 @@ async fn conversation_playback_imports_read_only_and_sends_aligned_audio_offline
                     replacement_text: None,
                     action: "unknown".into(),
                     created_at: jesinia_application::now(),
+                    batch: None,
                 },
                 0
             )

@@ -121,6 +121,7 @@ async fn scoped_inventory_counts_replaced_and_derived_content_without_projecting
                     replacement_text: text.map(str::to_owned),
                     action: action.into(),
                     created_at: THEN.into(),
+                    batch: None,
                 },
                 match id {
                     "c1" => 0,
@@ -309,6 +310,7 @@ async fn legacy_snapshot_and_bounded_members_remain_distinct_from_external_inspe
                 replacement_text: Some("beyond cap needle".into()),
                 action: "text".into(),
                 created_at: THEN.into(),
+                batch: None,
             },
             0,
         )

@@ -126,6 +126,7 @@ async fn imported_retranscription_and_bounded_source_keep_title_corrections_sear
                 replacement_text: Some("Kept correction".into()),
                 action: "text".into(),
                 created_at: "now".into(),
+                batch: None,
             },
             0,
         )
@@ -292,6 +293,7 @@ async fn changed_selection_stages_late_output_and_invalid_preflight_leaves_slot_
                 replacement_text: Some("Edit made during inference".into()),
                 action: "text".into(),
                 created_at: "now".into(),
+                batch: None,
             },
             0,
         )

@@ -116,6 +116,7 @@ async fn unmarked_completion_retains_evidence_without_replacing_import_or_correc
             replacement_text: Some("Human correction".into()),
             action: "assign".into(),
             created_at: "now".into(),
+            batch: None,
         },
         0,
     )
@@ -211,6 +212,7 @@ async fn concurrent_corrections_compare_and_append() {
         replacement_text: Some("one".into()),
         action: "text".into(),
         created_at: "now".into(),
+        batch: None,
     };
     let mut other = c.clone();
     other.id = "b".into();
@@ -2933,6 +2935,7 @@ async fn storage_preview_only_admits_old_owned_completed_scratch_without_losing_
                         replacement_text: Some("Human correction".into()),
                         action: "text".into(),
                         created_at: "fixture".into(),
+                        batch: None,
                     },
                     0,
                 )
@@ -3505,6 +3508,7 @@ async fn regression_library_search_must_find_corrected_current_text() {
             replacement_text: Some("zebra-corrected-token".into()),
             action: "text".into(),
             created_at: "now".into(),
+            batch: None,
         },
         0,
     )
@@ -3923,6 +3927,7 @@ async fn coordinated_transcription_publishes_all_sources_together_and_search_ign
             replacement_text: Some("changed unique text".into()),
             action: "text".into(),
             created_at: "now".into(),
+            batch: None,
         },
         0,
     )
@@ -3937,6 +3942,7 @@ async fn coordinated_transcription_publishes_all_sources_together_and_search_ign
             replacement_text: None,
             action: "undo".into(),
             created_at: "now".into(),
+            batch: None,
         },
         1,
     )

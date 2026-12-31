@@ -558,6 +558,7 @@ async fn native_lifecycle_releases_exact_tracks_and_preserves_transcript_and_tom
                 profile_id: None,
                 action: "text".into(),
                 created_at: THEN.into(),
+                batch: None,
             },
             0,
         )

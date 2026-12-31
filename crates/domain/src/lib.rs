@@ -224,6 +224,15 @@ pub struct VoiceExample {
     pub vector: Vec<f32>,
     pub verified_at: String,
 }
+/// Corrections saved together by one reviewed action, so they can be undone
+/// together. It lives inside each correction and is deleted with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorrectionBatch {
+    pub id: String,
+    /// How many corrections the action saved.
+    pub size: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Correction {
     pub id: String,
@@ -232,6 +241,8 @@ pub struct Correction {
     pub replacement_text: Option<String>,
     pub action: String,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<CorrectionBatch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

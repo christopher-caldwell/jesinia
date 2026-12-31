@@ -476,6 +476,7 @@ async fn actual_recording_writers_and_automatic_claims_observe_the_fence() {
         replacement_text: Some("a delayed synthetic correction".into()),
         action: "text".into(),
         created_at: THEN.into(),
+        batch: None,
     };
     let receipt = prepared(worker.prepare_execution(start(&intent)).await.unwrap());
     rejected(library.store.start(&new_run(&recording)).await);
@@ -1028,6 +1029,7 @@ async fn delete_transcript_refuses_a_new_file_link_and_allows_fresh_explicit_pro
                 replacement_text: Some("stale original correction".into()),
                 action: "text".into(),
                 created_at: THEN.into(),
+                batch: None,
             },
             0,
         )

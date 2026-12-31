@@ -291,6 +291,7 @@ async fn fresh_policy_references_and_missing_sources_block_stale_reviews() {
                             replacement_text: Some("Explicit user correction".into()),
                             action: "edit".into(),
                             created_at: "now".into(),
+                            batch: None,
                         },
                         0,
                     )

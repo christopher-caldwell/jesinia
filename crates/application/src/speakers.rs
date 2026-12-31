@@ -5,7 +5,7 @@ use crate::recording_work::{RecordingWorkAdmission, RecordingWorkError, Recordin
 mod enrollment;
 pub use enrollment::*;
 mod suggestion_decision;
-pub use suggestion_decision::SuggestionDecisionStore;
+pub use suggestion_decision::{ReviewedCorrectionStore, SuggestionDecisionStore};
 
 use jesinia_domain::recognition::{
     IdentityDecision, MatchPolicy, ReferenceScoring, suggest_with_scoring,
@@ -335,6 +335,7 @@ impl SpeakerService {
             },
             action: action.into(),
             created_at: now(),
+            batch: None,
         };
         if !self.writes.correct(&c, previous.len()).await? {
             return Err(CorrectSegmentError::Conflict(
@@ -372,6 +373,7 @@ impl SpeakerService {
             replacement_text: prior.and_then(|x| x.replacement_text.clone()),
             action: "undo".into(),
             created_at: now(),
+            batch: None,
         };
         if !self.writes.correct(&c, history.len()).await? {
             return Err(UndoCorrectionError::Conflict(

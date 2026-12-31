@@ -1,33 +1,36 @@
 //! Suggestion decisions checked and saved by one writer.
 use super::*;
-use jesinia_domain::corrections::{CorrectionEventState, CorrectionHistory};
+
+/// What every reviewed decision reads and appends on its exclusive unit.
+#[async_trait]
+pub trait ReviewedCorrectionStore<U: EnrollmentUnit>: Send + Sync {
+    async fn held_profiles(&self, unit: &mut U) -> Result<Vec<SpeakerProfile>, PersistenceError>;
+
+    /// False when the segment has a different number of corrections.
+    async fn insert_held_correction(
+        &self,
+        unit: &mut U,
+        correction: &Correction,
+        expected_revision: usize,
+    ) -> Result<bool, PersistenceError>;
+}
 
 /// Suggestion records read and appended through the same exclusive unit that
 /// guards enrollment, so a decision cannot rest on records another writer is
 /// changing.
 #[async_trait]
-pub trait SuggestionDecisionStore<U: EnrollmentUnit>: Send + Sync {
+pub trait SuggestionDecisionStore<U: EnrollmentUnit>: ReviewedCorrectionStore<U> {
     async fn held_suggestion(
         &self,
         unit: &mut U,
         id: &str,
     ) -> Result<Option<SpeakerSuggestion>, PersistenceError>;
 
-    async fn held_profiles(&self, unit: &mut U) -> Result<Vec<SpeakerProfile>, PersistenceError>;
-
     /// False when the suggestion has a different number of decisions.
     async fn insert_resolution(
         &self,
         unit: &mut U,
         resolution: &SuggestionResolution,
-        expected_revision: usize,
-    ) -> Result<bool, PersistenceError>;
-
-    /// False when the segment has a different number of corrections.
-    async fn insert_suggestion_correction(
-        &self,
-        unit: &mut U,
-        correction: &Correction,
         expected_revision: usize,
     ) -> Result<bool, PersistenceError>;
 }
@@ -81,7 +84,7 @@ where
         }
         if let Some((correction, expected)) = &decision.correction
             && !self
-                .insert_suggestion_correction(&mut unit, correction, *expected)
+                .insert_held_correction(&mut unit, correction, *expected)
                 .await?
         {
             return Err(changed());
@@ -173,6 +176,7 @@ fn decide(
                 replacement_text: history.last().and_then(|c| c.replacement_text.clone()),
                 action: "assign".into(),
                 created_at: now(),
+                batch: None,
             },
             history.len(),
         ));
@@ -188,18 +192,15 @@ fn decide(
                     "The comparison segment is no longer covered in Current".into(),
                 ));
             }
-            let history: Vec<_> = detail
+            // Newest surviving edits first. Later edits that were undone no
+            // longer cover the suggestion's correction.
+            let history_len = detail
                 .corrections
                 .iter()
                 .filter(|correction| &correction.segment_id == segment_id)
-                .collect();
-            // Newest surviving edits first. Later edits that were undone no
-            // longer cover the suggestion's correction.
-            let mut scan = CorrectionHistory::default();
-            let mut active = history
-                .iter()
-                .rev()
-                .filter(|event| scan.visit(event) == CorrectionEventState::Kept);
+                .count();
+            let mut active =
+                jesinia_domain::corrections::surviving(segment_id, &detail.corrections);
             if active.next().map(|c| &c.id) != Some(correction_id) {
                 return Err(ResolveSuggestionError::Conflict(
                     "newer transcript corrections exist; inspect and undo those first".into(),
@@ -214,8 +215,9 @@ fn decide(
                     replacement_text: prior.and_then(|c| c.replacement_text.clone()),
                     action: "undo".into(),
                     created_at: now(),
+                    batch: None,
                 },
-                history.len(),
+                history_len,
             ));
         }
     }
