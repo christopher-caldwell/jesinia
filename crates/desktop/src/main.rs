@@ -1256,8 +1256,7 @@ impl Render for Workbench {
                 {
                     return;
                 }
-                this.return_person_focus(window, cx);
-                this.person_form = None;
+                this.dismiss_person_form(window, cx);
                 this.confirm_action = None;
                 if this.area == Area::Library
                     && this.recording_tab == library::RecordingTab::Transcript

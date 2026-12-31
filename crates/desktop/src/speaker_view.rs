@@ -199,6 +199,13 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Asking again for the rename already open keeps its draft and selection.
+        if matches!((&self.person_form, &form), (Some(PersonForm::Rename(open)), PersonForm::Rename(id)) if open == id)
+        {
+            self.person_name.focus_handle(cx).focus(window, cx);
+            cx.notify();
+            return;
+        }
         let name = match &form {
             PersonForm::Add => String::new(),
             PersonForm::Rename(id) => self
@@ -215,6 +222,17 @@ impl Workbench {
             input.select_all(window, cx);
         });
         cx.notify();
+    }
+
+    /// Escape abandons only a form that is on screen. Elsewhere it waits.
+    pub(super) fn dismiss_person_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.area != Area::Speakers {
+            return;
+        }
+        if self.person_name.focus_handle(cx).is_focused(window) {
+            self.return_person_focus(window, cx);
+        }
+        self.person_form = None;
     }
 
     /// Returns focus to Rename when a rename is abandoned.

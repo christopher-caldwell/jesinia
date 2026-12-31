@@ -1214,3 +1214,82 @@ fn rename_selects_the_name_once_and_keeps_the_draft_until_cancelled() {
     press(&mut app.visual, "escape");
     assert!(!open_form());
 }
+
+#[test]
+fn an_open_rename_survives_another_click_and_escape_elsewhere() {
+    let mut app = open(&["a"]);
+    add_transcribed(&app, "long");
+    app.update(|view, cx| view.open_recording("long".into(), cx));
+    app.settle();
+    app.go(Area::Speakers);
+    let view = app.view.clone();
+    // Selected text, draft, and whether the field and Rename hold focus.
+    let state = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| {
+            let view = view.read(cx);
+            let input = view.person_name.read(cx);
+            let value = input.value().to_string();
+            (
+                value[input.selected_range()].to_owned(),
+                value,
+                view.person_name.focus_handle(cx).is_focused(window),
+                view.person_rename_focus.is_focused(window),
+            )
+        })
+    };
+    let open_form = |cx: &TestAppContext| cx.update(|cx| view.read(cx).person_form.is_some());
+    let kept = ("t".to_owned(), "Draft".to_owned(), true, false);
+
+    click(&mut app.visual, "rename-person");
+    app.visual.simulate_input("Draft");
+    press(&mut app.visual, "shift-left");
+    assert_eq!(state(&mut app.visual), kept);
+    click(&mut app.visual, "rename-person");
+    assert_eq!(state(&mut app.visual), kept);
+
+    // Escape in Library Find clears the search and nothing else.
+    app.go(Area::Library);
+    app.visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.transcript_find.update(cx, |input, cx| {
+                input.set_value("words", window, cx);
+                input.focus(window, cx);
+            });
+            view.transcript_query = "words".into();
+            cx.notify();
+        })
+    });
+    press(&mut app.visual, "escape");
+    app.cx
+        .update(|cx| assert!(view.read(cx).transcript_query.is_empty()));
+    assert!(open_form(&app.cx));
+    assert!(!state(&mut app.visual).3);
+    app.go(Area::Settings(crate::SettingsTab::Dictation));
+    press(&mut app.visual, "escape");
+    assert!(open_form(&app.cx));
+    assert!(!state(&mut app.visual).3);
+
+    // Returning shows the same draft, and Rename goes back into it.
+    app.go(Area::Speakers);
+    click(&mut app.visual, "rename-person");
+    assert_eq!(state(&mut app.visual), kept);
+
+    // Escape from another field on this page cancels without taking its focus.
+    app.visual.update(|window, cx| {
+        let start = view.read(cx).start.clone();
+        start.update(cx, |input, cx| input.focus(window, cx));
+    });
+    press(&mut app.visual, "escape");
+    assert!(!open_form(&app.cx));
+    assert!(!state(&mut app.visual).3);
+
+    // A cancelled draft does not come back.
+    click(&mut app.visual, "rename-person");
+    assert_eq!(
+        state(&mut app.visual),
+        ("Synthetic a".into(), "Synthetic a".into(), true, false)
+    );
+    press(&mut app.visual, "escape");
+    assert!(!open_form(&app.cx));
+    assert!(state(&mut app.visual).3);
+}
