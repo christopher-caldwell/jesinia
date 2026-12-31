@@ -107,6 +107,18 @@ pub struct RematchReport {
 }
 operation_error!(RematchError,sources{Persistence:PersistenceError=>"persistence",Model:CapabilityError=>"model",Admission:RecordingAdmissionError=>"recording_admission",RecordingWork:RecordingWorkError=>"recording_work_ownership",Invalid:ValidationError=>"invalid_input"},values{NotFound=>"not_found",ModelUnavailable=>"model_unavailable",EmbeddingFailed=>"embedding_failed",EmbeddingMismatch=>"embedding_mismatch",Cancelled=>"cancelled",Conflict=>"conflict"});
 
+/// The ports a pass reads through. None of them can transcribe or write.
+pub struct RematchDependencies {
+    pub library: Arc<dyn LibraryQueries>,
+    pub speakers: Arc<dyn SpeakerQueries>,
+    pub embeddings: Arc<dyn VoiceEmbeddings>,
+    pub models: Arc<dyn LocalModels>,
+    pub ownership: Arc<dyn RecordingWorkOwnership>,
+    pub work: Arc<dyn RecordingWorkQueries>,
+    pub files: Arc<dyn AudioFileIdentityReader>,
+    pub history: Arc<dyn RematchHistoryQueries>,
+}
+
 #[derive(Clone)]
 pub struct RematchService {
     library: Arc<dyn LibraryQueries>,
@@ -198,16 +210,17 @@ fn changed() -> RematchError {
 }
 
 impl RematchService {
-    pub fn new(
-        library: Arc<dyn LibraryQueries>,
-        speakers: Arc<dyn SpeakerQueries>,
-        embeddings: Arc<dyn VoiceEmbeddings>,
-        models: Arc<dyn LocalModels>,
-        ownership: Arc<dyn RecordingWorkOwnership>,
-        work: Arc<dyn RecordingWorkQueries>,
-        files: Arc<dyn AudioFileIdentityReader>,
-        history: Arc<dyn RematchHistoryQueries>,
-    ) -> Self {
+    pub fn new(dependencies: RematchDependencies) -> Self {
+        let RematchDependencies {
+            library,
+            speakers,
+            embeddings,
+            models,
+            ownership,
+            work,
+            files,
+            history,
+        } = dependencies;
         Self {
             library,
             speakers,

@@ -1623,4 +1623,4 @@ Eight integration tests with SQLite and synthetic vectors passed. They cover a f
 
 Backend only: migration 0031, the checked save and load, with no screen, command or decision writes. Version 0030 is left for other work.
 
-Database tests with synthetic vectors are written for two passes across a reopen, retries, stale and failed saves, removing a person, and transcript and recording deletion. They have only been formatted. The new queries have no prepared `.sqlx` data, so none of this has been compiled or run.
+Database tests with synthetic vectors are written for two passes across a reopen, retries, stale and failed saves, removing a person, and transcript and recording deletion. On `4b0339c`, with schema version 30 present, 17 focused integration tests passed. Workspace Clippy then failed on the argument count of `RematchService::new`. Its ports are now passed as one named struct; that change has only been formatted, and Clippy is pending.

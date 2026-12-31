@@ -3551,16 +3551,18 @@ async fn verified(f: &Fixture, id: &str, recording: &str, track: &str, domain: &
 }
 fn rematch_service(f: &Fixture, voices: Arc<Voices>) -> RematchService {
     let db = f.tmp.path().join("db");
-    RematchService::new(
-        f.store.clone(),
-        f.store.clone(),
-        voices,
-        f.models.clone(),
-        Arc::new(jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(&db)),
-        f.store.clone(),
-        Arc::new(LocalAudioIdentity),
-        f.store.clone(),
-    )
+    RematchService::new(RematchDependencies {
+        library: f.store.clone(),
+        speakers: f.store.clone(),
+        embeddings: voices,
+        models: f.models.clone(),
+        ownership: Arc::new(
+            jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(&db),
+        ),
+        work: f.store.clone(),
+        files: Arc::new(LocalAudioIdentity),
+        history: f.store.clone(),
+    })
 }
 fn rematch_speakers(f: &Fixture) -> SpeakerService {
     let db = f.tmp.path().join("db");
