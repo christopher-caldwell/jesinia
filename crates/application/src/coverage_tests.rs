@@ -468,3 +468,32 @@ async fn segment_playback_explains_absent_audio_and_unresolved_timing_before_out
     ));
     assert!(spy.0.lock().unwrap().is_empty());
 }
+
+#[test]
+fn segment_bounds_stop_at_the_source_end_only_for_rounding_overrun() {
+    let detail = playback_detail(
+        json!([playback_track(
+            "mic",
+            "microphone",
+            Some(1000),
+            true,
+            "mic.synthetic",
+            json!({})
+        )]),
+        json!([
+            playback_segment(
+                "rounded",
+                Some("mic"),
+                json!(10000),
+                json!(11100),
+                json!({})
+            ),
+            playback_segment("beyond", Some("mic"), json!(10000), json!(11101), json!({})),
+            playback_segment("after", Some("mic"), json!(11000), json!(11050), json!({}))
+        ]),
+    );
+    let bounds = |index: usize| segment_source_bounds(&detail.segments[index], &detail.tracks[0]);
+    assert_eq!(bounds(0), Ok((9000, 10000)));
+    assert!(bounds(1).is_err());
+    assert!(bounds(2).is_err());
+}

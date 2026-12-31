@@ -38,6 +38,18 @@ impl SegmentPlayback {
 }
 
 impl Workbench {
+    pub(super) fn segment_playback_label(&self, recording: &str, segment: &str) -> &'static str {
+        match self
+            .segment_playback
+            .as_ref()
+            .filter(|state| state.matches(recording, segment))
+        {
+            Some(state) if state.completed() => "Replay",
+            Some(_) if self.playback_abort.is_some() => "Stop",
+            _ => "Play",
+        }
+    }
+
     /// One inline Play / Replay / Stop action for a segment's original source.
     /// Callers choose the element id so editing and later review can keep
     /// distinct testable controls while sharing exact availability and state.
@@ -50,23 +62,17 @@ impl Workbench {
     ) -> Stateful<Div> {
         let recording = detail.recording.id.clone();
         let segment_id = segment.id.clone();
-        let state = self
-            .segment_playback
-            .as_ref()
-            .filter(|state| state.matches(&recording, &segment_id));
-        let playing = self.playback_abort.is_some() && state.is_some_and(|state| !state.completed);
-        let replay = state.is_some_and(|state| state.completed());
+        let label = self.segment_playback_label(&recording, &segment_id);
+        let playing = label == "Stop";
         let blocker = if playing {
             None
         } else {
             Self::segment_playback_blocker(detail, segment)
         };
-        let (label, accessibility_label) = if playing {
-            ("Stop", "Stop playing segment")
-        } else if replay {
-            ("Replay", "Replay segment from its original source")
-        } else {
-            ("Play", "Play segment from its original source")
+        let accessibility_label = match label {
+            "Stop" => "Stop playing segment",
+            "Replay" => "Replay segment from its original source",
+            _ => "Play segment from its original source",
         };
         let play_recording = recording.clone();
         let play_segment = segment_id;

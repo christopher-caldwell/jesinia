@@ -7,7 +7,7 @@ use std::{
     process::Stdio,
     time::{Duration, UNIX_EPOCH},
 };
-use tokio::process::Command;
+use tokio::{process::Command, sync::oneshot};
 
 mod conversation;
 mod screening;
@@ -217,8 +217,8 @@ pub async fn decode(
     Ok(samples)
 }
 
-/// Owns only a newly generated playback WAV. Cancellation must not leave decoded
-/// private audio behind. The blocking writer returns ownership to the async task.
+/// Owns only a newly generated file for `play_from`'s fallback. Cancellation must
+/// not leave decoded private audio behind.
 struct PlaybackScratch(std::path::PathBuf);
 impl Drop for PlaybackScratch {
     fn drop(&mut self) {
@@ -253,7 +253,13 @@ impl LocalPlayback {
         Ok(status.success())
     }
 }
+/// Exit status of the native helper when AVFoundation cannot open a source.
+/// Nothing has been heard, so the interval can be decoded and streamed instead.
+const NATIVE_UNREADABLE: i32 = 3;
+
 impl LocalPlayback {
+    /// Play `[start_ms, start_ms + duration_ms)` of one original source, stopping
+    /// at the source's own end if that comes first. No audio file is written.
     async fn play_interval(
         &self,
         track: &AudioTrack,
@@ -263,53 +269,66 @@ impl LocalPlayback {
             std::sync::Arc<dyn jesinia_application::recording_work::RecordingWorkLease>,
         >,
     ) -> Result<(), CapabilityError> {
-        let _output = self.output.lock().await;
-        let playback_lease = crate::storage::playback_access(self.root.clone()).await?;
-        let samples = decode(track, start_ms, duration_ms).await?;
-        let path = self
-            .root
-            .join(format!("{}.wav", jesinia_application::new_id()));
-        let (scratch, _playback_lease, _recording_lease) = tokio::task::spawn_blocking(move || {
-            // Return the scratch owner before the lease so abandoned results
-            // remove the scratch before releasing recording ownership.
-            let scratch = PlaybackScratch(path);
-            let mut w = hound::WavWriter::create(
-                &scratch.0,
-                hound::WavSpec {
-                    channels: 1,
-                    sample_rate: 16000,
-                    bits_per_sample: 32,
-                    sample_format: hound::SampleFormat::Float,
-                },
-            )
-            .map_err(CapabilityError::new)?;
-            for s in samples {
-                w.write_sample(s).map_err(CapabilityError::new)?;
+        if start_ms < 0 || duration_ms <= 0 || duration_ms > 7_200_000 {
+            return Err(CapabilityError::message(
+                "invalid playback interval (maximum 2 hours)",
+            ));
+        }
+        let player = self.clone();
+        let track = track.clone();
+        let (mut waiter, cancel) = oneshot::channel::<()>();
+        // Dropping the requester signals the worker. It keeps the output lock
+        // and both leases until its processes have been stopped and reaped.
+        let result = tokio::spawn(async move {
+            let _recording_lease = recording_lease;
+            let _output = tokio::select! {
+                _ = waiter.closed() => return Ok(()),
+                output = player.output.lock() => output,
+            };
+            let _lease = crate::storage::playback_access(player.root.clone()).await?;
+            validate_source(&track)?;
+            if waiter.is_closed() {
+                return Ok(());
             }
-            w.finalize().map_err(CapabilityError::new)?;
-            Ok::<_, CapabilityError>((scratch, playback_lease, recording_lease))
+            let limit = Duration::from_secs(35)
+                .max(Duration::from_millis(duration_ms as u64) + Duration::from_secs(10));
+            let mut native = Command::new(&player.native_player)
+                .arg("play-interval")
+                .arg(&track.path)
+                .arg(start_ms.to_string())
+                .arg(duration_ms.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(CapabilityError::new)?;
+            let status = tokio::select! {
+                _ = waiter.closed() => None,
+                status = tokio::time::timeout(limit, native.wait()) => Some(status),
+            };
+            // Stops and reaps an interrupted or stalled helper.
+            let _ = native.kill().await;
+            let Some(status) = status else {
+                return Ok(());
+            };
+            let status = status
+                .map_err(CapabilityError::new)?
+                .map_err(CapabilityError::new)?;
+            match status.code() {
+                Some(0) => Ok(()),
+                Some(NATIVE_UNREADABLE) => {
+                    player
+                        .pipe_interval(&track.path, start_ms, duration_ms, limit, &mut waiter)
+                        .await
+                }
+                _ => Err(CapabilityError::message("audio playback failed")),
+            }
         })
         .await
-        .map_err(CapabilityError::new)??;
-        let playback_timeout = Duration::from_secs(35).max(
-            Duration::from_millis(duration_ms.max(0) as u64).saturating_add(Duration::from_secs(5)),
-        );
-        let result = tokio::time::timeout(
-            playback_timeout,
-            Command::new("/usr/bin/afplay")
-                .arg(&scratch.0)
-                .kill_on_drop(true)
-                .status(),
-        )
-        .await;
-        drop(scratch);
-        let status = result
-            .map_err(CapabilityError::new)?
-            .map_err(CapabilityError::new)?;
-        if !status.success() {
-            return Err(CapabilityError::message("audio playback failed"));
-        }
-        Ok(())
+        .map_err(CapabilityError::new)?;
+        drop(cancel);
+        result
     }
 }
 
@@ -718,6 +737,211 @@ mod decoder_tests {
         eprintln!(
             "PCM_PROBE {}",
             json!({"mode":mode,"samples":samples,"wall_seconds":started.elapsed().as_secs_f64()})
+        );
+    }
+}
+
+/// Synthetic checks of the native playback boundary. A script stands in for the
+/// helper, so these cover what it is asked to play and process lifetime, not sound.
+#[cfg(test)]
+mod interval_tests {
+    use super::*;
+    use jesinia_application::{AudioPlayback, recording_work::*};
+    use std::{os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc};
+
+    struct Lease;
+    #[async_trait::async_trait]
+    impl RecordingWorkLease for Lease {
+        async fn verify(&self) -> Result<(), RecordingWorkError> {
+            Ok(())
+        }
+    }
+
+    struct Fixture {
+        tmp: tempfile::TempDir,
+        player: LocalPlayback,
+        track: AudioTrack,
+    }
+
+    /// One second of synthetic 16kHz audio and a helper with the given body.
+    fn fixture(body: &str) -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source.wav");
+        let mut wav = hound::WavWriter::create(
+            &source,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 16000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for i in 0..16000 {
+            wav.write_sample((i % 100 * 100) as i16).unwrap();
+        }
+        wav.finalize().unwrap();
+        let helper = tmp.path().join("helper");
+        std::fs::write(
+            &helper,
+            format!("#!/bin/sh\nhere=$(dirname \"$0\")\n{body}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let track = AudioTrack {
+            id: "source".into(),
+            recording_id: "fixture".into(),
+            kind: jesinia_domain::TrackKind::Microphone,
+            path: source.to_string_lossy().into(),
+            start_offset_ms: Some(1250),
+            sample_rate: Some(16000),
+            duration_ms: Some(1000),
+            available: true,
+            size_bytes: Some(std::fs::metadata(&source).unwrap().len()),
+            modified_unix_ms: None,
+            provenance: json!({}),
+        };
+        let player = LocalPlayback::new(tmp.path().join("library"), helper);
+        Fixture { tmp, player, track }
+    }
+
+    fn audio_files(root: &Path) -> Vec<PathBuf> {
+        let mut found = vec![];
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                found.extend(audio_files(&path));
+            } else if path
+                .extension()
+                .is_some_and(|e| ["wav", "m4a", "caf"].iter().any(|kind| e == *kind))
+            {
+                found.push(path);
+            }
+        }
+        found
+    }
+
+    async fn wait_until(ready: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if ready() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out");
+    }
+
+    fn running(pid_file: &Path) -> bool {
+        let pid = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse::<libc::pid_t>()
+            .unwrap();
+        // Signal zero only asks whether this fixture's own helper still exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[tokio::test]
+    async fn helper_receives_the_original_source_and_exact_interval() {
+        let f = fixture(r#"printf '%s\n' "$@" >> "$here/calls""#);
+        let original = std::fs::read(&f.track.path).unwrap();
+        // The offset places the source in the meeting; it never shifts the file position.
+        f.player.play(&f.track, 250, 500).await.unwrap();
+        f.player.play(&f.track, 250, 500).await.unwrap();
+        let call = format!("play-interval\n{}\n250\n500\n", f.track.path);
+        assert_eq!(
+            std::fs::read_to_string(f.tmp.path().join("calls")).unwrap(),
+            call.repeat(2)
+        );
+        assert_eq!(audio_files(f.tmp.path()), [PathBuf::from(&f.track.path)]);
+        assert_eq!(std::fs::read(&f.track.path).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn changed_source_bad_bounds_and_helper_failure_do_not_fall_back() {
+        let mut f = fixture(r#"echo "$1" >> "$here/calls"; exit 1"#);
+        assert!(f.player.play(&f.track, -1, 500).await.is_err());
+        assert!(f.player.play(&f.track, 0, 0).await.is_err());
+        assert!(!f.tmp.path().join("calls").exists());
+        assert!(f.player.play(&f.track, 0, 500).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(f.tmp.path().join("calls")).unwrap(),
+            "play-interval\n"
+        );
+        f.track.size_bytes = Some(1);
+        assert!(f.player.play(&f.track, 0, 500).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(f.tmp.path().join("calls")).unwrap(),
+            "play-interval\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_source_streams_only_the_interval_without_a_file() {
+        let f = fixture(
+            r#"test "$1" = play-interval && exit 3
+test "$1" = play-pcm || exit 1
+cat > "$here/heard.pcm""#,
+        );
+        let heard = || {
+            std::fs::metadata(f.tmp.path().join("heard.pcm"))
+                .unwrap()
+                .len()
+                / 4
+        };
+        f.player.play(&f.track, 500, 250).await.unwrap();
+        // 250ms at the device's 48kHz.
+        assert!(heard().abs_diff(12_000) <= 48, "{}", heard());
+        // The source's end stops a longer request.
+        f.player.play(&f.track, 900, 5_000).await.unwrap();
+        assert!(heard().abs_diff(4_800) <= 48, "{}", heard());
+        assert!(f.player.play(&f.track, 2_000, 250).await.is_err());
+        assert_eq!(audio_files(f.tmp.path()), [PathBuf::from(&f.track.path)]);
+    }
+
+    #[tokio::test]
+    async fn interruption_reaps_the_helper_before_releasing_the_lease() {
+        let f = fixture(
+            r#"if [ -e "$here/pid" ]; then exit 0; fi
+echo $$ > "$here/pid.partial"; mv "$here/pid.partial" "$here/pid"
+exec /bin/sleep 30"#,
+        );
+        let lease = Arc::new(Lease);
+        let playing = tokio::spawn({
+            let (player, track, lease) = (f.player.clone(), f.track.clone(), lease.clone());
+            async move { player.play_voice_clip(&track, 0, 500, lease).await }
+        });
+        let pid = f.tmp.path().join("pid");
+        wait_until(|| pid.exists()).await;
+        assert_eq!(Arc::strong_count(&lease), 2);
+        playing.abort();
+        wait_until(|| Arc::strong_count(&lease) == 1).await;
+        assert!(!running(&pid));
+        // The output is free for the next request.
+        tokio::time::timeout(Duration::from_secs(5), f.player.play(&f.track, 0, 500))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// Runs the real helper's offline renderer. No audio device or personal audio.
+    #[tokio::test]
+    #[ignore = "requires scripts/build-native and JESINIA_NATIVE_BRIDGE"]
+    async fn native_interval_renders_only_the_requested_frames() {
+        let bridge = std::env::var_os("JESINIA_NATIVE_BRIDGE").expect("built helper");
+        let tmp = tempfile::tempdir().unwrap();
+        let output = Command::new(bridge)
+            .arg("playback-self-test")
+            .arg(tmp.path())
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            report,
+            json!({"first_frame":4000,"frame_count":4000,"tail_frame_count":1600,
+                "rendered_inside":4000,"rendered_outside":0})
         );
     }
 }

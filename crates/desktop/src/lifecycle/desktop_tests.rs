@@ -121,6 +121,10 @@ case "$1" in
             echo '{"microphone_status":3,"accessibility":true,"input_monitoring":true}'
         fi
         ;;
+    play-interval)
+        echo "$2 $3 $4" >> "$root/interval-plays"
+        while [ -e "$root/hold-playback" ]; do /bin/sleep 0.02; done
+        ;;
     hotkeys-silent)
         test "$3" = fixture-mic
         echo start >> "$root/silent-listeners"

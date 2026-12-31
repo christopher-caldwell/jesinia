@@ -1258,6 +1258,8 @@ fn local_evidence_bounds(segment: &TranscriptSegment) -> Result<Option<(i64, i64
     Ok(Some((start, end)))
 }
 
+const SOURCE_END_ROUNDING_MS: i64 = 100;
+
 /// Exact source-local playback bounds for one segment on its own original
 /// source. Source-local-only evidence needs no recording alignment; recording
 /// clock evidence subtracts the source offset and must agree with any local
@@ -1297,9 +1299,17 @@ pub fn segment_source_bounds(
     if start_ms < 0 || end_ms <= start_ms {
         return Err("segment has no reliable source-local timing");
     }
-    if track.duration_ms.is_some_and(|duration| end_ms > duration) {
-        return Err("segment extends beyond its original source");
-    }
+    // Transcript times can round just past the probed source length. Stop at the
+    // source's end for that; a larger overrun means the timing is wrong.
+    let end_ms = match track.duration_ms {
+        Some(duration) if end_ms > duration => {
+            if end_ms - duration > SOURCE_END_ROUNDING_MS || start_ms >= duration {
+                return Err("segment extends beyond its original source");
+            }
+            duration
+        }
+        _ => end_ms,
+    };
     Ok((start_ms, end_ms))
 }
 

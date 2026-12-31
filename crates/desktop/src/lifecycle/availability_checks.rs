@@ -300,6 +300,47 @@ fn library_speaker_and_processing_controls_say_why_they_are_disabled() {
     change(&cx, &|view, cx| view.open_recording(ID.into(), cx));
     settled(&cx);
 
+    // Play, stop and replay one segment through real clicks. The helper is
+    // simulated: it records what it was asked to play and waits while held.
+    std::fs::copy(root.join("fixture.wav"), root.join("present.wav")).unwrap();
+    change(&cx, &|view, _| {
+        view.editing_segment = Some("timed".into());
+        view.reset_reader_rows(false);
+    });
+    let plays = || std::fs::read_to_string(root.join("interval-plays")).unwrap_or_default();
+    let expected = format!("{} 0 500\n", root.join("present.wav").display());
+    let label = |cx: &TestAppContext| {
+        cx.update(|cx| {
+            let view = view.read(cx);
+            let detail = view.detail.as_ref().unwrap();
+            view.segment_playback_label(&detail.recording.id, "timed")
+        })
+    };
+    std::fs::write(root.join("hold-playback"), "").unwrap();
+    assert_eq!(label(&cx), "Play");
+    click(&mut visual, "play-segment-timed");
+    until(&cx, |_| plays() == expected);
+    assert_eq!(label(&cx), "Stop");
+    click(&mut visual, "play-segment-timed");
+    cx.run_until_parked();
+    assert_eq!(label(&cx), "Play");
+    assert!(cx.update(|cx| view.read(cx).playback_abort.is_none()));
+    std::fs::remove_file(root.join("hold-playback")).unwrap();
+    click(&mut visual, "play-segment-timed");
+    until(&cx, |_| label(&cx) == "Replay");
+    settled(&cx);
+    assert_eq!(plays(), expected.repeat(2));
+    click(&mut visual, "play-segment-timed");
+    until(&cx, |_| {
+        plays() == expected.repeat(3) && label(&cx) == "Replay"
+    });
+    settled(&cx);
+    change(&cx, &|view, _| {
+        view.editing_segment = None;
+        view.reset_reader_rows(false);
+    });
+    std::fs::remove_file(root.join("present.wav")).unwrap();
+
     // A line's time button separates missing timing from missing audio.
     assert!(!shown(&mut visual, "blocked:play-speech-timed"));
     let time = bounds(&mut visual, "play-speech-untimed");

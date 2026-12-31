@@ -2810,6 +2810,86 @@ func playSource(_ path: String, startMs: Int64) async throws {
     }
 }
 
+// One source interval, scheduled by frame straight from the original file. The
+// player node ends on the last requested frame; no copy of the audio is made.
+let unreadableSourceStatus: Int32 = 3
+
+func intervalFrames(_ file: AVAudioFile, startMs: Int64, durationMs: Int64) -> (first: AVAudioFramePosition, count: AVAudioFrameCount)? {
+    let rate = file.processingFormat.sampleRate
+    let first = AVAudioFramePosition((Double(startMs) * rate / 1000).rounded())
+    let requested = AVAudioFramePosition((Double(startMs + durationMs) * rate / 1000).rounded())
+    let last = min(requested, file.length)
+    guard first >= 0, first < last, last - first <= AVAudioFramePosition(UInt32.max) else { return nil }
+    return (first, AVAudioFrameCount(last - first))
+}
+
+func playInterval(_ path: String, startMs: Int64, durationMs: Int64) throws {
+    guard startMs >= 0, durationMs > 0, durationMs <= 7_200_000 else { throw failure("Invalid playback interval") }
+    // Sources AVFoundation cannot read, or cannot place on the mixer without a
+    // channel layout, are reported before any sound so the caller can stream them.
+    guard let file = try? AVAudioFile(forReading: URL(fileURLWithPath: path)),
+          file.processingFormat.channelCount <= 2,
+          let interval = intervalFrames(file, startMs: startMs, durationMs: durationMs)
+    else { exit(unreadableSourceStatus) }
+    let engine = AVAudioEngine()
+    let player = AVAudioPlayerNode()
+    engine.attach(player)
+    engine.connect(player, to: engine.mainMixerNode, format: file.processingFormat)
+    try engine.start()
+    defer { player.stop(); engine.stop() }
+    let finished = DispatchSemaphore(value: 0)
+    player.scheduleSegment(file, startingFrame: interval.first, frameCount: interval.count, at: nil,
+                           completionCallbackType: .dataPlayedBack) { _ in finished.signal() }
+    player.play()
+    let deadline = Date().addingTimeInterval(Double(interval.count) / file.processingFormat.sampleRate + 5)
+    while finished.wait(timeout: .now() + 0.05) != .success {
+        // A changed or removed output device stops the engine.
+        guard engine.isRunning, Date() < deadline else { throw failure("Audio playback stalled") }
+    }
+}
+
+// Renders the scheduling used above without an audio device, over a synthetic
+// file whose samples are positive only inside the requested interval.
+func playbackSelfTest(_ scratch: URL) throws -> [String: Any] {
+    let rate = 16000.0
+    guard let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1),
+          let source = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16000),
+          let rendered = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1024)
+    else { throw failure("Could not build playback fixtures") }
+    source.frameLength = 16000
+    for frame in 0..<16000 { source.floatChannelData![0][frame] = (4000..<8000).contains(frame) ? 0.5 : -0.5 }
+    let url = scratch.appendingPathComponent("interval.caf")
+    // The pool closes the writer before the fixture is read back.
+    try autoreleasepool { try AVAudioFile(forWriting: url, settings: format.settings).write(from: source) }
+    let file = try AVAudioFile(forReading: url)
+    guard let interval = intervalFrames(file, startMs: 250, durationMs: 250),
+          let tail = intervalFrames(file, startMs: 900, durationMs: 500),
+          intervalFrames(file, startMs: 1000, durationMs: 100) == nil
+    else { throw failure("Interval bounds are wrong") }
+
+    let engine = AVAudioEngine()
+    let player = AVAudioPlayerNode()
+    try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 1024)
+    engine.attach(player)
+    engine.connect(player, to: engine.mainMixerNode, format: format)
+    try engine.start()
+    defer { player.stop(); engine.stop() }
+    player.scheduleSegment(file, startingFrame: interval.first, frameCount: interval.count, at: nil, completionHandler: nil)
+    player.play()
+    var inside = 0
+    var outside = 0
+    for _ in 0..<12 {
+        guard try engine.renderOffline(1024, to: rendered) == .success else { throw failure("Offline rendering failed") }
+        for frame in 0..<Int(rendered.frameLength) {
+            let sample = rendered.floatChannelData![0][frame]
+            if sample > 0.25 { inside += 1 }
+            if sample < -0.25 { outside += 1 }
+        }
+    }
+    return ["first_frame": interval.first, "frame_count": interval.count, "tail_frame_count": tail.count,
+            "rendered_inside": inside, "rendered_outside": outside]
+}
+
 // A fixed queue of decoded mono PCM buffers. Progress comes from the audio
 // device's played-back completions rather than bytes read from the producer.
 private final class PCMPlaybackProgress: @unchecked Sendable {
@@ -2887,6 +2967,12 @@ func playPCM() throws {
             case "play-source":
                 guard args.count == 4, let startMs = Int64(args[3]) else { throw failure("Playback needs a file and a start time") }
                 try await playSource(args[2], startMs: startMs)
+            case "play-interval":
+                guard args.count == 5, let startMs = Int64(args[3]), let durationMs = Int64(args[4]) else { throw failure("Interval playback needs a file, a start time and a duration") }
+                try playInterval(args[2], startMs: startMs, durationMs: durationMs)
+            case "playback-self-test":
+                guard args.count == 3 else { throw failure("playback self-test requires an empty scratch directory") }
+                emit(try playbackSelfTest(URL(fileURLWithPath: args[2])))
             case "clipboard-self-test":emit(try clipboardSelfTest())
             case "delivery-self-test":emit(try deliverySelfTest())
             case "capture-health-self-test":
