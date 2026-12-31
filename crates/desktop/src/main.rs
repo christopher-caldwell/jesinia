@@ -120,6 +120,9 @@ enum Update {
     ExampleCounts(u64, Result<Vec<VoiceExampleCount>, String>),
     Me(u64, Result<Option<String>, String>),
     MeChanged,
+    /// A live suggestion was rejected or restored: the navigation it began in,
+    /// the segment and the recording read afterwards.
+    RematchDecided(u64, String, Result<reader::Document, String>),
     ExampleTranscript(
         Box<example_jump::JumpRequest>,
         Result<reader::Document, ShowRecordingError>,
@@ -222,6 +225,7 @@ struct Workbench {
     speakers: Arc<SpeakerService>,
     rematch_service: RematchService,
     rematch_history_service: RematchHistoryService,
+    rematch_review_service: RematchReviewService,
     rematch: rematch_view::Rematch,
     models: Arc<ModelService>,
     processing: Arc<ProcessingService>,
@@ -696,6 +700,7 @@ impl Workbench {
                                 }
                             }
                             Update::ExamplesChanged(profile_id) => {
+                                this.rematch_candidates_stale();
                                 this.voice_examples_changed(cx);
                                 this.load_example_counts(cx);
                                 if this.selected_profile.as_ref() == Some(&profile_id) {
@@ -703,6 +708,7 @@ impl Workbench {
                                 }
                             }
                             Update::VoiceTaught => {
+                                this.rematch_candidates_stale();
                                 this.load_example_counts(cx);
                                 if this.area == Area::Speakers {
                                     this.load_examples(cx);
@@ -922,6 +928,9 @@ impl Workbench {
                                 return;
                             }
                             Update::MeChanged => this.load_me(cx),
+                            Update::RematchDecided(navigation, segment, saved) => {
+                                this.receive_rematch_decision(navigation, segment, saved, cx)
+                            }
                             Update::PeopleChanged(added, profiles) => {
                                 this.people_changed(added, profiles, cx)
                             }
@@ -1126,6 +1135,7 @@ impl Workbench {
         self.revealed_segment = None;
         self.requested_recording = Some(id.clone());
         self.load_rematch_history(cx);
+        self.forget_rematch_candidates();
         self.refresh_transcript_review(&id, cx);
     }
     fn range(&self, cx: &App) -> Result<(i64, i64), String> {
@@ -1285,6 +1295,7 @@ impl Render for Workbench {
         };
         self.single_pane = single_library_pane(width, self.sidebar_collapsed);
         self.sync_recording_folder(cx);
+        self.follow_rematch_candidates(cx);
         self.group_width = if self.area == Area::Library {
             // The reader's pane: what the recording list leaves it.
             let pane = width - sidebar_width(width, self.sidebar_collapsed);
@@ -2304,6 +2315,7 @@ fn prepare_desktop(
         store.clone(),
         audio_identity.clone(),
     );
+    let rematch_review_service = RematchReviewService::new(store.clone(), audio_identity.clone());
     let speakers = Arc::new(SpeakerService::new(
         store.clone(),
         store.clone(),
@@ -2659,6 +2671,7 @@ fn prepare_desktop(
                             speakers,
                             rematch_service,
                             rematch_history_service,
+                            rematch_review_service,
                             rematch: Default::default(),
                             models,
                             processing,

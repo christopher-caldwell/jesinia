@@ -1382,3 +1382,97 @@ fn a_pass_without_any_verified_voice_says_what_to_do() {
     assert!(app.shown("rematch-next-examples"));
     assert!(!app.shown("rematch-next-detect"));
 }
+
+/// The segments Speaker review currently offers a live suggestion for.
+fn live(cx: &TestAppContext, view: &gpui::Entity<Workbench>) -> Vec<(&'static str, bool)> {
+    cx.update(|cx| {
+        let view = view.read(cx);
+        ["row-0", "row-1"]
+            .into_iter()
+            .filter_map(|id| {
+                let candidate = view.rematch_candidate(ID, id)?;
+                Some((id, candidate.newly))
+            })
+            .collect()
+    })
+}
+
+#[test]
+fn a_live_suggestion_is_rejected_and_restored_in_place_without_training() {
+    use jesinia_application::speakers::SpeakerQueries;
+    let mut app = open_voices(true, true);
+    let runtime = app.cx.update(|cx| app.view.read(cx).runtime.clone());
+    let path = app.fixture.path().join("jesinia.db");
+    let examples = || {
+        runtime.block_on(async {
+            let store = SqliteStore::new(open_existing(&path).await.unwrap());
+            serde_json::to_value(store.examples(None).await.unwrap()).unwrap()
+        })
+    };
+    let trained = examples();
+    let counts = |app: &Opened| app.cx.update(|cx| app.view.read(cx).speaker_review.counts);
+    let wait_live = |app: &mut Opened, expected: &[(&str, bool)]| {
+        app.settle();
+        until(&app.cx, |_| {
+            // Suggestions are read when a frame shows they are needed.
+            app.visual.update(|window, cx| window.draw(cx).clear(cx));
+            live(&app.cx, &app.view) == expected
+        });
+    };
+
+    reidentify(&mut app);
+    wait_live(&mut app, &[("row-0", true)]);
+    assert_eq!(counts(&app)[1], 1);
+    app.click("review-filter-suggested");
+    assert_eq!(app.queue(), [0]);
+    assert!(app.shown("review-live-0"));
+    assert!(app.shown("review-new-0"));
+    assert!(app.shown("review-play-row-0"));
+
+    // A second pass suggests the same person again.
+    app.click("rematch-start");
+    wait_live(&mut app, &[("row-0", false)]);
+    assert!(app.shown("review-prior-0"));
+
+    // Rejecting keeps the row and an unsaved draft where they are.
+    app.click("review-filter-open");
+    app.click("review-identify-row-1");
+    let view = app.view.clone();
+    app.visual.update(|window, cx| {
+        let input = view.read(cx).edit_text.clone();
+        input.update(cx, |input, cx| input.set_value("Unsaved draft", window, cx));
+    });
+    app.click("review-reject-row-0");
+    wait_live(&mut app, &[]);
+    assert_eq!(app.queue(), [0, 1]);
+    assert!(app.shown("review-state-0-Unknown"));
+    assert!(app.shown("review-rejected-0"));
+    assert!(!app.shown("review-live-0"));
+    app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        assert_eq!(view.editing_segment.as_deref(), Some("row-1"));
+        assert_eq!(view.edit_text.read(cx).value().to_string(), "Unsaved draft");
+    });
+    assert_eq!(examples(), trained);
+
+    // After reopening, the Unknown row still offers Undo.
+    app.cx.update(|cx| {
+        app.view
+            .update(cx, |view, cx| view.open_recording(ID.into(), cx))
+    });
+    app.settle();
+    app.click("review-filter-unknown");
+    assert_eq!(app.queue(), [0]);
+    app.click("review-undo-reject-row-0");
+    wait_live(&mut app, &[("row-0", false)]);
+    assert!(app.shown("review-state-0-Suggested"));
+    assert!(app.shown("review-live-0"));
+    assert_eq!(examples(), trained);
+
+    // Naming the turn by hand withdraws its suggestion.
+    app.click("review-identify-row-0");
+    app.click("unknown-row-0");
+    wait_live(&mut app, &[]);
+    assert!(!app.shown("review-live-0"));
+    assert!(!app.shown("review-rejected-0"));
+}
