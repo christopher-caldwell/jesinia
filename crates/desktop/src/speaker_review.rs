@@ -610,7 +610,9 @@ impl Workbench {
             .flex()
             .flex_col()
             .when(!selected_only, |view| {
-                view.child(filters).children(source_filters)
+                view.child(self.rematch_panel(detail, cx))
+                    .child(filters)
+                    .children(source_filters)
             })
             .children(selection)
             .child(body)

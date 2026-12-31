@@ -5,7 +5,10 @@ use super::transcript_review_checks::{bounds, click, context, press};
 use super::*;
 use crate::speaker_review::ReviewFilter;
 use gpui::{Modifiers, ScrollDelta, ScrollWheelEvent, point, px};
-use jesinia_application::{LibraryWrites, speakers::SpeakerSuggestionReview};
+use jesinia_application::{
+    AudioPlayback, CapabilityError, LibraryWrites, LocalModels, ModelInfo, ModelSelection,
+    speakers::SpeakerSuggestionReview,
+};
 
 const ID: &str = "speaker-review-checks";
 
@@ -891,4 +894,491 @@ fn the_reader_marks_me_from_startup_and_follows_switch_rename_and_deletion() {
     refresh_people(&app);
     assert!(!app.shown("review-me-1"));
     assert!(!app.shown("review-me-0"));
+}
+
+#[test]
+fn reidentify_saves_only_finished_passes_for_their_own_recording() {
+    use jesinia_application::speakers::CorrectSegmentInput;
+    const OTHER: &str = "speaker-review-other";
+    let bundle = transcript(ID, 4);
+    let ids: Vec<String> = bundle.segments.iter().map(|s| s.id.clone()).collect();
+    let mut app = open(tempfile::tempdir().unwrap(), bundle);
+    app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
+    let (runtime, speakers) = app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        (view.runtime.clone(), view.speakers.clone())
+    });
+    runtime.block_on(async {
+        let path = app.fixture.path().join("jesinia.db");
+        let store = SqliteStore::new(open_existing(&path).await.unwrap());
+        // Segment IDs are unique across the library, not per recording.
+        let mut other = transcript(OTHER, 2);
+        for segment in &mut other.segments {
+            segment.id = format!("other-{}", segment.id);
+        }
+        store.import(&other).await.unwrap();
+    });
+    let idle = |app: &Opened| {
+        until(&app.cx, |_| {
+            app.cx
+                .update(|cx| app.view.read(cx).rematch.running.is_none())
+        });
+        app.settle();
+    };
+    // The newest and previous pass IDs shown for the open recording.
+    let saved = |app: &Opened| {
+        app.cx.update(|cx| {
+            let view = app.view.read(cx);
+            view.rematch.history.as_ref().map(|(_, history)| {
+                let id = |pass: &Option<jesinia_application::speakers::SavedRematchPass>| {
+                    pass.as_ref().map(|pass| pass.pass_id.clone())
+                };
+                (id(&history.latest), id(&history.previous))
+            })
+        })
+    };
+    let wait_for_history = |app: &Opened| until(&app.cx, |_| saved(app).is_some());
+    let hold = |app: &Opened| {
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        app.cx.update(|cx| {
+            app.view
+                .update(cx, |view, _| view.rematch.hold = Some(hold.clone()))
+        });
+        hold
+    };
+    app.click("speaker-review-view");
+    wait_for_history(&app);
+    assert_eq!(saved(&app), Some((None, None)));
+    assert!(!app.shown("rematch-latest"));
+
+    // Cancelled before its save, a pass leaves nothing.
+    let held = hold(&app);
+    app.click("rematch-start");
+    assert!(app.shown("rematch-busy"));
+    assert!(!app.shown("rematch-start"));
+    app.click("rematch-cancel");
+    held.add_permits(1);
+    idle(&app);
+    assert!(app.shown("rematch-note"));
+    assert_eq!(saved(&app), Some((None, None)));
+
+    // A finished pass is saved, and an open draft and selection stay put.
+    app.cx
+        .update(|cx| app.view.update(cx, |view, _| view.rematch.hold = None));
+    app.click(leak(format!("review-select-{}", ids[1])));
+    app.click(leak(format!("review-identify-{}", ids[0])));
+    let kept = |app: &Opened| {
+        app.cx.update(|cx| {
+            let view = app.view.read(cx);
+            (
+                view.editing_segment.clone(),
+                view.selected_segments().cloned(),
+                view.speaker_review.rows.to_vec(),
+                view.speaker_review.filter,
+            )
+        })
+    };
+    let before = kept(&app);
+    app.click("rematch-start");
+    idle(&app);
+    until(&app.cx, |_| matches!(saved(&app), Some((Some(_), None))));
+    let first = saved(&app).unwrap().0;
+    assert!(app.shown("rematch-latest"));
+    assert!(!app.shown("rematch-note"));
+    app.click("rematch-start");
+    idle(&app);
+    until(&app.cx, |_| matches!(saved(&app), Some((Some(_), Some(_)))));
+    assert_eq!(saved(&app).unwrap().1, first);
+    assert!(app.shown("rematch-previous"));
+    assert_eq!(kept(&app), before);
+    let shown = saved(&app);
+
+    // A decision made mid-pass refuses the save and keeps both snapshots.
+    let held = hold(&app);
+    let reached = app.cx.update(|cx| app.view.read(cx).rematch.held.clone());
+    reached.store(false, std::sync::atomic::Ordering::SeqCst);
+    app.click("rematch-start");
+    until(&app.cx, |_| {
+        reached.load(std::sync::atomic::Ordering::SeqCst)
+    });
+    runtime
+        .block_on(speakers.correct(CorrectSegmentInput {
+            segment_id: ids[2].clone(),
+            profile_id: None,
+            text: None,
+            action: "unknown".into(),
+        }))
+        .unwrap();
+    held.add_permits(1);
+    idle(&app);
+    assert!(app.shown("rematch-note"));
+    assert_eq!(saved(&app), shown);
+
+    // A pass finishing after another recording is opened doesn't show there.
+    let held = hold(&app);
+    app.click("rematch-start");
+    app.cx.update(|cx| {
+        app.view
+            .update(cx, |view, cx| view.open_recording(OTHER.into(), cx))
+    });
+    app.settle();
+    wait_for_history(&app);
+    assert!(app.shown("rematch-busy"));
+    assert!(!app.shown("rematch-start"));
+    held.add_permits(1);
+    idle(&app);
+    assert_eq!(saved(&app), Some((None, None)));
+    assert!(!app.shown("rematch-note"));
+
+    // Reopening reads the snapshots back.
+    app.cx.update(|cx| {
+        app.view
+            .update(cx, |view, cx| view.open_recording(ID.into(), cx))
+    });
+    app.settle();
+    until(&app.cx, |_| matches!(saved(&app), Some((Some(_), Some(_)))));
+    assert_eq!(saved(&app).unwrap().1, shown.unwrap().0);
+}
+
+#[test]
+fn comparison_counts_are_given_against_what_they_were_counted_from() {
+    use jesinia_application::speakers::RematchPassCounts;
+    let counts = RematchPassCounts {
+        segments: 10,
+        confirmed: 2,
+        compared: 5,
+        suggested: 3,
+        newly_suggested: 1,
+        unresolved: 2,
+        skipped: 3,
+        profiles: vec![],
+    };
+    assert_eq!(
+        crate::rematch_view::summary_lines(&counts),
+        [
+            "10 segments: 2 confirmed by you, 5 compared, 3 skipped",
+            "Of 5 compared: 3 suggested (1 new), 2 unresolved",
+        ]
+    );
+    assert_eq!(
+        crate::rematch_view::summary_lines(&Default::default())[1],
+        "None were compared"
+    );
+}
+
+/// Deterministic voice ports for Re-identify. No model or device is used.
+struct FakeVoices;
+
+#[async_trait::async_trait]
+impl jesinia_application::processing::VoiceEmbeddings for FakeVoices {
+    async fn embed(
+        &self,
+        request: &jesinia_application::processing::EmbeddingRequest,
+    ) -> Result<jesinia_application::processing::EmbeddingOutput, CapabilityError> {
+        let (model, revision) =
+            jesinia_domain::recognition::embedding_identity(&request.model, "1")
+                .expect("a supported model");
+        // The first turn sounds close to the saved person, the next doesn't.
+        let vector = if request.start_ms < 10_000 {
+            vec![0.999, 0.04, 0.]
+        } else {
+            vec![0.1, 0., 0.99]
+        };
+        Ok(jesinia_application::processing::EmbeddingOutput {
+            model: model.into(),
+            revision,
+            vector,
+            metrics: serde_json::json!({}),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl LocalModels for FakeVoices {
+    async fn selection(&self) -> Result<ModelSelection, CapabilityError> {
+        Ok(ModelSelection {
+            embedding: "speakrs-community-1-cpu".into(),
+            ..Default::default()
+        })
+    }
+    async fn readiness(&self, id: &str) -> Result<ModelInfo, CapabilityError> {
+        Ok(ModelInfo {
+            experimental_word_timestamps: false,
+            id: id.into(),
+            category: "embedding".into(),
+            revision: "1".into(),
+            installed: true,
+            verified: true,
+            bytes: None,
+            license: "synthetic".into(),
+            path: None,
+            detail: serde_json::json!({"provides_voice_embeddings": true}),
+        })
+    }
+    async fn list(&self) -> Result<Vec<ModelInfo>, CapabilityError> {
+        Ok(vec![])
+    }
+    async fn select(&self, _: &str) -> Result<(), CapabilityError> {
+        unreachable!()
+    }
+    async fn select_embedding(&self, _: &str) -> Result<(), CapabilityError> {
+        unreachable!()
+    }
+    async fn install(&self, _: &str) -> Result<ModelInfo, CapabilityError> {
+        unreachable!()
+    }
+    async fn verify(&self, _: &str) -> Result<ModelInfo, CapabilityError> {
+        unreachable!()
+    }
+    async fn remove(&self, _: &str) -> Result<(), CapabilityError> {
+        unreachable!()
+    }
+}
+
+#[async_trait::async_trait]
+impl AudioPlayback for FakeVoices {
+    async fn play(
+        &self,
+        _: &jesinia_domain::AudioTrack,
+        _: i64,
+        _: i64,
+    ) -> Result<(), CapabilityError> {
+        unreachable!()
+    }
+    async fn play_from(
+        &self,
+        _: &jesinia_domain::AudioTrack,
+        _: i64,
+    ) -> Result<(), CapabilityError> {
+        unreachable!()
+    }
+}
+
+#[async_trait::async_trait]
+impl jesinia_application::voice_review::ClipScreener for FakeVoices {
+    async fn measure(
+        &self,
+        _: &jesinia_domain::AudioTrack,
+        _: &[(i64, i64)],
+    ) -> Result<Vec<Option<jesinia_domain::voice_samples::ClipLevels>>, CapabilityError> {
+        unreachable!()
+    }
+}
+
+/// Two four-second turns of one disposable source, in Speaker review, with a
+/// saved person. Speaker detection and that person's verified clip are optional.
+fn open_voices(detected: bool, verified: bool) -> Opened {
+    use jesinia_application::{processing::RunWrites, speakers::SpeakerWrites};
+    use jesinia_domain::{
+        AudioTrack, ProcessingRun, SpeakerInterval, SpeakerProfile, TrackKind, TranscriptSegment,
+        VoiceExample,
+    };
+    let fixture = tempfile::tempdir().unwrap();
+    let audio = fixture.path().join("voice.synthetic");
+    std::fs::write(&audio, b"disposable synthetic audio").unwrap();
+    let mut bundle = transcript(ID, 2);
+    bundle.tracks = vec![AudioTrack {
+        id: "voice".into(),
+        recording_id: ID.into(),
+        kind: TrackKind::System,
+        path: audio.display().to_string(),
+        start_offset_ms: Some(0),
+        sample_rate: Some(16000),
+        duration_ms: Some(20_000),
+        available: true,
+        size_bytes: None,
+        modified_unix_ms: None,
+        provenance: serde_json::json!({}),
+    }];
+    bundle.segments = bundle
+        .segments
+        .into_iter()
+        .zip([5_000, 10_000])
+        .map(|(segment, start)| TranscriptSegment {
+            track_id: Some("voice".into()),
+            speaker_claim: None,
+            start_ms: Some(start),
+            end_ms: Some(start + 4_000),
+            evidence: serde_json::json!({"local_start_ms": start, "local_end_ms": start + 4_000}),
+            ..segment
+        })
+        .collect();
+    let voices = Arc::new(FakeVoices);
+    crate::TEST_VOICE.set(Some(crate::TestVoice {
+        player: voices.clone(),
+        screener: voices.clone(),
+        embeddings: voices.clone(),
+        models: voices,
+    }));
+    let mut app = open(fixture, bundle);
+    let runtime = app.cx.update(|cx| app.view.read(cx).runtime.clone());
+    runtime.block_on(async {
+        let path = app.fixture.path().join("jesinia.db");
+        let store = SqliteStore::new(open_existing(&path).await.unwrap());
+        store
+            .create_profile(&SpeakerProfile {
+                id: "person".into(),
+                name: "Synthetic Person".into(),
+                created_at: "2026-01-01".into(),
+            })
+            .await
+            .unwrap();
+        if verified {
+            let (model, revision) =
+                jesinia_domain::recognition::embedding_identity("speakrs-community-1-cpu", "1")
+                    .unwrap();
+            store
+                .enroll(&VoiceExample {
+                    id: "example".into(),
+                    profile_id: "person".into(),
+                    recording_id: "elsewhere".into(),
+                    track_id: "elsewhere-track".into(),
+                    start_ms: 0,
+                    end_ms: 4_000,
+                    model: model.into(),
+                    revision,
+                    capture_domain: "system".into(),
+                    vector: vec![1., 0., 0.],
+                    verified_at: "2026-01-01".into(),
+                })
+                .await
+                .unwrap();
+        }
+        if detected {
+            let mut run = ProcessingRun {
+                id: "speakers-voice".into(),
+                recording_id: ID.into(),
+                kind: "diarization".into(),
+                model: "synthetic".into(),
+                model_revision: "1".into(),
+                status: "running".into(),
+                started_at: "2026-01-02".into(),
+                completed_at: None,
+                configuration: serde_json::json!({"track": {"id": "voice"}, "request": {}}),
+                result: serde_json::json!({}),
+                error: None,
+            };
+            store.start(&run).await.unwrap();
+            let intervals: Vec<_> = [(0, 9_500, "a"), (9_500, 20_000, "b")]
+                .into_iter()
+                .map(|(start_ms, end_ms, speaker)| SpeakerInterval {
+                    start_ms,
+                    end_ms,
+                    speaker: speaker.into(),
+                    track_id: Some("voice".into()),
+                })
+                .collect();
+            run.status = "completed".into();
+            run.result = serde_json::json!({ "intervals": intervals });
+            store.finish(&run, &[]).await.unwrap();
+        }
+    });
+    app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
+    app.click("speaker-review-view");
+    app
+}
+
+/// Runs a pass by click and returns what was saved.
+fn reidentify(app: &mut Opened) -> jesinia_application::speakers::SavedRematchPass {
+    app.click("rematch-start");
+    until(&app.cx, |_| {
+        app.cx.update(|cx| {
+            let rematch = &app.view.read(cx).rematch;
+            assert!(rematch.note.is_none(), "{:?}", rematch.note);
+            rematch.running.is_none()
+                && matches!(&rematch.history, Some((_, history)) if history.latest.is_some())
+        })
+    });
+    app.cx.update(|cx| {
+        let history = &app.view.read(cx).rematch.history;
+        history.as_ref().unwrap().1.latest.clone().unwrap()
+    })
+}
+
+#[test]
+fn reidentify_saves_a_new_suggestion_and_an_unresolved_turn_and_changes_nothing_else() {
+    use jesinia_application::speakers::SpeakerQueries;
+    use jesinia_application::{LibraryQueries, speakers::SavedRematchResult};
+    let mut app = open_voices(true, true);
+    let runtime = app.cx.update(|cx| app.view.read(cx).runtime.clone());
+    let path = app.fixture.path().join("jesinia.db");
+    // The stored examples, with their voice vectors.
+    let retained = || {
+        runtime.block_on(async {
+            let store = SqliteStore::new(open_existing(&path).await.unwrap());
+            serde_json::json!({
+                "detail": store.detail(ID).await.unwrap().unwrap(),
+                "examples": store.examples(None).await.unwrap(),
+                "suggestions": store.suggestions(None).await.unwrap(),
+            })
+        })
+    };
+    let before = retained();
+
+    let pass = reidentify(&mut app);
+    let counts = pass.counts();
+    assert_eq!(
+        crate::rematch_view::summary_lines(&counts),
+        [
+            "2 segments: 0 confirmed by you, 2 compared, 0 skipped",
+            "Of 2 compared: 1 suggested (1 new), 1 unresolved",
+        ]
+    );
+    let outcome = |segment: &str| {
+        pass.outcomes
+            .iter()
+            .find(|outcome| outcome.segment_id == segment)
+            .unwrap()
+    };
+    assert_eq!(outcome("row-0").profile_id.as_deref(), Some("person"));
+    assert!(matches!(
+        outcome("row-0").result,
+        SavedRematchResult::Suggested { newly: true, .. }
+    ));
+    assert_eq!(outcome("row-1").profile_id, None);
+    assert!(matches!(
+        outcome("row-1").result,
+        SavedRematchResult::Unresolved { .. }
+    ));
+    assert!(app.shown("rematch-latest"));
+    assert!(!app.shown("rematch-next-detect"));
+    assert!(!app.shown("rematch-next-examples"));
+    assert_eq!(retained(), before);
+
+    // Read back from the library, not from what was already on screen.
+    app.cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.rematch.history = None;
+            view.open_recording(ID.into(), cx);
+        })
+    });
+    app.settle();
+    until(&app.cx, |_| {
+        app.cx
+            .update(|cx| app.view.read(cx).rematch.history.is_some())
+    });
+    app.cx.update(|cx| {
+        let history = &app.view.read(cx).rematch.history;
+        assert_eq!(history.as_ref().unwrap().1.latest.as_ref(), Some(&pass));
+    });
+    assert!(app.shown("rematch-latest"));
+    assert_eq!(retained(), before);
+}
+
+#[test]
+fn an_all_skipped_pass_without_speaker_detection_says_what_to_do() {
+    let mut app = open_voices(false, true);
+    let counts = reidentify(&mut app).counts();
+    assert_eq!((counts.skipped, counts.compared), (2, 0));
+    assert!(app.shown("rematch-next-detect"));
+    assert!(!app.shown("rematch-next-examples"));
+}
+
+#[test]
+fn a_pass_without_any_verified_voice_says_what_to_do() {
+    let mut app = open_voices(true, false);
+    let counts = reidentify(&mut app).counts();
+    assert_eq!((counts.unresolved, counts.suggested), (2, 0));
+    assert!(app.shown("rematch-next-examples"));
+    assert!(!app.shown("rematch-next-detect"));
 }

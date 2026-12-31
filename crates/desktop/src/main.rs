@@ -30,6 +30,7 @@ mod recognition_restart;
 mod recognition_view;
 mod recording_audio;
 mod recording_menu;
+mod rematch_view;
 mod retained_edits;
 mod segment_playback;
 mod selection;
@@ -219,6 +220,9 @@ struct Workbench {
     split_at: Entity<InputState>,
     media: Arc<MediaTranscriptionService>,
     speakers: Arc<SpeakerService>,
+    rematch_service: RematchService,
+    rematch_history_service: RematchHistoryService,
+    rematch: rematch_view::Rematch,
     models: Arc<ModelService>,
     processing: Arc<ProcessingService>,
     analysis: Arc<jesinia_application::analysis::MeetingAnalysisService>,
@@ -1121,6 +1125,7 @@ impl Workbench {
         self.reset_reader_rows(true);
         self.revealed_segment = None;
         self.requested_recording = Some(id.clone());
+        self.load_rematch_history(cx);
         self.refresh_transcript_review(&id, cx);
     }
     fn range(&self, cx: &App) -> Result<(i64, i64), String> {
@@ -2282,6 +2287,23 @@ fn prepare_desktop(
         None => (voice_engine, voice_models, audition_player, screener),
     };
     let audio_identity = Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity);
+    let rematch_service = RematchService::new(RematchDependencies {
+        library: store.clone(),
+        speakers: store.clone(),
+        embeddings: voice_engine.clone(),
+        models: voice_models.clone(),
+        ownership: recording_work.clone(),
+        work: store.clone(),
+        files: audio_identity.clone(),
+        history: store.clone(),
+    });
+    let rematch_history_service = RematchHistoryService::new(
+        store.clone(),
+        voice_models.clone(),
+        recording_work.clone(),
+        store.clone(),
+        audio_identity.clone(),
+    );
     let speakers = Arc::new(SpeakerService::new(
         store.clone(),
         store.clone(),
@@ -2635,6 +2657,9 @@ fn prepare_desktop(
                             split_at,
                             media,
                             speakers,
+                            rematch_service,
+                            rematch_history_service,
+                            rematch: Default::default(),
                             models,
                             processing,
                             analysis,
