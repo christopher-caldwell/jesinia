@@ -41,6 +41,32 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
         review_id: Uuid,
         at_ms: i64,
     ) -> Result<ContentRemovalIntentSelection, CarryRefusal> {
+        let (item, _, _) = approval
+            .approved(recording)
+            .ok_or(CarryRefusal::NotApproved)?;
+        let selected = content_deletion_selection(
+            recording.into(),
+            approval.library().clone(),
+            review_id,
+            item.request().operation_id,
+            0,
+            ContentInventoryScope::WholeRecording,
+        );
+        validate_intent(&selected).map_err(failed)?;
+        self.prove(approval, recording, at_ms, Some(selected.review.clone()))
+            .await?;
+        Ok(selected)
+    }
+
+    /// Proves one approved recording still matches its approval, saving the
+    /// fresh review only when `save_as` names a new one.
+    pub(super) async fn prove(
+        &self,
+        approval: &BulkDeletionReview,
+        recording: &str,
+        at_ms: i64,
+        save_as: Option<ContentRemovalReviewSelection>,
+    ) -> Result<(), CarryRefusal> {
         use CarryRefusal::*;
         let (item, receipt, proof) = approval
             .fully_reviewed()
@@ -49,15 +75,6 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
             .ok_or(NotApproved)?;
         let request = item.request();
         let library = approval.library();
-        let selected = content_deletion_selection(
-            recording.into(),
-            library.clone(),
-            review_id,
-            request.operation_id,
-            0,
-            ContentInventoryScope::WholeRecording,
-        );
-        validate_intent(&selected).map_err(failed)?;
         validate_time(at_ms).map_err(failed)?;
         self.removal.verify_library(library).await.map_err(failed)?;
         self.available(&request.selected, library)
@@ -81,7 +98,6 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
         );
         let approved = proof.clone();
         let receipt = receipt.clone();
-        let carried = selected.review.clone();
         let outcome = self
             .removal
             .planner
@@ -91,6 +107,9 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
                     if held.summary() != &receipt.summary {
                         return Err(FilesChanged);
                     }
+                    let Some(carried) = save_as else {
+                        return Ok(());
+                    };
                     save_carried(&worker, held, &original, &receipt, &carried, at_ms).await
                 })
             })
@@ -98,9 +117,7 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
             .map_err(failed)?;
         match outcome {
             ContentRemovalReviewOutcome::Blocked(report) => Err(Blocked(report.blockers)),
-            ContentRemovalReviewOutcome::Reviewed { continuation, .. } => {
-                continuation.map(|()| selected)
-            }
+            ContentRemovalReviewOutcome::Reviewed { continuation, .. } => continuation,
         }
     }
 

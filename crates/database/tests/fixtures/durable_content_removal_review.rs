@@ -19,7 +19,7 @@ use jesinia_application::storage::content::{
 };
 use sha2::{Digest, Sha256};
 use sqlx::migrate::Migrator;
-use std::{borrow::Cow, sync::Mutex, time::Instant};
+use std::{borrow::Cow, future::Future, pin::Pin, sync::Mutex, time::Instant};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -395,7 +395,19 @@ struct Pause {
     resume: oneshot::Receiver<()>,
 }
 
+/// One injected fault or interleaving at the deletion's writes.
+pub(super) enum Fault {
+    FailStart,
+    FailSettle,
+    /// The completing commit happens but reports failure.
+    LoseSettleCommit,
+    /// Runs once the first completing commit is done.
+    AfterSettle(Pin<Box<dyn Future<Output = ()> + Send>>),
+}
+
 pub(super) struct PausedStore {
+    pub(super) fault: Mutex<Option<Fault>>,
+    settling: std::sync::atomic::AtomicBool,
     pub(super) inner: Arc<SqliteStore>,
     pause: Mutex<Option<Pause>>,
     /// Report the next commit as failed although it happened.
@@ -418,6 +430,8 @@ impl PausedStore {
                     resume,
                 })),
                 lose_commit: Default::default(),
+                fault: Mutex::new(None),
+                settling: Default::default(),
             }),
             observed,
             release,
@@ -491,6 +505,19 @@ impl ContentRemovalReviewStore for PausedStore {
     async fn commit_content_review_write(&self, unit: Unit) -> Result<(), PersistenceError> {
         self.inner.commit_content_review_write(unit).await?;
         if self
+            .settling
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            let fault = self.fault.lock().unwrap().take();
+            match fault {
+                Some(Fault::AfterSettle(then)) => then.await,
+                Some(Fault::LoseSettleCommit) => {
+                    return Err(PersistenceError::new(std::io::Error::other("synthetic")));
+                }
+                other => *self.fault.lock().unwrap() = other,
+            }
+        }
+        if self
             .lose_commit
             .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
@@ -561,6 +588,9 @@ impl TranscriptDeletionStore for PausedStore {
         at_ms: i64,
         library_identity: &str,
     ) -> Result<bool, PersistenceError> {
+        if matches!(*self.fault.lock().unwrap(), Some(Fault::FailStart)) {
+            return Err(PersistenceError::new(std::io::Error::other("synthetic")));
+        }
         self.inner
             .start_transcript_deletion(unit, operation, at_ms, library_identity)
             .await
@@ -573,6 +603,11 @@ impl TranscriptDeletionStore for PausedStore {
         cleanup: &std::collections::BTreeSet<String>,
         at_ms: i64,
     ) -> Result<bool, PersistenceError> {
+        if matches!(*self.fault.lock().unwrap(), Some(Fault::FailSettle)) {
+            return Err(PersistenceError::new(std::io::Error::other("synthetic")));
+        }
+        self.settling
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.inner
             .settle_transcript_deletion(unit, operation, cleanup, at_ms)
             .await

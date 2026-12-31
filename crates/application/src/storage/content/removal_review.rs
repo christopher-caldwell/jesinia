@@ -2,6 +2,7 @@
 mod authorization;
 mod bulk_carry;
 mod bulk_deletion;
+mod bulk_execution;
 mod execution;
 mod manifest;
 mod persistence;
@@ -9,6 +10,7 @@ mod transcript_deletion;
 pub use authorization::*;
 pub use bulk_carry::*;
 pub use bulk_deletion::*;
+pub use bulk_execution::*;
 pub use execution::*;
 pub use persistence::*;
 pub use transcript_deletion::*;

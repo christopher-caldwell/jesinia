@@ -488,7 +488,7 @@ async fn deleting_one_recording_makes_the_other_reviews_stale() {
     assert!(!second.path.exists());
 }
 
-async fn bulk_over(
+pub(super) async fn bulk_over(
     library: &Library,
     store: Arc<PausedStore>,
 ) -> BulkDeletionReviewService<PausedStore> {
