@@ -15,6 +15,9 @@ impl SettingsQueries for Store {
     async fn shortcuts(&self) -> Result<Vec<Shortcut>, PersistenceError> {
         Ok(vec![])
     }
+    async fn read_audio_preferences(&self) -> Result<AudioPreferences, PersistenceError> {
+        Ok(AudioPreferences::default())
+    }
 }
 #[async_trait]
 impl SettingsWrites for Store {

@@ -155,6 +155,18 @@ impl DictationService {
     ) -> Result<DictationReceipt, DictateSpeechError> {
         let microphone_uid = input.microphone_uid;
         let target = input.target;
+        // Read for each hold so a reconnected preferred input is tried again,
+        // while a configured backup is offered only when the preferred fails.
+        let backup_microphone_uid =
+            self.settings
+                .audio_preferences()
+                .await
+                .ok()
+                .and_then(|preferences| {
+                    preferences
+                        .dictation_backup_microphone(&microphone_uid)
+                        .map(str::to_owned)
+                });
         // Held until transcription ends. Without it dictation still records and
         // waits for the engine; only its priority over meeting work is lost.
         let mut reservation = self.reservation.reserve().await.ok();
@@ -163,7 +175,7 @@ impl DictationService {
             .record(
                 CaptureRecordingInput {
                     microphone_uid: Some(microphone_uid),
-                    backup_microphone_uid: None,
+                    backup_microphone_uid,
                     system_audio: false,
                     title: format!("Dictation {}", now()),
                     duration: crate::capture::CaptureDuration::Dictation,
@@ -344,6 +356,7 @@ pub trait GlobalShortcuts: Send + Sync {
         &self,
         _bindings: &[gestures::Shortcut],
         _microphone_uid: &str,
+        _backup_microphone_uid: Option<&str>,
     ) -> Result<Box<dyn ShortcutStream>, CapabilityError> {
         Err(CapabilityError::message(
             "Silent shortcut startup is unavailable",
@@ -466,8 +479,18 @@ impl DictationListener {
         let mut events = if silent {
             bindings.retain(|binding| binding.enabled);
             SettingsService::validate_shortcuts(&bindings).map_err(CapabilityError::new)?;
+            let backup_microphone_uid =
+                self.settings
+                    .audio_preferences()
+                    .await
+                    .ok()
+                    .and_then(|preferences| {
+                        preferences
+                            .dictation_backup_microphone(&microphone_uid)
+                            .map(str::to_owned)
+                    });
             self.shortcuts
-                .listen_without_prompt(&bindings, &microphone_uid)
+                .listen_without_prompt(&bindings, &microphone_uid, backup_microphone_uid.as_deref())
                 .await?
         } else {
             self.shortcuts.listen(&bindings).await?

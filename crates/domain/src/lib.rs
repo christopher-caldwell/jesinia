@@ -336,6 +336,42 @@ mod tests {
         assert_eq!(r.title(), "mine");
         assert!(Recording::validate_title(" ").is_err());
     }
+    #[test]
+    fn dictation_prefers_primary_and_falls_back_to_its_configured_backup() {
+        let available = |devices: &'static [&'static str]| move |uid: &str| devices.contains(&uid);
+        let prefs = AudioPreferences {
+            microphone_uid: Some("primary".into()),
+            meeting_backup_microphone_uid: Some("backup".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            prefs.dictation_microphone(available(&["backup", "primary"])),
+            Some("primary")
+        );
+        assert_eq!(
+            prefs.dictation_microphone(available(&["backup"])),
+            Some("backup")
+        );
+        assert_eq!(prefs.dictation_microphone(available(&[])), None);
+        assert_eq!(prefs.dictation_backup_microphone("primary"), Some("backup"));
+        assert_eq!(prefs.dictation_backup_microphone("other"), None);
+        let backup_only = AudioPreferences {
+            microphone_uid: Some("primary".into()),
+            meeting_backup_microphone_uid: None,
+            ..Default::default()
+        };
+        assert_eq!(backup_only.dictation_backup_microphone("primary"), None);
+        let unchosen = AudioPreferences {
+            microphone_uid: None,
+            meeting_backup_microphone_uid: Some("backup".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            unchosen.dictation_microphone(available(&["backup"])),
+            Some("backup")
+        );
+        assert_eq!(unchosen.dictation_backup_microphone("backup"), None);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -415,7 +451,26 @@ impl AudioPreferences {
 
     /// Resolve a meeting input from the devices visible at start. Keep the
     /// resolved UID for the entire recording.
-    pub fn meeting_microphone(&self, mut available: impl FnMut(&str) -> bool) -> Option<&str> {
+    pub fn meeting_microphone(&self, available: impl FnMut(&str) -> bool) -> Option<&str> {
+        self.configured_microphone(available)
+    }
+
+    /// Resolve the input dictation can use now. The preferred microphone wins
+    /// when present; the configured backup is used when only it is available.
+    pub fn dictation_microphone(&self, available: impl FnMut(&str) -> bool) -> Option<&str> {
+        self.configured_microphone(available)
+    }
+
+    /// The configured backup to try if dictation's preferred input fails to
+    /// start. It belongs only to the saved preferred microphone.
+    pub fn dictation_backup_microphone(&self, preferred: &str) -> Option<&str> {
+        (self.microphone_uid.as_deref() == Some(preferred))
+            .then_some(self.meeting_backup_microphone_uid.as_deref())
+            .flatten()
+            .filter(|backup| *backup != preferred)
+    }
+
+    fn configured_microphone(&self, mut available: impl FnMut(&str) -> bool) -> Option<&str> {
         [
             self.microphone_uid.as_deref(),
             self.meeting_backup_microphone_uid.as_deref(),

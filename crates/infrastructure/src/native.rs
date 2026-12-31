@@ -661,18 +661,26 @@ impl jesinia_application::dictation::GlobalShortcuts for NativeBridge {
         &self,
         bindings: &[gestures::Shortcut],
         microphone_uid: &str,
+        backup_microphone_uid: Option<&str>,
     ) -> Result<Box<dyn jesinia_application::dictation::ShortcutStream>, CapabilityError> {
         let device_list = self.query("devices").await?;
-        let present = device_list["devices"].as_array().is_some_and(|devices| {
-            devices
-                .iter()
-                .any(|device| device["uid"].as_str() == Some(microphone_uid))
-        });
-        if !present {
+        // Readiness accepts either configured input; the capture helper still
+        // prefers the primary for every new hold.
+        let present = [Some(microphone_uid), backup_microphone_uid]
+            .into_iter()
+            .flatten()
+            .find(|uid| {
+                device_list["devices"].as_array().is_some_and(|devices| {
+                    devices
+                        .iter()
+                        .any(|device| device["uid"].as_str() == Some(*uid))
+                })
+            });
+        let Some(present) = present else {
             return Err(CapabilityError::message(
                 "The selected microphone is unavailable",
             ));
-        }
+        };
         let permissions = self.query("permissions").await?;
         if permissions["microphone_status"].as_u64() != Some(3)
             || permissions["accessibility"].as_bool() != Some(true)
@@ -682,7 +690,7 @@ impl jesinia_application::dictation::GlobalShortcuts for NativeBridge {
                 "Dictation needs Microphone, Accessibility and Input Monitoring permissions",
             ));
         }
-        self.start_shortcuts(bindings, Some(microphone_uid)).await
+        self.start_shortcuts(bindings, Some(present)).await
     }
 }
 
@@ -839,6 +847,55 @@ mod tests {
             dictation.expired(at(140)),
             Some(CaptureStopReason::StopTimeout)
         );
+    }
+
+    #[tokio::test]
+    async fn silent_listener_readiness_accepts_a_configured_backup_and_refuses_neither() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        let marker = temp.path().join("silent-mic");
+        let helper = temp.path().join("bridge");
+        std::fs::write(
+            &helper,
+            format!(
+                r#"#!/bin/sh
+case "$1" in
+  devices) printf '%s\n' '{{"devices":[{{"uid":"backup-mic","name":"Backup"}}]}}' ;;
+  permissions) printf '%s\n' '{{"microphone_status":3,"accessibility":true,"input_monitoring":true}}' ;;
+  hotkeys-silent) printf '%s' "$3" > "{}"; printf '%s\n' '{{"event":"hotkeys_ready","active":1}}'; exec /bin/sleep 30 ;;
+esac
+"#,
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let bridge = NativeBridge::new(helper, root);
+        let bindings = [gestures::Shortcut {
+            id: "f6".into(),
+            key: "f6".into(),
+            modifiers: vec![],
+            enabled: true,
+        }];
+        let stream = jesinia_application::dictation::GlobalShortcuts::listen_without_prompt(
+            &bridge,
+            &bindings,
+            "primary-mic",
+            Some("backup-mic"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "backup-mic");
+        drop(stream);
+        let unavailable = jesinia_application::dictation::GlobalShortcuts::listen_without_prompt(
+            &bridge,
+            &bindings,
+            "primary-mic",
+            None,
+        )
+        .await;
+        assert!(unavailable.is_err());
     }
 
     #[tokio::test]

@@ -23,6 +23,7 @@ pub struct TransformTextInput {
 pub trait SettingsQueries: Send + Sync {
     async fn prompts(&self) -> Result<Vec<PromptProfile>, PersistenceError>;
     async fn shortcuts(&self) -> Result<Vec<Shortcut>, PersistenceError>;
+    async fn read_audio_preferences(&self) -> Result<AudioPreferences, PersistenceError>;
 }
 #[async_trait]
 pub trait SettingsWrites: Send + Sync {
@@ -85,6 +86,9 @@ impl SettingsService {
     }
     pub async fn shortcuts(&self) -> Result<Vec<Shortcut>, ListShortcutsError> {
         Ok(self.queries.shortcuts().await?)
+    }
+    pub async fn audio_preferences(&self) -> Result<AudioPreferences, PersistenceError> {
+        self.queries.read_audio_preferences().await
     }
     pub async fn save_shortcuts(&self, bindings: &[Shortcut]) -> Result<(), SaveShortcutsError> {
         Self::validate_shortcuts(bindings)?;

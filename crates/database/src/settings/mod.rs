@@ -22,6 +22,10 @@ impl SettingsQueries for SqliteStore {
             .map(|r| decode(&r.data))
             .collect()
     }
+    async fn read_audio_preferences(&self) -> Result<AudioPreferences, PersistenceError> {
+        <Self as jesinia_application::settings::AudioPreferencesQueries>::audio_preferences(self)
+            .await
+    }
 }
 #[async_trait]
 impl SettingsWrites for SqliteStore {

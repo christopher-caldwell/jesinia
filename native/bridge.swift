@@ -1282,7 +1282,7 @@ func record(_ o: [String: Any], using environment: CaptureEnvironment = CaptureE
     let requestedUID = o["microphone_uid"] as? String
     // A meeting's explicitly configured second input, tried at most once.
     var backupUID = (o["backup_microphone_uid"] as? String).flatMap { uid in
-        !dictation && requestedUID != nil && uid != requestedUID ? uid : nil
+        requestedUID != nil && uid != requestedUID ? uid : nil
     }
     let configuredBackupUID = backupUID
     let held: HeldEvents? = backupUID == nil ? nil : HeldEvents { event in
@@ -1468,7 +1468,10 @@ func record(_ o: [String: Any], using environment: CaptureEnvironment = CaptureE
         failover = details
         issues.issue("backup_microphone", source: "microphone",
                      message: "The preferred microphone did not start; trying the configured backup", details: details)
-        errors.append("microphone: preferred input did not start; the configured backup was tried")
+        // Dictation inserts the backup's text; real capture errors still retain it.
+        if !dictation {
+            errors.append("microphone: preferred input did not start; the configured backup was tried")
+        }
         backupUID = nil; fence = nil
         currentUID = backup; effectiveUID = nil; effectiveName = nil
         mic = microphoneWriter(issues); progress = StartupProgress(); microphoneSince = now
@@ -2109,14 +2112,15 @@ func captureStartupSelfTest(_ directory: URL) async throws -> [String] {
             && (event["microphone"] as? [String: Any])?["first_buffer_ready"] as? Bool == true
     }
     func failover(_ run: Run) -> [String: Any] { run.report["microphoneFailover"] as? [String: Any] ?? [:] }
-    func usedBackup(_ run: Run, _ sources: Sources, name: String = "Synthetic backup") -> Bool {
+    func usedBackup(_ run: Run, _ sources: Sources, name: String = "Synthetic backup", systemExpected: Bool = true) -> Bool {
         sources.backupStarts == 1 && run.report["requestedMicrophoneUID"] as? String == "input"
             && run.report["effectiveMicrophoneUID"] as? String == "backup" && run.report["effectiveMicrophoneName"] as? String == name
             && run.report["backupMicrophoneUID"] as? String == "backup" && failover(run)["backup_microphone_uid"] as? String == "backup"
             && health(run, "microphone", "backup_microphone") != nil && health(run, "microphone", "startup_failed") == nil
             && health(run, "microphone", "stalled") == nil && health(run, "microphone", "format_changed") == nil
             && run.probe.named("source_failed").isEmpty && track(run, "microphone")["terminal_code"] is NSNull
-            && written(run, "microphone") > 0 && Int(frames(run, "microphone")) >= written(run, "microphone") && systemSaved(run)
+            && written(run, "microphone") > 0 && Int(frames(run, "microphone")) >= written(run, "microphone")
+            && (systemExpected ? systemSaved(run) : true)
             && sources.backup?.stops == 1 && announcedBeforeFinalizing(run)
     }
     func keptPreferred(_ run: Run, _ sources: Sources) -> Bool {
@@ -2357,19 +2361,78 @@ func captureStartupSelfTest(_ directory: URL) async throws -> [String] {
         && systemSaved(result), "backup route lost: \(result.report)")
     passed.append("backup_route_validation")
 
-    // Dictation and a backup matching the preferred input are ignored.
+    // Dictation uses its configured backup only at startup; each hold prefers the primary again.
     sources = Sources()
-    result = try await run("backup-dictation", sources: sources, system: false, dictation: true, configure: {
+    result = try await run("backup-dictation-missing", sources: sources, system: false, dictation: true, configure: {
         $0.microphone.devices = { [listed(4, "unconfigured", isDefault: true), listed(3, "backup")] }
-        $0.microphone.traits = { _ in fatalError("dictation opened the backup") }
-    }, backup: "backup", stopWhen: { _, _ in false })
-    try require(keptPreferred(result, sources) && result.report["backupMicrophoneUID"] is NSNull
-        && result.report["stop_reason"] as? String == "sources_unavailable", "dictation backup: \(result.report)")
+    }, backup: "backup", onBackup: deliverBackup(sources), stopWhen: backupReady)
+    try require(usedBackup(result, sources, systemExpected: false)
+        && (result.report["errors"] as? [String])?.isEmpty == true
+        && result.report["stop_reason"] as? String == "user_stop"
+        && track(result, "microphone")["terminal_code"] is NSNull, "dictation missing preferred: \(result.report)")
+    passed.append("backup_dictation_missing_preferred")
+
+    sources = Sources()
+    result = try await run("backup-dictation-start-failed", sources: sources, system: false, dictation: true,
+                           onStart: { _ in throw failure("synthetic failing primary") },
+                           backup: "backup", onBackup: deliverBackup(sources), stopWhen: backupReady)
+    try require(usedBackup(result, sources, systemExpected: false)
+        && failover(result)["primary_message"] as? String == "synthetic failing primary"
+        && (result.report["errors"] as? [String])?.isEmpty == true, "dictation failed start: \(result.report)")
+    passed.append("backup_dictation_failed_start")
+
+    sources = Sources()
+    result = try await run("backup-dictation-neither", sources: sources, system: false, dictation: true,
+                           configure: { $0.microphone.devices = { [listed(4, "unconfigured", isDefault: true)] } },
+                           backup: "backup", stopWhen: { _, _ in false })
+    try require(sources.backupStarts == 0 && result.report["effectiveMicrophoneUID"] is NSNull
+        && written(result, "microphone") == 0 && result.report["stop_reason"] as? String == "sources_unavailable"
+        && failover(result)["backup_microphone_uid"] as? String == "backup"
+        && health(result, "microphone", "backup_microphone") != nil
+        && health(result, "microphone", "startup_failed") != nil, "dictation neither input: \(result.report)")
+    passed.append("backup_dictation_neither")
+
+    sources = Sources()
+    result = try await run("backup-dictation-both-fail", sources: sources, system: false, dictation: true,
+                           onStart: { _ in throw failure("synthetic preferred failure") }, backup: "backup",
+                           onBackup: { _ in throw failure("synthetic backup failure") }, stopWhen: { _, _ in false })
+    try require(sources.backupStarts == 1 && result.report["effectiveMicrophoneUID"] is NSNull
+        && written(result, "microphone") == 0 && result.report["stop_reason"] as? String == "sources_unavailable"
+        && failover(result)["backup_microphone_uid"] as? String == "backup"
+        && health(result, "microphone", "backup_microphone") != nil
+        && backupRefusedBecause(result, "synthetic backup failure"), "dictation both fail: \(result.report)")
+    passed.append("backup_dictation_both_fail")
+
+    sources = Sources()
+    result = try await run("backup-dictation-primary-returned", sources: sources, system: false, dictation: true,
+                           onStart: { [sources] writer in sources.microphoneFeed.start { speak(writer) } },
+                           backup: "backup", onBackup: deliverBackup(sources),
+                           stopWhen: afterHealth { ($0["microphone"] as? [String: Any])?["first_buffer_ready"] as? Bool == true })
+    try require(keptPreferred(result, sources) && result.report["requestedMicrophoneUID"] as? String == "input"
+        && result.report["effectiveMicrophoneUID"] as? String == "input"
+        && result.report["backupMicrophoneUID"] as? String == "backup"
+        && written(result, "microphone") > 0 && frames(result, "microphone") > 0
+        && track(result, "microphone")["terminal_code"] is NSNull
+        && (result.report["errors"] as? [String])?.isEmpty == true
+        && sources.opened == ["engine:input"], "dictation preferred returned: \(result.report)")
+    passed.append("backup_dictation_primary_returned")
+
+    sources = Sources()
+    result = try await run("backup-dictation-after-audio", sources: sources, system: false, dictation: true,
+                           onStart: { [sources] writer in
+        speak(writer)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { sources.session?.liveUID = nil }
+    }, backup: "backup", onBackup: deliverBackup(sources), stopWhen: afterHealth(failed("disconnected")))
+    try require(keptPreferred(result, sources) && written(result, "microphone") == 2400 && frames(result, "microphone") == 2400
+        && track(result, "microphone")["terminal_code"] as? String == "disconnected",
+        "dictation backup after audio: \(result.report)")
+    passed.append("backup_dictation_no_midstream_switch")
+
     sources = Sources()
     result = try await run("backup-same", sources: sources, system: false,
                            onStart: { _ in throw failure("synthetic failure") }, backup: "input", stopWhen: { _, _ in false })
     try require(keptPreferred(result, sources) && result.report["backupMicrophoneUID"] is NSNull, "same input retried: \(result.report)")
-    passed.append("backup_not_applicable")
+    passed.append("backup_same_input_ignored")
     return passed
 }
 func captureHealthSelfTest(_ directory: URL) async throws -> [String: Any] {

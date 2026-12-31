@@ -1358,6 +1358,135 @@ async fn incomplete_capture_keeps_text_without_ai_or_insertion() {
 }
 
 #[tokio::test]
+async fn dictation_forwards_the_configured_backup_and_refreshes_it_for_each_hold() {
+    use jesinia_application::{capture::*, dictation::*, settings::*, *};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    #[derive(Default)]
+    struct RecordingCapture {
+        calls: AtomicUsize,
+        backups: Mutex<Vec<Option<String>>>,
+    }
+    #[async_trait::async_trait]
+    impl AudioCapture for RecordingCapture {
+        fn current_status(&self) -> serde_json::Value {
+            json!({})
+        }
+        async fn devices(&self) -> Result<serde_json::Value, CapabilityError> {
+            Ok(json!({"devices":[]}))
+        }
+        async fn permissions(&self) -> Result<serde_json::Value, CapabilityError> {
+            Ok(json!({}))
+        }
+        async fn record(
+            &self,
+            request: &CaptureRecordingInput,
+            _: Arc<AtomicBool>,
+        ) -> Result<CapturedAudio, CapabilityError> {
+            self.backups
+                .lock()
+                .unwrap()
+                .push(request.backup_microphone_uid.clone());
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut b = bundle();
+            b.tracks[0].available = true;
+            b.tracks[0].kind = TrackKind::Microphone;
+            b.recording.id = format!("dictation-backup-{call}");
+            b.recording.source_key = format!("fixture:dictation-backup-{call}");
+            b.tracks[0].id = format!("mic-backup-{call}");
+            b.tracks[0].recording_id = b.recording.id.clone();
+            b.segments.clear();
+            Ok(CapturedAudio {
+                bundle: b,
+                lease: Box::new(FixtureCaptureLease),
+            })
+        }
+    }
+    let (tmp, store) = database().await;
+    let store = Arc::new(store);
+    let prefs = AudioPreferences {
+        microphone_uid: Some("desktop-mic".into()),
+        meeting_backup_microphone_uid: Some("backup-mic".into()),
+        ..Default::default()
+    };
+    store.save_audio_preferences(&prefs).await.unwrap().unwrap();
+    let capture = Arc::new(RecordingCapture::default());
+    let service = DictationService::new(
+        Arc::new(CaptureService::new(capture.clone(), store.clone())),
+        controlled_service(
+            &tmp,
+            store.clone(),
+            Arc::new(ReviewGoodEngine),
+            store.clone(),
+            store.clone(),
+        ),
+        Arc::new(SettingsService::new(
+            store.clone(),
+            store.clone(),
+            Arc::new(InsertionSpy::default()),
+        )),
+        Arc::new(InsertionSpy::default()),
+        store.clone(),
+        reservation(&tmp),
+    );
+    for microphone in ["desktop-mic", "other-mic"] {
+        let control = DictationControl::default();
+        control.stop.store(true, Ordering::SeqCst);
+        control.insert_before.set(110.0).unwrap();
+        let receipt = service
+            .dictate(
+                DictateSpeechInput {
+                    microphone_uid: microphone.into(),
+                    target: jesinia_domain::gestures::InsertionTarget {
+                        bundle_id: "com.example.fixture".into(),
+                        process_id: 1,
+                        element_token: "fixture".into(),
+                    },
+                },
+                control,
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt.status, "inserted", "{:?}", receipt.failure);
+    }
+    assert_eq!(
+        *capture.backups.lock().unwrap(),
+        [Some("backup-mic".into()), None]
+    );
+    let mut cleared = store.audio_preferences().await.unwrap();
+    cleared.meeting_backup_microphone_uid = None;
+    let saved = store
+        .save_audio_preferences(&cleared)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.meeting_backup_microphone_uid, None);
+    let control = DictationControl::default();
+    control.stop.store(true, Ordering::SeqCst);
+    control.insert_before.set(110.0).unwrap();
+    service
+        .dictate(
+            DictateSpeechInput {
+                microphone_uid: "desktop-mic".into(),
+                target: jesinia_domain::gestures::InsertionTarget {
+                    bundle_id: "com.example.fixture".into(),
+                    process_id: 1,
+                    element_token: "fixture".into(),
+                },
+            },
+            control,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        capture.backups.lock().unwrap().last().cloned().flatten(),
+        None
+    );
+}
+
+#[tokio::test]
 async fn cut_capture_settles_and_the_next_hold_inserts_once() {
     use jesinia_application::{capture::*, dictation::*, settings::*, *};
     use jesinia_domain::gestures::{InsertionTarget, Shortcut};
