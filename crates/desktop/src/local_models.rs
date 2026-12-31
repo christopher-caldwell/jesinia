@@ -408,7 +408,7 @@ impl Workbench {
         )
     }
 
-    fn model_card(&self, m: &ModelInfo, cx: &mut Context<Self>) -> Div {
+    pub(super) fn model_card(&self, m: &ModelInfo, cx: &mut Context<Self>) -> Div {
         let roles = selected_roles(m);
         let matching = m.detail["provides_voice_embeddings"] == true;
         let expanded = self.expanded_models.contains(&m.id);

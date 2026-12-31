@@ -75,6 +75,8 @@ pub(super) enum Blocker {
     SavingTemplate,
     NoExpiringRules,
     MaintenancePending,
+    DictationMicrophoneUnavailable,
+    CheckingDictationSetup,
 }
 
 impl Blocker {
@@ -151,6 +153,8 @@ impl Blocker {
             Self::SavingTemplate => "The template is being saved.",
             Self::NoExpiringRules => "No saved rule removes anything over time.",
             Self::MaintenancePending => "Automatic retention hasn’t caught up yet.",
+            Self::DictationMicrophoneUnavailable => "The chosen microphone isn’t available.",
+            Self::CheckingDictationSetup => "Dictation requirements are being checked.",
         }
     }
 
@@ -222,7 +226,10 @@ impl Blocker {
             Self::CliUnavailable => "Check the connection status, or choose another provider.",
             Self::NoTranscript => "Transcribe the meeting first.",
             Self::NoExpiringRules => "Save a rule that removes content by age or after success.",
-            Self::MaintenancePending => "Try again in a moment.",
+            Self::MaintenancePending | Self::CheckingDictationSetup => "Try again in a moment.",
+            Self::DictationMicrophoneUnavailable => {
+                "Reconnect it and choose Check again in Dictation, or choose another there."
+            }
             Self::AudioReviewOpen => "Cancel it or remove the audio first.",
             Self::AudioReviewBlocked => "Choose Refresh to close it.",
             Self::InvalidRetentionAge => {
@@ -450,6 +457,15 @@ impl Workbench {
     }
 
     pub(super) fn dictation_enable_blocker(&self) -> Option<Blocker> {
+        // Permissions don't block: enabling is how macOS learns of the app.
+        self.dictation_start_blocker()
+            .or_else(|| self.dictation_microphone_blocker())
+            .or_else(|| self.dictation_model_blocker())
+    }
+
+    /// What stops a listener regardless of the microphone and model, which a
+    /// restore at startup checks natively instead.
+    pub(super) fn dictation_start_blocker(&self) -> Option<Blocker> {
         if let Some(stop) = &self.dictation_stop {
             return Some(if stop.load(Ordering::SeqCst) {
                 Blocker::DictationStopping
@@ -463,14 +479,7 @@ impl Workbench {
         if self.recording_shortcut.is_some() {
             return Some(Blocker::RecordingShortcut);
         }
-        if self.shortcuts.is_empty() {
-            return Some(Blocker::NoShortcut);
-        }
-        (!self
-            .shortcuts
-            .iter()
-            .any(|b| b.enabled && !b.key.eq_ignore_ascii_case("escape")))
-        .then_some(Blocker::ShortcutsOff)
+        self.dictation_shortcut_blocker()
     }
 
     pub(super) fn dictation_disable_blocker(&self) -> Option<Blocker> {
@@ -807,6 +816,8 @@ mod tests {
             SavingTemplate,
             NoExpiringRules,
             MaintenancePending,
+            DictationMicrophoneUnavailable,
+            CheckingDictationSetup,
         ] {
             assert!(blocker.reason().ends_with('.'), "{blocker:?}");
             assert!(blocker.remedy().ends_with('.'), "{blocker:?}");

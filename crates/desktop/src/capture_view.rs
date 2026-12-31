@@ -441,61 +441,7 @@ impl Workbench {
     ) -> Div {
         let saved_uid = self.audio_preferences.microphone_uid.as_deref();
         let refreshing = self.capture_setup.refreshing_inputs;
-        let microphone_label = selected_mic
-            .and_then(|device| device["name"].as_str())
-            .unwrap_or("Choose microphone");
-        let picker = picker(
-            "microphone-picker",
-            "Preferred microphone",
-            microphone_label.to_owned(),
-        );
-        let picker = popup_menu(
-            "microphone-picker",
-            picker,
-            self.microphone_blocker(),
-            cx,
-            |this, _| {
-                let devices: Vec<_> = this
-                    .recording_devices()
-                    .iter()
-                    .filter_map(|device| {
-                        let uid = device["uid"].as_str()?.to_owned();
-                        let name = device["name"].as_str().unwrap_or("Unknown input");
-                        let label = if device["is_default"] == true {
-                            format!("{name} (macOS default)")
-                        } else {
-                            name.to_owned()
-                        };
-                        Some((uid, label))
-                    })
-                    .collect();
-                let selected = devices.iter().position(|(uid, _)| {
-                    this.audio_preferences.microphone_uid.as_ref() == Some(uid)
-                });
-                (devices, selected)
-            },
-            |this, uid, _, cx| {
-                let mut preferences = this.audio_preferences.clone();
-                if preferences.meeting_backup_microphone_uid.as_ref() == Some(&uid) {
-                    preferences.meeting_backup_microphone_uid = None;
-                }
-                preferences.microphone_uid = Some(uid);
-                this.save_recording_preferences(preferences, cx);
-            },
-        );
-        let controls = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(picker)
-            .child(gated(
-                "refresh-audio-devices",
-                quiet("refresh-audio-devices", "Refresh")
-                    .accessibility_label("Refresh microphones")
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh_recording_inputs(cx))),
-                self.microphone_refresh_blocker(),
-            ));
+        let controls = self.microphone_controls(cx);
         let feedback = (!active && !refreshing)
             .then(|| {
                 if let Some(error) = self.capture_setup.input_error.as_ref() {
@@ -539,6 +485,66 @@ impl Workbench {
                     .pb_2(),
                 )
             })
+    }
+
+    /// The preferred microphone picker and its refresh button.
+    pub(super) fn microphone_controls(&self, cx: &mut Context<Self>) -> Div {
+        let microphone_label = self
+            .saved_microphone()
+            .and_then(|device| device["name"].as_str())
+            .unwrap_or("Choose microphone");
+        let picker = picker(
+            "microphone-picker",
+            "Preferred microphone",
+            microphone_label.to_owned(),
+        );
+        let picker = popup_menu(
+            "microphone-picker",
+            picker,
+            self.microphone_blocker(),
+            cx,
+            |this, _| {
+                let devices: Vec<_> = this
+                    .recording_devices()
+                    .iter()
+                    .filter_map(|device| {
+                        let uid = device["uid"].as_str()?.to_owned();
+                        let name = device["name"].as_str().unwrap_or("Unknown input");
+                        let label = if device["is_default"] == true {
+                            format!("{name} (macOS default)")
+                        } else {
+                            name.to_owned()
+                        };
+                        Some((uid, label))
+                    })
+                    .collect();
+                let selected = devices.iter().position(|(uid, _)| {
+                    this.audio_preferences.microphone_uid.as_ref() == Some(uid)
+                });
+                (devices, selected)
+            },
+            |this, uid, _, cx| {
+                let mut preferences = this.audio_preferences.clone();
+                if preferences.meeting_backup_microphone_uid.as_ref() == Some(&uid) {
+                    preferences.meeting_backup_microphone_uid = None;
+                }
+                preferences.microphone_uid = Some(uid);
+                this.save_recording_preferences(preferences, cx);
+            },
+        );
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(picker)
+            .child(gated(
+                "refresh-audio-devices",
+                quiet("refresh-audio-devices", "Refresh")
+                    .accessibility_label("Refresh microphones")
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_recording_inputs(cx))),
+                self.microphone_refresh_blocker(),
+            ))
     }
 
     fn backup_microphone_picker(&self, cx: &mut Context<Self>) -> Div {

@@ -243,10 +243,6 @@ impl Workbench {
         )
     }
 
-    pub(super) fn can_enable_dictation(&self) -> bool {
-        self.dictation_enable_blocker().is_none()
-    }
-
     pub(super) fn can_disable_dictation(&self) -> bool {
         self.dictation_disable_blocker().is_none()
     }
@@ -462,7 +458,8 @@ impl Workbench {
     pub(super) fn dictation_header(&self, cx: &mut Context<Self>) -> Div {
         let action = self.dictation_action(cx);
         use crate::activity::DictationStatus;
-        let status = self.activity().dictation;
+        let activity = self.activity();
+        let status = activity.dictation;
         div().flex().flex_col().gap_2()
             .child(page_header("Dictation", action))
             .when_some(self.last_error.as_deref().filter(|e| e.contains("Privacy & Security")), |view, error| {
@@ -490,7 +487,7 @@ impl Workbench {
                             .items_center()
                             .gap_2()
                             .min_w_0()
-                            .child(status_tag(status.label(), if matches!(status, DictationStatus::Listening | DictationStatus::Recording | DictationStatus::Saving) { SUCCESS } else { MUTED }))
+                            .child(status_tag(activity.dictation_label(), if matches!(status, DictationStatus::Listening | DictationStatus::Recording | DictationStatus::Saving) { SUCCESS } else { MUTED }))
                             .child(supporting(self.shortcut_hint())),
                     )
                     .child(
@@ -510,10 +507,12 @@ impl Workbench {
             .filter(|b| b.enabled)
             .map(shortcut_label)
             .collect::<Vec<_>>();
-        if shortcuts.is_empty() {
+        use crate::activity::DictationStatus::*;
+        if self.activity().dictation == Off && self.dictation_needs_setup() {
+            "Finish the setup below to use dictation.".into()
+        } else if shortcuts.is_empty() {
             "Choose a hold key in Dictation settings.".into()
         } else {
-            use crate::activity::DictationStatus::*;
             match self.activity().dictation {
                 Listening | Recording | Saving => {
                     format!(
@@ -624,7 +623,7 @@ impl Workbench {
         // A saved binding only works while the listener runs.
         let mut shortcuts = vec![setting_row(
             "Dictation listener",
-            Some(self.activity().dictation.label().into()),
+            Some(self.activity().dictation_label().into()),
             self.dictation_action(cx),
             stack,
         )];
@@ -790,7 +789,7 @@ impl Workbench {
     }
 }
 
-fn shortcut_label(binding: &gestures::Shortcut) -> String {
+pub(super) fn shortcut_label(binding: &gestures::Shortcut) -> String {
     let mut parts = binding
         .modifiers
         .iter()

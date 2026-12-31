@@ -34,6 +34,7 @@ fn recording_and_dictation_controls_say_why_they_are_disabled() {
     let bridge = helper(root);
     let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
     fixture_library(root, &runtime);
+    super::verified_model_fixture(root);
     let reservation =
         jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, root)
             .unwrap();

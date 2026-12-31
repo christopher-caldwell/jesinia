@@ -1,0 +1,248 @@
+//! The inline Dictation setup through the real workbench, from an empty
+//! library to ready, broken and repaired. The helper and model are simulated:
+//! no permission, device or download here is real.
+use super::availability_checks::{hover_explains, shown};
+use super::transcript_review_checks::{bounds, click, context};
+use super::*;
+use crate::availability::Blocker;
+use gpui::{Entity, px};
+
+const STEPS: [&str; 5] = [
+    "dictation-setup",
+    "setup-shortcut",
+    "setup-microphone",
+    "setup-model",
+    "setup-permission",
+];
+
+/// Which of the setup panel and its steps are on screen.
+fn steps(visual: &mut VisualTestContext) -> Vec<&'static str> {
+    STEPS
+        .into_iter()
+        .filter(|step| shown(visual, step))
+        .collect()
+}
+
+fn settled(cx: &TestAppContext, view: &Entity<Workbench>) {
+    cx.run_until_parked();
+    until(cx, |_| cx.update(|cx| !view.read(cx).busy()));
+    cx.run_until_parked();
+}
+
+fn change(cx: &TestAppContext, view: &Entity<Workbench>, edit: impl FnOnce(&mut Workbench)) {
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            edit(view);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+}
+
+fn label(cx: &TestAppContext) -> &'static str {
+    read(cx).dictation_label()
+}
+
+fn check_again(cx: &TestAppContext, view: &Entity<Workbench>, visual: &mut VisualTestContext) {
+    click(visual, "setup-check-again");
+    settled(cx, view);
+}
+
+#[test]
+fn dictation_setup_leads_from_first_launch_to_ready_and_back() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let bridge = helper(&root);
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    // A new library with one earlier dictation: no shortcut, microphone or model.
+    let store = runtime.block_on(async {
+        let database = root.join("jesinia.db");
+        create_empty(&database).await.unwrap();
+        migrate(&database).await.unwrap();
+        let store = SqliteStore::new(open_existing(&database).await.unwrap());
+        recording_audio_fixture::seed(&store, &root, "dictation", false, None).await;
+        store
+    });
+    fs::write(root.join("denied-all"), []).unwrap();
+    let reservation =
+        jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, &root)
+            .unwrap();
+    let (events, launch) = prepare_desktop(
+        root.clone(),
+        runtime.clone(),
+        reservation,
+        #[cfg(feature = "performance")]
+        None,
+        #[cfg(not(feature = "performance"))]
+        (),
+        bridge.into(),
+        None,
+        false,
+    )
+    .unwrap();
+    let cx = context();
+    cx.update(|cx| launch(cx, false));
+    let (window, view) = cx.update(|cx| {
+        let desktop = cx.global::<Desktop>();
+        (desktop.window, desktop.view.clone())
+    });
+    let mut visual = VisualTestContext::from_window(window, &cx);
+    visual.simulate_resize(gpui::size(px(1100.), px(2400.)));
+    settled(&cx, &view);
+
+    // Setup is what a new person sees, with the earlier history still there.
+    // The status is right before the page has been opened.
+    assert_eq!(label(&cx), "Dictation: Not set up");
+    cx.update(|cx| view.update(cx, |view, cx| view.navigate(Area::Dictation, cx)));
+    settled(&cx, &view);
+    assert_eq!(steps(&mut visual), STEPS);
+    assert_eq!(label(&cx), "Dictation: Not set up");
+    assert_eq!(read(&cx).dictation, DictationStatus::Off);
+    assert!(shown(&mut visual, "dictation-audio-actions-0"));
+    assert_eq!(read(&cx).enable_dictation, Some(Blocker::NoShortcut));
+    hover_explains(&mut visual, "start-listening", "reason:NoShortcut");
+    menu_action(&cx, &events, Control::EnableDictation);
+    cx.run_until_parked();
+    assert!(!read(&cx).has_listener);
+
+    // Looking changes nothing and fetches nothing.
+    assert!(!root.join("models").exists());
+    assert!(!root.join("listeners").exists());
+
+    // Each refused permission has its own explicit way to System Settings.
+    for (button, pane) in [
+        ("setup-open-microphone", "Privacy_Microphone"),
+        ("setup-open-accessibility", "Privacy_Accessibility"),
+        ("setup-open-input-monitoring", "Privacy_ListenEvent"),
+    ] {
+        click(&mut visual, button);
+        assert!(cx.opened_url().unwrap().ends_with(pane), "{button}");
+    }
+
+    // A hold key: added, then turned off, turned on again and removed.
+    click(&mut visual, "setup-add-right-control");
+    settled(&cx, &view);
+    assert!(!shown(&mut visual, "setup-shortcut"));
+    assert_eq!(runtime.block_on(store.shortcuts()).unwrap().len(), 1);
+    assert!(!root.join("listeners").exists());
+    assert_eq!(
+        read(&cx).enable_dictation,
+        Some(Blocker::NoMicrophoneChosen)
+    );
+    hover_explains(&mut visual, "start-listening", "reason:NoMicrophoneChosen");
+
+    change(&cx, &view, |view| view.shortcuts[0].enabled = false);
+    assert!(shown(&mut visual, "setup-shortcut"));
+    assert_eq!(read(&cx).enable_dictation, Some(Blocker::ShortcutsOff));
+    hover_explains(&mut visual, "start-listening", "reason:ShortcutsOff");
+    click(&mut visual, "setup-turn-on-0");
+    settled(&cx, &view);
+    assert!(!shown(&mut visual, "setup-shortcut"));
+    assert!(runtime.block_on(store.shortcuts()).unwrap()[0].enabled);
+    change(&cx, &view, |view| view.shortcuts.clear());
+    assert!(shown(&mut visual, "setup-shortcut"));
+    click(&mut visual, "setup-add-right-control");
+    settled(&cx, &view);
+
+    // The microphone: unchosen, gone, none at all, then back. Choosing happens
+    // in a native menu, so the saved choice is set directly.
+    assert!(shown(&mut visual, "microphone-picker"));
+    change(&cx, &view, |view| {
+        view.audio_preferences.microphone_uid = Some("fixture-mic".into());
+    });
+    assert!(!shown(&mut visual, "setup-microphone"));
+    assert_eq!(read(&cx).enable_dictation, Some(Blocker::ModelNotReady));
+    hover_explains(&mut visual, "start-listening", "reason:ModelNotReady");
+    fs::write(root.join("missing-mic"), []).unwrap();
+    check_again(&cx, &view, &mut visual);
+    assert!(shown(&mut visual, "setup-microphone"));
+    assert_eq!(
+        read(&cx).enable_dictation,
+        Some(Blocker::DictationMicrophoneUnavailable)
+    );
+    hover_explains(
+        &mut visual,
+        "start-listening",
+        "reason:DictationMicrophoneUnavailable",
+    );
+    change(&cx, &view, |view| {
+        view.devices = serde_json::json!({"devices": []});
+    });
+    assert_eq!(read(&cx).enable_dictation, Some(Blocker::NoMicrophoneFound));
+    fs::remove_file(root.join("missing-mic")).unwrap();
+    check_again(&cx, &view, &mut visual);
+    assert!(!shown(&mut visual, "setup-microphone"));
+
+    // The model. These files stand in for a download the person asked for.
+    assert!(shown(&mut visual, "setup-model"));
+    assert!(!root.join("models/whisper-base.en").exists());
+    verified_model_fixture(&root);
+    check_again(&cx, &view, &mut visual);
+    assert_eq!(steps(&mut visual), ["dictation-setup", "setup-permission"]);
+    // Permissions don't stop Enable, which is how macOS learns of the app.
+    assert_eq!(read(&cx).enable_dictation, None);
+    assert_eq!(label(&cx), "Dictation: Not set up");
+
+    // A failed permission check says so instead of claiming all is well.
+    fs::remove_file(root.join("denied-all")).unwrap();
+    fs::write(root.join("fail-permissions"), []).unwrap();
+    check_again(&cx, &view, &mut visual);
+    assert!(shown(&mut visual, "setup-check-failed"));
+    fs::remove_file(root.join("fail-permissions")).unwrap();
+    change(&cx, &view, |view| {
+        view.capture_setup.refreshing_inputs = true
+    });
+    hover_explains(
+        &mut visual,
+        "setup-check-again",
+        "reason:CheckingDictationSetup",
+    );
+    change(&cx, &view, |view| {
+        view.capture_setup.refreshing_inputs = false
+    });
+
+    // Ready and simply off.
+    check_again(&cx, &view, &mut visual);
+    assert!(steps(&mut visual).is_empty());
+    assert_eq!(label(&cx), "Dictation: Off");
+    assert!(!root.join("listeners").exists());
+
+    // Not yet asked for the microphone is a note, not a missing step.
+    fs::write(root.join("revoked-microphone"), []).unwrap();
+    cx.update(|cx| view.update(cx, |view, cx| view.navigate(Area::Dictation, cx)));
+    settled(&cx, &view);
+    assert!(steps(&mut visual).is_empty());
+    assert!(shown(&mut visual, "setup-microphone-ask"));
+    assert_eq!(label(&cx), "Dictation: Off");
+    fs::remove_file(root.join("revoked-microphone")).unwrap();
+
+    // Coming back from System Settings re-reads what changed there.
+    fs::write(root.join("revoked-monitoring"), []).unwrap();
+    visual.deactivate_window();
+    visual.update(|window, _| window.activate_window());
+    settled(&cx, &view);
+    assert_eq!(steps(&mut visual), ["dictation-setup", "setup-permission"]);
+    assert!(shown(&mut visual, "setup-open-input-monitoring"));
+    assert!(!shown(&mut visual, "setup-open-accessibility"));
+    fs::remove_file(root.join("revoked-monitoring")).unwrap();
+    check_again(&cx, &view, &mut visual);
+    assert!(steps(&mut visual).is_empty());
+
+    // Enabling and disabling stay explicit, and the history stays put.
+    click(&mut visual, "start-listening");
+    until(&cx, |state| state.dictation == DictationStatus::Listening);
+    assert!(steps(&mut visual).is_empty());
+    assert!(shown(&mut visual, "dictation-audio-actions-0"));
+    menu_action(&cx, &events, Control::DisableDictation);
+    until(&cx, |state| state.dictation == DictationStatus::Off);
+    settled(&cx, &view);
+    assert_eq!(label(&cx), "Dictation: Off");
+
+    // Removing the key later brings the setup back, menu and view agreeing.
+    change(&cx, &view, |view| view.shortcuts.clear());
+    assert_eq!(label(&cx), "Dictation: Not set up");
+    assert_eq!(read(&cx).enable_dictation, Some(Blocker::NoShortcut));
+    assert!(shown(&mut visual, "dictation-setup"));
+    assert!(shown(&mut visual, "dictation-audio-actions-0"));
+    bounds(&mut visual, "setup-add-right-control");
+}

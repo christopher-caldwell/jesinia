@@ -127,7 +127,9 @@ fn interrupted_capture_startup_busy_review_and_scoped_import() {
         assert!(state.area == Area::Library);
         assert!(state.activity().recovery_attention);
         assert!(state.activity().start_meeting.is_none());
-        assert!(state.activity().enable_dictation.is_none());
+        // This library has no dictation model or microphone; recovery isn't why.
+        assert!(state.dictation_shortcut_blocker().is_none());
+        assert!(state.dictation_stop.is_none());
     });
     assert!(
         runtime

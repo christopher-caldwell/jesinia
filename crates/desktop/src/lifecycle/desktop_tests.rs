@@ -1,5 +1,7 @@
 #[path = "availability_checks.rs"]
 pub(crate) mod availability_checks;
+#[path = "dictation_setup_checks.rs"]
+mod dictation_setup_checks;
 #[path = "model_assistance_checks.rs"]
 mod model_assistance_checks;
 #[path = "reader_benchmark.rs"]
@@ -79,7 +81,13 @@ case "$1" in
         fi
         ;;
     permissions)
-        if [ -e "$root/revoked-microphone" ]; then
+        echo read >> "$root/permission-reads"
+        if [ -e "$root/fail-permissions" ]; then
+            echo 'Fixture permission query failed' >&2
+            exit 1
+        elif [ -e "$root/denied-all" ]; then
+            echo '{"microphone_status":2,"accessibility":false,"input_monitoring":false}'
+        elif [ -e "$root/revoked-microphone" ]; then
             echo '{"microphone_status":0,"accessibility":true,"input_monitoring":true}'
         elif [ -e "$root/revoked-monitoring" ]; then
             echo '{"microphone_status":3,"accessibility":true,"input_monitoring":false}'
@@ -222,6 +230,7 @@ fn shared_controls_survive_hidden_close_reopen_and_preserve_quit_settlement() {
     let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
     let db = root.join("jesinia.db");
     fixture_library(root, &runtime);
+    verified_model_fixture(root);
     fs::create_dir(root.join("clipboard-recovery")).unwrap();
     let reservation =
         jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, root)
@@ -412,6 +421,7 @@ fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
     let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
     let db = root.join("jesinia.db");
     fixture_library(root, &runtime);
+    verified_model_fixture(root);
     let store = runtime.block_on(async {
         let store = SqliteStore::new(open_existing(&db).await.unwrap());
         store
@@ -2442,6 +2452,7 @@ fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_aft
     let root = fixture.path().canonicalize().unwrap();
     let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
     let bridge = helper(&root);
+    verified_model_fixture(&root);
     let (store, meeting, dictation) = runtime.block_on(async {
         let database = root.join("jesinia.db");
         create_empty(&database).await.unwrap();
@@ -2478,6 +2489,23 @@ fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_aft
         ));
         migrate(&database).await.unwrap();
         let store = Arc::new(SqliteStore::new(open_existing(&database).await.unwrap()));
+        // Set up for dictation, so the history isn't below the setup steps.
+        store
+            .save_audio_preferences(&AudioPreferences {
+                microphone_uid: Some("fixture-mic".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store
+            .replace_shortcuts(&[Shortcut {
+                id: "fixture".into(),
+                key: "right_ctrl".into(),
+                enabled: true,
+                modifiers: vec![],
+            }])
+            .await
+            .unwrap();
         (store, meeting, dictation)
     });
     let prepare = || {

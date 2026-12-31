@@ -99,6 +99,7 @@ impl Workbench {
                 }
             }
             Area::Dictation => {
+                self.refresh_dictation_requirements(cx);
                 let service = self.dictation_history.clone();
                 self.task(
                     "Reading retained dictations",
@@ -111,7 +112,7 @@ impl Workbench {
                 if area == Area::Settings(SettingsTab::Privacy) {
                     self.refresh_assistance_settings(cx);
                 } else {
-                    self.refresh_models(cx);
+                    self.refresh_dictation_requirements(cx);
                 }
                 let service = self.settings.clone();
                 self.task(
@@ -286,11 +287,11 @@ impl Workbench {
             activity.dictation,
             crate::activity::DictationStatus::Recording | crate::activity::DictationStatus::Saving
         ) {
-            activity.dictation.label().to_owned()
+            activity.dictation_label().to_owned()
         } else if let Some(processing) = &processing {
             processing.clone()
         } else if !working && activity.has_listener {
-            activity.dictation.label().to_owned()
+            activity.dictation_label().to_owned()
         } else if working && self.status == "Ready" {
             "Working in the background".to_owned()
         } else {

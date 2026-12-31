@@ -1442,3 +1442,11 @@ Local model, meeting assistance and native picker controls now explain themselve
 Synthetic GPUI desktop tests hover, click and re-enable the model pickers and cards, assistance settings, title, notes and template buttons, conversation playback and the due check. Installed models, sharing, CLI compatibility, generation in progress, an unreported maintenance state and missing sources are set directly. Nothing is downloaded, sent or played, and the assistance generator is the offline test double. Removed audio comes from the real removal workflow on a synthetic recording. The workspace suite passed 529 tests with 8 ignored with three test threads, and Clippy passed with warnings denied.
 
 Not exercised: the running app, a physical pointer or keyboard, VoiceOver, the real native menus, real models or providers, or a platform other than macOS. The missing-menu reason is tested only as a function.
+
+### Inline dictation setup, issue 8, December 30, 2026
+
+The Dictation page now leads with setup while a hold key, microphone, dictation model or permission is missing, and keeps history below it. The status in the window and menu reads `Not set up` instead of `Off` in that case. `Enable dictation` is disabled with a reason for a missing shortcut, microphone or model, where a missing microphone previously produced an error after the click and a missing model failed during listener startup.
+
+One synthetic GPUI desktop test goes from an empty library with an old dictation to ready and back: refused permissions and their System Settings links, adding, turning off and removing a shortcut, an unchosen, absent and restored microphone, a model that appears, a failed permission check, an unasked microphone permission, window reactivation, menu enable and disable, and that nothing is downloaded or listens before Enable. Existing tests that enable dictation now include a model fixture.
+
+The permission answers, microphones and model files are simulated. Choosing a microphone or model in a native menu is set directly. Not exercised: the running app, real macOS permission prompts or System Settings, a real microphone, hold key or model download, VoiceOver, or a real library. Whether window activation fires when returning from System Settings is shown only in the test platform.

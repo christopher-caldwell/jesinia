@@ -29,9 +29,12 @@ impl Workbench {
                     }
                     // Idle dictation updates its overlay independently. The catalog
                     // only needs periodic repaints while a download is progressing.
+                    // Dictation setup shows a download too.
                     let models = this.area == Area::Settings(SettingsTab::Models);
-                    let refresh = ((models || !this.window_processing.is_empty())
-                        && this.models.download_progress().is_some())
+                    let downloads = models
+                        || this.area == Area::Dictation
+                        || !this.window_processing.is_empty();
+                    let refresh = (downloads && this.models.download_progress().is_some())
                         || (!models && this.dictation_stop.is_some());
                     if this.capture_stop.is_some() || refresh {
                         cx.notify();
@@ -124,6 +127,8 @@ pub(super) struct Activity {
     pub(super) meeting: MeetingStatus,
     pub(super) dictation: DictationStatus,
     pub(super) has_listener: bool,
+    /// Off because something is missing, not only switched off.
+    pub(super) dictation_needs_setup: bool,
     pub(super) failed: bool,
     pub(super) capture_attention: bool,
     pub(super) recovery_attention: bool,
@@ -136,6 +141,14 @@ pub(super) struct Activity {
 }
 
 impl Activity {
+    pub(super) fn dictation_label(self) -> &'static str {
+        if self.dictation == DictationStatus::Off && self.dictation_needs_setup {
+            "Dictation: Not set up"
+        } else {
+            self.dictation.label()
+        }
+    }
+
     pub(super) fn needs_attention(self) -> bool {
         self.capture_attention
             || self.recovery_attention
@@ -196,6 +209,7 @@ impl Workbench {
             meeting: self.meeting_status(),
             dictation,
             has_listener,
+            dictation_needs_setup: self.dictation_needs_setup(),
             failed: self.last_error.is_some(),
             recovery_attention: self.capture_recovery.needs_attention(),
             capture_attention: self.capture_setup.saved_warning.is_some()

@@ -265,12 +265,12 @@ impl StatusItem {
         self.button.setToolTip(Some(&NSString::from_str(&format!(
             "Jesinia. {}. {}.",
             activity.meeting.label(),
-            activity.dictation.label()
+            activity.dictation_label()
         ))));
         self.meeting
             .setTitle(&NSString::from_str(activity.meeting.label()));
         self.dictation
-            .setTitle(&NSString::from_str(activity.dictation.label()));
+            .setTitle(&NSString::from_str(activity.dictation_label()));
         self.attention.setHidden(!activity.needs_attention());
         for (&(command, _), row) in COMMANDS.iter().zip(&self.commands) {
             apply_command_state(row, command_state(activity, command));
@@ -293,6 +293,7 @@ mod tests {
         use crate::activity::{DictationStatus, MeetingStatus};
 
         let idle = Activity {
+            dictation_needs_setup: false,
             meeting: MeetingStatus::Idle,
             dictation: DictationStatus::Off,
             has_listener: false,

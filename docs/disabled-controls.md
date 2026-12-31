@@ -74,6 +74,10 @@ without a tooltip:
 | `Preview by age`, clip times, split time, thresholds, names, shortcut entry | Checked on click and answered with a message |
 | Handlers that return early when nothing is open or selected | Their controls only exist with something open or selected |
 
-## Deferred to issue 8
+## Dictation setup
 
-Enable dictation with no chosen microphone still turns into an error after the click.
+`Enable dictation`, in the window and the status menu, is also disabled while no microphone is
+chosen, the chosen one or every microphone is known to be absent, or the selected dictation model
+isn't downloaded and checked. Something not yet read disables nothing. A missing permission
+doesn't disable it either, because enabling is how macOS learns of the app. The inline setup on
+the Dictation page offers a fix for each of these and waits with a reason while it checks.

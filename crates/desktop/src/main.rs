@@ -4,6 +4,7 @@ mod availability;
 mod capture_recovery;
 mod capture_view;
 mod conversation;
+mod dictation_setup;
 mod dictation_view;
 mod display;
 mod job_control;
@@ -128,6 +129,10 @@ enum Update {
     SuggestionReview(SpeakerSuggestionReview),
     Settings(Vec<gestures::Shortcut>, Vec<PromptProfile>),
     Devices(Result<serde_json::Value, String>),
+    DictationRequirements {
+        devices: Result<serde_json::Value, String>,
+        permissions: Result<serde_json::Value, String>,
+    },
     RecentMeetings(Result<Vec<Recording>, String>),
     AudioPreferencesSaved(Result<AudioPreferences, String>),
     Captured(Result<SavedMeeting, String>, u64),
@@ -209,6 +214,7 @@ struct Workbench {
     dictation_state: Arc<Mutex<serde_json::Value>>,
     dictation_busy: BusyNotice,
     devices: serde_json::Value,
+    dictation_setup: dictation_setup::DictationSetup,
     capture_setup: capture_view::CaptureSetup,
     audio_preferences: AudioPreferences,
     focus: FocusHandle,
@@ -495,12 +501,17 @@ impl Workbench {
                                 serde_json::json!({"state":"disabled"})
                             };
                         }
+                        let failed = failure.is_some();
                         if let Some(failure) = failure {
                             this.quit.track_failure(failure);
                         }
                         this.finish_quit(cx);
                         this.refresh_dictation_overlay(cx);
                         this.dictation_capture_listener_stopped(cx);
+                        // A refused hold key is usually a permission; show it.
+                        if failed && !this.quit.draining() {
+                            this.refresh_dictation_requirements(cx);
+                        }
                     }
                     WorkKind::Processing(token) => this.processing_task_settled(token),
                     WorkKind::Ordinary | WorkKind::Playback => {}
@@ -576,6 +587,10 @@ impl Workbench {
                                     this.meeting_recording_changed(id, cx);
                                 }
                             }
+                            Update::DictationRequirements {
+                                devices,
+                                permissions,
+                            } => this.receive_dictation_requirements(devices, permissions),
                             Update::Devices(result) => {
                                 this.capture_setup.refreshing_inputs = false;
                                 match result {
@@ -1607,9 +1622,13 @@ impl Workbench {
 
     fn restore_dictation(&mut self, cx: &mut Context<Self>) {
         if self.listener_preferences.should_restore() {
-            if !self.can_enable_dictation() && self.dictation_stop.is_none() {
+            // Startup runs before microphones and models are read, and the
+            // native restore checks both afresh.
+            if self.dictation_stop.is_none()
+                && let Some(blocker) = self.dictation_shortcut_blocker()
+            {
                 self.listener_start_failed(
-                    "Configure an enabled hold shortcut before restoring dictation",
+                    &format!("Could not restore dictation. {}", blocker.explanation()),
                     cx,
                 );
             } else {
@@ -1628,7 +1647,12 @@ impl Workbench {
     }
 
     fn start_listener(&mut self, silent: bool, cx: &mut Context<Self>) {
-        if !self.can_enable_dictation() {
+        let blocker = if silent {
+            self.dictation_start_blocker()
+        } else {
+            self.dictation_enable_blocker()
+        };
+        if blocker.is_some() {
             return;
         }
         let Some(uid) = self.audio_preferences.microphone_uid.clone() else {
@@ -2289,6 +2313,7 @@ fn prepare_desktop(
                             dictation_state,
                             dictation_busy,
                             devices: serde_json::Value::Null,
+                            dictation_setup: Default::default(),
                             capture_setup: capture_view::CaptureSetup::default(),
                             audio_preferences,
                             focus,
@@ -2410,7 +2435,23 @@ fn prepare_desktop(
                             this.subscribe_conversation(cx);
                             this.subscribe_content_fields(cx);
                             this.subscribe_assistance_model(cx);
-                            this.refresh_models(cx);
+                            // Read-only checks, so the status menu is right
+                            // before the Dictation page has been opened.
+                            this.refresh_dictation_requirements(cx);
+                            // System Settings and device changes happen elsewhere.
+                            cx.observe_window_activation(window, |this, window, cx| {
+                                if window.is_window_active()
+                                    && (this.dictation_needs_setup()
+                                        || matches!(
+                                            this.area,
+                                            Area::Dictation
+                                                | Area::Settings(SettingsTab::Dictation)
+                                        ))
+                                {
+                                    this.refresh_dictation_requirements(cx);
+                                }
+                            })
+                            .detach();
                             cx.subscribe(&this.playback_position, |this, _, event, cx| {
                                 if matches!(event, SliderEvent::Release(_))
                                     && this.playing_source.is_some()
