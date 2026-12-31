@@ -1,6 +1,7 @@
 //! Re-identify speakers: one pass over the open recording's existing transcript,
 //! saved as a snapshot. It transcribes and assigns nothing.
 use super::*;
+use jesinia_domain::recognition::ReviewUnresolved;
 
 /// The pass in progress.
 pub(super) struct RunningRematch {
@@ -46,6 +47,45 @@ pub(super) fn summary_lines(counts: &RematchPassCounts) -> [String; 2] {
         ),
         compared,
     ]
+}
+
+/// What to do when a pass suggested nobody because something it needs is
+/// missing. Each entry is a selector and its sentence.
+fn next_steps(pass: &SavedRematchPass) -> Vec<(&'static str, &'static str)> {
+    let counts = pass.counts();
+    let mut steps = vec![];
+    if counts.suggested > 0 {
+        return steps;
+    }
+    if pass.outcomes.iter().any(|outcome| {
+        matches!(
+            outcome.result,
+            SavedRematchResult::Skipped {
+                reason: RematchSkip::SpeakersNotAnalyzed
+            }
+        )
+    }) {
+        steps.push((
+            "rematch-next-detect",
+            "Speakers haven't been detected for some of this audio. In Audio & sources, select the source, choose Detect speakers, then re-identify.",
+        ));
+    }
+    let unmatched = pass.outcomes.iter().filter(|outcome| {
+        matches!(
+            outcome.result,
+            SavedRematchResult::Unresolved {
+                reason: ReviewUnresolved::NoCompatibleReferences,
+                ..
+            }
+        )
+    });
+    if counts.compared > 0 && unmatched.count() == counts.compared {
+        steps.push((
+            "rematch-next-examples",
+            "No verified voice example fits this audio and voice model. Add one in Speakers > People, then re-identify.",
+        ));
+    }
+    steps
 }
 
 impl Workbench {
@@ -225,6 +265,10 @@ impl Workbench {
             .as_ref()
             .filter(|(of, _)| of == recording)
             .map(|(_, history)| history);
+        let next = history
+            .and_then(|history| history.latest.as_ref())
+            .map(next_steps)
+            .unwrap_or_default();
         let snapshots = history.into_iter().flat_map(|history| {
             [
                 ("rematch-latest", "Latest comparison", &history.latest),
@@ -259,6 +303,11 @@ impl Workbench {
             .py_1()
             .child(actions)
             .children(note)
+            .children(next.into_iter().map(|(selector, step)| {
+                div()
+                    .debug_selector(move || selector.into())
+                    .child(caption(step).text_color(rgb(WARNING)))
+            }))
             .children(snapshots)
             .when(saved, |panel| {
                 panel.child(caption(
