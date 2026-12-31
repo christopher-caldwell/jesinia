@@ -89,6 +89,28 @@ impl SourceLabelService {
         preview_records(&detail, &profiles, input)
     }
 
+    /// Preview only if the retained records still match what the reviewer is
+    /// looking at, as identified by [`source_evidence`].
+    pub async fn preview_shown(
+        &self,
+        input: PreviewSourceLabelInput,
+        shown_evidence: &str,
+    ) -> Result<SourceLabelPreview, PreviewSourceLabelError> {
+        let detail = self
+            .library
+            .detail(&input.recording_id)
+            .await?
+            .ok_or_else(|| PreviewSourceLabelError::NotFound(input.recording_id.clone()))?;
+        if source_evidence(&detail, &input.track_id)? != shown_evidence {
+            return Err(PreviewSourceLabelError::Conflict(
+                "This recording changed since it was shown. Reload it, check the turns, then preview again"
+                    .into(),
+            ));
+        }
+        let profiles = self.speakers.profiles().await?;
+        preview_records(&detail, &profiles, input)
+    }
+
     /// Save a previewed person label. The preview is repeated on the writer.
     pub async fn apply(
         &self,
@@ -207,6 +229,45 @@ fn preview_records(
         selection,
         skipped_counts,
     })
+}
+
+/// Identifies the records of one source that a reviewer reads before labeling:
+/// its audio, Current turns, speaker detection and corrections. Order of turns
+/// and runs does not matter.
+pub fn source_evidence(
+    detail: &RecordingDetail,
+    track_id: &str,
+) -> Result<String, PersistenceError> {
+    use sha2::{Digest, Sha256};
+
+    let track = detail.tracks.iter().find(|track| track.id == track_id);
+    let mut source: Vec<_> = detail
+        .segments
+        .iter()
+        .filter(|segment| segment.track_id.as_deref() == Some(track_id))
+        .collect();
+    source.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut runs: Vec<_> = detail
+        .runs
+        .iter()
+        .filter(|run| run.kind == "diarization")
+        .collect();
+    runs.sort_by(|a, b| a.id.cmp(&b.id));
+    let history: Vec<_> = detail
+        .corrections
+        .iter()
+        .filter(|correction| source.iter().any(|s| s.id == correction.segment_id))
+        .collect();
+    let evidence = serde_json::to_vec(&(
+        "source-label-shown-v1",
+        detail.transcript_revision,
+        track,
+        source,
+        runs,
+        history,
+    ))
+    .map_err(PersistenceError::new)?;
+    Ok(format!("{:x}", Sha256::digest(evidence)))
 }
 
 /// Covers every Current turn of the source, including those out of scope.

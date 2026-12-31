@@ -76,6 +76,14 @@ pub struct SkippedTurn {
     pub reason: SkipReason,
 }
 
+/// A turn to listen to before confirming a voice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceSample {
+    pub segment_id: String,
+    /// No other voice was detected in the turn.
+    pub alone: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceLabelSelection {
     pub proposed: Vec<ProposedTurn>,
@@ -83,6 +91,9 @@ pub struct SourceLabelSelection {
     /// Detected voices among the reliably timed turns outside every exception,
     /// with the number of those turns each appears in.
     pub voices: BTreeMap<String, usize>,
+    /// One sample of each of those voices, taken from the same turns. A turn
+    /// with that voice alone and no label of the reviewer's is preferred.
+    pub samples: BTreeMap<String, VoiceSample>,
 }
 
 /// Decide each turn in scope. `turns` holds only turns of the one source.
@@ -105,10 +116,22 @@ pub fn select_turns(
             .any(|exception| start < exception.end_ms && end > exception.start_ms)
     };
     let mut voices = BTreeMap::<String, usize>::new();
+    let mut samples = BTreeMap::<String, ((bool, bool), VoiceSample)>::new();
     for turn in turns {
         if turn.span.is_some_and(|span| !excepted(span)) {
             for voice in turn.voices.iter().flatten() {
                 *voices.entry(voice.clone()).or_default() += 1;
+                let alone =
+                    !turn.overlapping && turn.voices.as_ref().is_some_and(|all| all.len() == 1);
+                // Lower is better; the earliest turn wins a tie.
+                let rank = (!alone, turn.speaker.is_some());
+                if samples.get(voice).is_none_or(|(best, _)| rank < *best) {
+                    let sample = VoiceSample {
+                        segment_id: turn.segment_id.clone(),
+                        alone,
+                    };
+                    samples.insert(voice.clone(), (rank, sample));
+                }
             }
         }
     }
@@ -183,5 +206,9 @@ pub fn select_turns(
         }
     }
     selection.voices = voices;
+    selection.samples = samples
+        .into_iter()
+        .map(|(voice, (_, sample))| (voice, sample))
+        .collect();
     Ok(selection)
 }

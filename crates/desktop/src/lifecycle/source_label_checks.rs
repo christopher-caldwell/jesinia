@@ -8,7 +8,7 @@ use gpui::px;
 use jesinia_application::speakers::SpeakerWrites;
 use jesinia_application::{LibraryQueries, LibraryWrites, processing::RunWrites};
 use jesinia_domain::source_labels::SkipReason;
-use jesinia_domain::{AudioTrack, ProcessingRun, SpeakerProfile, TrackKind};
+use jesinia_domain::{AudioTrack, Correction, ProcessingRun, SpeakerProfile, TrackKind};
 
 const ID: &str = "label-checks";
 
@@ -49,13 +49,26 @@ async fn seed(store: &SqliteStore, root: &Path) {
         segment.evidence = serde_json::json!({"local_start_ms":start,"local_end_ms":start + 1000});
     }
     store.import(&bundle).await.unwrap();
+    // The first twenty turns are one voice and the other five another.
+    detect(store, "label-voices", "A", "B").await;
+    store
+        .create_profile(&SpeakerProfile {
+            id: "person".into(),
+            name: "Synthetic Person".into(),
+            created_at: "2026-01-01".into(),
+        })
+        .await
+        .unwrap();
+}
+
+async fn detect(store: &SqliteStore, id: &str, first: &str, rest: &str) {
     let mut run = ProcessingRun {
-        id: "label-voices".into(),
+        id: id.into(),
         recording_id: ID.into(),
         kind: "diarization".into(),
         model: "synthetic".into(),
         model_revision: "1".into(),
-        started_at: "2026-01-01".into(),
+        started_at: "2026-01-02".into(),
         completed_at: None,
         status: "running".into(),
         result: serde_json::json!({}),
@@ -65,20 +78,11 @@ async fn seed(store: &SqliteStore, root: &Path) {
     store.start(&run).await.unwrap();
     run.status = "completed".into();
     run.completed_at = Some("2026-01-01".into());
-    // The first twenty turns are one voice and the other five another.
     run.result = serde_json::json!({"intervals":[
-        {"start_ms":0,"end_ms":39_500,"speaker":"A","track_id":"label-mic"},
-        {"start_ms":39_500,"end_ms":50_000,"speaker":"B","track_id":"label-mic"},
+        {"start_ms":0,"end_ms":39_500,"speaker":first,"track_id":"label-mic"},
+        {"start_ms":39_500,"end_ms":50_000,"speaker":rest,"track_id":"label-mic"},
     ]});
     store.finish(&run, &[]).await.unwrap();
-    store
-        .create_profile(&SpeakerProfile {
-            id: "person".into(),
-            name: "Synthetic Person".into(),
-            created_at: "2026-01-01".into(),
-        })
-        .await
-        .unwrap();
 }
 
 #[test]
@@ -195,6 +199,25 @@ fn source_label_form_previews_without_saving() {
     choose(&mut visual, "label-show-skipped");
     assert!(shows(&mut visual, "label-hear-turn-20"));
 
+    // The button under a voice plays the turn it names.
+    let heard = |visual: &mut VisualTestContext, selector: &'static str| {
+        choose(visual, selector);
+        settle();
+        cx.update(|cx| {
+            view.read(cx)
+                .source_label
+                .form
+                .as_ref()
+                .unwrap()
+                .heard
+                .clone()
+        })
+    };
+    assert_eq!(
+        heard(&mut visual, "label-voice-hear-turn-00").as_deref(),
+        Some("turn-00")
+    );
+
     // A typed time blocks the preview until it is added or cleared.
     type_into(&mut visual, 1, "0:00");
     assert!(shows(&mut visual, "blocked:label-preview"));
@@ -205,6 +228,12 @@ fn source_label_form_previews_without_saving() {
     // Other turns may hold other voices, so the confirmation starts over.
     preview(&mut visual);
     assert_eq!(counts(), Some((0, 25)));
+    // The left-out start of the recording is never offered as a sample.
+    assert!(!shows(&mut visual, "label-voice-hear-turn-00"));
+    assert_eq!(
+        heard(&mut visual, "label-voice-hear-turn-02").as_deref(),
+        Some("turn-02")
+    );
     choose(&mut visual, "label-voice-0");
     preview(&mut visual);
     cx.update(|cx| {
@@ -218,12 +247,18 @@ fn source_label_form_previews_without_saving() {
     // Chosen turns limit the label.
     choose(&mut visual, "label-chosen");
     assert!(shows(&mut visual, "blocked:label-preview"));
-    choose(&mut visual, "label-turn-turn-01");
+    choose(&mut visual, "label-turn-turn-05");
     choose(&mut visual, "label-turns-next");
     choose(&mut visual, "label-turn-turn-22");
     preview(&mut visual);
     // Both voices are in scope, so the person needs confirming again.
     assert_eq!(counts(), Some((0, 2)));
+    // Nor is an earlier turn of the same voice that wasn't chosen.
+    assert!(!shows(&mut visual, "label-voice-hear-turn-00"));
+    assert_eq!(
+        heard(&mut visual, "label-voice-hear-turn-05").as_deref(),
+        Some("turn-05")
+    );
     choose(&mut visual, "label-voice-0");
     preview(&mut visual);
     assert_eq!(counts(), Some((1, 1)));
@@ -276,13 +311,68 @@ fn source_label_form_previews_without_saving() {
         assert!(rect.right() <= px(760.), "{selector}: {rect:?}");
     }
 
+    // Records that change without the screen reloading are not previewed.
+    visual.simulate_resize(gpui::size(px(1100.), px(6000.)));
+    choose(&mut visual, "label-person");
+    choose(&mut visual, "label-person-person");
+    preview(&mut visual);
+    choose(&mut visual, "label-voice-0");
+    preview(&mut visual);
+    assert_eq!(counts(), Some((20, 5)));
+    // New speaker detection reuses the voice names for different turns.
+    runtime.block_on(detect(&store, "label-voices-again", "B", "A"));
+    let rejected = |visual: &mut VisualTestContext| {
+        preview(visual);
+        cx.update(|cx| {
+            let form = view.read(cx).source_label.form.as_ref().unwrap();
+            assert!(form.stale && form.preview.is_none());
+            assert!(form.confirmed.is_empty() && form.detected.is_empty());
+            assert!(form.samples.is_empty());
+        });
+        choose(visual, "label-reload");
+        settle();
+        visual.run_until_parked();
+        cx.update(|cx| {
+            let form = view.read(cx).source_label.form.as_ref().unwrap();
+            assert!(!form.stale && form.preview.is_none());
+        });
+    };
+    rejected(&mut visual);
+    preview(&mut visual);
+    assert_eq!(counts(), Some((0, 25)));
+    // A correction saved elsewhere is noticed the same way.
+    assert!(
+        runtime
+            .block_on(store.correct(
+                &Correction {
+                    id: "label-correction".into(),
+                    segment_id: "turn-03".into(),
+                    profile_id: None,
+                    replacement_text: None,
+                    action: "unknown".into(),
+                    created_at: "2026-01-02".into(),
+                    batch: None,
+                },
+                0,
+            ))
+            .unwrap()
+    );
+    choose(&mut visual, "label-voice-0");
+    rejected(&mut visual);
+    preview(&mut visual);
+    cx.update(|cx| {
+        let form = view.read(cx).source_label.form.as_ref().unwrap();
+        let preview = form.preview.as_ref().unwrap();
+        assert_eq!(preview.skipped_counts[&SkipReason::ExplicitUnknown], 1);
+    });
+
     // Changing source or recording clears the form.
     cx.update(|cx| view.update(cx, |view, cx| view.open_recording(ID.into(), cx)));
     settle();
     cx.update(|cx| assert!(view.read(cx).source_label.form.is_none()));
 
     let saved = runtime.block_on(store.detail(ID)).unwrap().unwrap();
-    assert!(saved.corrections.is_empty());
+    assert_eq!(saved.corrections.len(), 1, "only the one made above");
 }
 
 fn visual_update(

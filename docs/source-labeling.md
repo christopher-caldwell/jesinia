@@ -165,12 +165,18 @@ or undo control yet.
   detection, when detection covered only part of it, and when proposed turns
   have no detected voice.
 - When several voices are detected, a person label proposes nothing until the
-  reviewer confirms voices and previews again. Each voice offers one example
-  turn, preferring one where no other voice was detected.
+  reviewer confirms voices and previews again. Each voice offers one sample
+  turn from those the preview counted for it: in scope, reliably timed and
+  outside every left-out time. A turn with that voice alone is preferred, then
+  one without a label of the reviewer's. There is no other fallback.
 - Any change to the request removes the preview, and a preview that returns
   late is dropped. Changing the turns or left-out times also removes voice
   confirmations. Changing the source or recording closes the form. A change to
-  the transcript, corrections or processing runs removes the preview.
+  the source's audio, Current turns, speaker detection or corrections removes
+  the preview.
+- The preview is made only if the retained records still match the ones on
+  screen (`source_evidence`). If not, it is rejected, voice confirmations are
+  removed and **Reload recording** refreshes the screen.
 
 The meeting clock is the module accepted for recording review (`clock.rs`, copied
 unchanged from `d2bd9a3`).
@@ -178,5 +184,8 @@ unchanged from `d2bd9a3`).
 Verified with a synthetic GPUI test
 (`lifecycle/source_label_checks.rs`): generated text and speaker intervals, no
 audio. It covers disabled states, voice confirmation, exclusions, chosen turns
-across pages, a group, a late result, layout at 760 px and no saved corrections.
+across pages, a group, a late result, layout at 760 px, which turn each voice
+button plays, speaker detection and a correction changing without a reload, and
+that the form saves no corrections. Application tests cover sample choice and
+what counts as changed evidence.
 Playback of these turns, a running app and a real recording were not checked.

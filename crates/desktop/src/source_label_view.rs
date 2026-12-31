@@ -2,7 +2,7 @@
 //! form only reads; nothing is saved from here.
 use super::*;
 use jesinia_application::source_labels::*;
-use jesinia_domain::source_labels::{SkipReason, SourceLabelTarget, TimeException};
+use jesinia_domain::source_labels::{SkipReason, SourceLabelTarget, TimeException, VoiceSample};
 use std::collections::{BTreeMap, BTreeSet};
 
 const PAGE: usize = 20;
@@ -39,41 +39,30 @@ pub(super) struct Form {
     pub(super) exceptions: BTreeSet<TimeException>,
     /// Voices the last preview found, kept while the reviewer confirms them.
     pub(super) detected: BTreeMap<String, usize>,
+    pub(super) samples: BTreeMap<String, VoiceSample>,
     pub(super) confirmed: BTreeSet<String>,
     pub(super) preview: Option<SourceLabelPreview>,
     pub(super) running: bool,
     error: Option<String>,
+    /// The retained records moved on from what is shown.
+    pub(super) stale: bool,
+    #[cfg(test)]
+    pub(super) heard: Option<String>,
     show_skipped: bool,
     turn_page: usize,
     result_page: usize,
-    /// The records the choices were made against.
-    basis: Basis,
-}
-
-#[derive(PartialEq)]
-struct Basis {
-    revision: i64,
-    runs: Vec<(String, String)>,
-    tracks: Vec<AudioTrack>,
-}
-
-impl Basis {
-    fn of(detail: &RecordingDetail) -> Self {
-        Self {
-            revision: detail.transcript_revision,
-            runs: detail
-                .runs
-                .iter()
-                .map(|run| (run.id.clone(), run.status.clone()))
-                .collect(),
-            tracks: detail.tracks.clone(),
-        }
-    }
+    /// [`source_evidence`] of the records on screen.
+    evidence: String,
 }
 
 pub(super) struct Change {
     generation: u64,
-    result: Result<SourceLabelPreview, String>,
+    result: Result<SourceLabelPreview, Failure>,
+}
+
+struct Failure {
+    stale: bool,
+    message: String,
 }
 
 impl View {
@@ -106,12 +95,14 @@ impl View {
             form.preview = None;
             form.running = false;
             form.error = None;
+            form.stale = false;
             form.result_page = 0;
             if voices != Voices::Keep {
                 form.confirmed.clear();
             }
             if voices == Voices::Forget {
                 form.detected.clear();
+                form.samples.clear();
             }
         }
     }
@@ -127,11 +118,16 @@ impl View {
             self.close();
             return;
         }
-        let basis = Basis::of(detail);
-        if form.basis == basis {
+        let evidence = source_evidence(detail, &form.track).unwrap_or_default();
+        if form.evidence == evidence {
+            // A reload that shows the same records answers a stale warning.
+            if form.stale {
+                form.stale = false;
+                form.error = None;
+            }
             return;
         }
-        form.basis = basis;
+        form.evidence = evidence;
         form.chosen.retain(|id| {
             detail
                 .segments
@@ -212,21 +208,25 @@ impl Workbench {
         } else {
             let form = Form {
                 recording: detail.recording.id.clone(),
-                track,
+                track: track.clone(),
                 kind: None,
                 person: None,
                 scope: None,
                 chosen: Default::default(),
                 exceptions: Default::default(),
                 detected: Default::default(),
+                samples: Default::default(),
                 confirmed: Default::default(),
                 preview: None,
                 running: false,
                 error: None,
+                stale: false,
+                #[cfg(test)]
+                heard: None,
                 show_skipped: false,
                 turn_page: 0,
                 result_page: 0,
-                basis: Basis::of(detail),
+                evidence: source_evidence(detail, &track).unwrap_or_default(),
             };
             self.source_label.close();
             self.source_label.form = Some(form);
@@ -309,6 +309,7 @@ impl Workbench {
             return;
         };
         form.running = true;
+        let shown = form.evidence.clone();
         let generation = self.source_label.generation;
         let service = self.source_label.service.clone();
         self.task(
@@ -317,9 +318,12 @@ impl Workbench {
                 Ok(Update::SourceLabel(Box::new(Change {
                     generation,
                     result: service
-                        .preview(request)
+                        .preview_shown(request, &shown)
                         .await
-                        .map_err(|error| error.to_string()),
+                        .map_err(|error| Failure {
+                            stale: matches!(error, PreviewSourceLabelError::Conflict(_)),
+                            message: error.to_string(),
+                        }),
                 })))
             },
             cx,
@@ -337,14 +341,46 @@ impl Workbench {
         match change.result {
             Ok(preview) => {
                 form.detected = preview.selection.voices.clone();
+                form.samples = preview.selection.samples.clone();
                 form.preview = Some(preview);
             }
-            Err(error) => form.error = Some(error),
+            Err(failure) => {
+                // Voices heard against older records can't stay confirmed.
+                if failure.stale {
+                    form.stale = true;
+                    form.confirmed.clear();
+                    form.detected.clear();
+                    form.samples.clear();
+                }
+                form.error = Some(failure.message);
+            }
         }
+    }
+
+    fn reload_labeled_recording(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.detail.as_ref().map(|d| d.recording.id.clone()) else {
+            return;
+        };
+        let library = self.library.clone();
+        let navigation = self.navigation_generation;
+        self.task(
+            "Reloading recording",
+            async move {
+                Ok(Update::OpenDetail(
+                    navigation,
+                    library.show(&id).await.map(reader::Document::new),
+                ))
+            },
+            cx,
+        );
     }
 
     /// Plays one turn from its own source only.
     fn hear_turn(&mut self, recording: String, segment: String, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if let Some(form) = self.source_label.form.as_mut() {
+            form.heard = Some(segment.clone());
+        }
         let service = self.playback.clone();
         self.playback_task(
             "Playing source audio · up to 30 seconds",
@@ -715,13 +751,7 @@ impl Workbench {
                 let confirmed = form.confirmed.contains(voice);
                 let id = voice.clone();
                 let selector = format!("label-voice-{number}");
-                // Prefer a turn where only this voice was detected.
-                let example = detail
-                    .attributions
-                    .iter()
-                    .filter(|a| a.anonymous_speakers.contains(voice))
-                    .filter(|a| by_id.contains_key(a.segment_id.as_str()))
-                    .min_by_key(|a| a.anonymous_speakers.len());
+                let sample = form.samples.get(voice);
                 let mut entry = div().flex().items_center().gap_1().child(
                     div().debug_selector(move || selector.clone()).child(
                         choice(
@@ -740,22 +770,19 @@ impl Workbench {
                         })),
                     ),
                 );
-                if let Some(example) = example {
+                // Only a turn the preview itself counted for this voice.
+                if let Some(sample) = sample {
                     let recording = form.recording.clone();
-                    let segment = example.segment_id.clone();
+                    let segment = sample.segment_id.clone();
                     let at = by_id
-                        .get(example.segment_id.as_str())
+                        .get(sample.segment_id.as_str())
                         .and_then(|turn| turn.start_ms)
                         .map(clock::format);
-                    let others = if example.anonymous_speakers.len() > 1 {
-                        " with others"
-                    } else {
-                        ""
-                    };
+                    let others = if sample.alone { "" } else { " with others" };
                     let blocker = (!available)
                         .then_some(Blocker::AudioMissing)
                         .or_else(|| at.is_none().then_some(Blocker::NoSpeechTiming));
-                    let hear = format!("label-voice-hear-{number}");
+                    let hear = format!("label-voice-hear-{}", sample.segment_id);
                     entry = entry.child(gated(
                         hear.clone(),
                         quiet(
@@ -793,6 +820,16 @@ impl Workbench {
         }
         if let Some(error) = &form.error {
             panel = panel.child(inline_error("The preview wasn’t made.", error.clone()));
+        }
+        if form.stale {
+            panel = panel.child(
+                div().flex().flex_wrap().child(gated(
+                    "label-reload",
+                    button("label-reload", "Reload recording")
+                        .on_click(cx.listener(|this, _, _, cx| this.reload_labeled_recording(cx))),
+                    self.busy_blocker(),
+                )),
+            );
         }
         if let Some(preview) = &form.preview {
             panel = panel.child(self.source_label_result(detail, form, preview, cx));

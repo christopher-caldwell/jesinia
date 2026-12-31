@@ -394,3 +394,74 @@ fn unknown_targets_and_empty_labels_are_refused() {
         Err(PreviewSourceLabelError::NotFound(_))
     ));
 }
+
+/// Records as (turn, track, second), with two voices on the microphone.
+fn shown() -> RecordingDetail {
+    let mut records = detail((0..4).map(|n| turn(&format!("t{n}"), "mic", n)).collect());
+    records.runs = vec![detected(
+        "d",
+        "mic",
+        &[(5000, 8000, "A"), (8000, 9000, "B")],
+    )];
+    records
+}
+
+#[test]
+fn shown_evidence_changes_with_anything_the_reviewer_read() {
+    let records = shown();
+    let evidence = source_evidence(&records, "mic").unwrap();
+    let mut reordered = records.clone();
+    reordered.segments.reverse();
+    reordered.unmapped_corrected_segments = vec!["elsewhere".into()];
+    assert_eq!(source_evidence(&reordered, "mic").unwrap(), evidence);
+
+    let changes: [fn(&mut RecordingDetail); 5] = [
+        // Another run reusing the same voice names.
+        |d| d.runs = vec![detected("d2", "mic", &[(5000, 9000, "A")])],
+        // The same run with other intervals.
+        |d| d.runs = vec![detected("d", "mic", &[(5000, 9000, "B")])],
+        |d| d.corrections = vec![correction("t0", "unknown", None, None)],
+        |d| d.segments[0].text = "other words".into(),
+        |d| d.transcript_revision += 1,
+    ];
+    for change in changes {
+        let mut changed = records.clone();
+        change(&mut changed);
+        assert_ne!(source_evidence(&changed, "mic").unwrap(), evidence);
+    }
+}
+
+#[test]
+fn voice_samples_come_only_from_turns_the_preview_counted() {
+    let mut records = shown();
+    let sample = |records: &RecordingDetail, input| {
+        preview(records, input).unwrap().selection.samples["A"].clone()
+    };
+    assert_eq!(sample(&records, request(person(&[]))).segment_id, "t0");
+
+    // A left-out turn and an unchosen turn of the same voice are passed over.
+    let mut input = request(person(&[]));
+    input.exceptions = vec![except(5000, 6000)];
+    assert_eq!(sample(&records, input).segment_id, "t1");
+    let mut input = request(person(&[]));
+    input.scope = SourceLabelScope::Turns(["t2".to_string()].into());
+    assert_eq!(sample(&records, input).segment_id, "t2");
+
+    // A turn the reviewer labeled is used only when there is no other.
+    records.corrections = vec![correction("t0", "unknown", None, None)];
+    assert_eq!(sample(&records, request(person(&[]))).segment_id, "t1");
+
+    // A turn shared with another voice is used only when there is no clean one.
+    records.corrections = vec![];
+    records.runs = vec![detected(
+        "d",
+        "mic",
+        &[(5000, 9000, "A"), (5200, 5800, "B")],
+    )];
+    let clean = sample(&records, request(person(&[])));
+    assert_eq!((clean.segment_id.as_str(), clean.alone), ("t1", true));
+    let mut input = request(person(&[]));
+    input.scope = SourceLabelScope::Turns(["t0".to_string()].into());
+    let shared = sample(&records, input);
+    assert_eq!((shared.segment_id.as_str(), shared.alone), ("t0", false));
+}
