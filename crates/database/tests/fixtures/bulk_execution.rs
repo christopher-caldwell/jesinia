@@ -1,5 +1,5 @@
 use super::{
-    bulk_content_removal_review::{bulk, bulk_over, counts, native, request, scope},
+    bulk_content_removal_review::{bulk, bulk_over, counts, native, request, scope, token},
     durable_content_removal_review::{Fault, PauseAt, PausedStore, service},
     *,
 };
@@ -22,7 +22,12 @@ async fn approve<S: TranscriptDeletionStore + 'static>(
         requests.push(request(library, &seed.id).await);
     }
     let review = service
-        .review(requests, scope(library).await, NOW, &AtomicBool::new(false))
+        .review(
+            requests,
+            scope(library).await,
+            NOW,
+            &BulkDeletionCancellation::default(),
+        )
         .await
         .unwrap();
     assert!(review.fully_reviewed());
@@ -135,7 +140,7 @@ async fn bulk_execution_deletes_the_confirmed_set_and_nothing_else() {
             vec![reused],
             scope(&library).await,
             NOW,
-            &AtomicBool::new(false),
+            &BulkDeletionCancellation::default(),
         )
         .await
         .unwrap();
@@ -168,7 +173,7 @@ async fn bulk_execution_refuses_the_whole_set_before_anything_starts() {
                 requests.push(request(&library, &seed.id).await);
             }
             service
-                .review(requests, scope(&library).await, NOW, &AtomicBool::new(true))
+                .review(requests, scope(&library).await, NOW, &token(true))
                 .await
                 .unwrap()
         } else {

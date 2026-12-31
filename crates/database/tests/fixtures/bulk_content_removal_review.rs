@@ -14,8 +14,16 @@ use jesinia_application::{
         removal_review::*,
     },
 };
-use std::sync::{Mutex, atomic::AtomicBool};
+use std::sync::Mutex;
 use uuid::Uuid;
+
+pub(super) fn token(cancelled: bool) -> BulkDeletionCancellation {
+    let token = BulkDeletionCancellation::default();
+    if cancelled {
+        token.cancel();
+    }
+    token
+}
 
 /// Recordings numbered for synthetic sessions.
 pub(super) fn session(index: usize) -> String {
@@ -124,7 +132,7 @@ async fn bulk_review_binds_each_recording_and_cancels_without_preparing_anything
             requests.clone(),
             scope(&library).await,
             NOW,
-            &AtomicBool::new(false),
+            &BulkDeletionCancellation::default(),
         )
         .await
         .unwrap();
@@ -160,7 +168,7 @@ async fn bulk_review_binds_each_recording_and_cancels_without_preparing_anything
             requests,
             scope(&library).await,
             NOW + 2,
-            &AtomicBool::new(false),
+            &BulkDeletionCancellation::default(),
         )
         .await
         .unwrap();
@@ -266,7 +274,7 @@ async fn every_blocked_recording_is_reported_beside_the_ready_ones() {
             requests,
             scope(&library).await,
             NOW + 1,
-            &AtomicBool::new(false),
+            &BulkDeletionCancellation::default(),
         )
         .await
         .unwrap();
@@ -347,7 +355,12 @@ async fn cancellation_and_partial_failures_retire_saved_reviews() {
     ] {
         assert!(matches!(
             service
-                .review(invalid, library_scope.clone(), NOW, &AtomicBool::new(false))
+                .review(
+                    invalid,
+                    library_scope.clone(),
+                    NOW,
+                    &BulkDeletionCancellation::default()
+                )
                 .await,
             Err(BulkDeletionError::Invalid(_))
         ));
@@ -355,11 +368,11 @@ async fn cancellation_and_partial_failures_retire_saved_reviews() {
     assert_eq!(counts(&library).await, (0, 0, 0, 0));
 
     // Cancelling while the second is read keeps the third from being reviewed.
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(BulkDeletionCancellation::default());
     let (flag, second) = (cancel.clone(), ids[1].clone());
     let service = bulk(&library, move |id, _| {
         if id == second {
-            flag.store(true, Ordering::SeqCst);
+            flag.cancel();
         }
         true
     })
@@ -390,7 +403,12 @@ async fn cancellation_and_partial_failures_retire_saved_reviews() {
         fresh.push(request(&library, id).await);
     }
     let review = service
-        .review(fresh, library_scope, NOW + 1, &AtomicBool::new(false))
+        .review(
+            fresh,
+            library_scope,
+            NOW + 1,
+            &BulkDeletionCancellation::default(),
+        )
         .await
         .unwrap();
     assert!(matches!(
@@ -420,7 +438,7 @@ async fn deleting_one_recording_makes_the_other_reviews_stale() {
             requests,
             scope(&library).await,
             NOW,
-            &AtomicBool::new(false),
+            &BulkDeletionCancellation::default(),
         )
         .await
         .unwrap();
@@ -474,7 +492,7 @@ async fn deleting_one_recording_makes_the_other_reviews_stale() {
             vec![request(&library, &second.id).await],
             scope(&library).await,
             NOW + 3,
-            &AtomicBool::new(false),
+            &BulkDeletionCancellation::default(),
         )
         .await
         .unwrap();
@@ -519,7 +537,7 @@ async fn a_batch_that_loses_a_same_id_save_race_can_neither_carry_nor_cancel() {
     let (worker, set, at) = (loser.clone(), requests.clone(), library_scope.clone());
     let pending = tokio::spawn(async move {
         worker
-            .review(set, at, NOW, &AtomicBool::new(false))
+            .review(set, at, NOW, &BulkDeletionCancellation::default())
             .await
             .unwrap()
     });
@@ -530,7 +548,7 @@ async fn a_batch_that_loses_a_same_id_save_race_can_neither_carry_nor_cancel() {
             requests.clone(),
             library_scope,
             NOW,
-            &AtomicBool::new(false),
+            &BulkDeletionCancellation::default(),
         )
         .await
         .unwrap();
@@ -566,14 +584,16 @@ async fn a_save_with_an_unknown_outcome_is_never_cancelled() {
     let (store, _entered, _resume) = PausedStore::new(&library, PauseAt::AfterInsert);
     // Only the commit is faulted.
     store.disarm();
-    store.lose_commit.store(true, Ordering::SeqCst);
+    store
+        .lose_commit
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let service = bulk_over(&library, store).await;
     let review = service
         .review(
             requests.clone(),
             scope(&library).await,
             NOW,
-            &AtomicBool::new(false),
+            &BulkDeletionCancellation::default(),
         )
         .await
         .unwrap();

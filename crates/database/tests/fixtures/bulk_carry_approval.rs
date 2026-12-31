@@ -1,5 +1,5 @@
 use super::{
-    bulk_content_removal_review::{bulk, native, request, scope},
+    bulk_content_removal_review::{bulk, native, request, scope, token},
     durable_content_removal_review::service,
     *,
 };
@@ -7,7 +7,6 @@ use jesinia_application::storage::content::{
     inventory::{ContentInventoryScope, InventoryDependency},
     removal_review::*,
 };
-use std::sync::atomic::AtomicBool;
 use uuid::Uuid;
 
 type Bulk = BulkDeletionReviewService<SqliteStore>;
@@ -18,7 +17,12 @@ async fn approve(library: &Library, service: &Bulk, seeds: &[&Seed]) -> BulkDele
         requests.push(request(library, &seed.id).await);
     }
     let review = service
-        .review(requests, scope(library).await, NOW, &AtomicBool::new(false))
+        .review(
+            requests,
+            scope(library).await,
+            NOW,
+            &BulkDeletionCancellation::default(),
+        )
         .await
         .unwrap();
     assert!(review.fully_reviewed());
@@ -363,7 +367,7 @@ async fn cancelling_a_second_set_on_the_same_ids_keeps_the_approval_usable() {
                 same.clone(),
                 scope(&library).await,
                 NOW,
-                &AtomicBool::new(cancelled_first),
+                &token(cancelled_first),
             )
             .await
             .unwrap();

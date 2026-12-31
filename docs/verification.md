@@ -1556,3 +1556,11 @@ Automated on synthetic recordings with real SQLite and files: a full set with un
 The confirmation must now also repeat each recording's listed details (source, titles, creation time and duration), compared the same way as the review's own change check. Execution takes a one-way `BulkDeletionCancellation`, so a cancellation that was seen cannot be withdrawn to skip remaining checks or restart deletion. A deletion already dispatched still runs to its end, and its recovery and cleanup are unchanged.
 
 Automated on synthetic recordings: seven confirmations each altering one listed detail with the database unchanged, and cancellation during the up-front check, after which no other recording was read and nothing was reserved or deleted.
+
+## Desktop bulk deletion review (12c1, December 30, 2026)
+
+With recordings selected, Review deletion… appears in the selection summary, or in the list footer when the window has one pane. It opens a page listing exactly the selection in list order, with each title, start time to the second, duration, owned files and sizes, kept files, the irreversible effect and what stays, and a reason and remedy for every blocked item. It has no delete control. The right-click menu still acts on its one row.
+
+The set is fixed when asked for. Any change to the selected rows or their listed details, through filter, search, refresh or navigation, closes the page. Closing, Escape or such a change stops a running review and cancels the receipts it saved; no second review starts until the first has finished. Quitting while the page is open can leave unconfirmed receipts, which authorize nothing. `review` now takes the same one-way cancellation as execution.
+
+Automated GPUI on synthetic same-title recordings at 1240 and 560 px: order and exact set, ready and protected items, Escape and Close, a renamed record arriving by refresh, and Escape, filter, cleared selection and navigation while a held database writer kept the review unfinished. No confirmation, intent or deletion was recorded and every file survived. Search was not driven in this test; it changes the listed rows as filtering does. Not checked by a person or with VoiceOver.

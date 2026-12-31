@@ -1,6 +1,7 @@
 mod activity;
 mod analysis;
 mod availability;
+mod bulk_deletion;
 mod capture_recovery;
 mod capture_view;
 mod clock;
@@ -85,6 +86,7 @@ enum SpeakerMode {
 enum Update {
     ConversationFinished(jesinia_application::playback::PlaybackProgress),
     RecordingAudio(Box<recording_audio::Change>),
+    BulkDeletion(Box<bulk_deletion::Change>),
     Assistance(Box<meeting_assistance::Change>),
     Preferences(ModelSelection, Vec<ModelInfo>),
     Clusters(jesinia_application::cluster_edits::ClusterReview),
@@ -181,6 +183,7 @@ struct Workbench {
     recording_audio: recording_audio::View,
     recording_menu: Option<recording_menu::Menu>,
     selection: selection::Selection,
+    bulk_deletion: bulk_deletion::View,
     cleanup: Arc<jesinia_application::cleanup::CleanupService<SqliteStore, SqliteStore>>,
     cleanup_reviews: Vec<jesinia_application::cleanup::CleanupReview>,
     cleanup_selected: Option<jesinia_application::cleanup::CleanupReview>,
@@ -554,6 +557,7 @@ impl Workbench {
                         match update {
                             Update::ConversationFinished(progress) => this.conversation_finished(progress, cx),
                             Update::RecordingAudio(change) => this.apply_recording_audio(*change, cx),
+                            Update::BulkDeletion(change) => this.apply_bulk_deletion(*change, cx),
                             Update::Clusters(review) => {
                                 if this.requested_recording.as_deref()==Some(review.recording_id.as_str()) && this.selected_track.as_deref()==Some(review.track_id.as_str()) {
                                     let id=review.recording_id.clone();this.cluster_review=Some(review);this.selected_clusters.clear();
@@ -1028,6 +1032,7 @@ impl Render for Workbench {
         self.read_meeting_update(cx);
         // Rows that left the list, for any reason, leave the selection too.
         self.prune_selection();
+        self.sync_bulk_deletion(cx);
         let began = Instant::now();
         let width = window.viewport_size().width;
         self.short_window = window.viewport_size().height < px(SHORT_BELOW);
@@ -1178,7 +1183,8 @@ impl Render for Workbench {
                 if this.close_recording_menu(window, cx) {
                     return;
                 }
-                if this.close_recording_audio(window, cx)
+                if this.close_bulk_deletion(window, cx)
+                    || this.close_recording_audio(window, cx)
                     || this.close_retained_review(window, cx)
                     || this.cancel_transcript_confirmation(window, cx)
                 {
@@ -1288,6 +1294,8 @@ impl Render for Workbench {
                     })
                     .child(if self.recording_audio.is_open() {
                         self.recording_audio_panel(cx).into_any_element()
+                    } else if self.bulk_deletion.is_open() {
+                        self.bulk_deletion_panel(cx).into_any_element()
                     } else {
                         content.into_any_element()
                     })
@@ -2317,6 +2325,12 @@ fn prepare_desktop(
                             content_storage,
                             recording_menu: None,
                             selection: Default::default(),
+                            bulk_deletion: bulk_deletion::View::new(
+                                store.clone(),
+                                &root,
+                                &database,
+                                cx,
+                            ),
                             recording_audio: recording_audio::View::new(
                                 recording_audio,
                                 store.clone(),

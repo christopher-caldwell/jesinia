@@ -777,7 +777,7 @@ impl Workbench {
 }
 
 /// Wraps a control that is never disabled.
-fn control(id: &'static str, button: Button) -> Div {
+pub(super) fn control(id: &'static str, button: Button) -> Div {
     div().debug_selector(move || id.into()).child(button)
 }
 
@@ -1090,14 +1090,32 @@ impl Workbench {
 }
 
 fn transcript_blockers(report: &ContentRemovalReviewReport) -> String {
-    use ContentRemovalReviewBlocker::*;
-    let reason = report.blockers.first().map(|blocker| match blocker {
-        OwnershipBusy => "Stop playback and wait for recording work to finish.",
-        AliasedFiles | ConflictingNames | IncompleteAliasProof => "Some local copies are shared or could not be attributed safely.",
-        Dependency(InventoryDependency::RecordingProtection) => "This recording is set to Keep indefinitely. Choose Manage audio and transcript… and turn protection off, then review again.",
-        Dependency(_) => "Check recording protection, linked voice examples, recovery and unfinished work.",
-        ScopeChanged | StaleDatabase | ChangedFilesOrReferences => "The library or reviewed files changed. Review again.",
-        _ => "Check that the native recording and its local copies are available and safe to remove.",
-    }).unwrap_or("The review is no longer available.");
+    let reason = report
+        .blockers
+        .first()
+        .map(blocker_text)
+        .unwrap_or("The review is no longer available.");
     format!("Deletion is blocked. {reason}")
+}
+
+pub(super) fn blocker_text(blocker: &ContentRemovalReviewBlocker) -> &'static str {
+    use ContentRemovalReviewBlocker::*;
+    match blocker {
+        OwnershipBusy => "Stop playback and wait for recording work to finish.",
+        AliasedFiles | ConflictingNames | IncompleteAliasProof => {
+            "Some local copies are shared or could not be attributed safely."
+        }
+        Dependency(InventoryDependency::RecordingProtection) => {
+            "This recording is set to Keep indefinitely. Choose Manage audio and transcript… and turn protection off, then review again."
+        }
+        Dependency(_) => {
+            "Check recording protection, linked voice examples, recovery and unfinished work."
+        }
+        ScopeChanged | StaleDatabase | ChangedFilesOrReferences => {
+            "The library or reviewed files changed. Review again."
+        }
+        _ => {
+            "Check that the native recording and its local copies are available and safe to remove."
+        }
+    }
 }

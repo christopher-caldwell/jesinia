@@ -114,7 +114,14 @@ impl Workbench {
     }
 
     /// Fixed height, so selecting never moves a row under the pointer.
-    pub(super) fn list_footer(&self, shown: usize, collapsed: bool, cx: &mut Context<Self>) -> Div {
+    /// A `single` pane has no summary beside it, so the footer offers review.
+    pub(super) fn list_footer(
+        &self,
+        shown: usize,
+        collapsed: bool,
+        single: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let selected = self.selected_recordings().len();
         let footer = div()
             .debug_selector(|| "library-footer".into())
@@ -143,6 +150,9 @@ impl Workbench {
         let selector = format!("selection-count:{selected}");
         footer
             .child(div().debug_selector(move || selector).child(caption(text)))
+            .when(single && !collapsed, |footer| {
+                footer.child(self.review_deletion_button("review-bulk-deletion-narrow", cx))
+            })
             .when(!collapsed, |footer| {
                 footer.child(
                     div().debug_selector(|| "clear-selection".into()).child(
@@ -205,6 +215,11 @@ impl Workbench {
             .child(supporting(
                 "Actions for one recording are hidden while several are selected. Click one recording, or press Escape.",
             ))
+            .child(
+                div()
+                    .flex()
+                    .child(self.review_deletion_button("review-bulk-deletion", cx)),
+            )
             .child(rows)
     }
 }

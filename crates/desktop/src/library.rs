@@ -1171,7 +1171,7 @@ impl Workbench {
             })
             .child(rows)
             .when(!collapsed || selecting, |drawer| {
-                drawer.child(self.list_footer(visible.len(), collapsed, cx))
+                drawer.child(self.list_footer(visible.len(), collapsed, single, cx))
             })
     }
     /// The recordings the list shows, in the order it shows them.

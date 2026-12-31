@@ -5,10 +5,7 @@ use super::manifest::ReviewProof;
 use super::*;
 use crate::LibraryQueries;
 use jesinia_domain::Recording;
-use std::{
-    collections::HashSet,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::collections::HashSet;
 use uuid::Uuid;
 
 /// One selected recording. Allocate fresh IDs for every review.
@@ -153,7 +150,7 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
     }
 
     /// Reviews each recording in turn. A blocked or failed one is reported and
-    /// the rest continue. Setting `cancel` stops before the next recording and
+    /// the rest continue. Cancelling stops before the next recording and
     /// cancels the receipts already saved. Dropping the future instead leaves
     /// unstarted receipts, which authorize nothing.
     pub async fn review(
@@ -161,7 +158,7 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
         requests: Vec<BulkDeletionRequest>,
         library: OwnedAudioScope,
         at_ms: i64,
-        cancel: &AtomicBool,
+        cancel: &BulkDeletionCancellation,
     ) -> Result<BulkDeletionReview, BulkDeletionError> {
         validate(&requests)?;
         validate_time(at_ms)?;
@@ -169,7 +166,7 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
         let mut items = Vec::with_capacity(requests.len());
         for request in requests {
             let trace = TraceSink::default();
-            let result = if cancel.load(Ordering::SeqCst) {
+            let result = if cancel.is_cancelled() {
                 Err(BulkDeletionBlocker::NotReviewed)
             } else {
                 self.review_one(&request, &library, at_ms, &trace).await
@@ -203,7 +200,7 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
             items,
             cancelled: false,
         };
-        if cancel.load(Ordering::SeqCst) {
+        if cancel.is_cancelled() {
             review.cancelled = true;
             self.cancel(&review, at_ms).await;
         }

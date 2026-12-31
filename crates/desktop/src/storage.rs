@@ -24,7 +24,7 @@ impl ContentStorage {
 }
 use jesinia_application::storage::{SaveRetentionPolicyInput, StorageArea};
 use jesinia_domain::storage::{RetentionPolicy, StorageProtection};
-fn size_label(bytes: u64) -> String {
+pub(super) fn size_label(bytes: u64) -> String {
     if bytes >= 1024 * 1024 * 1024 {
         format!("{:.2} GiB", bytes as f64 / (1024. * 1024. * 1024.))
     } else if bytes >= 1024 * 1024 {
