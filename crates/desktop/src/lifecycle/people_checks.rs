@@ -1,8 +1,11 @@
 //! The People list always shows someone when anyone exists. Synthetic people
 //! and voice vectors only; no audio is read and no model runs.
-use super::transcript_review_checks::{click, context};
+use super::transcript_review_checks::{bounds, click, context};
 use super::*;
-use crate::{AudioTrack, ImportBundle, Recording, shell, speaker_view::PersonForm};
+use crate::{
+    AudioTrack, ImportBundle, Recording, shell, speaker_view::PersonForm,
+    voice_examples::VoiceExamples,
+};
 use gpui::Focusable;
 use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
 use jesinia_application::{
@@ -288,7 +291,10 @@ fn late_responses_cannot_replace_a_newer_selection_or_list() {
             "Late examples",
             async move {
                 examples_gate.await?;
-                let late = vec![VoiceExampleSummary::from(example("late"))];
+                let late = VoiceExamples {
+                    examples: vec![VoiceExampleSummary::from(example("late"))],
+                    recordings: Default::default(),
+                };
                 Ok(Update::Examples(old_examples, "person-a".into(), late))
             },
             cx,
@@ -436,4 +442,178 @@ fn a_clip_prepared_for_a_removed_person_needs_a_fresh_choice() {
     assert!(app.clip().0);
     type_end(&mut app);
     assert!(!app.clip().0);
+}
+
+const LONG_TITLE: &str = "Synthetic planning review with a deliberately long title that has to \
+    wrap inside a narrow People column without pushing the clip actions out of the window";
+
+fn add_recording(app: &Fixture, id: &str, title: &str, created_at: &str) {
+    let track = |kind: TrackKind, name: &str| AudioTrack {
+        id: format!("{id}-{name}"),
+        recording_id: id.into(),
+        kind,
+        path: format!("/nonexistent/{id}-{name}.wav"),
+        start_offset_ms: Some(0),
+        sample_rate: Some(16000),
+        duration_ms: Some(7_200_000),
+        available: true,
+        size_bytes: None,
+        modified_unix_ms: None,
+        provenance: serde_json::json!({}),
+    };
+    app.runtime
+        .block_on(app.store.import(&ImportBundle {
+            recording: Recording {
+                id: id.into(),
+                source_key: format!("fixture:{id}"),
+                source_kind: "meeting".into(),
+                source_title: "Synthetic".into(),
+                title_override: Some(title.into()),
+                generated_title: None,
+                created_at: created_at.into(),
+                duration_ms: Some(7_200_000),
+                metadata: serde_json::json!({}),
+            },
+            tracks: vec![
+                track(TrackKind::Microphone, "microphone"),
+                track(TrackKind::System, "system"),
+            ],
+            segments: vec![],
+            original: serde_json::json!({}),
+            warnings: vec![],
+        }))
+        .unwrap();
+}
+
+fn add_clip(app: &Fixture, id: &str, recording: &str, source: &str, start_ms: i64, end_ms: i64) {
+    app.runtime
+        .block_on(app.store.enroll(&VoiceExample {
+            id: id.into(),
+            recording_id: recording.into(),
+            track_id: format!("{recording}-{source}"),
+            start_ms,
+            end_ms,
+            capture_domain: source.into(),
+            ..example("a")
+        }))
+        .unwrap();
+}
+
+#[test]
+fn grouped_clips_keep_their_own_recording_source_and_times_in_a_narrow_window() {
+    let mut app = open(&["a"]);
+    // Two recordings share a title; the fixture's own recording is the oldest.
+    add_recording(&app, "newer", LONG_TITLE, "2026-03-02T10:00:00Z");
+    add_recording(&app, "older", LONG_TITLE, "2026-02-01T10:00:00Z");
+    add_clip(&app, "newer-late", "newer", "system", 3_723_040, 3_753_000);
+    add_clip(&app, "newer-early", "newer", "microphone", 250, 400);
+    add_clip(&app, "older-only", "older", "system", 1_000, 2_500);
+    app.visual.simulate_resize(size(px(640.), px(1600.)));
+    app.go(Area::Speakers);
+
+    let titles = |app: &Fixture| {
+        app.cx.update(|cx| {
+            let view = app.view.read(cx);
+            let mut ids: Vec<_> = view.example_recordings.keys().cloned().collect();
+            ids.sort();
+            (ids, view.example_recordings["newer"].title_override.clone())
+        })
+    };
+    assert_eq!(
+        titles(&app),
+        (
+            vec!["newer".into(), "older".into(), RECORDING.into()],
+            Some(LONG_TITLE.into())
+        )
+    );
+    for selector in ["example-group-0", "example-group-1", "example-group-2"] {
+        assert!(app.rendered(selector), "{selector}");
+    }
+    assert!(!app.rendered("example-group-3"), "grouped by recording ID");
+    let width = app.visual.update(|window, _| window.viewport_size().width);
+    for selector in ["example-group-0", "example-play-0", "example-remove-3"] {
+        let rect = bounds(&mut app.visual, selector);
+        assert!(rect.right() <= width, "{selector}: {rect:?}");
+    }
+
+    let title = bounds(&mut app.visual, "example-group-0");
+    assert!(
+        title.size.height > px(30.),
+        "the long title wraps: {title:?}"
+    );
+
+    // Display order: newer by time, then older, then the fixture recording.
+    for selector in ["example-play-0", "example-play-1", "example-play-2"] {
+        click(&mut app.visual, selector);
+    }
+    app.cx.update(|cx| {
+        let plays: Vec<_> = app
+            .view
+            .read(cx)
+            .example_plays
+            .iter()
+            .map(|p| (p.track_id.clone(), p.start_ms, p.duration_ms))
+            .collect();
+        assert_eq!(
+            plays,
+            [
+                ("newer-microphone".into(), 250, 150),
+                ("newer-system".into(), 3_723_040, 29_960),
+                ("older-system".into(), 1_000, 1_500),
+            ]
+        );
+    });
+
+    click(&mut app.visual, "example-remove-2");
+    app.cx.update(|cx| {
+        assert!(matches!(
+            &app.view.read(cx).confirm_action,
+            Some(shell::ConfirmAction::RemoveExample { id, profile })
+                if id == "older-only" && profile == "person-a"
+        ));
+    });
+    assert_eq!(app.stored_examples(), 4, "asking removes nothing");
+    click(&mut app.visual, "confirm-delete");
+    app.settle();
+    assert_eq!(app.stored_examples(), 3);
+    assert!(!app.rendered("example-group-2"));
+
+    app.runtime
+        .block_on(app.store.rename("newer", "Renamed synthetic review"))
+        .unwrap();
+    app.go(Area::Library);
+    app.go(Area::Speakers);
+    assert_eq!(titles(&app).1, Some("Renamed synthetic review".into()));
+
+    // The rebuild action names the exact example it was drawn for.
+    app.update(|view, cx| {
+        let mut model = view.model_list[0].clone();
+        model.id = jesinia_application::speakers::REDIMNET2_B2.into();
+        model.verified = true;
+        model.detail = serde_json::json!({"selected_for_embeddings": true});
+        view.model_list = vec![model];
+        cx.notify();
+    });
+    app.runtime
+        .block_on(app.store.remove_example("newer-late"))
+        .unwrap();
+    click(&mut app.visual, "example-rebuild-1");
+    app.settle();
+    app.cx.update(|cx| {
+        let error = app.view.read(cx).last_error.clone().unwrap();
+        assert!(error.contains("newer-late"), "{error}");
+    });
+}
+
+#[test]
+fn a_clip_without_its_recording_cannot_play() {
+    let mut app = open(&["a"]);
+    app.go(Area::Speakers);
+    app.update(|view, cx| {
+        view.example_recordings.clear();
+        cx.notify();
+    });
+    click(&mut app.visual, "example-play-0");
+    app.cx
+        .update(|cx| assert!(app.view.read(cx).example_plays.is_empty()));
 }

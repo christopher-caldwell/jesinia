@@ -20,3 +20,26 @@ Simulated, with synthetic people and vectors in a disposable library (`crates/de
 - No live window, hardware, real recording, model or human check.
 - The narrow-window return to the list after removal is asserted through state, not rendered output.
 - The restored enrollment click stops at the absent voice model, so no embedding is extracted.
+
+## Grouped voice examples (issue 14a)
+
+### Behavior
+
+- Examples are grouped by recording ID, newest recording first, with the current recording title and its date and time. Identical titles stay separate groups. Long titles wrap.
+- Each clip shows its time range, length and source. Times use m:ss or h:mm:ss, with a fraction only when the stored milliseconds have one. The model name is a caption.
+- Play is the emphasized action. Rebuild and Remove are quiet; removal still asks first. Actions use the example's original track and milliseconds or its ID.
+- If a clip's recording can't be found, the group says so and Play and rebuild are disabled with a reason. Removal stays available.
+- Each load reads the recording list once, without transcripts, and applies it with the examples under the same stale-response guard.
+
+### Evidence
+
+Synthetic GPUI checks in a 640 px window cover grouping, identical long titles, two sources in one recording, short and hour-long offsets, play requests, removal confirmation, a rename picked up on return, the rebuild target and a missing recording. Unit checks cover time formatting and ordering. Test builds record play requests instead of playing audio.
+
+`scripts/cargo test --offline -p jesinia-desktop -- --test-threads=2` (after `ulimit -Sn 1024`): 64 unit/GPUI tests passed, 2 ignored, 3 startup tests passed. Scoped clippy with `-D warnings` passed.
+
+### Limitations
+
+- No audible playback, live window or visual appearance check. Layout evidence is element bounds.
+- The missing-recording case is injected by clearing the loaded recording list; no stored orphan example was created.
+- A missing or moved audio file is still reported when playback is attempted, not ahead of it.
+- Transcript navigation (14b) and editable times or wider timestamp changes (14c) are not included.

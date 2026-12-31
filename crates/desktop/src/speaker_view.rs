@@ -1,5 +1,7 @@
 use super::*;
+use crate::voice_examples::VoiceExamples;
 use gpui_base::{Tabs, input::InputEvent};
+use std::collections::HashMap;
 
 #[derive(Clone)]
 pub(super) enum PersonForm {
@@ -39,6 +41,7 @@ impl Workbench {
     fn select_person(&mut self, id: Option<String>) {
         self.selected_profile = id;
         self.examples.clear();
+        self.example_recordings.clear();
         self.examples_generation += 1;
     }
 
@@ -132,11 +135,24 @@ impl Workbench {
         self.examples_generation += 1;
         let generation = self.examples_generation;
         let service = self.speakers.clone();
+        let library = self.library.clone();
         self.task(
             "Loading verified examples",
             async move {
                 let examples = service.examples(Some(&profile_id)).await?;
-                Ok(Update::Examples(generation, profile_id, examples))
+                // One metadata read names every clip; no transcript is loaded.
+                let mut recordings: HashMap<_, _> = library
+                    .list(None)
+                    .await?
+                    .into_iter()
+                    .map(|recording| (recording.id.clone(), recording))
+                    .collect();
+                recordings.retain(|id, _| examples.iter().any(|e| e.recording_id == *id));
+                let loaded = VoiceExamples {
+                    examples,
+                    recordings,
+                };
+                Ok(Update::Examples(generation, profile_id, loaded))
             },
             cx,
         );
@@ -146,12 +162,13 @@ impl Workbench {
         &mut self,
         generation: u64,
         profile_id: &str,
-        examples: Vec<VoiceExampleSummary>,
+        loaded: VoiceExamples,
     ) {
         if generation == self.examples_generation
             && self.selected_profile.as_deref() == Some(profile_id)
         {
-            self.examples = examples;
+            self.examples = loaded.examples;
+            self.example_recordings = loaded.recordings;
         }
     }
 
@@ -201,104 +218,6 @@ impl Workbench {
         );
     }
 
-    fn verified_examples(&self, cx: &mut Context<Self>) -> Div {
-        let rows =
-            self.examples.iter().enumerate().map(|(index, example)| {
-                let e = example.clone();
-                let remove = example.id.clone();
-                let profile = example.profile_id.clone();
-                let rebuild = example.id.clone();
-                let rebuild_profile = profile.clone();
-                let may_rebuild = self.using_redimnet()
-                    && example.model != jesinia_application::speakers::REDIMNET2_B2;
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .justify_between()
-                    .py_2()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(180.))
-                            .child(label(format!(
-                                "{:.1}–{:.1}s",
-                                example.start_ms as f64 / 1000.,
-                                example.end_ms as f64 / 1000.
-                            )))
-                            .child(supporting(format!(
-                                "{} · {}",
-                                model_name(&example.model),
-                                display::label(&example.capture_domain)
-                            ))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                button(("example-play", index), "Play").on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        let player = this.playback.clone();
-                                        let e = e.clone();
-                                        this.playback_task(
-                                            "Playing verified reference",
-                                            async move {
-                                                player
-                                                    .play(PlayAudioInput {
-                                                        recording_id: e.recording_id.to_string(),
-                                                        track_id: e.track_id.to_string(),
-                                                        start_ms: e.start_ms,
-                                                        duration_ms: e.end_ms - e.start_ms,
-                                                    })
-                                                    .await?;
-                                                Ok(Update::Message(
-                                                    "Reference playback completed".into(),
-                                                ))
-                                            },
-                                            cx,
-                                        );
-                                    },
-                                )),
-                            )
-                            .when(may_rebuild, |actions| {
-                                actions.child(gated(
-                                    ("example-rebuild", index),
-                                    button(("example-rebuild", index), "Use with ReDimNet2")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let service = this.speakers.clone();
-                                            let id = rebuild.clone();
-                                            let profile = rebuild_profile.clone();
-                                            this.task(
-                                                "Rebuilding verified voice example",
-                                                async move {
-                                                    service.rebuild_example(&id).await?;
-                                                    Ok(Update::ExamplesChanged(profile))
-                                                },
-                                                cx,
-                                            );
-                                        })),
-                                    self.busy_blocker(),
-                                ))
-                            })
-                            .child(quiet(("example-remove", index), "Remove…").on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.confirm_action =
-                                        Some(shell::ConfirmAction::RemoveExample {
-                                            id: remove.clone(),
-                                            profile: profile.clone(),
-                                        });
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-            });
-        hairlines(div(), rows)
-    }
     pub(super) fn edit_person(
         &mut self,
         form: PersonForm,

@@ -32,6 +32,7 @@ mod transcript_review;
 mod ui;
 #[cfg(target_os = "macos")]
 mod updates;
+mod voice_examples;
 use availability::{Blocker, gated};
 use capture_recovery::DictationCaptureEvent;
 use gpui::{div, prelude::*, px, rgb, size, *};
@@ -94,7 +95,7 @@ enum Update {
     Profiles(u64, Vec<SpeakerProfile>),
     /// The list after adding, renaming or deleting, and the person just added.
     PeopleChanged(Option<String>, Vec<SpeakerProfile>),
-    Examples(u64, String, Vec<VoiceExampleSummary>),
+    Examples(u64, String, voice_examples::VoiceExamples),
     ExamplesChanged(String),
     Candidates(String, Vec<EnrollmentCandidate>),
     SpeakerAssigned(u64, reader::Document),
@@ -269,6 +270,9 @@ struct Workbench {
     examples_generation: u64,
     /// The entered clip was prepared for someone who has since been removed.
     voice_clip_stale: bool,
+    example_recordings: std::collections::HashMap<String, Recording>,
+    #[cfg(test)]
+    example_plays: Vec<PlayAudioInput>,
     /// Narrow Speakers shows the list or one person. Selection survives both.
     speaker_list_only: bool,
     sidebar_collapsed: bool,
@@ -2343,6 +2347,9 @@ fn prepare_desktop(
                             profiles_generation: 0,
                             examples_generation: 0,
                             voice_clip_stale: false,
+                            example_recordings: Default::default(),
+                            #[cfg(test)]
+                            example_plays: vec![],
                             speaker_list_only,
                             sidebar_collapsed: native_status && shell::saved_sidebar_state(),
                             group_width: px(0.),

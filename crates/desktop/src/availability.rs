@@ -59,6 +59,7 @@ pub(super) enum Blocker {
     CancellationPending,
     StorageBusy,
     VoiceClipStale,
+    ExampleRecordingMissing,
     StorageNotMeasured,
     RecordingAudioBusy,
     AudioReviewOpen,
@@ -136,6 +137,7 @@ impl Blocker {
             Self::CancellationPending => "Cancellation was already requested.",
             Self::StorageBusy => "Storage is finishing another action.",
             Self::VoiceClipStale => "This clip was prepared for a person who was removed.",
+            Self::ExampleRecordingMissing => "This clip’s recording can’t be found.",
             Self::StorageNotMeasured => "Storage usage hasn’t been measured.",
             Self::RecordingAudioBusy => "This recording’s audio and text are being worked on.",
             Self::AudioReviewOpen => "An audio removal review is open.",
@@ -216,6 +218,7 @@ impl Blocker {
             Self::CancellationPending => "Wait for processing to stop.",
             Self::StorageBusy => "Try again in a moment.",
             Self::VoiceClipStale => "Choose a suggested clip or edit the start or end time.",
+            Self::ExampleRecordingMissing => "Refresh People, or remove the example.",
             Self::StorageNotMeasured => "Choose Refresh storage usage first.",
             Self::RecordingAudioBusy
             | Self::ContentSettingsBusy
@@ -803,6 +806,7 @@ mod tests {
             CancellationPending,
             StorageBusy,
             VoiceClipStale,
+            ExampleRecordingMissing,
             StorageNotMeasured,
             RecordingAudioBusy,
             AudioReviewOpen,
