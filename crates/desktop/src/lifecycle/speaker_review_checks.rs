@@ -2125,7 +2125,7 @@ fn a_joined_retry_from_either_row_updates_the_group_and_counts_one_example() {
         app.settle();
         assert_eq!(
             held(&app, 0).as_deref(),
-            Some("Named Alex. Voice example saved.")
+            Some("Named alex. Voice example saved.")
         );
         assert_eq!(held(&app, 1), held(&app, 0));
         assert!(!app.shown("retry-teaching-row-0"));
@@ -2138,9 +2138,13 @@ fn a_joined_retry_from_either_row_updates_the_group_and_counts_one_example() {
         assert_eq!(saved[0].recording_id, ID);
 
         // The unrelated row still offers its own retry.
+        assert!(app.shown("review-back-to-queue"));
         app.click("review-back-to-queue");
+        app.click("review-filter-confirmed");
         assert!(app.shown("naming-note-2"));
         assert!(app.shown("retry-teaching-row-2"));
+        assert!(!app.shown("retry-teaching-row-0"));
+        assert!(!app.shown("retry-teaching-row-1"));
     }
 }
 
