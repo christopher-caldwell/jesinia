@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "-- Retire evidence this turn contributed to for anyone it no longer belongs to.\nDELETE FROM voice_examples\nWHERE id IN (SELECT example_id FROM voice_example_sources WHERE segment_id=?1)\n    AND (?2 IS NULL OR profile_id<>?2)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "b0c45906d3cf5c80b9fb8a39bc9660e4373b6f37f278ac4e97c9e6788b42644b"
+}

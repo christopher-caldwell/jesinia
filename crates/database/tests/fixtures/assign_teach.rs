@@ -226,7 +226,7 @@ async fn naming_a_turn_saves_the_label_and_one_linked_example() {
         .await
         .unwrap();
     let source: (String, String) =
-        sqlx::query_as("SELECT source_segment_id, source_decision_id FROM voice_examples")
+        sqlx::query_as("SELECT segment_id, decision_id FROM voice_example_sources")
             .fetch_one(&pool)
             .await
             .unwrap();

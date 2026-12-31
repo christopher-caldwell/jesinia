@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO voice_example_sources(example_id,segment_id,decision_id) VALUES(?1,?2,?3)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "0ca498aa32e1e6ba706c2a7383d6cbb9524e0db2c12840690fcd67592273bf2e"
+}

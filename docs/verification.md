@@ -1647,3 +1647,7 @@ Database tests with synthetic vectors are written for accepting, choosing someon
 ## Naming several picked turns (December 31, 2026)
 
 Application action only; see [teaching integrity](teaching-integrity.md#naming-several-picked-turns). No schema or query change. Three synthetic SQLite tests cover rejected picks, saved, short, stale and failed rows together, retry, undo of one turn and cancellation. Focused run: 17 assignment and teaching tests passed, and workspace Clippy with warnings denied passed. The full workspace and desktop suites were not run.
+
+## Examples resting on several turns (December 31, 2026)
+
+Storage and one checked write; see [teaching integrity](teaching-integrity.md#an-example-resting-on-several-turns). Schema 32 moves single-turn provenance into `voice_example_sources`; the SQLx metadata was regenerated. Six synthetic SQLite tests cover retirement by either contributor, text edits, reopening, duplicates, hand verification, rebuild, stale and failed writes, and an upgrade from schema 31. The database crate (450 passed, 1 ignored), the application crate and workspace Clippy with warnings denied passed. The full workspace and desktop suites were not run. No real library was upgraded, and no audio was combined.

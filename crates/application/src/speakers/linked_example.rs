@@ -1,0 +1,162 @@
+//! One voice example resting on several turns, such as short turns of one person
+//! taken together. It lasts only while every one of them stays that person's.
+//! Which turns may be taken together is the caller's rule, not this write's.
+use super::*;
+use jesinia_domain::corrections::{resolve, speaker_decision};
+
+#[derive(Debug, Clone)]
+pub struct LinkedExample {
+    /// Already extracted from `track`, over one interval holding every turn.
+    pub example: VoiceExample,
+    /// The source as it was when the audio was read.
+    pub track: AudioTrack,
+    /// Two or more turns and the decisions that named them.
+    pub turns: Vec<ExampleSource>,
+}
+
+#[derive(Debug, Clone)]
+pub enum LinkedSave {
+    Saved(VoiceExample),
+    /// This person already has this audio. That example keeps its own basis.
+    AlreadyPresent(VoiceExample),
+}
+
+operation_error!(LinkedExampleError,sources{Persistence:PersistenceError=>"persistence"},values{InvalidInput=>"invalid_input",NotFound=>"not_found",Conflict=>"conflict"});
+
+/// The checked write. An error leaves nothing saved.
+#[async_trait]
+pub trait LinkedExampleWriter: Send + Sync {
+    async fn save_linked_example(
+        &self,
+        write: &LinkedExample,
+    ) -> Result<LinkedSave, LinkedExampleError>;
+}
+
+fn changed() -> LinkedExampleError {
+    LinkedExampleError::Conflict("A turn or its source changed. Review the turns again".into())
+}
+
+fn check_shape(write: &LinkedExample) -> Result<(), LinkedExampleError> {
+    let invalid = |reason: &str| Err(LinkedExampleError::InvalidInput(reason.into()));
+    let example = &write.example;
+    let distinct: std::collections::BTreeSet<_> =
+        write.turns.iter().map(|turn| &turn.segment_id).collect();
+    if write.turns.len() < 2 || distinct.len() != write.turns.len() {
+        return invalid("Link at least two different turns");
+    }
+    if example.start_ms < 0
+        || !example
+            .end_ms
+            .checked_sub(example.start_ms)
+            .is_some_and(|length| (3_000..=30_000).contains(&length))
+    {
+        return invalid("A voice example lasts 3–30 seconds");
+    }
+    if example.verified_at.is_empty()
+        || recognition::cosine(&example.vector, &example.vector).is_none()
+    {
+        return invalid("The voice example is incomplete");
+    }
+    Ok(())
+}
+
+/// Every turn still holds the decision it was given and lies in the example.
+fn check_turns(detail: &RecordingDetail, write: &LinkedExample) -> Result<(), LinkedExampleError> {
+    let example = &write.example;
+    for turn in &write.turns {
+        let segment = detail
+            .segments
+            .iter()
+            .find(|segment| segment.id == turn.segment_id)
+            .ok_or_else(changed)?;
+        let attributed = resolve(&segment.id, &detail.corrections).speaker
+            == Some(SpeakerOverride::Profile(example.profile_id.clone()));
+        let decided = speaker_decision(&segment.id, &detail.corrections)
+            .is_some_and(|decision| decision.id == turn.decision_id);
+        let inside = segment.track_id.as_ref() == Some(&example.track_id)
+            && crate::reliable_local_bounds(segment, &write.track)
+                .is_some_and(|(start, end)| start >= example.start_ms && end <= example.end_ms);
+        if !(attributed && decided && inside) {
+            return Err(changed());
+        }
+    }
+    Ok(())
+}
+
+#[async_trait]
+impl<E> LinkedExampleWriter for E
+where
+    E: EnrollmentTransactions
+        + RecordingEnrollmentStore<E::Unit>
+        + ReviewedCorrectionStore<E::Unit>,
+{
+    async fn save_linked_example(
+        &self,
+        write: &LinkedExample,
+    ) -> Result<LinkedSave, LinkedExampleError> {
+        check_shape(write)?;
+        let LinkedExample {
+            example,
+            track,
+            turns,
+        } = write;
+        let mut unit = self.begin_enrollment().await?;
+        let current = self
+            .held_track(&mut unit, &example.recording_id, &example.track_id)
+            .await?;
+        if current.as_ref() != Some(track)
+            || track.id != example.track_id
+            || track.recording_id != example.recording_id
+            || !track.available
+            || track.kind == TrackKind::Playback
+            || format!("{:?}", track.kind).to_lowercase() != example.capture_domain
+        {
+            return Err(changed());
+        }
+        if !self
+            .held_profiles(&mut unit)
+            .await?
+            .iter()
+            .any(|profile| profile.id == example.profile_id)
+        {
+            return Err(LinkedExampleError::NotFound(example.profile_id.clone()));
+        }
+        let detail = self
+            .held_detail(&mut unit, &example.recording_id)
+            .await?
+            .ok_or_else(changed)?;
+        check_turns(&detail, write)?;
+        let examples = self.held_examples(&mut unit).await?;
+        let mut same_audio = examples.iter().filter(|saved| {
+            saved.recording_id == example.recording_id
+                && saved.track_id == example.track_id
+                && saved.start_ms < example.end_ms
+                && saved.end_ms > example.start_ms
+        });
+        if same_audio
+            .clone()
+            .any(|saved| saved.profile_id != example.profile_id)
+        {
+            return Err(LinkedExampleError::Conflict(
+                "This audio is already a verified example of someone else".into(),
+            ));
+        }
+        if let Some(saved) = same_audio.find(|saved| {
+            saved.start_ms == example.start_ms
+                && saved.end_ms == example.end_ms
+                && saved.model == example.model
+                && saved.revision == example.revision
+        }) {
+            return Ok(LinkedSave::AlreadyPresent(saved.clone()));
+        }
+        let saved = self
+            .insert_recording_example(&mut unit, example, turns)
+            .await?;
+        // Another example already holds this id; it keeps its own basis.
+        if saved.verified_at != example.verified_at {
+            return Ok(LinkedSave::AlreadyPresent(saved));
+        }
+        unit.commit().await?;
+        Ok(LinkedSave::Saved(saved))
+    }
+}
