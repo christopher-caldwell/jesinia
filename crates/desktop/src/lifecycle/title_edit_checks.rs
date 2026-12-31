@@ -27,7 +27,7 @@ fn rename_selects_the_title_and_keeps_edits_until_saved_or_cancelled() {
                     source_title: "Synthetic".into(),
                     title_override: Some(ORIGINAL.into()),
                     generated_title: None,
-                    created_at: "2026-01-01".into(),
+                    created_at: "2026-01-01T12:34:00Z".into(),
                     duration_ms: Some(1000),
                     metadata: serde_json::json!({}),
                 },
@@ -169,6 +169,15 @@ fn rename_selects_the_title_and_keeps_edits_until_saved_or_cancelled() {
         state(&mut visual),
         editing("Überprüfung ✓ 会議 🎧", "Überprüfung ✓ 会議 🎧")
     );
+    // The header dates the recording, whatever it is now called.
+    let recorded = crate::display::recorded_at("2026-01-01T12:34:00Z");
+    assert!(
+        recorded.contains("2026 at ") && recorded.ends_with('M'),
+        "{recorded}"
+    );
+    assert_ne!(saved().as_deref(), Some(ORIGINAL));
+    click(&mut visual, "cancel-title");
+    bounds(&mut visual, format!("recorded-at:{recorded}").leak());
 }
 
 struct TitleField(gpui::Entity<gpui_base::input::InputState>);

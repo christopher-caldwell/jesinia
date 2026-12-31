@@ -17,7 +17,7 @@ is not a keyboard stop, so keyboard-only users do not see the hover text.
 | Recording settings | Sources, preferred and backup microphone, refresh, after recording, meeting model choices |
 | Dictation and its settings | Enable and disable dictation, shortcut enable/remove/presets/record, keep-model-loaded choices, restoration, clear request, login item buttons |
 | Native status menu | Enable and disable dictation, start and stop meeting, Quit. Status rows say they are not commands |
-| Library and reader | Transcribe, YouTube import, save title, line playback, speaker assignment, teach voice and its clip, save and undo correction, detect speakers, word estimates, retry run |
+| Library and reader | Transcribe, YouTube import, save title, line playback, speaker assignment, teach voice and its clip, save and undo correction, detect speakers, word estimates, retry run, Show in Finder and Copy Path, Delete recording (Actions and row menu) |
 | Transcript review | Accept, discard, restore, reload, preview pages, review of saved edits and its pages and history buttons |
 | Analysis and speakers | Prepared voices, analysis runs, pilot settings, rebuild and save voice example, inspect, split, merge and undo clusters |
 | Processing | Cancel, resume, dismiss and restore |

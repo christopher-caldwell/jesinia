@@ -19,7 +19,10 @@ use tokio::{
 };
 
 mod recovery;
-pub use recovery::{CaptureDiscoveryPriority, LocalCaptureSourceInspection};
+pub use recovery::{
+    CaptureDiscoveryPriority, LocalCaptureSourceInspection, LocalRecordingFolders,
+    LocalTranscriptSnapshots,
+};
 pub(crate) use recovery::{inspect_exact_capture, maintenance_capture_available};
 
 struct CaptureWatchdog {

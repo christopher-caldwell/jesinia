@@ -43,6 +43,10 @@ pub(super) struct View {
 struct Panel {
     recording: String,
     title: String,
+    /// Start and duration, so equal titles can't be confused.
+    target: Option<String>,
+    /// Opened by Delete recording…, which goes straight to the review.
+    review_deletion: bool,
     snapshot: Option<RecordingAudioStatus>,
     review: Option<RecordingAudioReview>,
     transcript_review: Option<(ContentRemovalIntentSelection, ContentRemovalManifestSummary)>,
@@ -53,6 +57,11 @@ struct Panel {
 }
 
 impl View {
+    #[cfg(test)]
+    pub(super) fn message(&self) -> Option<&str> {
+        self.panel.as_ref()?.message.as_deref()
+    }
+
     pub(super) fn new(
         service: Arc<Service>,
         store: Arc<SqliteStore>,
@@ -85,6 +94,11 @@ impl View {
         if let Some(panel) = self.panel.as_mut() {
             panel.busy = busy;
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_for(&self) -> Option<&str> {
+        self.panel.as_ref().map(|panel| panel.recording.as_str())
     }
 
     pub(super) fn close(&mut self) -> bool {
@@ -143,10 +157,66 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_recording_audio(recording, title, window, cx);
+        self.request_recording_audio(Request::Read, cx);
+    }
+
+    /// The reviewed whole-recording deletion, without the management panel
+    /// first. Nothing is removed until its confirmation is chosen.
+    pub(super) fn open_recording_deletion(
+        &mut self,
+        recording: String,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.deletion_entry_blocker().is_some() {
+            return;
+        }
+        self.show_recording_audio(recording, title, window, cx);
+        if let Some(panel) = self.recording_audio.panel.as_mut() {
+            panel.review_deletion = true;
+        }
+        // An unfinished deletion is offered for resuming instead of a new review.
+        self.request_recording_audio(
+            Request::DeleteContent(
+                TranscriptRequest::Status,
+                ContentInventoryScope::WholeRecording,
+            ),
+            cx,
+        );
+    }
+
+    pub(super) fn deletion_entry_blocker(&self) -> Option<Blocker> {
+        if self.update_installing {
+            Some(Blocker::InstallingUpdate)
+        } else if self.quit.in_progress() {
+            Some(Blocker::Quitting)
+        } else {
+            None
+        }
+    }
+
+    fn show_recording_audio(
+        &mut self,
+        recording: String,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.recording_menu = None;
         self.recording_audio.close();
+        let target = self
+            .records
+            .iter()
+            .chain(self.detail.as_ref().map(|detail| &detail.recording))
+            .find(|known| known.id == recording)
+            .map(|known| display::deletion_target(&known.created_at, known.duration_ms));
         self.recording_audio.panel = Some(Panel {
             recording,
             title,
+            target,
+            review_deletion: false,
             snapshot: None,
             review: None,
             transcript_review: None,
@@ -156,7 +226,6 @@ impl Workbench {
             message: None,
         });
         self.recording_audio.close_focus.focus(window, cx);
-        self.request_recording_audio(Request::Read, cx);
     }
 
     pub(super) fn close_recording_audio(
@@ -337,6 +406,32 @@ impl Workbench {
         );
     }
 
+    pub(super) fn close_reader_of(&mut self, id: &str) {
+        if self.requested_recording.as_deref() != Some(id) {
+            return;
+        }
+        self.requested_recording = None;
+        self.source_label.close();
+        self.source_label_history.close();
+        self.detail = None;
+        self.editing_segment = None;
+        self.editing_title = false;
+        self.transcript_review.change_recording();
+        self.assistance.change_recording();
+        self.advance_navigation();
+        self.library_list_only = true;
+        self.refresh_reader_matches();
+    }
+
+    /// Drops a wholly deleted recording from what is shown.
+    pub(super) fn forget_deleted_recording(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.clear_dictation_notice(id, cx);
+        self.records.retain(|recording| recording.id != id);
+        self.dictations.retain(|receipt| receipt.recording_id != id);
+        self.close_reader_of(id);
+        self.meeting_recording_changed(id.to_owned(), cx);
+    }
+
     pub(super) fn apply_recording_audio(&mut self, change: Change, cx: &mut Context<Self>) {
         if matches!(
             change.result,
@@ -353,25 +448,7 @@ impl Workbench {
                 ContentInventoryScope::WholeRecording
             ))
         ) {
-            self.clear_dictation_notice(&change.recording, cx);
-            self.records
-                .retain(|recording| recording.id != change.recording);
-            self.dictations
-                .retain(|receipt| receipt.recording_id != change.recording);
-            if self.requested_recording.as_deref() == Some(&change.recording) {
-                self.requested_recording = None;
-                self.source_label.close();
-                self.source_label_history.close();
-                self.detail = None;
-                self.editing_segment = None;
-                self.editing_title = false;
-                self.transcript_review.change_recording();
-                self.assistance.change_recording();
-                self.navigation_generation += 1;
-                self.library_list_only = true;
-                self.refresh_reader_matches();
-            }
-            self.meeting_recording_changed(change.recording.clone(), cx);
+            self.forget_deleted_recording(&change.recording, cx);
             self.reload(cx);
             if change.generation == self.recording_audio.generation {
                 self.recording_audio.close();
@@ -403,7 +480,8 @@ impl Workbench {
                 }
             }
             Ok(ResultData::TranscriptStatus(status, message)) => {
-                if status.is_some() {
+                // A failed confirmation needs a fresh review.
+                if status.is_some() || message.is_some() {
                     panel.transcript_review = None;
                 }
                 panel.transcript_live = status;
@@ -433,6 +511,18 @@ impl Workbench {
                 panel.review = None;
                 panel.message = Some(message);
             }
+        }
+        let review = std::mem::take(&mut panel.review_deletion)
+            && panel.transcript_live.is_none()
+            && panel.message.is_none();
+        if review {
+            self.request_recording_audio(
+                Request::DeleteContent(
+                    TranscriptRequest::Review,
+                    ContentInventoryScope::WholeRecording,
+                ),
+                cx,
+            );
         }
         cx.notify();
     }
@@ -703,7 +793,7 @@ impl Workbench {
 }
 
 /// Wraps a control that is never disabled.
-fn control(id: &'static str, button: Button) -> Div {
+pub(super) fn control(id: &'static str, button: Button) -> Div {
     div().debug_selector(move || id.into()).child(button)
 }
 
@@ -907,6 +997,12 @@ impl Workbench {
         let mut details = div().flex().flex_col().gap_2()
             .child(section_heading(label_text))
             .child(label(panel.title.clone()).whitespace_normal())
+            .children(panel.target.clone().map(|target| {
+                let selector = format!("deletion-target:{target}");
+                div()
+                    .debug_selector(move || selector)
+                    .child(supporting(target))
+            }))
             .child(body(if whole {
                 "Permanently delete this recording, its owned audio, Original, Current, Preview, saved edits, notes, title and local receipts. Shared profiles, unrelated recordings and external originals stay."
             } else {
@@ -1010,14 +1106,32 @@ impl Workbench {
 }
 
 fn transcript_blockers(report: &ContentRemovalReviewReport) -> String {
-    use ContentRemovalReviewBlocker::*;
-    let reason = report.blockers.first().map(|blocker| match blocker {
-        OwnershipBusy => "Stop playback and wait for recording work to finish.",
-        AliasedFiles | ConflictingNames | IncompleteAliasProof => "Some local copies are shared or could not be attributed safely.",
-        Dependency(InventoryDependency::RecordingProtection) => "This recording is set to Keep indefinitely. Change its protection before reviewing deletion.",
-        Dependency(_) => "Check recording protection, linked voice examples, recovery and unfinished work.",
-        ScopeChanged | StaleDatabase | ChangedFilesOrReferences => "The library or reviewed files changed. Review again.",
-        _ => "Check that the native recording and its local copies are available and safe to remove.",
-    }).unwrap_or("The review is no longer available.");
+    let reason = report
+        .blockers
+        .first()
+        .map(blocker_text)
+        .unwrap_or("The review is no longer available.");
     format!("Deletion is blocked. {reason}")
+}
+
+pub(super) fn blocker_text(blocker: &ContentRemovalReviewBlocker) -> &'static str {
+    use ContentRemovalReviewBlocker::*;
+    match blocker {
+        OwnershipBusy => "Stop playback and wait for recording work to finish.",
+        AliasedFiles | ConflictingNames | IncompleteAliasProof => {
+            "Some local copies are shared or could not be attributed safely."
+        }
+        Dependency(InventoryDependency::RecordingProtection) => {
+            "This recording is set to Keep indefinitely. Choose Manage audio and transcript… and turn protection off, then review again."
+        }
+        Dependency(_) => {
+            "Check recording protection, linked voice examples, recovery and unfinished work."
+        }
+        ScopeChanged | StaleDatabase | ChangedFilesOrReferences => {
+            "The library or reviewed files changed. Review again."
+        }
+        _ => {
+            "Check that the native recording and its local copies are available and safe to remove."
+        }
+    }
 }

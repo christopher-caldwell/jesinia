@@ -1294,7 +1294,7 @@ The baseline supports native meetings and dictations. Each verified attributable
 
 ### Delete recording · native meetings and dictations
 
-Schema 0027 extends the existing guarded erasure flow to whole recordings. Use **Manage audio and transcript → Delete recording** in desktop or `storage delete-recording` in the CLI. Review shows the content categories and the count and size of reviewed owned audio and other files. The recording, its private content, and terminal audio and transcript receipts retire together. The terminal operation keeps only the identifiers and times needed for exact retry, and capture recovery retains a removed-ID exclusion. Cancel is available before erasure starts.
+Schema 0027 extends the existing guarded erasure flow to whole recordings. Use **Delete recording…** in the Library's Actions or row menu, or in **Manage audio and transcript**, in desktop or `storage delete-recording` in the CLI. Review shows the content categories and the count and size of reviewed owned audio and other files. The recording, its private content, and terminal audio and transcript receipts retire together. The terminal operation keeps only the identifiers and times needed for exact retry, and capture recovery retains a removed-ID exclusion. Cancel is available before erasure starts.
 
 The disposable fixtures exercise ordinary native capture removal, a populated schema-0026 desktop upgrade, both orders of individual removal before whole-record deletion, a real stale review, protection and external-audio refusal, unrelated data and profiles, exact retry and capture recovery refusal. An injected settlement failure leaves the operation discoverable after reopen, with SQLite content still readable until the same operation settles. Explicit manual audio removal can use completed transcript deletion as evidence after the transcript is gone. Saved automatic policies do not treat that as a successful transcription or delivery.
 
@@ -1450,3 +1450,125 @@ The Dictation page now leads with setup while a hold key, microphone, dictation 
 One synthetic GPUI desktop test goes from an empty library with an old dictation to ready and back: refused permissions and their System Settings links, adding, turning off and removing a shortcut, an unchosen, absent and restored microphone, a model that appears, a failed permission check, an unasked microphone permission, window reactivation, menu enable and disable, and that nothing is downloaded or listens before Enable. Existing tests that enable dictation now include a model fixture.
 
 The permission answers, microphones and model files are simulated. Choosing a microphone or model in a native menu is set directly. Not exercised: the running app, real macOS permission prompts or System Settings, a real microphone, hold key or model download, VoiceOver, or a real library. Whether window activation fires when returning from System Settings is shown only in the test platform.
+
+### Recording header and actions, issue 9, December 30, 2026
+
+The Library header now shows the recording’s local date and time, where it showed only the date. `Actions` is a bordered button of fixed size in a row of fixed height; opening it lays actions out sideways, with the rest under `More…` in a list drawn over the reader. The `Resolve Preview before restoring Original` row is gone; the disabled `Restore Original` button still gives that reason. The row about corrections a restore would leave behind is gone too, because it moved playback when actions opened; the restore confirmation still states the count and offers the affected edits.
+
+Synthetic GPUI tests compare the bounds of the toggle, the row, playback and the first tab before and after opening, at 1600×900, 1240×900, 850×900, 560×900, 1240×420 and 560×420, with a Preview waiting and after a restore. They check that inline actions don’t overlap or leave the row, the `More…` list stays inside the window, Escape closes it in steps, the keyboard reopens from the toggle, a blocked restore asks nothing and the dated header survives a rename. The new row costs reading height in a 420-point window, so short windows now use less spacing around the header and tabs.
+
+Not exercised: the running app, a physical pointer or keyboard, VoiceOver, real fonts or a real library. Action widths are fixed estimates, so label fit needs a look in the app. Clicking elsewhere does not close the `More…` list.
+
+### Recording folder resolver, issue 10a, December 30, 2026
+
+A read-only resolver for a recording's own capture folder, with [its rules and limits](recording-folder.md). No UI, CLI command or file writing was added.
+
+Seven tests in `crates/database/tests/recording_folder.rs` use real folder import into disposable SQLite libraries with synthetic capture directories and silent CAF audio. They cover two and one native sources, unchanged library contents, a stale or deleted selection, a replaced directory, a locator changed during the check, a removal fence (simulated query), imported, outside, YouTube, mixed and relinked sources, removed and missing audio, a missing folder, unexpected names, symbolic and hard links, conflicting and absent identity, and an unrecognized `.DS_Store`. A compiled-CLI test shows that such a file currently blocks recording and transcript deletion review.
+
+Not exercised: Finder, a real capture, a real library, another user's files, another volume, a case-insensitive spelling change or a moved library.
+
+### Finder metadata in capture folders, issue 10b, December 30, 2026
+
+An ordinary `.DS_Store` no longer blocks deletion or counts as unknown in capture inventory and the folder resolver, under [these conditions](recording-folder.md#finder-metadata). No snapshot name is recognized and nothing writes into capture folders.
+
+Compiled-CLI tests on disposable native captures delete a transcript and, separately, a whole recording with the file present: its identity, size, link count, modification time and bytes are unchanged, transcript deletion keeps the audio, recording deletion removes it, and an unrelated capture is untouched. The blocked cases cover case variants, `._.DS_Store`, a trailing space, another unknown name alone or beside the file, symbolic, dangling and hard links, a directory and a named pipe, with the resolver and capture inventory agreeing. Late hard link, symbolic link, unknown name and first appearance each stop confirmation; a rewritten file does not. A unit test covers the listing limit and a mismatched device number.
+
+A real second volume, another account's file, Finder itself and a real library were not used.
+
+## Transcript snapshot removal coverage (December 30, 2026)
+
+Automated, on disposable synthetic libraries. No writer or UI exists, so the tests create snapshot files from the shared header. A version 1 snapshot, longer than the sidecar read limit and cut off mid-line, was removed by transcript deletion with audio kept, by recording deletion, and by recording deletion after its sidecars were already gone. Another recording's snapshot stayed. User text, another recording's header, a newer version, zeros, a symbolic link, a hard link and a directory under either reserved name blocked both deletions unchanged. A temporary file cut off before its header was left in place. A snapshot that appeared, grew, was replaced or removed after review stopped confirmation. An interrupted transcript deletion refused a different file at the reviewed name and then completed. Automatic transcript expiry removed the meeting and dictation snapshots and kept the protected one.
+
+Not covered: a real writer, a crash or power loss during a write, another account or volume, and a concurrent change during erasure.
+
+## Transcript snapshot publication (December 30, 2026)
+
+Automated, on disposable synthetic folders and libraries. The adapter published and replaced a mode 0600 snapshot while an open reader kept the old file whole and the sidecar and audio stayed unchanged. A second writer was refused while one was staged, and an abandoned write published nothing. It recovered temporary files left after the header and mid-body. Empty and mid-header files blocked another write and were preserved. Case aliases with an otherwise valid header were also preserved. User text, a newer version, a symbolic link, a hard link and a directory under either name were refused unchanged. A destination or temporary file replaced or edited between staging and publishing, and a moved, replaced or linked folder, stopped publication. A published snapshot was then removed by transcript deletion and by recording deletion.
+
+Not covered: power loss or the durability of `fsync`, a swap that loses a race inside `publish`, a filesystem without atomic swap, another account or volume, and rendering, revisions or removal exclusion, which have no code yet.
+
+## Explicit recording folder preparation (10d2)
+
+Synthetic SQLite and native filesystem tests drive the application service directly. An explicit request writes corrected Current with an explicit Unknown speaker, title, recording time and provenance. A separate completed Preview stays out. Preparing a folder after the corrected text becomes blank replaces the earlier transcript with a metadata-only status. Audio and original sidecar bytes stay unchanged. Import discovery and read-only native capture recovery inspection return the same results before and after publication.
+
+A gate after staging checks rejection of title and correction changes and cancellation before publication. An exclusive recording-work request is refused while staging is held, including after the caller cancels. A real reviewed deletion deliberately left in its durable prepared state blocks a later snapshot request. No automatic caller was added.
+
+There is no UI or Finder test. Recovery verification covers discovery evidence, and does not run adoption. The test for concurrent removal checks the shared lease used by deletion and expiry and does not run a scheduled expiry alongside staging. A database edit that commits after the final selection read can make a published snapshot historical.
+
+## Library recording folder actions (10e)
+
+Headless GPUI uses synthetic capture folders and a platform spy for Finder and the clipboard. Drawing the reader and opening Actions leave the folder unchanged. Copy Path and Show in Finder both prepare the snapshot and pass the same checked directory to their platform branch. A corrected transcript with no readable text produces a metadata-only file and a distinct completion message. A foreign file appearing after the availability check results in a visible error and a disabled explanation, with no platform effect. The test hovers disabled controls for imported and missing-media cases. Switching recordings after staging suppresses the late effect and preserves the previous snapshot. The header regression checks unchanged playback and reader bounds at wide, narrow and short window sizes, including overflow and guarded Restore.
+
+Finder and the system clipboard were outside the test. The native Finder API queues a reveal and does not report whether Finder presented the result. No live devices or personal libraries were used.
+
+## Direct Delete recording entries (December 30, 2026)
+
+**Delete recording…** is the last Library action and the only item in a recording row's right-click menu. Both open the existing whole-recording deletion for that recording's identity, run its review and stop at one confirmation. The panel shows the title, the local start time to the second where known and the duration as the Library lists it, or says the duration is unknown. A second fixture has two recordings with one title in one minute; each row's review shows only its own start and duration. An unfinished deletion is offered for resuming instead. The row menu does not select its row. Protection, linked voice examples, shared files, recovery, active work and stale reviews are still decided by the existing review and confirmation service. A confirmation that fails with an error now drops the old review, so a new one is needed. A confirmed transcript decision now closes **More**, which otherwise returned over the recording tabs.
+
+Automated, headless GPUI on disposable synthetic recordings: Escape and outside click dismiss the menu; right-clicking an unselected row reviews that row and leaves the open one selected; cancel and close delete nothing; protection blocks the review; protection added after a review stops its confirmation; opening another recording before the check returns leaves no panel; deleting the other row keeps the selection; deleting the open recording from Actions clears it.
+
+Not covered: a real right-click or Control-click, VoiceOver, the menu in the running app, and a hover of the update or quit reason on the two new controls. Closing without **Cancel review** leaves an unstarted saved review, as the existing panel does. The row menu needs a pointer; keyboard users have Actions.
+
+## Library multiple selection (12a, December 30, 2026)
+
+Command-click toggles a row, Shift-click selects the displayed range from the last plain or Command-clicked row, a plain click returns to one recording, and Escape or **Clear** ends the selection after any menu, dialog or panel above it has been dismissed. The list footer counts the selection at a fixed height. The reader is replaced by a list of the selected titles with start time and duration, so single-recording actions are not offered for a hidden or different set. The row menu names **this recording only**. Selection holds recording identities, drops rows that leave the list through filter, search, refresh or deletion, never adds new rows, and ends on opening a recording or changing area. There is no batch action yet.
+
+Automated, headless GPUI on synthetic recordings with repeated titles: toggle, both range directions, plain click, Escape order with the row menu and deletion panel, single deletion of one selected row, filter, search with no matches, added and reordered rows, Find, narrow and wide windows, and leaving the Library. The list was reordered and extended in memory; a real background refresh that reorders was not run.
+
+Not covered: the running app, a real pointer or keyboard, VoiceOver, and selection by keyboard alone.
+
+## Bulk deletion review (12b1, December 30, 2026)
+
+`BulkDeletionReviewService` reviews each selected recording through the existing whole-recording review and reports every one, ready or blocked, in request order. It rejects an empty set, a repeated recording and reused or nil IDs. An item is blocked when its record is missing or its listed title, time, duration or source changed, when it is not a native capture, when an earlier deletion is pending or interrupted, when the recording is in use at that moment, or when the existing review blocks it. It never confirms, prepares, resumes or erases.
+
+A review receipt is inert. Cancellation, a failed item and a record that changes after its receipt is saved cancel what may have been saved; `cancel` reports any receipt it could not retire. Cancelling is checked between recordings. A dropped request or a process exit can leave unstarted, uncancelled receipts, which authorize nothing.
+
+**Deleting one recording makes the other saved reviews stale.** Confirming a second receipt after the first deletion fails with `ChangedProof` and leaves nothing pending. The execution slice must review each recording again just before its own deletion and compare it with what was shown.
+
+Automated, real SQLite, ownership and files on synthetic recordings: two recordings with one title; protected, linked voice example, hard-linked, missing audio, missing record, renamed, pending earlier deletion, held shared work, imported source and running run beside a ready one; cancellation between items; an unreadable and a late-changing record; reused cancelled IDs; and the stale-review sequence. There is no caller yet, so nothing was checked in the desktop or CLI.
+
+## Carrying bulk approval across earlier deletions (12b2a, December 30, 2026)
+
+**What stales.** A saved review's payload is equal after an earlier deletion except `file_and_alias_binding`. That digest combines the recording's own file evidence with every saved file reference in the library, so removing another recording's references changes it.
+
+**The guard.** `carry_approval` keeps both parts in memory for the life of a fully reviewed set; the saved format is unchanged. Right before one deletion it requires the approved receipt to be live and identical, the listed record unchanged, nothing pending or in use, and a new full review that passes. Payload fields (library, database stamp, impact, every name with identity, claims and treatment), the recording's own digest and the summary must be equal. Library references may only disappear, and only where a completed whole-recording deletion of this set reviewed that name or capture folder. It then saves a new exact receipt, rechecking the approved one in the same write, which the unchanged single-recording confirmation accepts. Nothing confirms or erases by itself.
+
+It refuses, and the recording must be reviewed and shown again, after any other library file change: a recording added or deleted outside the set, or another recording's files changing. References retired outside a deleted capture folder and its reviewed names are also refused. The proofs live only in memory, so restarting ends the approval.
+
+Automated, real SQLite and files on synthetic recordings: three deletions in turn; a byte-identical replacement file, changed bytes of the same size, same-count transcript, correction and notes edits, protection, a new hard link, a pending deletion, a rename, a Finder metadata file added to the folder, additions and deletions outside the set, a cancelled approval, a reused review ID and a cancelled carried receipt. Removing the recording-digest comparison made the folder test fail. No execution loop, desktop or CLI caller exists yet. Libraries with scratch or recovery records retired by deletion were not exercised.
+
+## Bulk review ownership (12b2a review fix, December 30, 2026)
+
+A save now reports whether that call inserted and committed the receipt. A request that loses a same-ID race, or reuses an ID, gets no proof and cannot carry it. Bulk cancel and failure cleanup touch only receipts the batch saved itself. Where the commit outcome is unknown, nothing is cancelled and the item is reported as left; such a receipt is unconfirmed and authorizes nothing. Single-recording replay is unchanged.
+
+Automated on synthetic recordings: a paused initial lookup while another batch saves the same ID (restoring the old proof publication made this test fail), a commit that succeeds but reports failure, and a second reused and pre-cancelled set on an approval's IDs, after which the approval still carried and deleted both recordings.
+
+## Confirmed bulk execution (12b2b, December 30, 2026)
+
+`execute` takes the approval by value, so it can be used once. The confirmation must be explicit and name the library and each recording, review ID and operation ID in the reviewed order. Before anything is reserved, every operation ID must be unused and every recording must still prove identical to its approval. Each recording is then carried to a fresh review, rechecked against its approved receipt and the cancel flag, and deleted through the unchanged single-recording path under its fixed operation ID. That up-front check reads every file once more than deleting alone would.
+
+The first refusal, error or cancellation leaves the remaining recordings untouched, even if an errored deletion reads back as complete. Items are reported as completed, failed, needs recovery or untouched. Needs recovery carries the exact selection to finish or cancel on that recording; nothing resumes by itself. Unused receipts are cancelled, including after a refusal. A deletion already dispatched runs to its end if cancellation arrives or the caller goes away; in the latter case unconfirmed receipts may remain, and they authorize nothing.
+
+Automated on synthetic recordings with real SQLite and files: a full set with unrelated files surviving; a reused operation ID; unconfirmed, wrong library, reordered, shortened, incomplete, cancelled, renamed and same-size replaced refusals; a replacement and a competing cancellation partway; cancellation before the first, after carry and between items; an injected failure before the deletion marker and at settlement, each reopened and then explicitly cancelled or finished; and a completing commit that reports failure. Process termination and dropping the call were not exercised. No desktop or CLI caller exists yet.
+
+## Bulk confirmation and cancellation (12b2b review fix, December 30, 2026)
+
+The confirmation must now also repeat each recording's listed details (source, titles, creation time and duration), compared the same way as the review's own change check. Execution takes a one-way `BulkDeletionCancellation`, so a cancellation that was seen cannot be withdrawn to skip remaining checks or restart deletion. A deletion already dispatched still runs to its end, and its recovery and cleanup are unchanged.
+
+Automated on synthetic recordings: seven confirmations each altering one listed detail with the database unchanged, and cancellation during the up-front check, after which no other recording was read and nothing was reserved or deleted.
+
+## Desktop bulk deletion review (12c1, December 30, 2026)
+
+With recordings selected, Review deletion… appears in the selection summary, or in the list footer when the window has one pane. It opens a page listing exactly the selection in list order, with each title, start time to the second, duration, owned files and sizes, kept files, the irreversible effect and what stays, and a reason and remedy for every blocked item. It has no delete control. The right-click menu still acts on its one row.
+
+The set is fixed when asked for. Any change to the selected rows or their listed details, through filter, search, refresh or navigation, closes the page. Closing, Escape or such a change stops a running review and cancels the receipts it saved; no second review starts until the first has finished. Quitting while the page is open can leave unconfirmed receipts, which authorize nothing. `review` now takes the same one-way cancellation as execution.
+
+Automated GPUI on synthetic same-title recordings at 1240 and 560 px: order and exact set, ready and protected items, Escape and Close, a renamed record arriving by refresh, and Escape, filter, cleared selection and navigation while a held database writer kept the review unfinished. No confirmation, intent or deletion was recorded and every file survived. Search was not driven in this test; it changes the listed rows as filtering does. Not checked by a person or with VoiceOver.
+
+## Desktop bulk deletion (12c2, December 30, 2026)
+
+A fully ready review offers **Delete N recordings** once. It passes the listed details as displayed, with the reviewed IDs and order, to `execute`. Before confirmation, a changed selection, filter, area or search text (including one still waiting or failed) closes the page, and Review deletion… stays off until the listed rows match the search box. After confirmation, **Stop remaining**, Escape, leaving the Library, changing the filter or search, or quitting stops the recordings not yet started. A deletion already started finishes, and quitting waits for it.
+
+The page then reports each recording as deleted, not deleted with a reason, unfinished or not started. An unfinished one offers its ordinary single-recording resume or cancel; nothing resumes by itself. Deleted recordings leave the list, dictation history and reader, and other selected rows stay selected. Closing an earlier review no longer writes over newer status text. There is no per-recording progress while the set runs.
+
+Automated GPUI on synthetic same-title recordings at 1240 and 560 px: Escape and navigation before the first deletion (held database writer), a pending search, late retirement, a partial stop from an injected database failure with explicit recovery, a successful two-recording run, and unrelated files and selection surviving. A blocked set has no delete button (12c1 test). Not driven on the desktop: stopping while a deletion is in flight (covered below the UI), a failed search, quitting mid-run, or a double click. Not checked by a person or with VoiceOver.

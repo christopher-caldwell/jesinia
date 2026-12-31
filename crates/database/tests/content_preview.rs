@@ -999,3 +999,11 @@ mod manual_assistance_admission;
 
 #[path = "fixtures/enrollment_admission.rs"]
 mod enrollment_admission;
+
+#[path = "fixtures/bulk_carry_approval.rs"]
+mod bulk_carry_approval;
+
+#[path = "fixtures/bulk_content_removal_review.rs"]
+mod bulk_content_removal_review;
+#[path = "fixtures/bulk_execution.rs"]
+mod bulk_execution;

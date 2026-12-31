@@ -10,7 +10,10 @@ pub(super) struct TranscriptReview {
     offset: u32,
     pub(super) loading: bool,
     pub(super) writing: bool,
-    actions_open: bool,
+    pub(super) actions_open: bool,
+    /// The actions that don't fit the row, shown over the reader.
+    pub(super) overflow_open: bool,
+    actions_focus: FocusHandle,
     pub(super) inspection: Option<TranscriptInspection>,
     pub(super) feedback: Option<String>,
     pub(super) retained: retained_edits::RetainedEdits,
@@ -35,6 +38,8 @@ impl TranscriptReview {
             loading: false,
             writing: false,
             actions_open: false,
+            overflow_open: false,
+            actions_focus: cx.focus_handle(),
             inspection: None,
             feedback: None,
             retained: retained_edits::RetainedEdits::default(),
@@ -53,6 +58,7 @@ impl TranscriptReview {
         self.offset = 0;
         self.loading = false;
         self.actions_open = false;
+        self.overflow_open = false;
         self.inspection = None;
         self.feedback = None;
         self.retained.close();
@@ -80,6 +86,11 @@ impl TranscriptReview {
         self.feedback.as_deref()
     }
 }
+
+const ACTION_HEIGHT: f32 = 30.;
+const ACTION_GAP: f32 = 4.;
+const TOGGLE_WIDTH: f32 = 96.;
+const MORE_WIDTH: f32 = 80.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Decision {
@@ -412,6 +423,8 @@ impl Workbench {
         }
         let state = &mut self.transcript_review;
         state.writing = true;
+        // More must not return over the tabs once the question is answered.
+        state.overflow_open = false;
         state.retained.close();
         state.feedback = None;
         state.generation += 1;
@@ -458,6 +471,7 @@ impl Workbench {
 
     pub(super) fn dismiss_transcript_overlay(&mut self) {
         self.clear_transcript_confirmation();
+        self.transcript_review.overflow_open = false;
         self.transcript_review.retained.close();
         self.transcript_review.review_origin = None;
     }
@@ -557,105 +571,218 @@ impl Workbench {
         gated(id, button, blocker)
     }
 
-    pub(super) fn transcript_actions(&self, row: Div, cx: &mut Context<Self>) -> Div {
-        let state = &self.transcript_review;
-        let toggle = quiet(
-            "recording-actions",
-            if state.actions_open {
-                "Hide actions"
+    /// Escape closes More first, then the actions, and returns to the toggle.
+    pub(super) fn close_recording_actions(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let state = &mut self.transcript_review;
+        if self.area != Area::Library || !state.actions_open {
+            return false;
+        }
+        if state.overflow_open {
+            state.overflow_open = false;
+        } else {
+            state.actions_open = false;
+        }
+        state.actions_focus.focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    /// The Actions toggle and, once open, what fits beside it. The rest sits
+    /// behind More, over the reader, so playback never moves.
+    pub(super) fn transcript_actions(&self, shown: bool, cx: &mut Context<Self>) -> Div {
+        let row = div()
+            .debug_selector(|| "recording-actions-row".into())
+            .relative()
+            .h(px(if self.short_window {
+                28.
             } else {
-                "Actions"
-            },
+                ACTION_HEIGHT
+            }))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(ACTION_GAP));
+        if !shown {
+            return row;
+        }
+        let state = &self.transcript_review;
+        let open = state.actions_open;
+        let toggle = button(
+            "recording-actions",
+            if open { "Actions ‹" } else { "Actions ›" },
         )
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.transcript_review.actions_open = !this.transcript_review.actions_open;
+        .accessibility_label(if open { "Hide actions" } else { "Show actions" })
+        .track_focus(&state.actions_focus)
+        .w(px(TOGGLE_WIDTH))
+        .justify_center()
+        .text_color(rgb(ACCENT))
+        .border_color(rgb(ACCENT))
+        .on_click(cx.listener(|this, _, window, cx| {
+            let state = &mut this.transcript_review;
+            // Escape works straight after a click too.
+            state.actions_focus.focus(window, cx);
+            state.actions_open = !state.actions_open;
+            state.overflow_open = false;
+            if state.actions_open {
+                this.check_recording_folder(cx);
+            }
             cx.notify();
         }));
-        row.child(transcript_control("recording-actions", toggle))
-            .when(state.actions_open, |row| {
-                row.children(self.detail.as_ref().map(|detail| {
-                    let recording = detail.recording.id.clone();
-                    let title = display::title(&detail.recording);
-                    transcript_control(
-                        "recording-audio-actions",
-                        quiet("recording-audio-actions", "Manage audio and transcript…").on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.open_recording_audio(
-                                    recording.clone(),
-                                    title.clone(),
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        ),
-                    )
-                }))
-                .when(
-                    state.inspection.as_ref().is_some_and(|inspection| {
-                        matches!(
-                            inspection.restore,
-                            RestoreOriginalReadiness::Ready
-                                | RestoreOriginalReadiness::PreviewPending
-                        )
-                    }),
-                    |row| row.child(self.transcript_decision_button(Decision::Restore, cx)),
-                )
-                .child(
+        let row = row.child(transcript_control("recording-actions", toggle));
+        if !open {
+            return row;
+        }
+
+        let mut actions = self.recording_actions(cx);
+        let padding = if self.short_window { 24. } else { 40. };
+        let room = f32::from(self.group_width) - padding - TOGGLE_WIDTH - ACTION_GAP;
+        let total = actions
+            .iter()
+            .map(|(width, _)| width + ACTION_GAP)
+            .sum::<f32>()
+            - ACTION_GAP;
+        let mut fitting = actions.len();
+        if total > room {
+            let mut used = MORE_WIDTH;
+            fitting = actions
+                .iter()
+                .take_while(|(width, _)| {
+                    used += width + ACTION_GAP;
+                    used <= room
+                })
+                .count();
+        }
+        let rest = actions.split_off(fitting);
+        let slot =
+            |(width, action): (f32, AnyElement)| div().w(px(width)).flex_shrink_0().child(action);
+        let row = row.children(actions.into_iter().map(slot));
+        if rest.is_empty() {
+            return row;
+        }
+        let more = button("more-actions", "More…")
+            .accessibility_label("More recording actions")
+            .w(px(MORE_WIDTH))
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.transcript_review.overflow_open = !this.transcript_review.overflow_open;
+                cx.notify();
+            }));
+        // A dialog or a question takes over; the list returns with it gone.
+        let listed =
+            state.overflow_open && self.confirm_action.is_none() && !self.recording_audio.is_open();
+        row.child(transcript_control("more-actions", more))
+            .when(listed, |row| {
+                row.child(deferred(
                     div()
-                        .id("refresh-transcript-hint")
-                        .tooltip(text_tooltip(
-                            "Reload changes saved by processing or another window",
-                        ))
-                        .child(gated(
-                            "refresh-transcript-options",
-                            quiet("refresh-transcript-options", "Reload saved transcript")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(id) = this.requested_recording.clone() {
-                                        this.meeting_recording_changed(id, cx);
-                                    }
-                                })),
-                            self.transcript_io_blocker(),
-                        )),
-                )
-                .children(self.retained_review_button(
-                    RetainedCorrectionScope::BeforeRestore,
-                    "review-restore-edits",
-                    cx,
-                ))
-                .children(self.retained_review_button(
-                    RetainedCorrectionScope::OutsideCurrent,
-                    "review-retained-edits",
-                    cx,
+                        .debug_selector(|| "more-actions-list".into())
+                        .absolute()
+                        .top(px(ACTION_HEIGHT + 4.))
+                        .left(px(TOGGLE_WIDTH + ACTION_GAP))
+                        .occlude()
+                        .p_2()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .bg(rgb(PANEL))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .rounded_md()
+                        .shadow_lg()
+                        .children(rest.into_iter().map(slot)),
                 ))
             })
     }
 
+    /// Each action with the width it keeps, most important first.
+    fn recording_actions(&self, cx: &mut Context<Self>) -> Vec<(f32, AnyElement)> {
+        let state = &self.transcript_review;
+        let mut actions = self.recording_folder_buttons(cx);
+        if state.inspection.as_ref().is_some_and(|inspection| {
+            matches!(
+                inspection.restore,
+                RestoreOriginalReadiness::Ready | RestoreOriginalReadiness::PreviewPending
+            )
+        }) {
+            actions.push((
+                130.,
+                self.transcript_decision_button(Decision::Restore, cx)
+                    .into_any_element(),
+            ));
+        }
+        if let Some(detail) = &self.detail {
+            let recording = detail.recording.id.clone();
+            let title = display::title(&detail.recording);
+            let manage = quiet("recording-audio-actions", "Manage audio and transcript…").on_click(
+                cx.listener(move |this, _, window, cx| {
+                    this.transcript_review.overflow_open = false;
+                    this.open_recording_audio(recording.clone(), title.clone(), window, cx);
+                }),
+            );
+            actions.push((
+                210.,
+                transcript_control("recording-audio-actions", manage).into_any_element(),
+            ));
+        }
+        let reload = quiet("refresh-transcript-options", "Reload saved transcript").on_click(
+            cx.listener(|this, _, _, cx| {
+                if let Some(id) = this.requested_recording.clone() {
+                    this.meeting_recording_changed(id, cx);
+                }
+            }),
+        );
+        actions.push((
+            170.,
+            div()
+                .id("refresh-transcript-hint")
+                .tooltip(text_tooltip(
+                    "Reload changes saved by processing or another window",
+                ))
+                .child(gated(
+                    "refresh-transcript-options",
+                    reload,
+                    self.transcript_io_blocker(),
+                ))
+                .into_any_element(),
+        ));
+        for (scope, control) in [
+            (
+                RetainedCorrectionScope::BeforeRestore,
+                "review-restore-edits",
+            ),
+            (
+                RetainedCorrectionScope::OutsideCurrent,
+                "review-retained-edits",
+            ),
+        ] {
+            if let Some(review) = self.retained_review_button(scope, control, cx) {
+                actions.push((160., review.into_any_element()));
+            }
+        }
+        // Last, so it sits apart from the everyday actions.
+        if let Some(detail) = &self.detail {
+            let recording = detail.recording.id.clone();
+            let title = display::title(&detail.recording);
+            let delete = quiet("delete-recording", "Delete recording…")
+                .text_color(rgb(WARNING))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.transcript_review.overflow_open = false;
+                    this.open_recording_deletion(recording.clone(), title.clone(), window, cx);
+                }));
+            actions.push((
+                140.,
+                gated("delete-recording", delete, self.deletion_entry_blocker()).into_any_element(),
+            ));
+        }
+        actions
+    }
+
     pub(super) fn transcript_actions_feedback(&self) -> Option<Div> {
         let state = &self.transcript_review;
-        let hint = state
-            .actions_open
-            .then(|| {
-                if self.editing_title || self.editing_segment.is_some() {
-                    return Some("Save or cancel your edit before changing the transcript.".into());
-                }
-                state
-                    .inspection
-                    .as_ref()
-                    .and_then(|inspection| match inspection.restore {
-                        RestoreOriginalReadiness::Ready => impact_hint(
-                            inspection
-                                .original
-                                .newly_unresolved_correction_targets
-                                .len(),
-                        ),
-                        RestoreOriginalReadiness::PreviewPending => {
-                            Some("Resolve Preview before restoring Original.".into())
-                        }
-                        _ => None,
-                    })
-            })
-            .flatten();
-        if hint.is_none() && state.feedback.is_none() && !state.read_error {
+        if state.feedback.is_none() && !state.read_error {
             return None;
         }
         Some(
@@ -663,7 +790,6 @@ impl Workbench {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .children(hint.map(caption))
                 .children(state.feedback.clone().map(caption))
                 .when(state.read_error, |panel| {
                     panel.child(

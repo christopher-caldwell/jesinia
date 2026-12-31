@@ -16,6 +16,16 @@ use rustix::fs::{AtFlags, statat};
 const DIRECTORY_LOOKAHEAD: usize = 65;
 const SIDECAR_BYTES: u64 = 1024 * 1024;
 const SOURCE_HASH_BYTES: u64 = 32 * 1024 * 1024;
+mod folder;
+pub use folder::LocalRecordingFolders;
+mod publish;
+pub use publish::LocalTranscriptSnapshots;
+mod snapshot;
+use snapshot::{SnapshotEntry, snapshot_entry};
+
+/// The imported playback derivative a capture folder can hold.
+const PLAYBACK: &str = "meeting-playback.m4a";
+
 const KNOWN: [(&str, CaptureArtifactKind); 12] = {
     use CaptureArtifactKind::*;
     [
@@ -145,30 +155,21 @@ impl Scan {
             return Ok(finished(Changed));
         }
 
-        let mut has_unattributed_entries = false;
-        let mut directory_limit = false;
-        for (index, entry) in Dir::read_from(&directory)?
-            .take(DIRECTORY_LOOKAHEAD)
-            .enumerate()
-        {
-            if index + 1 == DIRECTORY_LOOKAHEAD {
-                directory_limit = true;
-                break;
-            }
-            let entry = entry?;
-            let name = entry.file_name().to_bytes();
-            if !matches!(name, b"." | b"..")
-                && !KNOWN.iter().any(|(known, _)| known.as_bytes() == name)
-            {
-                has_unattributed_entries = true;
-            }
-        }
+        let others = other_entries(&directory, &session)?;
 
         let mut remaining = SOURCE_HASH_BYTES;
         let session_path = root.join("captures").join(session.as_str());
+        let snapshots = snapshot::NAMES.iter().filter(|name| {
+            matches!(
+                snapshot_entry(&directory, name, device, &session),
+                SnapshotEntry::Owned(_)
+            )
+        });
         let samples = KNOWN
             .iter()
-            .map(|&(name, kind)| {
+            .copied()
+            .chain(snapshots.map(|&name| (name, CaptureArtifactKind::TranscriptSnapshot)))
+            .map(|(name, kind)| {
                 let path = session_path.join(name);
                 let matches = locators
                     .iter()
@@ -194,8 +195,8 @@ impl Scan {
             locators,
             samples,
             truncated,
-            has_unattributed_entries,
-            directory_limit,
+            has_unattributed_entries: others.unrecognized,
+            directory_limit: others.limit,
             reference_uncertainty: false,
             external_references: false,
         })))
@@ -280,6 +281,14 @@ impl Scan {
     fn report(mut self) -> CaptureFilesystemEvidence {
         use CaptureArtifactState::*;
         if let Ok(current) = self.recheck_session() {
+            // A file can gain a link without its folder changing.
+            match other_entries(&current, &self.session) {
+                Ok(others) => {
+                    self.has_unattributed_entries |= others.unrecognized;
+                    self.directory_limit |= others.limit;
+                }
+                Err(_) => self.has_unattributed_entries = true,
+            }
             for sample in &mut self.samples {
                 if !sample.still_observed(&current) {
                     sample.state = Changed;
@@ -399,7 +408,10 @@ fn review_kind(kind: CaptureArtifactKind, scope: ContentInventoryScope) -> Captu
             ContentInventoryScope::TranscriptOnly => PreserveSourceAudio,
             ContentInventoryScope::WholeRecording => ReviewSourceOwnership,
         }
-    } else if kind == CaptureArtifactKind::Transcript {
+    } else if matches!(
+        kind,
+        CaptureArtifactKind::Transcript | CaptureArtifactKind::TranscriptSnapshot
+    ) {
         ReviewTranscriptCopy
     } else {
         ReviewRecoveryEvidence
@@ -535,6 +547,15 @@ fn sidecar_state(
 ) -> CaptureArtifactState {
     use CaptureArtifactKind::*;
     use CaptureArtifactState::*;
+    // A long transcript passes the sidecar limit; only its header is read.
+    if kind == TranscriptSnapshot {
+        use jesinia_application::transcript_snapshot::TranscriptSnapshotContent::Owned;
+        return match snapshot::content(&file.file, &file.name, id) {
+            Ok(Owned) => Observed,
+            Ok(_) => Conflicting,
+            Err(_) => Uncertain,
+        };
+    }
     if file.metadata.len() > SIDECAR_BYTES {
         return ReadLimit;
     }
@@ -667,15 +688,35 @@ pub(crate) fn inspect_exact_capture(
         return Ok(result);
     }
     let stamp = crate::cleanup::signature;
-    result.session_stamp = Sha256::digest(format!(
+    let unknown = other_entries(&folder, session)
+        .map_err(CapabilityError::new)?
+        .any();
+    let mut session_stamp = Sha256::new();
+    session_stamp.update(format!(
         "{:?}{:?}",
         (captures_meta.dev(), captures_meta.ino()),
         stamp(&metadata)
-    ))
-    .into();
+    ));
+    // Unsafe evidence must also differ between the passes of one review,
+    // even when the folder itself didn't change.
+    if unknown {
+        session_stamp.update(b"unrecognized");
+    }
+    // Listed only when present, so reviews saved without one stay current. An
+    // unowned entry is already counted as unknown.
+    let mut snapshots = Vec::new();
+    for name in snapshot::NAMES {
+        match snapshot_entry(&folder, name, library.root_identity.device, session) {
+            SnapshotEntry::Owned(_) => snapshots.push(name),
+            SnapshotEntry::NotStarted(left) => {
+                session_stamp.update(format!("{name}{:?}", stamp(&left)));
+            }
+            SnapshotEntry::Absent | SnapshotEntry::Unowned => {}
+        }
+    }
+    result.session_stamp = session_stamp.finalize().into();
     result.status = CaptureInventoryStatus::Observed;
-    result.incomplete = !input.audio.truncated_recordings.is_empty()
-        || exact_unknown_entries(&folder).map_err(CapabilityError::new)?;
+    result.incomplete = !input.audio.truncated_recordings.is_empty() || unknown;
     let mut native_identity = false;
     let mut anchor_conflict = false;
 
@@ -746,6 +787,35 @@ pub(crate) fn inspect_exact_capture(
         );
         result.names.push((kind, review_kind(kind, scope), state));
     }
+    // The header ties a snapshot to this capture, so it doesn't need the
+    // sidecars, which transcript deletion erases.
+    for name in snapshots {
+        let kind = CaptureArtifactKind::TranscriptSnapshot;
+        let name_path = format!("{relative}/{name}");
+        let state = exact_inventory_name(
+            root,
+            library.root_identity,
+            ExactNameTarget {
+                relative: &name_path,
+                private: false,
+                expected_parent: None,
+                pass,
+            },
+            |file, _| {
+                use jesinia_application::transcript_snapshot::TranscriptSnapshotContent::Owned;
+                match snapshot::content(file, name, session) {
+                    Ok(Owned) => Ok(None),
+                    Ok(_) => Err(ArtifactNameState::Conflict),
+                    Err(_) => Err(ArtifactNameState::Uncertain),
+                }
+            },
+        );
+        result.incomplete |= !matches!(
+            state.state,
+            ArtifactNameState::Verified | ArtifactNameState::PresentUnverified
+        );
+        result.names.push((kind, review_kind(kind, scope), state));
+    }
     if !same_evidence(
         &metadata,
         &directory(root, &path, false)
@@ -785,21 +855,75 @@ pub(crate) fn inspect_exact_capture(
     Ok(result)
 }
 
-fn exact_unknown_entries(folder: &File) -> io::Result<bool> {
+/// What a capture folder holds beyond the names Jesinia recognizes.
+#[derive(Default)]
+struct OtherEntries {
+    unrecognized: bool,
+    /// The listing was cut off, so nothing can be said about the rest.
+    limit: bool,
+}
+
+impl OtherEntries {
+    fn any(&self) -> bool {
+        self.unrecognized || self.limit
+    }
+}
+
+/// The one inventory of unknown names that capture inventory, removal review
+/// and the folder resolver share.
+fn other_entries(folder: &File, session: &CaptureSessionId) -> io::Result<OtherEntries> {
+    let device = folder.metadata()?.dev();
+    let mut found = OtherEntries::default();
     for (index, entry) in Dir::read_from(folder)?
         .take(DIRECTORY_LOOKAHEAD)
         .enumerate()
     {
+        if index + 1 == DIRECTORY_LOOKAHEAD {
+            found.limit = true;
+            break;
+        }
         let entry = entry?;
-        let name = entry.file_name().to_bytes();
-        if index + 1 == DIRECTORY_LOOKAHEAD
-            || (!matches!(name, b"." | b"..")
-                && !KNOWN.iter().any(|(known, _)| known.as_bytes() == name))
+        let name = entry.file_name();
+        if !matches!(name.to_bytes(), b"." | b"..")
+            && !KNOWN
+                .iter()
+                .any(|(known, _)| known.as_bytes() == name.to_bytes())
+            && !is_finder_metadata(folder, name, device)
+            && !is_snapshot(folder, name, device, session)
         {
-            return Ok(true);
+            found.unrecognized = true;
         }
     }
-    Ok(false)
+    Ok(found)
+}
+
+/// A reserved name counts as known only while its content proves it.
+fn is_snapshot(
+    folder: &File,
+    name: &std::ffi::CStr,
+    device: u64,
+    session: &CaptureSessionId,
+) -> bool {
+    snapshot::NAMES.iter().any(|reserved| {
+        reserved.as_bytes() == name.to_bytes()
+            && !matches!(
+                snapshot_entry(folder, reserved, device, session),
+                SnapshotEntry::Unowned
+            )
+    })
+}
+
+/// Finder writes `.DS_Store` into folders it shows. That exact name is ignored
+/// while it is an ordinary file of ours with one link on the folder's volume.
+/// It is only examined by name: never opened, followed, moved or deleted.
+fn is_finder_metadata(folder: &File, name: &std::ffi::CStr, device: u64) -> bool {
+    name.to_bytes() == b".DS_Store"
+        && statat(folder, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|stat| {
+            FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+                && stat.st_nlink == 1
+                && stat.st_dev as u64 == device
+                && stat.st_uid == unsafe { libc::geteuid() }
+        })
 }
 
 fn exact_source_hash<'a>(
@@ -848,4 +972,33 @@ fn exact_source_hash<'a>(
         return Err(Changed);
     }
     Ok(hash)
+}
+
+#[cfg(test)]
+mod entry_tests {
+    use super::*;
+
+    #[test]
+    fn a_cut_off_listing_and_another_volume_are_never_ignored() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join(".DS_Store"), b"view settings").unwrap();
+        let folder = File::open(temp.path()).unwrap();
+        let device = folder.metadata().unwrap().dev();
+        assert!(is_finder_metadata(&folder, c".DS_Store", device));
+        // No second volume or account is available, so only the comparison.
+        assert!(!is_finder_metadata(&folder, c".DS_Store", device + 1));
+        assert!(!is_finder_metadata(&folder, c".ds_store", device));
+        let session = CaptureSessionId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+        assert!(!other_entries(&folder, &session).unwrap().any());
+
+        for (name, _) in KNOWN {
+            std::fs::write(temp.path().join(name), []).unwrap();
+        }
+        assert!(!other_entries(&folder, &session).unwrap().any());
+        for index in 0..DIRECTORY_LOOKAHEAD {
+            std::fs::write(temp.path().join(format!("extra-{index}")), []).unwrap();
+        }
+        let found = other_entries(&folder, &session).unwrap();
+        assert!(found.limit && found.any());
+    }
 }

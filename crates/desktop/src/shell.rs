@@ -38,10 +38,16 @@ impl Workbench {
         self.pending > usize::from(self.dictation_stop.is_some())
     }
     pub(super) fn navigate(&mut self, area: Area, cx: &mut Context<Self>) {
+        if area != Area::Library {
+            self.stop_bulk_deletion(cx);
+        }
         self.recording_audio.close();
+        self.selection = Default::default();
+        self.advance_navigation();
+        self.cancel_example_jump();
+        self.revealed_segment = None;
         self.source_label.dismiss_confirmation();
         self.source_label_history.dismiss_review();
-        self.navigation_generation += 1;
         self.dismiss_transcript_overlay();
         if matches!(self.confirm_action, Some(ConfirmAction::TeachVoice(_))) {
             self.confirm_action = None;
@@ -537,8 +543,8 @@ impl Workbench {
                     .map(|person| person.name.as_str())
                     .unwrap_or("the assigned speaker");
                 format!(
-                    "Listen to this {:.1}-second clip. Save it only if you hear {name} speaking alone.",
-                    input.clip.interval.duration_ms as f64 / 1000.
+                    "Listen to this {} clip. Save it only if you hear {name} speaking alone.",
+                    clock::format(input.clip.interval.duration_ms)
                 )
             }
             None => String::new(),
@@ -655,7 +661,7 @@ impl Workbench {
                                     "Deleting local voice profile",
                                     async move {
                                         service.delete(&id).await?;
-                                        Ok(Update::Profiles(service.profiles().await?))
+                                        Ok(Update::PeopleChanged(None, service.profiles().await?))
                                     },
                                     cx,
                                 );
@@ -666,10 +672,7 @@ impl Workbench {
                                     "Removing voice example",
                                     async move {
                                         service.remove_example(&id).await?;
-                                        Ok(Update::Examples(
-                                            profile.clone(),
-                                            service.examples(Some(&profile)).await?,
-                                        ))
+                                        Ok(Update::ExamplesChanged(profile))
                                     },
                                     cx,
                                 );
@@ -756,6 +759,8 @@ impl Workbench {
             InputEvent::Change => {
                 this.search_generation += 1;
                 let generation = this.search_generation;
+                // A deletion review must see the new search before its rows.
+                cx.notify();
                 cx.spawn(async move |this, cx| {
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(220))

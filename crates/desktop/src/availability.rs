@@ -60,10 +60,14 @@ pub(super) enum Blocker {
     LastPage,
     CancellationPending,
     StorageBusy,
+    VoiceClipStale,
+    ExampleRecordingMissing,
     StorageNotMeasured,
     RecordingAudioBusy,
     AudioReviewOpen,
     AudioReviewBlocked,
+    DeletionReviewFinishing,
+    SearchPending,
     ContentSettingsBusy,
     InvalidRetentionAge,
     NoNativeMenu,
@@ -79,6 +83,17 @@ pub(super) enum Blocker {
     MaintenancePending,
     DictationMicrophoneUnavailable,
     CheckingDictationSetup,
+    CheckingRecordingFolder,
+    PreparingRecordingFolder,
+    ImportedRecordingFolder,
+    MissingRecordingFolder,
+    RemovedRecordingFolder,
+    UnidentifiedRecordingFolder,
+    UnsafeRecordingFolder,
+    UnrecognizedRecordingFolder,
+    RecordingFolderRemoval,
+    RecordingFolderCheckFailed,
+    FinderUnavailable,
     NoLabelKind,
     NoLabelPerson,
     NoLabelName,
@@ -91,6 +106,25 @@ pub(super) enum Blocker {
 impl Blocker {
     pub(super) fn reason(self) -> &'static str {
         match self {
+            Self::CheckingRecordingFolder => "Jesinia is checking this recording’s folder.",
+            Self::PreparingRecordingFolder => "Jesinia is preparing this recording’s folder.",
+            Self::ImportedRecordingFolder => {
+                "Jesinia doesn’t own a recording folder for this source."
+            }
+            Self::MissingRecordingFolder => "The recording folder or its saved audio is missing.",
+            Self::RemovedRecordingFolder => "The recording’s audio was removed.",
+            Self::UnidentifiedRecordingFolder => {
+                "The capture details are missing. Transcript deletion also removes these details."
+            }
+            Self::UnsafeRecordingFolder => {
+                "Jesinia can’t verify that this folder and its files belong to the recording."
+            }
+            Self::UnrecognizedRecordingFolder => {
+                "The folder contains files Jesinia can’t safely use."
+            }
+            Self::RecordingFolderRemoval => "Content removal is in progress for this recording.",
+            Self::RecordingFolderCheckFailed => "Jesinia couldn’t check the recording folder.",
+            Self::FinderUnavailable => "Finder is available only on macOS.",
             Self::NoLabelKind => "The label has no target yet.",
             Self::NoLabelPerson => "No person is chosen.",
             Self::NoLabelName => "The group has no name.",
@@ -152,10 +186,14 @@ impl Blocker {
             Self::LastPage => "This is the last page.",
             Self::CancellationPending => "Cancellation was already requested.",
             Self::StorageBusy => "Storage is finishing another action.",
+            Self::VoiceClipStale => "This clip was prepared for a person who was removed.",
+            Self::ExampleRecordingMissing => "This clip’s recording can’t be found.",
             Self::StorageNotMeasured => "Storage usage hasn’t been measured.",
             Self::RecordingAudioBusy => "This recording’s audio and text are being worked on.",
             Self::AudioReviewOpen => "An audio removal review is open.",
             Self::AudioReviewBlocked => "The blocked audio removal review is still shown.",
+            Self::DeletionReviewFinishing => "The last deletion review is still finishing.",
+            Self::SearchPending => "The list hasn’t caught up with the search.",
             Self::ContentSettingsBusy => "Content retention is finishing another request.",
             Self::InvalidRetentionAge => "A retention age isn’t a whole number from 1 to 3650.",
             Self::NoNativeMenu => "Jesinia can’t open this menu on this platform.",
@@ -178,6 +216,29 @@ impl Blocker {
 
     pub(super) fn remedy(self) -> &'static str {
         match self {
+            Self::CheckingRecordingFolder => "Wait for the folder check to finish.",
+            Self::PreparingRecordingFolder => "Wait for the snapshot to finish.",
+            Self::ImportedRecordingFolder => "Use Export to save the current transcript.",
+            Self::MissingRecordingFolder => {
+                "Check Audio & sources and restore the files to their original location, then reopen Actions."
+            }
+            Self::RemovedRecordingFolder => {
+                "Check Manage audio and transcript for a copy to restore."
+            }
+            Self::UnidentifiedRecordingFolder => {
+                "Use Audio & sources to access any remaining audio."
+            }
+            Self::UnsafeRecordingFolder => {
+                "Check the recording’s files under Audio & sources, then reopen Actions."
+            }
+            Self::UnrecognizedRecordingFolder => {
+                "Check the folder contents or use Export. Reopen Actions to check again."
+            }
+            Self::RecordingFolderRemoval => {
+                "Finish or resolve the removal in Manage audio and transcript, then reopen Actions."
+            }
+            Self::RecordingFolderCheckFailed => "Close and reopen Actions to try again.",
+            Self::FinderUnavailable => "Use Copy Path to copy the recording directory.",
             Self::Quitting => "Wait for it to close, or cancel the quit prompt.",
             Self::InstallingUpdate => "Wait for the update to finish.",
             Self::RecordingMeeting => "Stop and save the meeting first.",
@@ -240,8 +301,12 @@ impl Blocker {
             Self::LastPage => "Use Previous to go back.",
             Self::CancellationPending => "Wait for processing to stop.",
             Self::StorageBusy => "Try again in a moment.",
+            Self::VoiceClipStale => "Choose a suggested clip or edit the start or end time.",
+            Self::ExampleRecordingMissing => "Refresh People, or remove the example.",
             Self::StorageNotMeasured => "Choose Refresh storage usage first.",
             Self::RecordingAudioBusy
+            | Self::DeletionReviewFinishing
+            | Self::SearchPending
             | Self::ContentSettingsBusy
             | Self::AssistanceSettingsBusy
             | Self::GeneratingHere
@@ -828,10 +893,14 @@ mod tests {
             LastPage,
             CancellationPending,
             StorageBusy,
+            VoiceClipStale,
+            ExampleRecordingMissing,
             StorageNotMeasured,
             RecordingAudioBusy,
             AudioReviewOpen,
             AudioReviewBlocked,
+            DeletionReviewFinishing,
+            SearchPending,
             ContentSettingsBusy,
             InvalidRetentionAge,
             NoNativeMenu,
@@ -847,6 +916,17 @@ mod tests {
             MaintenancePending,
             DictationMicrophoneUnavailable,
             CheckingDictationSetup,
+            CheckingRecordingFolder,
+            PreparingRecordingFolder,
+            ImportedRecordingFolder,
+            MissingRecordingFolder,
+            RemovedRecordingFolder,
+            UnidentifiedRecordingFolder,
+            UnsafeRecordingFolder,
+            UnrecognizedRecordingFolder,
+            RecordingFolderRemoval,
+            RecordingFolderCheckFailed,
+            FinderUnavailable,
             NoLabelKind,
             NoLabelPerson,
             NoLabelName,

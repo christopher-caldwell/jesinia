@@ -48,6 +48,8 @@ pub enum CaptureArtifactKind {
     SystemAudio,
     ManagedAudio,
     ManagedMetadata,
+    /// Jesinia's own copy of the transcript in the recording folder.
+    TranscriptSnapshot,
 }
 
 impl CaptureArtifactKind {

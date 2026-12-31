@@ -1,6 +1,6 @@
 //! Private deterministic review payload admitted only after exact closure.
 use super::*;
-use crate::storage::content::audio::AudioPhysicalKey;
+use crate::storage::content::{audio::AudioPhysicalKey, exact_files::ReferenceEvidence};
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,6 +12,9 @@ pub struct ContentReviewManifest {
     library: OwnedAudioScope,
     payload: Vec<u8>,
     digest: [u8; 32],
+    /// The payload's combined file digest, split. Never persisted.
+    target: [u8; 32],
+    references: Arc<ReferenceEvidence>,
 }
 
 impl ContentReviewManifest {
@@ -33,6 +36,22 @@ impl ContentReviewManifest {
     pub fn digest(&self) -> &[u8; 32] {
         &self.digest
     }
+
+    pub(super) fn proof(&self) -> ReviewProof {
+        ReviewProof {
+            payload: self.payload.clone(),
+            target: self.target,
+            references: self.references.clone(),
+        }
+    }
+}
+
+/// What a saved review proved, held only for the life of a bulk approval.
+#[derive(Clone)]
+pub(super) struct ReviewProof {
+    pub(super) payload: Vec<u8>,
+    pub(super) target: [u8; 32],
+    pub(super) references: Arc<ReferenceEvidence>,
 }
 
 #[derive(Serialize)]
@@ -150,6 +169,8 @@ impl ManifestNames {
                 library,
                 payload,
                 digest,
+                target: *binding.target(),
+                references: binding.references(),
             },
             summary,
         ))

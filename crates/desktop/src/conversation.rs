@@ -174,14 +174,12 @@ impl Workbench {
         cx.notify();
     }
 
-    fn reveal_playing_row(&mut self) {
+    pub(super) fn reveal_playing_row(&mut self) {
         if !self.conversation.follow
-            || self.area != Area::Library
+            || !self.reader_visible()
             || self.recording_tab != library::RecordingTab::Transcript
             || self.editing_segment.is_some()
             || self.transcript_review.retained.is_open()
-            || self.library_list_only
-            || self.recording_audio.is_open()
         {
             return;
         }
