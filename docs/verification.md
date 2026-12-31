@@ -1516,3 +1516,13 @@ Command-click toggles a row, Shift-click selects the displayed range from the la
 Automated, headless GPUI on synthetic recordings with repeated titles: toggle, both range directions, plain click, Escape order with the row menu and deletion panel, single deletion of one selected row, filter, search with no matches, added and reordered rows, Find, narrow and wide windows, and leaving the Library. The list was reordered and extended in memory; a real background refresh that reorders was not run.
 
 Not covered: the running app, a real pointer or keyboard, VoiceOver, and selection by keyboard alone.
+
+## Bulk deletion review (12b1, December 30, 2026)
+
+`BulkDeletionReviewService` reviews each selected recording through the existing whole-recording review and reports every one, ready or blocked, in request order. It rejects an empty set, a repeated recording and reused or nil IDs. An item is blocked when its record is missing or its listed title, time, duration or source changed, when it is not a native capture, when an earlier deletion is pending or interrupted, when the recording is in use at that moment, or when the existing review blocks it. It never confirms, prepares, resumes or erases.
+
+A review receipt is inert. Cancellation, a failed item and a record that changes after its receipt is saved cancel what may have been saved; `cancel` reports any receipt it could not retire. Cancelling is checked between recordings. A dropped request or a process exit can leave unstarted, uncancelled receipts, which authorize nothing.
+
+**Deleting one recording makes the other saved reviews stale.** Confirming a second receipt after the first deletion fails with `ChangedProof` and leaves nothing pending. The execution slice must review each recording again just before its own deletion and compare it with what was shown.
+
+Automated, real SQLite, ownership and files on synthetic recordings: two recordings with one title; protected, linked voice example, hard-linked, missing audio, missing record, renamed, pending earlier deletion, held shared work, imported source and running run beside a ready one; cancellation between items; an unreadable and a late-changing record; reused cancelled IDs; and the stale-review sequence. There is no caller yet, so nothing was checked in the desktop or CLI.

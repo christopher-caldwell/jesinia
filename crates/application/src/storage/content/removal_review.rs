@@ -1,10 +1,12 @@
 //! Read-side planning across SQLite evidence and the held owned-file inspection.
 mod authorization;
+mod bulk_deletion;
 mod execution;
 mod manifest;
 mod persistence;
 mod transcript_deletion;
 pub use authorization::*;
+pub use bulk_deletion::*;
 pub use execution::*;
 pub use persistence::*;
 pub use transcript_deletion::*;

@@ -6,7 +6,7 @@ use super::{
     *,
 };
 use crate::{
-    recording_work::{RecordingWorkAccess, RecordingWorkLease},
+    recording_work::{RecordingWorkAccess, RecordingWorkError, RecordingWorkLease},
     storage::content::{exact_files::aliases::AliasTargets, exact_review::ContentReviewFreshness},
 };
 use async_trait::async_trait;
@@ -143,6 +143,35 @@ impl<S: TranscriptDeletionStore + 'static> ContentRemovalReviewService<S> {
         self.delete_content(selected, at_ms).await
     }
 
+    /// Whether confirmation would refuse this recording as not a native
+    /// capture. A missing or unreadable record is left to the review to report.
+    pub(super) async fn cannot_delete(&self, recording: &str) -> Result<bool, PersistenceError> {
+        let Some(exact) = self
+            .planner
+            .queries
+            .exact_content_review(recording, ContentInventoryScope::WholeRecording)
+            .await?
+        else {
+            return Ok(false);
+        };
+        Ok(self
+            .planner
+            .queries
+            .exact_file_inputs(&exact.stamp)
+            .await?
+            .is_some_and(|snapshot| !deletable(&snapshot.capture())))
+    }
+
+    /// Whether exclusive work on the recording is unavailable right now. The
+    /// lease is released at once, so deletion must still acquire its own.
+    pub(super) async fn in_use(&self, recording: &str) -> Result<bool, RecordingWorkError> {
+        Ok(self
+            .ownership
+            .try_acquire(recording, RecordingWorkAccess::Exclusive)
+            .await?
+            .is_none())
+    }
+
     pub async fn delete_content(
         &self,
         selected: ContentRemovalIntentSelection,
@@ -212,8 +241,7 @@ impl<S: TranscriptDeletionStore + 'static> ContentRemovalReviewService<S> {
             .await?
             .ok_or(Stale)?;
         let capture = snapshot.capture();
-        if capture.anchor.native.is_none() || capture.anchor.conflicting || capture.anchor.external
-        {
+        if !deletable(&capture) {
             return Err(Unsupported);
         }
         drop(snapshot);
@@ -556,4 +584,8 @@ impl<S: TranscriptDeletionStore + 'static> ContentRemovalReviewService<S> {
         .map_err(ContentRemovalIntentError::from)
         .map_err(DeleteTranscriptError::from)
     }
+}
+
+fn deletable(capture: &ExactCaptureInput) -> bool {
+    capture.anchor.native.is_some() && !capture.anchor.conflicting && !capture.anchor.external
 }
