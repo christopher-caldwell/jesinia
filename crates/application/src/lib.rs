@@ -1009,10 +1009,34 @@ impl PlaybackService {
         let t = d
             .tracks
             .iter()
-            .find(|t| t.id == track_id)
+            .find(|t| t.id == track_id && t.recording_id == recording_id)
             .ok_or_else(|| PlayAudioError::NotFound(track_id.into()))?;
-        reject_intentionally_removed_audio(t)?;
-        self.player.play(t, start_ms, duration_ms).await?;
+        self.play_track_interval(t, &input).await
+    }
+
+    /// Play one already-resolved original-source interval. Callers validate
+    /// their own bounds; only positive intervals on available original audio
+    /// reach the adapter.
+    async fn play_track_interval(
+        &self,
+        track: &AudioTrack,
+        input: &PlayAudioInput,
+    ) -> Result<(), PlayAudioError> {
+        if input.start_ms < 0 || input.duration_ms <= 0 {
+            return Err(ValidationError(
+                "play a nonnegative interval with a positive duration".into(),
+            )
+            .into());
+        }
+        reject_intentionally_removed_audio(track)?;
+        if !track.available || track.path.is_empty() {
+            return Err(PlayAudioError::Unavailable(
+                "the original audio source is unavailable".into(),
+            ));
+        }
+        self.player
+            .play(track, input.start_ms, input.duration_ms)
+            .await?;
         Ok(())
     }
 
@@ -1218,6 +1242,77 @@ fn segment_local_bounds(segment: &TranscriptSegment, track: &AudioTrack) -> Opti
     ))
 }
 
+fn local_evidence_bounds(segment: &TranscriptSegment) -> Result<Option<(i64, i64)>, &'static str> {
+    let start = segment.evidence.get("local_start_ms");
+    let end = segment.evidence.get("local_end_ms");
+    let absent = |value: Option<&Value>| value.is_none_or(Value::is_null);
+    if absent(start) && absent(end) {
+        return Ok(None);
+    }
+    let (Some(start), Some(end)) = (start, end) else {
+        return Err("segment has incomplete source-local timing");
+    };
+    let (Some(start), Some(end)) = (start.as_i64(), end.as_i64()) else {
+        return Err("segment has invalid source-local timing");
+    };
+    Ok(Some((start, end)))
+}
+
+const SOURCE_END_ROUNDING_MS: i64 = 100;
+
+/// Exact source-local playback bounds for one segment on its own original
+/// source. Source-local-only evidence needs no recording alignment; recording
+/// clock evidence subtracts the source offset and must agree with any local
+/// bounds. This is playback, not teaching eligibility, so it applies no
+/// training clip duration limits.
+pub fn segment_source_bounds(
+    segment: &TranscriptSegment,
+    track: &AudioTrack,
+) -> Result<(i64, i64), &'static str> {
+    if segment.recording_id != track.recording_id {
+        return Err("segment belongs to another recording");
+    }
+    if track.kind == TrackKind::Playback {
+        return Err("segment does not reference an original audio source");
+    }
+    let local = local_evidence_bounds(segment)?;
+    let (start_ms, end_ms) =
+        if let Some((meeting_start, meeting_end)) = crate::playback::recording_interval(segment) {
+            let offset = track
+                .meeting_offset_ms()
+                .ok_or("segment's source is not aligned to the recording")?;
+            let start = meeting_start
+                .checked_sub(offset)
+                .ok_or("segment has no reliable source-local timing")?;
+            let end = meeting_end
+                .checked_sub(offset)
+                .ok_or("segment has no reliable source-local timing")?;
+            if let Some((local_start, local_end)) = local
+                && (local_start != start || local_end != end)
+            {
+                return Err("segment's source-local timing disagrees with its source offset");
+            }
+            (start, end)
+        } else {
+            local.ok_or("segment has no reliable source-local timing")?
+        };
+    if start_ms < 0 || end_ms <= start_ms {
+        return Err("segment has no reliable source-local timing");
+    }
+    // Transcript times can round just past the probed source length. Stop at the
+    // source's end for that; a larger overrun means the timing is wrong.
+    let end_ms = match track.duration_ms {
+        Some(duration) if end_ms > duration => {
+            if end_ms - duration > SOURCE_END_ROUNDING_MS || start_ms >= duration {
+                return Err("segment extends beyond its original source");
+            }
+            duration
+        }
+        _ => end_ms,
+    };
+    Ok((start_ms, end_ms))
+}
+
 /// Source-local bounds only when every retained time for the turn agrees with
 /// the source timeline.
 fn reliable_local_bounds(segment: &TranscriptSegment, track: &AudioTrack) -> Option<(i64, i64)> {
@@ -1250,36 +1345,40 @@ impl PlaybackService {
         let segment = d
             .segments
             .iter()
-            .find(|s| s.id == input.segment_id)
-            .ok_or_else(|| PlaySegmentError::NotFound(input.segment_id))?;
+            .find(|s| s.id == input.segment_id && s.recording_id == input.recording_id)
+            .ok_or_else(|| PlaySegmentError::NotFound(input.segment_id.clone()))?;
         let track = d
             .tracks
             .iter()
-            .find(|t| Some(&t.id) == segment.track_id.as_ref())
+            .find(|track| {
+                Some(&track.id) == segment.track_id.as_ref()
+                    && track.recording_id == input.recording_id
+            })
             .ok_or_else(|| {
-                PlaySegmentError::Unlinked("segment has no authoritative audio-source link".into())
+                PlaySegmentError::Unlinked(
+                    "segment has no authoritative original audio source".into(),
+                )
             })?;
-        let Some((start, end)) = segment_local_bounds(segment, track) else {
-            return Err(PlaySegmentError::Unlinked(
-                "segment has no reliable source-local timing".into(),
-            ));
-        };
+        let (start, end) = segment_source_bounds(segment, track)
+            .map_err(|reason| PlaySegmentError::Unlinked(reason.into()))?;
         let duration = end
             .checked_sub(start)
             .filter(|duration| *duration > 0)
             .ok_or_else(|| ValidationError("segment interval is invalid".into()))?;
-        self.play(PlayAudioInput {
+        let interval = PlayAudioInput {
             recording_id: input.recording_id,
             track_id: track.id.clone(),
             start_ms: start,
-            duration_ms: duration.min(30000),
-        })
-        .await?;
+            duration_ms: duration,
+        };
+        // Segment review listens to the whole original interval; the 30-second
+        // clip bound and teaching clip limits do not apply here.
+        self.play_track_interval(track, &interval).await?;
         Ok(PlayedSegment {
             track_id: track.id.clone(),
-            local_start_ms: start,
-            played_duration_ms: duration.min(30000),
-            truncated_to_30_seconds: duration > 30000,
+            local_start_ms: interval.start_ms,
+            played_duration_ms: interval.duration_ms,
+            truncated_to_30_seconds: false,
         })
     }
 }

@@ -647,25 +647,51 @@ impl Workbench {
         })
     }
 
+    /// Why one segment cannot play its exact original-source interval. Audio
+    /// comes before timing, as for a reader line.
+    pub(super) fn segment_playback_blocker(
+        detail: &reader::Document,
+        segment: &TranscriptSegment,
+    ) -> Option<Blocker> {
+        if segment.recording_id != detail.recording.id {
+            return Some(Blocker::NoAudio);
+        }
+        let Some(track) = detail.tracks.iter().find(|track| {
+            track.recording_id == detail.recording.id
+                && segment.track_id.as_ref() == Some(&track.id)
+        }) else {
+            return Some(Blocker::NoAudio);
+        };
+        if track.kind == TrackKind::Playback {
+            return Some(Blocker::NoAudio);
+        }
+        if track.intentional_removal_plan_id().is_some() {
+            return Some(Blocker::AudioRemoved);
+        }
+        if !track.available || track.path.is_empty() {
+            return Some(Blocker::AudioMissing);
+        }
+        match jesinia_application::segment_source_bounds(segment, track) {
+            Ok(_) => None,
+            Err(_) => {
+                let recording_clock =
+                    jesinia_application::playback::recording_interval(segment).is_some();
+                if recording_clock && track.meeting_offset_ms().is_none() {
+                    Some(Blocker::AudioNotAligned)
+                } else {
+                    Some(Blocker::NoSpeechTiming)
+                }
+            }
+        }
+    }
+
     /// Why one turn can't be heard from its own source, which is how source
     /// labeling plays it. Audio comes before timing, as for a reader line.
     pub(super) fn source_turn_blocker(detail: &reader::Document, index: usize) -> Option<Blocker> {
-        let segment = &detail.segments[index];
-        let Some(track) = detail
-            .tracks
-            .iter()
-            .find(|track| segment.track_id.as_ref() == Some(&track.id))
-        else {
+        let Some(segment) = detail.segments.get(index) else {
             return Some(Blocker::NoAudio);
         };
-        Self::source_blocker(track).or_else(|| match detail.timing_confidence(index) {
-            "source_local_only" => None,
-            "unavailable" => Some(Blocker::NoSpeechTiming),
-            _ => track
-                .meeting_offset_ms()
-                .is_none()
-                .then_some(Blocker::AudioNotAligned),
-        })
+        Self::segment_playback_blocker(detail, segment)
     }
 
     /// Explains a line whose speech can't be played. Missing audio comes before

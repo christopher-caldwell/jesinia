@@ -30,6 +30,7 @@ mod recognition_view;
 mod recording_audio;
 mod recording_menu;
 mod retained_edits;
+mod segment_playback;
 mod selection;
 mod settings_view;
 mod shell;
@@ -118,6 +119,7 @@ enum Update {
     Candidates(String, Vec<EnrollmentCandidate>),
     SpeakerAssigned(u64, reader::Document),
     SegmentSaved(String),
+    SegmentPlayed(String, String),
     Models(Vec<ModelInfo>),
     DictationStopped(Result<(), String>),
     LoginChanged(startup::LoginSnapshot, Result<(), String>),
@@ -387,6 +389,7 @@ struct Workbench {
     playback_label: String,
     playback_position: Entity<SliderState>,
     playing_source: Option<String>,
+    segment_playback: Option<segment_playback::SegmentPlayback>,
     clip_start: Entity<InputState>,
     clip_end: Entity<InputState>,
     show_clip: bool,
@@ -519,6 +522,13 @@ impl Workbench {
         self.playing_source = None;
         self.conversation.stop();
         self.voice_samples.discard_audition();
+        if self
+            .segment_playback
+            .as_ref()
+            .is_some_and(|playback| !playback.completed())
+        {
+            self.segment_playback = None;
+        }
         if let Some(handle) = self.playback_abort.take() {
             handle.abort();
             self.playback_generation += 1;
@@ -905,6 +915,12 @@ impl Workbench {
                                 this.shortcuts = s;
                                 this.prompts = p;
                             }
+                            Update::SegmentPlayed(recording, segment) => {
+                                this.finish_segment_playback(&recording, &segment);
+                                this.status = "Playback finished".into();
+                                cx.notify();
+                                return;
+                            }
                             Update::Message(m) => {
                                 this.status = m;
                                 cx.notify();
@@ -1010,6 +1026,7 @@ impl Workbench {
     /// Clears the reader for another recording. Its detail arrives separately.
     fn begin_recording(&mut self, id: String, cx: &mut Context<Self>) {
         self.stop_playback(cx);
+        self.segment_playback = None;
         self.conversation.reset_selection();
         self.selection = Default::default();
         let seek = self.conversation.seek.clone();
@@ -2758,6 +2775,7 @@ fn prepare_desktop(
                             playback_label: String::new(),
                             playback_position,
                             playing_source: None,
+                            segment_playback: None,
                             clip_start,
                             clip_end,
                             show_clip: false,

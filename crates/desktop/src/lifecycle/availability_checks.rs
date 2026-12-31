@@ -300,6 +300,47 @@ fn library_speaker_and_processing_controls_say_why_they_are_disabled() {
     change(&cx, &|view, cx| view.open_recording(ID.into(), cx));
     settled(&cx);
 
+    // Play, stop and replay one segment through real clicks. The helper is
+    // simulated: it records what it was asked to play and waits while held.
+    std::fs::copy(root.join("fixture.wav"), root.join("present.wav")).unwrap();
+    change(&cx, &|view, _| {
+        view.editing_segment = Some("timed".into());
+        view.reset_reader_rows(false);
+    });
+    let plays = || std::fs::read_to_string(root.join("interval-plays")).unwrap_or_default();
+    let expected = format!("{} 0 500\n", root.join("present.wav").display());
+    let label = |cx: &TestAppContext| {
+        cx.update(|cx| {
+            let view = view.read(cx);
+            let detail = view.detail.as_ref().unwrap();
+            view.segment_playback_label(&detail.recording.id, "timed")
+        })
+    };
+    std::fs::write(root.join("hold-playback"), "").unwrap();
+    assert_eq!(label(&cx), "Play");
+    click(&mut visual, "play-segment-timed");
+    until(&cx, |_| plays() == expected);
+    assert_eq!(label(&cx), "Stop");
+    click(&mut visual, "play-segment-timed");
+    cx.run_until_parked();
+    assert_eq!(label(&cx), "Play");
+    assert!(cx.update(|cx| view.read(cx).playback_abort.is_none()));
+    std::fs::remove_file(root.join("hold-playback")).unwrap();
+    click(&mut visual, "play-segment-timed");
+    until(&cx, |_| label(&cx) == "Replay");
+    settled(&cx);
+    assert_eq!(plays(), expected.repeat(2));
+    click(&mut visual, "play-segment-timed");
+    until(&cx, |_| {
+        plays() == expected.repeat(3) && label(&cx) == "Replay"
+    });
+    settled(&cx);
+    change(&cx, &|view, _| {
+        view.editing_segment = None;
+        view.reset_reader_rows(false);
+    });
+    std::fs::remove_file(root.join("present.wav")).unwrap();
+
     // A line's time button separates missing timing from missing audio.
     assert!(!shown(&mut visual, "blocked:play-speech-timed"));
     let time = bounds(&mut visual, "play-speech-untimed");
@@ -349,6 +390,57 @@ fn library_speaker_and_processing_controls_say_why_they_are_disabled() {
         })
     };
     edit_line(&cx);
+    // Inline segment playback uses the segment's own original source and exact
+    // source-local timing, and explains the same audio and timing blockers.
+    assert!(!shown(&mut visual, "blocked:play-segment-timed"));
+    bounds(&mut visual, "play-segment-timed");
+    show(&cx, &|detail| {
+        detail
+            .tracks
+            .iter_mut()
+            .for_each(|track| track.available = false)
+    });
+    hover_explains(&mut visual, "play-segment-timed", "reason:AudioMissing");
+    show(&cx, &|detail| {
+        for track in &mut detail.tracks {
+            track.available = false;
+            track.path.clear();
+            track.provenance = serde_json::json!({"intentional_removal_plan_id":"fixture"});
+        }
+    });
+    hover_explains(&mut visual, "play-segment-timed", "reason:AudioRemoved");
+    show(&cx, &|detail| {
+        detail
+            .tracks
+            .iter_mut()
+            .for_each(|track| track.start_offset_ms = None)
+    });
+    hover_explains(&mut visual, "play-segment-timed", "reason:AudioNotAligned");
+    show(&cx, &|detail| {
+        for segment in &mut detail.segments {
+            segment.start_ms = None;
+            segment.end_ms = None;
+            segment.evidence = serde_json::json!({});
+        }
+    });
+    hover_explains(&mut visual, "play-segment-timed", "reason:NoSpeechTiming");
+    show(&cx, &|detail| {
+        detail
+            .tracks
+            .iter_mut()
+            .for_each(|track| track.start_offset_ms = None);
+        for segment in &mut detail.segments {
+            segment.start_ms = None;
+            segment.end_ms = None;
+            segment.evidence = serde_json::json!({
+                "timing_space": "track_local_only",
+                "local_start_ms": 0,
+                "local_end_ms": 500
+            });
+        }
+    });
+    assert!(!shown(&mut visual, "blocked:play-segment-timed"));
+    show(&cx, &|_| {});
     hover_explains(&mut visual, "undo-timed", "reason:NothingToUndo");
     visual.update(|window, cx| {
         view.update(cx, |view, cx| {
