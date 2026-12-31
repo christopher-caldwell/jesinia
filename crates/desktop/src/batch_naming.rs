@@ -316,7 +316,7 @@ impl Workbench {
             div()
                 .debug_selector(move || format!("review-short-{index}"))
                 .child(caption(format!(
-                    "{} Naming it won't teach a voice.",
+                    "{} Select adjacent short segments by the same person to try teaching them together.",
                     TeachingSkip::TooShort.explanation()
                 )))
         })
@@ -332,7 +332,14 @@ impl Workbench {
             .naming
             .teaching_counts(&done.recording, done.rows.iter());
         for (count, what) in [
-            (taught, "with a voice example"),
+            (
+                taught,
+                if taught == 1 {
+                    "voice example"
+                } else {
+                    "voice examples"
+                },
+            ),
             (skipped, "not taught"),
             (unfinished, "with teaching to retry"),
             (done.not_saved, "not saved"),
@@ -347,6 +354,17 @@ impl Workbench {
             summary.push_str(". Segments not saved are still selected.");
         }
         summary
+    }
+
+    /// The summary shown for the last batch on this recording.
+    #[cfg(test)]
+    pub(super) fn batch_summary_text(&self, recording: &str) -> Option<String> {
+        let done = self
+            .batch_naming
+            .done
+            .as_ref()
+            .filter(|done| done.recording == recording)?;
+        Some(self.batch_summary(done))
     }
 
     /// Progress, the choice of person and the last result for the picks.
@@ -402,9 +420,7 @@ impl Workbench {
         panel = panel.child(
             div().debug_selector(|| "batch-disclosure".into()).child(
                 caption(format!(
-                    "Choose one person for the {count} selected {noun}. Each is named and, \
-                         where the audio is clear enough, teaches their voice. Nothing else is \
-                         named."
+                    "Choose one person for the {count} selected {noun}. Clear audio teaches their voice. Adjacent short segments may share one example."
                 ))
                 .whitespace_normal(),
             ),

@@ -391,6 +391,74 @@ async fn a_retry_never_applies_to_a_different_decision() {
 }
 
 #[tokio::test]
+async fn a_later_same_person_decision_blocks_a_retry_even_after_undo() {
+    let scene = Scene::new().await;
+    *scene.engine.fail.lock().unwrap() = true;
+    let retry = retry_of(&scene.name().await);
+    *scene.engine.fail.lock().unwrap() = false;
+    scene.correct("assign", Some(&scene.person), None).await;
+    scene.service.undo(TURN).await.unwrap();
+    assert!(matches!(
+        scene.service.retry_teaching(&retry).await,
+        TeachingOutcome::Skipped(TeachingSkip::AssignmentChanged)
+    ));
+    assert_eq!((scene.corrections().await, scene.examples().await), (3, 0));
+    assert_eq!(*scene.engine.calls.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn text_edits_and_unrelated_decisions_keep_a_single_retry() {
+    let scene = Scene::with(|fixture| {
+        let mut elsewhere = fixture.segments[0].clone();
+        elsewhere.id = "elsewhere".into();
+        elsewhere.ordinal = 1;
+        elsewhere.start_ms = Some(9000);
+        elsewhere.end_ms = Some(10_000);
+        fixture.segments.push(elsewhere);
+    })
+    .await;
+    *scene.engine.fail.lock().unwrap() = true;
+    let retry = retry_of(&scene.name().await);
+    *scene.engine.fail.lock().unwrap() = false;
+    scene.correct("text", None, Some("New words")).await;
+    scene.service.undo(TURN).await.unwrap();
+    scene
+        .service
+        .correct(CorrectSegmentInput {
+            segment_id: "elsewhere".into(),
+            profile_id: Some(scene.other.clone()),
+            text: None,
+            action: "assign".into(),
+        })
+        .await
+        .unwrap();
+    scene.service.undo("elsewhere").await.unwrap();
+    assert!(matches!(
+        scene.service.retry_teaching(&retry).await,
+        TeachingOutcome::Saved(_)
+    ));
+    assert_eq!(scene.examples().await, 1);
+}
+
+#[tokio::test]
+async fn a_same_person_decision_during_extraction_is_refused_by_the_writer() {
+    let scene = Scene::new().await;
+    let result = scene
+        .name_during(async || {
+            scene.correct("assign", Some(&scene.person), None).await;
+            scene.service.undo(TURN).await.unwrap();
+        })
+        .await;
+    assert_eq!(scene.examples().await, 0);
+    assert!(matches!(result.teaching, TeachingOutcome::Retryable { .. }));
+    assert!(matches!(
+        scene.service.retry_teaching(&retry_of(&result)).await,
+        TeachingOutcome::Skipped(TeachingSkip::AssignmentChanged)
+    ));
+    assert_eq!((scene.corrections().await, scene.examples().await), (3, 0));
+}
+
+#[tokio::test]
 async fn a_reassignment_during_extraction_teaches_nothing() {
     let scene = Scene::new().await;
     let result = scene

@@ -32,7 +32,51 @@ impl Naming {
     /// A turn changed again here, so its earlier result no longer holds, even
     /// if a later undo restores the same decision.
     pub(super) fn forget(&mut self, recording: &str, segment: &str) {
-        self.notes.remove(&(recording.into(), segment.into()));
+        let Some(Note::Named { result, .. }) =
+            self.notes.remove(&(recording.into(), segment.into()))
+        else {
+            return;
+        };
+        self.notes.retain(|(owner, _), note| {
+            let Note::Named { result: other, .. } = note else {
+                return true;
+            };
+            if owner != recording {
+                return true;
+            }
+            match (&result.teaching, &other.teaching) {
+                (
+                    TeachingOutcome::Saved(a) | TeachingOutcome::AlreadyPresent(a),
+                    TeachingOutcome::Saved(b) | TeachingOutcome::AlreadyPresent(b),
+                ) => a.id != b.id,
+                (TeachingOutcome::Retryable { retry, .. }, _) => {
+                    !retry.covers_decision(&other.correction_id)
+                }
+                _ => true,
+            }
+        });
+    }
+
+    /// A refresh showed other speaker decisions, so results for turns that
+    /// changed are history. A shared example or retry goes with every turn it
+    /// covered; unrelated notes and text-only edits stay.
+    pub(super) fn reconcile(&mut self, recording: &str, corrections: &[Correction]) {
+        let stale: Vec<String> = self
+            .notes
+            .iter()
+            .filter_map(|((owner, segment), note)| {
+                let Note::Named { result, .. } = note else {
+                    return None;
+                };
+                (owner == recording
+                    && speaker_decision(segment, corrections).map(|decision| &decision.id)
+                        != Some(&result.correction_id))
+                .then(|| segment.clone())
+            })
+            .collect();
+        for segment in stale {
+            self.forget(recording, &segment);
+        }
     }
 
     /// What is held for one turn.
@@ -50,18 +94,22 @@ impl Naming {
         recording: &str,
         segments: impl Iterator<Item = &'a String>,
     ) -> (usize, usize, usize) {
+        let mut examples = std::collections::HashSet::new();
         let mut counts = (0, 0, 0);
         for segment in segments {
             let key = (recording.to_owned(), segment.clone());
             let Some(Note::Named { result, .. }) = self.notes.get(&key) else {
                 continue;
             };
-            match result.teaching {
-                TeachingOutcome::Saved(_) | TeachingOutcome::AlreadyPresent(_) => counts.0 += 1,
+            match &result.teaching {
+                TeachingOutcome::Saved(example) | TeachingOutcome::AlreadyPresent(example) => {
+                    examples.insert(&example.id);
+                }
                 TeachingOutcome::Skipped(_) => counts.1 += 1,
                 TeachingOutcome::Retryable { .. } => counts.2 += 1,
             }
         }
+        counts.0 = examples.len();
         counts
     }
 
@@ -87,10 +135,7 @@ impl Naming {
 /// The words for a saved name and what teaching from it came to.
 fn outcome_text(name: &str, teaching: &TeachingOutcome) -> (String, u32) {
     match teaching {
-        TeachingOutcome::Saved(_) => (
-            format!("Named {name}. Voice example saved from this turn."),
-            SUCCESS,
-        ),
+        TeachingOutcome::Saved(_) => (format!("Named {name}. Voice example saved."), SUCCESS),
         TeachingOutcome::AlreadyPresent(_) => (
             format!("Named {name}. This audio was already one of their voice examples."),
             SUCCESS,
@@ -259,10 +304,26 @@ impl Workbench {
         teaching: TeachingOutcome,
         cx: &mut Context<Self>,
     ) {
-        if let Some(Note::Named { result, .. }) = self.naming.notes.get_mut(&(recording, segment))
-            && result.correction_id == decision
-        {
-            result.teaching = teaching;
+        let retryable = matches!(
+            self.naming.notes.get(&(recording.clone(), segment)),
+            Some(Note::Named { result, .. })
+                if result.correction_id == decision
+                    && matches!(result.teaching, TeachingOutcome::Retryable { .. })
+        );
+        if retryable {
+            for ((owner, _), note) in &mut self.naming.notes {
+                if owner == &recording
+                    && let Note::Named { result, .. } = note
+                    && let TeachingOutcome::Retryable { retry, reason } = &mut result.teaching
+                    && retry.covers_decision(&decision)
+                {
+                    if let TeachingOutcome::Retryable { reason: latest, .. } = &teaching {
+                        reason.clone_from(latest);
+                    } else {
+                        result.teaching = teaching.clone();
+                    }
+                }
+            }
         }
         self.reset_reader_rows(false);
         self.speaker_evidence_changed(cx);
@@ -334,4 +395,50 @@ pub(super) struct NamedTurn {
     pub(super) profile_id: String,
     pub(super) result: Result<AssignAndTeachResult, String>,
     pub(super) detail: Result<reader::Document, String>,
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn shared_teaching_counts_once_and_clears_together() {
+    let mut notes = Naming::default();
+    let segments = [
+        "first".to_owned(),
+        "second".to_owned(),
+        "independent".to_owned(),
+    ];
+    for segment in &segments {
+        let example = VoiceExampleSummary {
+            id: if segment == "independent" {
+                "solo"
+            } else {
+                "joined"
+            }
+            .into(),
+            profile_id: "person".into(),
+            recording_id: "meeting".into(),
+            track_id: "audio".into(),
+            start_ms: 0,
+            end_ms: 4000,
+            model: "test".into(),
+            revision: "1".into(),
+            capture_domain: "system".into(),
+            verified_at: String::new(),
+            vector_dimensions: 2,
+        };
+        notes.record(
+            "meeting",
+            segment,
+            Note::Named {
+                profile_id: "person".into(),
+                result: Box::new(AssignAndTeachResult {
+                    correction_id: segment.clone(),
+                    teaching: TeachingOutcome::Saved(example),
+                }),
+            },
+        );
+    }
+    assert_eq!(notes.teaching_counts("meeting", segments.iter()), (2, 0, 0));
+    notes.forget("meeting", "second");
+    assert!(notes.held("meeting", "first").is_none());
+    assert_eq!(notes.teaching_counts("meeting", segments.iter()), (1, 0, 0));
 }

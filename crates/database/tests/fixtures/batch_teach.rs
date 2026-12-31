@@ -2,6 +2,9 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[path = "join_teach.rs"]
+mod joins;
+
 /// Turns of 4.4 seconds apart from "short", which is too short to teach.
 const TURNS: [(&str, i64, i64); 4] = [
     (TURN, 4000, 8400),
