@@ -234,6 +234,12 @@ impl Workbench {
             .as_ref()
             .filter(|_| !running)
             .and_then(Self::conversation_blocker);
+        let play_label = if running {
+            "Pause conversation"
+        } else {
+            "Play conversation"
+        };
+        let play_glyph = if running { "pause" } else { "play" };
         div()
             .flex()
             .items_center()
@@ -242,60 +248,74 @@ impl Workbench {
             .bg(rgb(PANEL))
             .child(gated(
                 "play-conversation",
-                button(
-                    "play-conversation",
-                    if running { "Stop" } else { "Play conversation" },
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if running {
-                        this.stop_playback(cx);
-                    } else {
-                        this.play_recording(cx);
-                    }
-                })),
+                quiet("play-conversation", "")
+                    .accessibility_label(play_label)
+                    .tooltip(text_tooltip(play_label))
+                    .size(px(28.))
+                    .px_0()
+                    .py_0()
+                    .justify_center()
+                    .items_center()
+                    .child(icon(play_glyph).size(px(15.)).text_color(rgb(TEXT)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if running {
+                            this.stop_playback(cx);
+                        } else {
+                            this.play_recording(cx);
+                        }
+                    })),
                 blocker,
             ))
             // Without readable audio there is nothing to seek.
             .when(duration > 0 && blocker.is_none(), |bar| {
-                bar.child(caption(library::time_label(Some(shown))))
-                    .child(
-                        div()
-                            .debug_selector(|| "conversation-seek".into())
-                            .flex_1()
-                            .min_w(px(36.))
-                            .child(
-                                Slider::new(state)
-                                    .accessibility_label("Seek conversation")
-                                    .w_full()
-                                    .child(
-                                        SliderTrack::new(state).h(px(20.)).px_2().child(
-                                            SliderIndicator::new(state)
-                                                .relative()
-                                                .size_full()
-                                                .child(
-                                                    div()
-                                                        .absolute()
-                                                        .top(px(8.))
-                                                        .h(px(4.))
-                                                        .w_full()
-                                                        .rounded_full()
-                                                        .bg(rgb(BORDER)),
-                                                )
-                                                .child(
-                                                    SliderThumb::new(state)
-                                                        .absolute()
-                                                        .top(px(5.))
-                                                        .left(relative(position))
-                                                        .ml(px(-5.))
-                                                        .size(px(10.))
-                                                        .rounded_full()
-                                                        .bg(rgb(ACCENT)),
-                                                ),
+                bar.child(
+                    div()
+                        .debug_selector(|| "conversation-scrubber".into())
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(caption(library::time_label(Some(shown))))
+                        .child(
+                            div()
+                                .debug_selector(|| "conversation-seek".into())
+                                .flex_1()
+                                .min_w(px(36.))
+                                .child(
+                                    Slider::new(state)
+                                        .accessibility_label("Seek conversation")
+                                        .w_full()
+                                        .child(
+                                            SliderTrack::new(state).h(px(20.)).px_2().child(
+                                                SliderIndicator::new(state)
+                                                    .relative()
+                                                    .size_full()
+                                                    .child(
+                                                        div()
+                                                            .absolute()
+                                                            .top(px(8.))
+                                                            .h(px(4.))
+                                                            .w_full()
+                                                            .rounded_full()
+                                                            .bg(rgb(BORDER)),
+                                                    )
+                                                    .child(
+                                                        SliderThumb::new(state)
+                                                            .absolute()
+                                                            .top(px(5.))
+                                                            .left(relative(position))
+                                                            .ml(px(-5.))
+                                                            .size(px(10.))
+                                                            .rounded_full()
+                                                            .bg(rgb(ACCENT)),
+                                                    ),
+                                            ),
                                         ),
-                                    ),
-                            ),
-                    )
-                    .child(caption(library::time_label(Some(duration))))
+                                ),
+                        )
+                        .child(caption(library::time_label(Some(duration)))),
+                )
             })
             .when(!mode.is_empty(), |bar| {
                 bar.child(

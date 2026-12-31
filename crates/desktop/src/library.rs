@@ -1323,6 +1323,7 @@ impl Workbench {
             .flex_shrink_0()
             .flex()
             .flex_col();
+        let reviewing_edits = self.transcript_review.retained.is_open();
         if self.editing_title {
             heading = heading.child(
                 div()
@@ -1367,7 +1368,7 @@ impl Workbench {
                         div()
                             .id("recording-title")
                             .flex_1()
-                            .min_w(px(if short { 60. } else { 220. }))
+                            .min_w(px(if short { 60. } else { 160. }))
                             .text_size(px(if short { 16. } else { 23. }))
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -1407,10 +1408,12 @@ impl Workbench {
                             },
                             |this, format, _, cx| this.export_transcript(format, cx),
                         ))
+                    })
+                    .when(!reviewing_edits, |row| {
+                        row.child(self.transcript_actions_menu(cx))
                     }),
             );
         }
-        let reviewing_edits = self.transcript_review.retained.is_open();
         let metadata = div()
             .flex_1()
             .min_w_0()
@@ -1456,8 +1459,6 @@ impl Workbench {
                 )
             },
         ));
-        // Its own row of fixed height, so opening actions moves nothing below.
-        heading = heading.child(self.transcript_actions(!reviewing_edits, cx));
         if !reviewing_edits {
             heading = heading.when_some(self.transcript_actions_feedback(), |heading, feedback| {
                 heading.child(feedback)

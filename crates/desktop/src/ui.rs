@@ -368,6 +368,7 @@ impl AssetSource for Icons {
             "search" => include_bytes!("../assets/icons/search.svg"),
             "plus" => include_bytes!("../assets/icons/plus.svg"),
             "play" => include_bytes!("../assets/icons/play.svg"),
+            "pause" => include_bytes!("../assets/icons/pause.svg"),
             "file" => include_bytes!("../assets/icons/file.svg"),
             "link" => include_bytes!("../assets/icons/link.svg"),
             "chevron" => include_bytes!("../assets/icons/chevron.svg"),

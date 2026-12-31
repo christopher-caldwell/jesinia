@@ -310,24 +310,25 @@ impl Workbench {
         }
     }
 
-    pub(super) fn recording_folder_buttons(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> Vec<(f32, AnyElement)> {
+    pub(super) fn recording_folder_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         [
-            (122., "show-recording-folder", FolderAction::Reveal),
-            (91., "copy-recording-path", FolderAction::CopyPath),
-        ].into_iter().map(|(width, id, action)| {
-            let button = quiet(id, action.label()).on_click(cx.listener(move |this, _, _, cx| {
-                this.access_recording_folder(action, cx);
-            }));
+            ("show-recording-folder", FolderAction::Reveal),
+            ("copy-recording-path", FolderAction::CopyPath),
+        ].into_iter().map(|(id, action)| {
+            let button = quiet(id, action.label())
+                .w_full()
+                .justify_start()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.transcript_review.actions_open = false;
+                    this.access_recording_folder(action, cx);
+                }));
             let blocker = self.recording_folder_blocker(action);
             let notice = "Refreshes a point-in-time snapshot of Current in the recording folder. Anyone with access to the folder can read it. Future folder actions can replace it, and deletion or retention can remove it.";
-            let control = gated(id, button.aria_description(notice), blocker);
-            let control = div().id((id, 0u32)).when(blocker.is_none(), |hint| {
+            let control = gated(id, button.aria_description(notice), blocker).w_full();
+            let control = div().id((id, 0u32)).w_full().when(blocker.is_none(), |hint| {
                 hint.tooltip(text_tooltip(notice))
             }).child(control);
-            (width, control.into_any_element())
+            control.into_any_element()
         }).collect()
     }
 }

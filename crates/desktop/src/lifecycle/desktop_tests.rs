@@ -1421,7 +1421,8 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
     }
 
     use transcript_review_checks::{
-        bounds, capture, click, compact, context, current_matches_cli, open_actions, press,
+        bounds, capture, click, close_actions, compact, context, current_matches_cli, open_actions,
+        press,
     };
 
     const RECORDING: &str = "source-fixture";
@@ -1832,6 +1833,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
         "blocked:next-preview"
     ));
     header_checks::actions_hold_still(&mut visual);
+    header_checks::play_button_is_outside_the_scrubber(&mut visual);
     header_checks::restore_waits_for_preview(&cx, &view, &mut visual);
     compact(&mut visual, &view, 560., false, 76.);
     // An enabled hint stays, and gives way to the reason while blocked.
@@ -1846,11 +1848,14 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
         })
     };
     loading(true);
-    for control in [
+    availability_checks::hover_explains(
+        &mut visual,
         "refresh-transcript-options",
-        "accept-preview",
-        "next-preview",
-    ] {
+        "reason:LoadingTranscript",
+    );
+    assert!(!availability_checks::shown(&mut visual, "text-tooltip"));
+    close_actions(&mut visual);
+    for control in ["accept-preview", "next-preview"] {
         availability_checks::hover_explains(&mut visual, control, "reason:LoadingTranscript");
         assert!(!availability_checks::shown(&mut visual, "text-tooltip"));
     }
@@ -1859,7 +1864,6 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
         &mut visual,
         "blocked:accept-preview"
     ));
-    open_actions(&mut visual, "next-preview");
     click(&mut visual, "next-preview");
     query(&|view| {
         view.transcript_review

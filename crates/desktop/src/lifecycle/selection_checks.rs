@@ -271,15 +271,7 @@ fn selection_scenario(media_at: usize) {
     refused(&mut visual);
     click(&mut visual, "close-transcript-deletion");
     for entry in ["open-recording-deletion", "open-transcript-deletion"] {
-        // Actions stays open across the panel; More does not.
-        if !shown(&mut visual, "recording-audio-actions") {
-            if !shown(&mut visual, "more-actions") {
-                click(&mut visual, "recording-actions");
-            }
-            if !shown(&mut visual, "recording-audio-actions") {
-                click(&mut visual, "more-actions");
-            }
-        }
+        open_actions(&mut visual, "recording-audio-actions");
         click(&mut visual, "recording-audio-actions");
         wait();
         click(&mut visual, entry);
