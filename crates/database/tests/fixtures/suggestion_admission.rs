@@ -42,6 +42,7 @@ impl Scene {
             .store
             .save_suggestion(&SpeakerSuggestion {
                 recognition: None,
+                reference_fingerprint: None,
                 source_model: None,
                 id: SUGGESTION.into(),
                 recording_id: seed.id.clone(),

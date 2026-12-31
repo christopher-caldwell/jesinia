@@ -8,7 +8,8 @@ mod suggestion_decision;
 pub use suggestion_decision::{ReviewedCorrectionStore, SuggestionDecisionStore};
 
 use jesinia_domain::recognition::{
-    IdentityDecision, MatchPolicy, ReferenceScoring, suggest_pinned, suggest_with_scoring,
+    IdentityDecision, MatchPolicy, ReferenceScoring, is_comparable, suggest_pinned,
+    suggest_with_scoring,
 };
 pub const REDIMNET2_B2: &str = "redimnet2-b2";
 operation_error!(ListSpeakersError,sources{Persistence:PersistenceError=>"persistence"},values{});
@@ -36,6 +37,44 @@ pub struct SuggestSpeakerInput {
     pub start_ms: i64,
     pub end_ms: i64,
     pub policy: MatchPolicy,
+}
+pub(crate) struct VoiceSample {
+    pub embedding: crate::processing::EmbeddingOutput,
+    pub capture_domain: String,
+}
+/// What a pinned analysis records on each of its receipts.
+#[derive(Clone, Copy)]
+pub(crate) struct PinnedReceipt<'a> {
+    pub recognition: &'a crate::analysis::RecognitionConfig,
+    pub fingerprint: &'a str,
+}
+pub(crate) fn capture_domain(track: &AudioTrack) -> String {
+    format!("{:?}", track.kind).to_lowercase()
+}
+/// Identifies the membership and content of the references that can be compared
+/// with a recording, independent of their order. Holds no reference data.
+pub(crate) fn reference_fingerprint(
+    references: &[VoiceExample],
+    recording_id: &str,
+    model: &str,
+    revision: &str,
+    domains: &std::collections::BTreeSet<String>,
+) -> Result<String, ValidationError> {
+    use sha2::{Digest, Sha256};
+
+    let mut relevant: Vec<_> = references
+        .iter()
+        .filter(|reference| {
+            reference.recording_id != recording_id
+                && domains
+                    .iter()
+                    .any(|domain| is_comparable(reference, model, revision, domain))
+        })
+        .collect();
+    relevant.sort_by(|a, b| a.id.cmp(&b.id));
+    let evidence = serde_json::to_vec(&("reference-evidence-v1", relevant))
+        .map_err(|e| ValidationError(e.to_string()))?;
+    Ok(format!("{:x}", Sha256::digest(evidence)))
 }
 #[derive(Debug, Clone)]
 pub struct CorrectSegmentInput {
@@ -197,50 +236,61 @@ impl SpeakerService {
         &self,
         input: SuggestSpeakerInput,
     ) -> Result<SpeakerSuggestion, SuggestSpeakerError> {
-        self.suggest_inner(input, None, None, None).await
+        let sample = self.embed_interval(&input, None).await?;
+        let references = self.queries.examples(None).await?;
+        self.compare(input, sample, references, None, None, None)
+            .await
     }
-    pub(crate) async fn suggest_for_analysis(
+    /// The receipt already saved under `id`, only when it came from exactly
+    /// this interval, model, rules and reference evidence.
+    pub(crate) async fn saved_analysis_suggestion(
         &self,
-        input: SuggestSpeakerInput,
+        input: &SuggestSpeakerInput,
         model: &crate::analysis::AnalysisModel,
-        recognition: Option<&crate::analysis::RecognitionConfig>,
+        pinned: Option<PinnedReceipt<'_>>,
         id: &str,
-    ) -> Result<SpeakerSuggestion, SuggestSpeakerError> {
-        if let Some(existing) = self.queries.suggestion(id).await? {
-            if existing.recording_id == input.recording_id
-                && existing.track_id == input.track_id
-                && existing.start_ms == input.start_ms
-                && existing.end_ms == input.end_ms
-                && existing.source_model.as_ref() == Some(model)
-                && existing.policy == input.policy
-                && existing.recognition.as_ref() == recognition
-            {
-                return Ok(existing);
-            }
-            return Err(ValidationError(
-                "saved suggestion does not match analysis evidence".into(),
-            )
-            .into());
+    ) -> Result<Option<SpeakerSuggestion>, SuggestSpeakerError> {
+        let Some(existing) = self.queries.suggestion(id).await? else {
+            return Ok(None);
+        };
+        if existing.recording_id == input.recording_id
+            && existing.track_id == input.track_id
+            && existing.start_ms == input.start_ms
+            && existing.end_ms == input.end_ms
+            && existing.source_model.as_ref() == Some(model)
+            && existing.policy == input.policy
+            && existing.recognition.as_ref() == pinned.map(|p| p.recognition)
+            && existing.reference_fingerprint.as_deref() == pinned.map(|p| p.fingerprint)
+        {
+            return Ok(Some(existing));
         }
+        Err(ValidationError("saved suggestion does not match analysis evidence".into()).into())
+    }
+    pub(crate) async fn embed_for_analysis(
+        &self,
+        input: &SuggestSpeakerInput,
+        model: &crate::analysis::AnalysisModel,
+    ) -> Result<VoiceSample, SuggestSpeakerError> {
         if self.models.readiness(&model.id).await?.revision != model.revision {
             return Err(ValidationError("analysis embedding model revision changed".into()).into());
         }
-        self.suggest_inner(input, Some(model), recognition, Some(id))
-            .await
+        self.embed_interval(input, Some(model)).await
     }
-    async fn suggest_inner(
+    /// Every verified reference, read once so a caller can compare several
+    /// samples against the same set.
+    pub(crate) async fn reference_set(&self) -> Result<Vec<VoiceExample>, SuggestSpeakerError> {
+        Ok(self.queries.examples(None).await?)
+    }
+    async fn embed_interval(
         &self,
-        input: SuggestSpeakerInput,
+        input: &SuggestSpeakerInput,
         model: Option<&crate::analysis::AnalysisModel>,
-        recognition: Option<&crate::analysis::RecognitionConfig>,
-        id: Option<&str>,
-    ) -> Result<SpeakerSuggestion, SuggestSpeakerError> {
+    ) -> Result<VoiceSample, SuggestSpeakerError> {
         let recording_id = input.recording_id.as_str();
         let track_id = input.track_id.as_str();
         let start_ms = input.start_ms;
         let end_ms = input.end_ms;
-        let policy = input.policy;
-        policy.validate()?;
+        input.policy.validate()?;
         if start_ms < 0 || end_ms - start_ms < 3000 || end_ms - start_ms > 30_000 {
             return Err(
                 ValidationError("suggestion needs a 3–30 second clean sample".into()).into(),
@@ -256,7 +306,7 @@ impl SpeakerService {
             .iter()
             .find(|t| t.id == track_id)
             .ok_or_else(|| SuggestSpeakerError::NotFound(track_id.into()))?;
-        let e = self
+        let embedding = self
             .engine
             .embed(&EmbeddingRequest {
                 track: t.clone(),
@@ -270,7 +320,32 @@ impl SpeakerService {
                 yields_to_dictation: model.is_some(),
             })
             .await?;
-        let mut examples = self.queries.examples(None).await?;
+        Ok(VoiceSample {
+            embedding,
+            capture_domain: capture_domain(t),
+        })
+    }
+    pub(crate) async fn compare(
+        &self,
+        input: SuggestSpeakerInput,
+        sample: VoiceSample,
+        mut examples: Vec<VoiceExample>,
+        model: Option<&crate::analysis::AnalysisModel>,
+        pinned: Option<PinnedReceipt<'_>>,
+        id: Option<&str>,
+    ) -> Result<SpeakerSuggestion, SuggestSpeakerError> {
+        let VoiceSample {
+            embedding: e,
+            capture_domain: domain,
+        } = sample;
+        let SuggestSpeakerInput {
+            recording_id,
+            track_id,
+            start_ms,
+            end_ms,
+            policy,
+        } = input;
+        let recognition = pinned.map(|p| p.recognition);
         let scoring = recognition.map_or(
             if e.model == REDIMNET2_B2 {
                 ReferenceScoring::StrongestIndependent
@@ -283,7 +358,6 @@ impl SpeakerService {
         if recognition.is_some() || scoring == ReferenceScoring::StrongestIndependent {
             examples.retain(|reference| reference.recording_id != recording_id);
         }
-        let domain = format!("{:?}", t.kind).to_lowercase();
         let decision = if let Some(recognition) = recognition {
             suggest_pinned(
                 &e.vector,
@@ -306,14 +380,15 @@ impl SpeakerService {
         };
         let receipt = SpeakerSuggestion {
             id: id.map(str::to_owned).unwrap_or_else(new_id),
-            recording_id: recording_id.into(),
-            track_id: track_id.into(),
+            recording_id,
+            track_id,
             start_ms,
             end_ms,
             model: e.model,
             revision: e.revision,
             source_model: model.cloned(),
             recognition: recognition.cloned(),
+            reference_fingerprint: pinned.map(|p| p.fingerprint.to_owned()),
             policy,
             decision,
             created_at: now(),
@@ -507,6 +582,9 @@ pub struct SpeakerSuggestion {
     /// The pinned rules that produced `decision`; absent for manual comparisons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recognition: Option<crate::analysis::RecognitionConfig>,
+    /// The reference set a pinned comparison used; absent for manual comparisons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_fingerprint: Option<String>,
     pub id: String,
     pub recording_id: String,
     pub track_id: String,

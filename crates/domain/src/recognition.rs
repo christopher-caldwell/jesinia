@@ -59,6 +59,20 @@ pub struct IdentityDecision {
     #[serde(default, skip_serializing_if = "ReferenceScoring::is_mean")]
     pub reference_scoring: ReferenceScoring,
 }
+/// Whether a reference can count as evidence for this embedding space and domain.
+pub fn is_comparable(
+    reference: &VoiceExample,
+    model: &str,
+    revision: &str,
+    capture_domain: &str,
+) -> bool {
+    reference.model == model
+        && reference.revision == revision
+        && reference.capture_domain == capture_domain
+        && !reference.verified_at.is_empty()
+        && reference.start_ms >= 0
+        && reference.end_ms - reference.start_ms >= 3000
+}
 /// Suggestions never modify verified examples. Different model versions or capture domains are excluded.
 pub fn suggest(
     vector: &[f32],
@@ -195,14 +209,7 @@ fn score(
     let mut grouped = std::collections::BTreeMap::<String, Vec<(&str, f64)>>::new();
     let mut eligible: Vec<_> = examples
         .iter()
-        .filter(|e| {
-            e.model == model
-                && e.revision == revision
-                && e.capture_domain == capture_domain
-                && !e.verified_at.is_empty()
-                && e.start_ms >= 0
-                && e.end_ms - e.start_ms >= 3000
-        })
+        .filter(|e| is_comparable(e, model, revision, capture_domain))
         .collect();
     eligible.sort_by(|a, b| {
         (b.end_ms - b.start_ms)

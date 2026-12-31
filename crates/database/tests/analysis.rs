@@ -89,6 +89,8 @@ struct Engine {
     fail: Mutex<Option<String>>,
     embeddings: AtomicUsize,
     embedded_with: Mutex<Vec<String>>,
+    fail_embedding: AtomicUsize,
+    stall_embedding: AtomicUsize,
     yielding_embeddings: AtomicUsize,
     priorities: Mutex<Vec<ModelPriority>>,
     meetings: Mutex<Vec<bool>>,
@@ -187,7 +189,14 @@ impl VoiceEmbeddings for Engine {
     async fn embed(&self, request: &EmbeddingRequest) -> Result<EmbeddingOutput, CapabilityError> {
         self.yielding_embeddings
             .fetch_add(request.yields_to_dictation.into(), Ordering::SeqCst);
-        self.embeddings.fetch_add(1, Ordering::SeqCst);
+        let call = self.embeddings.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.fail_embedding.load(Ordering::SeqCst) == call {
+            return Err(CapabilityError::message("fixture embedding failure"));
+        }
+        if self.stall_embedding.load(Ordering::SeqCst) == call {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
         self.embedded_with
             .lock()
             .unwrap()
@@ -2470,4 +2479,222 @@ async fn lone_candidate_receipts_keep_the_pinned_floor_through_retry_on_both_mod
             ));
         }
     }
+}
+
+fn voice(id: &str, recording: &str, domain: &str, vector: [f32; 2]) -> VoiceExample {
+    VoiceExample {
+        id: id.into(),
+        profile_id: "fixture-person".into(),
+        recording_id: recording.into(),
+        track_id: format!("{recording}-system"),
+        start_ms: 0,
+        end_ms: 4000,
+        model: "fixture-space".into(),
+        revision: "1".into(),
+        capture_domain: domain.into(),
+        vector: vector.into(),
+        verified_at: "2026-01-01T00:00:00Z".into(),
+    }
+}
+/// A pinned after-Stop analysis with one candidate on each of two tracks and
+/// one prior reference in each capture domain from each of two recordings.
+async fn pinned_two_candidates() -> (Fixture, Vec<VoiceExample>) {
+    let mut f = Fixture::new(true, false).await;
+    f.bundle.segments.clear();
+    for recording in ["r2", "r3"] {
+        f.enroll_references(recording).await;
+        for n in 0..2 {
+            f.store
+                .remove_example(&format!("{recording}-{n}"))
+                .await
+                .unwrap();
+        }
+    }
+    let references = vec![
+        voice("system-2", "r2", "system", [1., 0.]),
+        voice("mic-2", "r2", "microphone", [1., 0.]),
+        voice("system-3", "r3", "system", [1., 0.]),
+        voice("mic-3", "r3", "microphone", [1., 0.]),
+    ];
+    for reference in &references {
+        f.store.enroll(reference).await.unwrap();
+    }
+    (f, references)
+}
+async fn record_pinned(f: &Fixture) -> Result<RecordedMeeting, RecordMeetingError> {
+    f.meeting()
+        .record(recognition_input(false), Arc::new(AtomicBool::new(true)))
+        .await
+}
+async fn resume(f: &Fixture) -> Result<MeetingFinalization, FinalizeMeetingError> {
+    f.meeting()
+        .finalize(FinalizeMeetingInput {
+            id: "r".into(),
+            model: None,
+        })
+        .await
+}
+async fn receipts(f: &Fixture) -> serde_json::Value {
+    json!(f.store.suggestions(Some("r")).await.unwrap())
+}
+async fn saved_analysis(f: &Fixture) -> MeetingAnalysis {
+    f.analysis.show("r").await.unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn interrupted_pinned_comparison_continues_only_on_the_same_references() {
+    for (change, continues) in [
+        ("none", true),
+        ("reorder", true),
+        ("irrelevant", true),
+        ("insert", false),
+        ("remove", false),
+        ("replace", false),
+    ] {
+        for lost_checkpoint in [false, true] {
+            let (f, references) = pinned_two_candidates().await;
+            f.engine.fail_embedding.store(2, Ordering::SeqCst);
+            record_pinned(&f).await.unwrap_err();
+            let mut interrupted = saved_analysis(&f).await;
+            let evidence = interrupted.reference_evidence.clone().unwrap();
+            let first = receipts(&f).await;
+            assert_eq!(first.as_array().unwrap().len(), 1);
+            assert_eq!(first[0]["reference_fingerprint"], evidence.sha256);
+            assert!(!json!(evidence).to_string().contains("vector"));
+            if lost_checkpoint {
+                let saved = interrupted.clone();
+                interrupted.suggestions.clear();
+                assert!(
+                    f.store
+                        .replace_analysis(Some(&saved), &interrupted)
+                        .await
+                        .unwrap()
+                );
+            }
+            match change {
+                "reorder" => {
+                    for reference in &references {
+                        f.store.remove_example(&reference.id).await.unwrap();
+                    }
+                    for reference in references.iter().rev() {
+                        f.store.enroll(reference).await.unwrap();
+                    }
+                }
+                "irrelevant" => {
+                    // The analyzed recording, another space and too short a clip.
+                    f.store
+                        .enroll(&voice("current", "r", "system", [0., 1.]))
+                        .await
+                        .unwrap();
+                    let mut other = voice("other", "r2", "system", [0., 1.]);
+                    other.model = "another-space".into();
+                    f.store.enroll(&other).await.unwrap();
+                    let mut short = voice("short", "r2", "system", [0., 1.]);
+                    short.end_ms = 2000;
+                    f.store.enroll(&short).await.unwrap();
+                }
+                "insert" => f
+                    .store
+                    .enroll(&voice("added", "r2", "system", [0., 1.]))
+                    .await
+                    .unwrap(),
+                "remove" => {
+                    f.store.remove_example("mic-3").await.unwrap();
+                }
+                "replace" => {
+                    f.store.remove_example("mic-3").await.unwrap();
+                    f.store
+                        .enroll(&voice("mic-3", "r3", "microphone", [0.6, 0.8]))
+                        .await
+                        .unwrap();
+                }
+                _ => {}
+            }
+            let examples = json!(f.store.examples(None).await.unwrap());
+            f.engine.fail_embedding.store(0, Ordering::SeqCst);
+            let result = resume(&f).await;
+            let after = receipts(&f).await;
+            let analysis = saved_analysis(&f).await;
+            assert_eq!(analysis.reference_evidence, Some(evidence.clone()));
+            assert_eq!(after[0], first[0], "{change}");
+            assert_eq!(json!(f.store.examples(None).await.unwrap()), examples);
+            if continues {
+                result.unwrap();
+                assert_eq!(after.as_array().unwrap().len(), 2, "{change}");
+                assert_eq!(after[1]["reference_fingerprint"], evidence.sha256);
+                assert_eq!(analysis.suggestions.len(), 2);
+                assert_eq!(f.engine.embeddings.load(Ordering::SeqCst), 3);
+            } else {
+                assert!(result.is_err(), "{change}");
+                assert_eq!(after, first);
+                assert_eq!(analysis.status, "failed");
+                assert!(analysis.failures[0].contains("Start a new analysis of recording r"));
+                assert_eq!(f.engine.embeddings.load(Ordering::SeqCst), 2);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn one_run_scores_one_reference_set_and_completed_results_stay() {
+    let (f, _) = pinned_two_candidates().await;
+    let f = Arc::new(f);
+    f.engine.stall_embedding.store(2, Ordering::SeqCst);
+    let worker = tokio::spawn({
+        let f = f.clone();
+        async move { record_pinned(&f).await.map(|_| ()) }
+    });
+    f.engine.started.notified().await;
+    f.store.remove_example("mic-3").await.unwrap();
+    f.store
+        .enroll(&voice("added", "r2", "microphone", [0., 1.]))
+        .await
+        .unwrap();
+    f.engine.release.notify_one();
+    worker.await.unwrap().unwrap();
+    let done = saved_analysis(&f).await;
+    let saved = receipts(&f).await;
+    for receipt in saved.as_array().unwrap() {
+        assert_eq!(
+            receipt["reference_fingerprint"],
+            done.reference_evidence.as_ref().unwrap().sha256
+        );
+        assert_eq!(receipt["decision"]["candidates"][0]["score"], 1.0);
+        assert_eq!(receipt["decision"]["candidates"][0]["examples"], 2);
+    }
+    // Later changes neither reopen nor rewrite a completed analysis.
+    assert_eq!(
+        json!(f.analysis.analyze(f.input()).await.unwrap()),
+        json!(done)
+    );
+    resume(&f).await.unwrap();
+    assert_eq!(receipts(&f).await, saved);
+}
+
+#[tokio::test]
+async fn a_new_analysis_after_changed_references_keeps_earlier_results() {
+    let (f, _) = pinned_two_candidates().await;
+    f.engine.fail_embedding.store(2, Ordering::SeqCst);
+    record_pinned(&f).await.unwrap_err();
+    let stale = saved_analysis(&f).await;
+    let first = receipts(&f).await;
+    f.store.remove_example("mic-3").await.unwrap();
+    f.engine.fail_embedding.store(0, Ordering::SeqCst);
+    resume(&f).await.unwrap_err();
+
+    let mut input = f.input();
+    input.new_run = true;
+    input.matching_policy = Some(recognition().policy);
+    let next = f.analysis.analyze(input).await.unwrap();
+    assert_ne!(next.id, stale.id);
+    assert_eq!(next.status, "completed");
+    let all = receipts(&f).await;
+    assert_eq!(all.as_array().unwrap().len(), 3);
+    assert_eq!(all[0], first[0]);
+    let detail = f.store.detail("r").await.unwrap().unwrap();
+    assert_eq!(
+        detail.recording.metadata["analysis_history"][0]["id"],
+        stale.id
+    );
+    assert!(f.meeting().pending().await.unwrap().is_empty());
 }
