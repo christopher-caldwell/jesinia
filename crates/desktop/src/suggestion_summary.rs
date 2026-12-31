@@ -52,6 +52,19 @@ pub(super) struct RequestToken {
 
 #[cfg(test)]
 impl View {
+    /// Stands in for a completed read of synthetic saved comparisons.
+    pub(super) fn show_for_test(
+        &mut self,
+        recording: String,
+        reviews: Vec<SpeakerSuggestionReview>,
+        people: Vec<SpeakerProfile>,
+    ) {
+        self.recording = Some(recording);
+        self.reviews = reviews;
+        self.people = people;
+        self.unread.clear();
+    }
+
     /// What the card says happened, for each result it shows.
     pub(super) fn outcomes(&self) -> Vec<SuggestionOutcome> {
         self.reviews
@@ -221,6 +234,9 @@ impl Workbench {
                 this.suggestion_summary.read_revision = Some(revision);
                 this.read_suggestion_summary(cx);
                 this.read_restart_offer(cx);
+                // That read may have dropped suggestions the queue was showing.
+                let anchor = this.review_anchor();
+                this.refresh_review_rows(anchor);
             }
         })
         .detach();
@@ -328,6 +344,41 @@ impl Workbench {
             .iter()
             .find(|(_, (recording, _))| recording == open)
             .map(|(id, _)| id.as_str())
+    }
+
+    /// The segments each saved, undecided suggestion of this recording would
+    /// name, from what the summary has already read.
+    pub(super) fn pending_suggestions(
+        &self,
+        recording: &str,
+    ) -> std::collections::HashMap<String, speaker_review::PendingSuggestion> {
+        let view = &self.suggestion_summary;
+        if view.recording.as_deref() != Some(recording) || self.restart_unread() {
+            return Default::default();
+        }
+        view.reviews
+            .iter()
+            .filter(|review| {
+                review.outcome == SuggestionOutcome::Open
+                    && !view.unread.contains_key(&review.suggestion.id)
+            })
+            .filter_map(|review| {
+                let profile = review.suggestion.decision.suggested_profile.as_deref()?;
+                Some((review, person_name(&view.people, profile)))
+            })
+            .flat_map(|(review, name)| {
+                review.eligible_segments.iter().map(move |segment| {
+                    (
+                        segment.id.clone(),
+                        speaker_review::PendingSuggestion {
+                            id: review.suggestion.id.clone(),
+                            name: name.to_owned(),
+                            segments: review.eligible_segments.len(),
+                        },
+                    )
+                })
+            })
+            .collect()
     }
 
     pub(super) fn deciding(&self) -> bool {
@@ -447,6 +498,8 @@ impl Workbench {
                 self.receive_detail(detail);
             }
         }
+        let anchor = self.review_anchor();
+        self.refresh_review_rows(anchor);
         cx.notify();
     }
 
@@ -646,7 +699,7 @@ impl Workbench {
 
     /// Opens the existing comparison review on one saved result of the analysis
     /// now shown.
-    fn review_from_transcript(&mut self, id: String, cx: &mut Context<Self>) {
+    pub(super) fn review_from_transcript(&mut self, id: String, cx: &mut Context<Self>) {
         let Some(detail) = &self.detail else { return };
         let current = matches!(&detail.analysis, Ok(Some(plan))
             if plan.suggestions.values().any(|saved| *saved == id));

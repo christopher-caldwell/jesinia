@@ -1,0 +1,331 @@
+//! The Speaker review queue over synthetic transcripts, driven by clicks. The
+//! helper is simulated and no audio or personal data is used.
+use super::reader_benchmark::transcript;
+use super::transcript_review_checks::{bounds, click, context, press};
+use super::*;
+use crate::speaker_review::ReviewFilter;
+use gpui::{Modifiers, ScrollDelta, ScrollWheelEvent, point, px};
+use jesinia_application::{LibraryWrites, speakers::SpeakerSuggestionReview};
+
+const ID: &str = "speaker-review-checks";
+
+fn leak(text: String) -> &'static str {
+    Box::leak(text.into_boxed_str())
+}
+
+struct Opened {
+    fixture: tempfile::TempDir,
+    cx: TestAppContext,
+    view: gpui::Entity<Workbench>,
+    visual: VisualTestContext,
+    _release: crate::lifecycle::desktop_tests::ReleaseOnDrop,
+}
+
+impl Opened {
+    fn settle(&self) {
+        until(&self.cx, |_| {
+            self.cx.update(|cx| {
+                let view = self.view.read(cx);
+                view.detail.is_some() && !view.busy()
+            })
+        })
+    }
+
+    fn click(&mut self, selector: &'static str) {
+        click(&mut self.visual, selector);
+        self.visual.run_until_parked();
+    }
+
+    fn shown(&mut self, selector: &'static str) -> bool {
+        self.visual.update(|window, cx| window.draw(cx).clear(cx));
+        self.visual.debug_bounds(selector).is_some()
+    }
+
+    /// The queued segment indices.
+    fn queue(&self) -> Vec<usize> {
+        self.cx
+            .update(|cx| self.view.read(cx).speaker_review.rows.to_vec())
+    }
+
+    fn review_top(&mut self) -> usize {
+        self.visual.update(|window, cx| window.draw(cx).clear(cx));
+        self.cx.update(|cx| {
+            let list = &self.view.read(cx).speaker_review.list;
+            list.logical_scroll_top().item_ix
+        })
+    }
+
+    fn segments_top(&mut self) -> usize {
+        self.visual.update(|window, cx| window.draw(cx).clear(cx));
+        self.cx.update(|cx| {
+            let list = &self.view.read(cx).reader_list;
+            list.logical_scroll_top().item_ix
+        })
+    }
+}
+
+fn open(fixture: tempfile::TempDir, bundle: crate::ImportBundle) -> Opened {
+    let root = fixture.path();
+    let bridge = helper(root);
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    fixture_library(root, &runtime);
+    runtime.block_on(async {
+        let store = SqliteStore::new(open_existing(&root.join("jesinia.db")).await.unwrap());
+        store.import(&bundle).await.unwrap();
+    });
+    let reservation =
+        jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, root)
+            .unwrap();
+    let (_events, launch) = prepare_desktop(
+        root.to_path_buf(),
+        runtime.clone(),
+        reservation,
+        #[cfg(feature = "performance")]
+        None,
+        #[cfg(not(feature = "performance"))]
+        (),
+        bridge.into(),
+        None,
+        false,
+    )
+    .unwrap();
+    let cx = context();
+    let release = crate::lifecycle::desktop_tests::release_on_drop(&cx);
+    cx.update(|cx| launch(cx, false));
+    let (window, view) = cx.update(|cx| {
+        let desktop = cx.global::<Desktop>();
+        (desktop.window, desktop.view.clone())
+    });
+    let mut visual = VisualTestContext::from_window(window, &cx);
+    visual.simulate_resize(gpui::size(px(1100.), px(900.)));
+    cx.update(|cx| view.update(cx, |view, cx| view.open_recording(ID.into(), cx)));
+    let opened = Opened {
+        fixture,
+        cx,
+        view,
+        visual,
+        _release: release,
+    };
+    opened.settle();
+    opened
+}
+
+#[test]
+fn long_queue_scrolls_filters_steps_and_keeps_its_place_across_modes() {
+    let mut app = open(tempfile::tempdir().unwrap(), transcript(ID, 300));
+
+    // Opening review from the middle of Segments and leaving without moving
+    // returns to the same segment.
+    app.cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.show_reader_row(50);
+            cx.notify();
+        })
+    });
+    assert_eq!(app.segments_top(), 50);
+    app.click("speaker-review-view");
+    assert_eq!(app.queue().len(), 300);
+    assert_eq!(app.review_top(), 50);
+    app.click("segments-view");
+    assert_eq!(app.segments_top(), 50);
+
+    // Next moves the place, and Segments follows it.
+    app.click("speaker-review-view");
+    app.click("review-next-row-50");
+    assert_eq!(app.review_top(), 51);
+    app.click("segments-view");
+    assert_eq!(app.segments_top(), 51);
+    app.click("speaker-review-view");
+
+    for width in [560., 720., 1100.] {
+        app.visual.simulate_resize(gpui::size(px(width), px(900.)));
+        app.visual.run_until_parked();
+        let reader = bounds(&mut app.visual, "current-reader-body");
+        for selector in [
+            "speaker-review",
+            "review-filter-open",
+            "review-filter-unknown",
+            "review-row-51",
+        ] {
+            let rect = bounds(&mut app.visual, selector);
+            assert!(
+                rect.left() >= reader.left() && rect.right() <= reader.right() + px(1.),
+                "{width}: {selector} {rect:?} leaves {reader:?}"
+            );
+        }
+    }
+
+    // One continuous list: the wheel advances row by row.
+    let body = app
+        .cx
+        .update(|cx| app.view.read(cx).speaker_review.list.viewport_bounds());
+    let mut previous = app.review_top();
+    for _ in 0..30 {
+        app.visual.simulate_event(ScrollWheelEvent {
+            position: body.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-60.))),
+            modifiers: Modifiers::none(),
+            ..Default::default()
+        });
+        let row = app.review_top();
+        assert!(
+            row >= previous && row <= previous + 1,
+            "{previous} to {row}"
+        );
+        previous = row;
+    }
+    assert!(previous > 51);
+    app.click("current-transcript-tab");
+    press(&mut app.visual, "home");
+    assert_eq!(app.review_top(), 0);
+
+    // Search narrows the same queue.
+    app.cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.transcript_query = "needle".into();
+            view.refresh_reader_matches();
+            cx.notify();
+        })
+    });
+    assert_eq!(app.queue(), [7, 107, 207]);
+    app.click("review-filter-confirmed");
+    assert!(app.queue().is_empty());
+    assert!(app.shown("review-empty"));
+    app.click("review-filter-open");
+    assert_eq!(app.queue(), [7, 107, 207]);
+}
+
+#[test]
+fn queued_segments_play_keep_drafts_and_reflect_decisions() {
+    use jesinia_domain::{AudioTrack, TrackKind, TranscriptSegment};
+    let fixture = tempfile::tempdir().unwrap();
+    // The helper writes this one-second fixture again before it is played.
+    let audio = fixture.path().join("voice.wav");
+    let mut bundle = transcript(ID, 3);
+    bundle.tracks = vec![AudioTrack {
+        id: "voice".into(),
+        recording_id: ID.into(),
+        kind: TrackKind::System,
+        path: audio.display().to_string(),
+        start_offset_ms: Some(0),
+        sample_rate: Some(16000),
+        duration_ms: Some(1000),
+        available: true,
+        size_bytes: None,
+        modified_unix_ms: None,
+        provenance: serde_json::json!({}),
+    }];
+    bundle.segments = bundle
+        .segments
+        .into_iter()
+        .enumerate()
+        .map(|(row, segment)| TranscriptSegment {
+            track_id: Some("voice".into()),
+            speaker_claim: None,
+            start_ms: Some(row as i64 * 300),
+            end_ms: Some(row as i64 * 300 + 300),
+            evidence: serde_json::json!({}),
+            ..segment
+        })
+        .collect();
+    let ids: Vec<String> = bundle.segments.iter().map(|s| s.id.clone()).collect();
+    let mut app = open(fixture, bundle);
+    std::fs::copy(app.fixture.path().join("fixture.wav"), &audio).unwrap();
+    let selector = |prefix: &str, row: usize| leak(format!("{prefix}-{}", ids[row]));
+    let editing = |app: &Opened| {
+        app.cx
+            .update(|cx| app.view.read(cx).editing_segment.clone())
+    };
+    let draft = |app: &Opened| {
+        app.cx
+            .update(|cx| app.view.read(cx).edit_text.read(cx).value().to_string())
+    };
+
+    app.click("speaker-review-view");
+    assert_eq!(app.queue(), [0, 1, 2]);
+    assert!(app.shown("review-state-0-Unresolved"));
+
+    app.click(selector("review-play", 0));
+    until(&app.cx, |_| {
+        app.cx
+            .update(|cx| app.view.read(cx).segment_playback_label(ID, &ids[0]) == "Replay")
+    });
+    app.settle();
+    assert_eq!(
+        std::fs::read_to_string(app.fixture.path().join("interval-plays")).unwrap(),
+        format!("{} 0 300\n", audio.display())
+    );
+
+    // The editor and its draft are the same in every mode.
+    app.click(selector("review-identify", 0));
+    assert_eq!(editing(&app), Some(ids[0].clone()));
+    app.visual.update(|window, cx| {
+        app.view.update(cx, |view, cx| {
+            view.edit_text
+                .update(cx, |input, cx| input.set_value("Unsaved draft", window, cx))
+        })
+    });
+    app.click("segments-view");
+    assert_eq!(draft(&app), "Unsaved draft");
+    app.click("speaker-review-view");
+    assert_eq!(draft(&app), "Unsaved draft");
+    app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
+    app.click(selector("review-identify", 1));
+    assert_eq!(editing(&app), Some(ids[0].clone()));
+    assert!(app.shown("edit-blocked-1"));
+
+    // Close discards the draft explicitly; an Unknown decision is then shown.
+    app.click(selector("review-identify", 0));
+    assert_eq!(editing(&app), None);
+    app.click(selector("review-identify", 0));
+    app.click(selector("unknown", 0));
+    app.settle();
+    // The open editor keeps its row in view until it is closed.
+    assert_eq!(app.queue(), [0, 1, 2]);
+    assert!(app.shown("review-state-0-Unknown"));
+    app.click(selector("review-identify", 0));
+    assert_eq!(app.queue(), [1, 2]);
+    app.click("review-filter-unknown");
+    assert_eq!(app.queue(), [0]);
+    app.click("review-filter-open");
+
+    // A saved suggestion covering two segments is pending on both. Review only
+    // links to the full comparison and decides nothing itself.
+    app.cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            let detail = view.detail.as_ref().unwrap();
+            let covered = [&detail.segments[1], &detail.segments[2]];
+            let review: SpeakerSuggestionReview = serde_json::from_value(serde_json::json!({
+                "review_revision": "r",
+                "eligible_segments": covered,
+                "suggestion": {
+                    "id": "comparison", "recording_id": ID, "track_id": "voice",
+                    "start_ms": 300, "end_ms": 900, "model": "m", "revision": "1",
+                    "policy": {"minimum_score": 0.8, "minimum_margin": 0.1, "minimum_examples": 1},
+                    "decision": {"suggested_profile": "p", "candidates": [], "reason": "suggested"},
+                    "created_at": "2026-01-01T00:00:00Z"
+                }
+            }))
+            .unwrap();
+            view.suggestion_summary
+                .show_for_test(ID.into(), vec![review], vec![]);
+            let anchor = view.review_anchor();
+            view.refresh_review_rows(anchor);
+            cx.notify();
+        })
+    });
+    app.click("review-filter-suggested");
+    assert_eq!(app.queue(), [1, 2]);
+    assert!(app.shown("review-state-1-Suggested"));
+    assert!(app.shown(selector("review-suggested", 1)));
+    app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        assert_eq!(view.speaker_review.filter, ReviewFilter::Suggested);
+        let detail = view.detail.as_ref().unwrap();
+        assert!(
+            detail.row_corrections[1..]
+                .iter()
+                .all(|correction| correction.speaker.is_none())
+        );
+    });
+}

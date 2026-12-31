@@ -24,6 +24,7 @@ pub(super) struct ParagraphAnchor {
 pub(super) enum TranscriptMode {
     Reading,
     Segments,
+    Review,
 }
 
 impl Workbench {
@@ -40,6 +41,7 @@ impl Workbench {
             .unwrap_or_default();
         self.reset_reader_rows(true);
         self.reset_paragraph_rows(true);
+        self.refresh_review_rows(None);
     }
 
     pub(super) fn showing_reading(&self) -> bool {
@@ -80,6 +82,7 @@ impl Workbench {
         if !from_top {
             self.reader_list.scroll_to(offset);
         }
+        self.reset_review_list(from_top);
     }
 
     pub(super) fn reset_paragraph_rows(&mut self, from_top: bool) {
@@ -99,6 +102,13 @@ impl Workbench {
             .and_then(|id| self.reader_row(id))
         {
             self.reader_list.remeasure_items(row..row + 1);
+        }
+        if let Some(row) = self
+            .editing_segment
+            .as_deref()
+            .and_then(|id| self.review_row(id))
+        {
+            self.speaker_review.list.remeasure_items(row..row + 1);
         }
     }
 
@@ -171,7 +181,11 @@ impl Workbench {
 
     fn top_visible_segment(&self) -> Option<String> {
         let detail = self.detail.as_ref()?;
-        if self.showing_reading() {
+        if self.showing_review() {
+            let top = self.speaker_review.list.logical_scroll_top();
+            let index = *self.speaker_review.rows.get(top.item_ix)?;
+            Some(detail.segments.get(index)?.id.clone())
+        } else if self.showing_reading() {
             let top = self.paragraph_list.logical_scroll_top();
             let paragraph = detail
                 .paragraphs
@@ -189,9 +203,23 @@ impl Workbench {
         if self.transcript_mode == mode {
             return;
         }
-        let top = self.top_visible_segment();
+        let mut top = self.top_visible_segment();
+        // Leaving review without moving returns to where it was opened from.
+        if self.showing_review()
+            && let Some((origin, opened_at)) = self.speaker_review.entry.take()
+            && opened_at == top
+        {
+            top = Some(origin);
+        }
         self.transcript_mode = mode;
-        if let Some(segment) = top {
+        if self.showing_review() {
+            self.refresh_review_rows(None);
+            if let Some(segment) = top {
+                self.show_review_from(&segment);
+                let opened_at = self.top_visible_segment();
+                self.speaker_review.entry = Some((segment, opened_at));
+            }
+        } else if let Some(segment) = top {
             if self.showing_reading() {
                 if let Some(row) = self.paragraph_row_for_segment(&segment) {
                     self.paragraph_list.scroll_to(ListOffset {
@@ -233,6 +261,10 @@ impl Workbench {
         Self::show_list_row(&self.reader_list, row);
     }
 
+    pub(super) fn show_review_row(&mut self, row: usize) {
+        Self::show_list_row(&self.speaker_review.list, row);
+    }
+
     pub(super) fn show_paragraph_row(&mut self, row: usize) {
         Self::show_list_row(&self.paragraph_list, row);
     }
@@ -259,7 +291,9 @@ impl Workbench {
         {
             return false;
         }
-        let list = if self.showing_reading() {
+        let list = if self.showing_review() {
+            &self.speaker_review.list
+        } else if self.showing_reading() {
             &self.paragraph_list
         } else {
             &self.reader_list
@@ -292,6 +326,11 @@ impl Workbench {
                 [
                     ("reading-view", "Reading", TranscriptMode::Reading),
                     ("segments-view", "Segments", TranscriptMode::Segments),
+                    (
+                        "speaker-review-view",
+                        "Speaker review",
+                        TranscriptMode::Review,
+                    ),
                 ]
                 .map(|(id, label, mode)| {
                     div().debug_selector(move || id.into()).child(
