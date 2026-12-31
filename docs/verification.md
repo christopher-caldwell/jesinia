@@ -1629,4 +1629,4 @@ Seventeen focused integration tests passed with both migrations present. Synthet
 
 Backend only: listing open suggestions, rejecting and undoing. No new SQL or schema, and no accept, teaching or screen.
 
-Database tests with synthetic vectors are written for rejection across a reopen and rerun, undo, stale choices, later edits and changed support. They have only been formatted, not compiled or run.
+Database tests with synthetic vectors are written for rejection across a reopen and rerun, undo, stale choices, later edits, changed support and an 845-turn meeting. Listing reads the retained records once and returns intervals without per-turn clip evidence; rejecting checks only the chosen turn and its source. The long meeting test asserts results, not time or memory, and neither has been measured. They have only been formatted, not compiled or run.

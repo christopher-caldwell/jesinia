@@ -3465,12 +3465,19 @@ const NEAR_PERSON: [f32; 3] = [0.8, 0.6, 0.];
 
 /// A meeting with timed turns, given as (id, track, source start, source end).
 async fn rematch_fixture(two: bool, turns: &[(&str, &str, i64, i64)]) -> Fixture {
+    rematch_fixture_lasting(two, turns, 40_000).await
+}
+async fn rematch_fixture_lasting(
+    two: bool,
+    turns: &[(&str, &str, i64, i64)],
+    duration_ms: i64,
+) -> Fixture {
     let mut f = Fixture::new(two, false).await;
     *f.models.embedding.lock().unwrap() = Some("speakrs-community-1-cpu".into());
     for track in &mut f.bundle.tracks {
-        track.duration_ms = Some(40_000);
+        track.duration_ms = Some(duration_ms);
     }
-    f.bundle.recording.duration_ms = Some(41_250);
+    f.bundle.recording.duration_ms = Some(duration_ms + 1250);
     f.bundle.segments = turns
         .iter()
         .enumerate()
@@ -4222,10 +4229,7 @@ async fn rematch_review_rejection_outlasts_reopen_and_rerun_until_undone() {
     assert_eq!(first.segment_id, "first");
     assert_eq!(first.profile_id, "fixture-person");
     assert_eq!(
-        (
-            first.clip.interval.start_ms,
-            first.clip.interval.duration_ms
-        ),
+        (first.interval.start_ms, first.interval.duration_ms),
         (5000, 4000)
     );
     let examples = json!(f.store.examples(None).await.unwrap());
@@ -4345,4 +4349,51 @@ async fn rematch_review_hides_suggestions_whose_support_changed() {
 
     f.store.delete_profile("fixture-person").await.unwrap();
     assert!(open_turns(&f).await.is_empty());
+}
+
+#[tokio::test]
+async fn rematch_review_lists_a_long_meeting_and_rejects_one_turn() {
+    const TURNS: i64 = 845;
+    let ids: Vec<String> = (0..TURNS).map(|n| format!("turn-{n:03}")).collect();
+    let turns: Vec<_> = ids
+        .iter()
+        .zip(0..)
+        .map(|(id, n)| (id.as_str(), "system", n * 5000, n * 5000 + 4000))
+        .collect();
+    let f = rematch_fixture_lasting(false, &turns, TURNS * 5000).await;
+    // As many speaker intervals as turns, the payload a listing reads once.
+    let voices_heard: Vec<_> = turns
+        .iter()
+        .map(|(_, _, start, end)| (*start, *end, "anonymous-0"))
+        .collect();
+    detected(&f, "system", &voices_heard).await;
+    verified(&f, "elsewhere", "r0", "r0-system", "system").await;
+    let voices = Arc::new(Voices::default());
+    voices.vectors.lock().unwrap().extend(
+        turns
+            .iter()
+            .map(|(_, _, start, _)| (("system".to_string(), *start), NEAR_PERSON)),
+    );
+    saved_pass(&f, &voices).await;
+
+    let review = rematch_review(&f);
+    let candidates = review.candidates("r").await.unwrap();
+    assert_eq!(candidates.len(), ids.len());
+    for (candidate, (id, _, start, _)) in candidates.iter().zip(&turns) {
+        assert_eq!(candidate.segment_id, *id);
+        assert_eq!(
+            (candidate.interval.start_ms, candidate.interval.duration_ms),
+            (*start, 4000)
+        );
+    }
+    let chosen = candidates[422].clone();
+    review
+        .reject(RejectRematchInput {
+            candidate: chosen.clone(),
+        })
+        .await
+        .unwrap();
+    let remaining = review.candidates("r").await.unwrap();
+    assert_eq!(remaining.len(), ids.len() - 1);
+    assert!(remaining.iter().all(|c| c.segment_id != chosen.segment_id));
 }

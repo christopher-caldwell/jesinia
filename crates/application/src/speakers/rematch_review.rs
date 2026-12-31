@@ -18,14 +18,15 @@ pub struct RematchCandidate {
     pub score: Option<f64>,
     pub margin: Option<f64>,
     pub evidence: RematchEvidence,
-    /// The turn's exact audio, to listen to or to teach from once assigned.
-    pub clip: ReviewedVoiceClip,
+    /// The turn's exact audio on its source, for listening. Teaching needs its
+    /// own reviewed clip, taken after the turn is assigned.
+    pub interval: PlayAudioInput,
     /// How many corrections the turn had when this was read.
     decisions: usize,
 }
 impl RematchCandidate {
-    /// Whether this is still what was reviewed. Edits to other turns change
-    /// the clip's retained evidence but not this.
+    /// Whether this is still what was reviewed. Edits to other turns don't
+    /// change it.
     fn same_review(&self, other: &Self) -> bool {
         self.recording_id == other.recording_id
             && self.pass_id == other.pass_id
@@ -55,13 +56,21 @@ fn reread() -> RejectRematchError {
     RejectRematchError::Conflict("This suggestion changed. Review it again".into())
 }
 
-/// A candidate with the source whose file must still match it.
-type Sourced = (RematchCandidate, AudioTrack);
+/// Candidates with the retained records they were checked against, read once.
+struct Projection {
+    open: Vec<RematchCandidate>,
+    detail: RecordingDetail,
+}
 
 /// Reads and writes on one exclusive unit, erased so the service is not generic.
 #[async_trait]
 trait RematchReviewer: Send + Sync {
-    async fn read(&self, recording_id: &str) -> Result<Vec<Sourced>, ListRematchCandidatesError>;
+    /// Every open candidate, or only the one for `segment_id`.
+    async fn read(
+        &self,
+        recording_id: &str,
+        segment_id: Option<&str>,
+    ) -> Result<Projection, ListRematchCandidatesError>;
     async fn reject_checked(
         &self,
         reviewed: &RematchCandidate,
@@ -77,7 +86,8 @@ async fn open_candidates<E>(
     store: &E,
     unit: &mut E::Unit,
     recording_id: &str,
-) -> Result<Vec<Sourced>, ListRematchCandidatesError>
+    segment_id: Option<&str>,
+) -> Result<Projection, ListRematchCandidatesError>
 where
     E: EnrollmentTransactions
         + RecordingEnrollmentStore<E::Unit>
@@ -89,7 +99,10 @@ where
         .await?
         .ok_or_else(|| ListRematchCandidatesError::NotFound(recording_id.into()))?;
     let Some(pass) = store.held_latest_rematch_pass(unit, recording_id).await? else {
-        return Ok(vec![]);
+        return Ok(Projection {
+            open: vec![],
+            detail,
+        });
     };
     let records = rematch::Records {
         examples: store.held_examples(unit).await?,
@@ -109,7 +122,11 @@ where
     let speakers = rematch::source_speakers(&records.detail);
 
     let mut open = vec![];
-    for outcome in &pass.outcomes {
+    let requested = pass
+        .outcomes
+        .iter()
+        .filter(|outcome| segment_id.is_none_or(|id| outcome.segment_id == id));
+    for outcome in requested {
         let SavedRematchResult::Suggested {
             newly,
             evidence,
@@ -134,7 +151,8 @@ where
         else {
             continue;
         };
-        // The same rules that chose the turn must still choose this audio.
+        // The same rules that chose the turn must still choose this audio. They
+        // also vouch that it is safe to play.
         let Ok(window) = rematch::window(&records, &replaced, &speakers, segment) else {
             continue;
         };
@@ -155,33 +173,35 @@ where
         if !unchanged || !supported {
             continue;
         }
-        let Ok(clip) = records.detail.reviewed_voice_clip(segment) else {
-            continue;
-        };
         let decisions = records
             .detail
             .corrections
             .iter()
             .filter(|c| c.segment_id == segment.id)
             .count();
-        open.push((
-            RematchCandidate {
+        open.push(RematchCandidate {
+            recording_id: recording_id.into(),
+            pass_id: pass.pass_id.clone(),
+            segment_id: segment.id.clone(),
+            profile_id: profile_id.clone(),
+            profile_name: profile_name.clone(),
+            newly: *newly,
+            score: *score,
+            margin: *margin,
+            evidence: evidence.clone(),
+            interval: PlayAudioInput {
                 recording_id: recording_id.into(),
-                pass_id: pass.pass_id.clone(),
-                segment_id: segment.id.clone(),
-                profile_id: profile_id.clone(),
-                profile_name: profile_name.clone(),
-                newly: *newly,
-                score: *score,
-                margin: *margin,
-                evidence: evidence.clone(),
-                clip,
-                decisions,
+                track_id: window.track.id,
+                start_ms: window.start_ms,
+                duration_ms: window.end_ms - window.start_ms,
             },
-            window.track,
-        ));
+            decisions,
+        });
     }
-    Ok(open)
+    Ok(Projection {
+        open,
+        detail: records.detail,
+    })
 }
 
 #[async_trait]
@@ -192,10 +212,14 @@ where
         + RematchHistoryStore<E::Unit>
         + ReviewedCorrectionStore<E::Unit>,
 {
-    async fn read(&self, recording_id: &str) -> Result<Vec<Sourced>, ListRematchCandidatesError> {
+    async fn read(
+        &self,
+        recording_id: &str,
+        segment_id: Option<&str>,
+    ) -> Result<Projection, ListRematchCandidatesError> {
         // Dropped without a commit: this only reads.
         let mut unit = self.begin_enrollment().await?;
-        open_candidates(self, &mut unit, recording_id).await
+        open_candidates(self, &mut unit, recording_id, segment_id).await
     }
 
     async fn reject_checked(
@@ -204,17 +228,22 @@ where
     ) -> Result<RematchRejection, RejectRematchError> {
         // Returning before commit drops the unit, which saves nothing.
         let mut unit = self.begin_enrollment().await?;
-        if !open_candidates(self, &mut unit, &reviewed.recording_id)
-            .await?
+        let current = open_candidates(
+            self,
+            &mut unit,
+            &reviewed.recording_id,
+            Some(&reviewed.segment_id),
+        )
+        .await?;
+        if !current
+            .open
             .iter()
-            .any(|(current, _)| current.same_review(reviewed))
+            .any(|current| current.same_review(reviewed))
         {
             return Err(reread());
         }
-        let history: Vec<Correction> = self
-            .held_detail(&mut unit, &reviewed.recording_id)
-            .await?
-            .ok_or_else(reread)?
+        let history: Vec<Correction> = current
+            .detail
             .corrections
             .into_iter()
             .filter(|c| c.segment_id == reviewed.segment_id)
@@ -307,20 +336,30 @@ impl RematchReviewService {
         &self,
         recording_id: &str,
     ) -> Result<Vec<RematchCandidate>, ListRematchCandidatesError> {
-        let open = self.reviewer.read(recording_id).await?;
-        // Files are read after the writer is released, once for each source.
+        let current = self.reviewer.read(recording_id, None).await?;
+        Ok(self.with_unchanged_audio(current).await)
+    }
+
+    /// Keeps candidates whose audio file still holds what was compared. Each
+    /// source they use is read once, after the writer is released.
+    async fn with_unchanged_audio(&self, current: Projection) -> Vec<RematchCandidate> {
+        let Projection { mut open, detail } = current;
         let mut sources = BTreeMap::<String, Option<String>>::new();
-        let mut candidates = vec![];
-        for (candidate, track) in open {
-            if !sources.contains_key(&track.id) {
-                let identity = enrollment::source_file(&*self.files, &track).await.ok();
+        for track in &detail.tracks {
+            if open
+                .iter()
+                .any(|candidate| candidate.interval.track_id == track.id)
+            {
+                let identity = enrollment::source_file(&*self.files, track).await.ok();
                 sources.insert(track.id.clone(), identity.map(|identity| identity.sha256));
             }
-            if sources[&track.id].as_ref() == Some(&candidate.evidence.source_sha256) {
-                candidates.push(candidate);
-            }
         }
-        Ok(candidates)
+        open.retain(|candidate| {
+            sources
+                .get(&candidate.interval.track_id)
+                .is_some_and(|hash| hash.as_ref() == Some(&candidate.evidence.source_sha256))
+        });
+        open
     }
 
     /// Marks the turn's speaker Unknown, if the suggestion is still as reviewed.
@@ -329,9 +368,15 @@ impl RematchReviewService {
         input: RejectRematchInput,
     ) -> Result<RematchRejection, RejectRematchError> {
         let reviewed = input.candidate;
+        // Only this turn and its source are checked before taking the writer
+        // again to save.
+        let current = self
+            .reviewer
+            .read(&reviewed.recording_id, Some(&reviewed.segment_id))
+            .await?;
         if !self
-            .candidates(&reviewed.recording_id)
-            .await?
+            .with_unchanged_audio(current)
+            .await
             .iter()
             .any(|current| current.same_review(&reviewed))
         {
