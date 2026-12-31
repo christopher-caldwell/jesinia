@@ -155,12 +155,16 @@ enum Update {
         permissions: Result<serde_json::Value, String>,
     },
     RecentMeetings(Result<Vec<Recording>, String>),
-    AudioPreferencesSaved(Result<AudioPreferences, String>),
+    AudioPreferencesSaved(Result<AudioPreferences, (String, Option<AudioPreferences>)>),
+    /// Nothing was started: the saved settings differ from those on screen.
+    RecordingSettingsChanged(Box<AudioPreferences>),
     Captured(Result<SavedMeeting, String>, u64),
     MeetingReminderChanged(String),
     MeetingFinalized(Result<reader::Document, String>, Option<String>),
     ResumeMeeting(String, Option<Vec<ModelInfo>>),
 }
+const SETTINGS_CHANGED: &str =
+    "Recording settings changed since they were shown. Check them and start again.";
 struct Workbench {
     #[cfg(feature = "performance")]
     performance: Option<performance::Recorder>,
@@ -524,6 +528,9 @@ impl Workbench {
                         let failure = match &result {
                             Ok(Ok(Update::Captured(Ok(_), _))) => None,
                             Ok(Ok(Update::Captured(Err(error), _))) => Some(error.clone()),
+                            Ok(Ok(Update::RecordingSettingsChanged(_))) => {
+                                Some(SETTINGS_CHANGED.into())
+                            }
                             Ok(Err(error)) => Some(format!("{error:#}")),
                             Err(error) => Some(format!("Recording task failed: {error}")),
                             _ => unreachable!("capture task must return a recording outcome"),
@@ -546,6 +553,9 @@ impl Workbench {
                         let failure = match &result {
                             Ok(Ok(Update::DictationStopped(Ok(())))) => None,
                             Ok(Ok(Update::DictationStopped(Err(error)))) => Some(error.clone()),
+                            Ok(Ok(Update::RecordingSettingsChanged(_))) => {
+                                Some(SETTINGS_CHANGED.into())
+                            }
                             Ok(Err(error)) => Some(format!("{error:#}")),
                             Err(error) => Some(format!("Dictation task failed: {error}")),
                             _ => unreachable!("dictation task must return a listener outcome"),
@@ -687,11 +697,17 @@ impl Workbench {
                                         this.audio_preferences = preferences;
                                         this.capture_setup.preference_error = None;
                                     }
-                                    Err(error) => {
+                                    Err((error, latest)) => {
+                                        if let Some(latest) = latest {
+                                            this.audio_preferences = latest;
+                                        }
                                         this.capture_setup.preference_error =
                                             Some(format!("Couldn’t save recording settings. {error}"));
                                     }
                                 }
+                            }
+                            Update::RecordingSettingsChanged(latest) => {
+                                this.audio_preferences = *latest;
                             }
                             Update::Captured(result, navigation) => {
                                 match result {
@@ -1603,10 +1619,21 @@ impl Workbench {
         let meeting = self.meeting.clone();
         let inspection = self.audio_inspection.clone();
         let preferences = self.audio_preferences.clone();
+        let settings = self.audio_settings.clone();
         let navigation = self.navigation_generation;
         self.launch(
             "Recording — waiting for first buffers",
             Box::pin(async move {
+                // Another process or an earlier save may have changed the intent.
+                match settings.get().await {
+                    Ok(latest) if latest != preferences => {
+                        return Ok(Update::RecordingSettingsChanged(Box::new(latest)));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        return Ok(Update::Captured(Err(error.to_string()), navigation));
+                    }
+                }
                 let result = async {
                     let devices = if preferences.meeting_audio_sources.includes_microphone() {
                         inspection
@@ -1758,6 +1785,7 @@ impl Workbench {
         let models = ModelFiles::new(self.startup_root.join("models"));
         self.last_error = None;
         let listener = self.dictation_listener.clone();
+        let settings = self.audio_settings.clone();
         let stop = Arc::new(AtomicBool::new(false));
         self.dictation_stop = Some(stop.clone());
         self.dictation_shutdown.store(false, Ordering::SeqCst);
@@ -1772,6 +1800,16 @@ impl Workbench {
         self.launch(
             "Listening for configured hold shortcuts",
             Box::pin(async move {
+                // Never listen on a microphone that is no longer the saved one.
+                match settings.get().await {
+                    Ok(latest) if latest.microphone_uid.as_ref() != Some(&uid) => {
+                        return Ok(Update::RecordingSettingsChanged(Box::new(latest)));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        return Ok(Update::DictationStopped(Err(error.to_string())));
+                    }
+                }
                 let result = if silent {
                     match models.check_dictation_installation() {
                         Ok(()) => listener.restore_until_shutdown(uid, stop, &shutdown).await

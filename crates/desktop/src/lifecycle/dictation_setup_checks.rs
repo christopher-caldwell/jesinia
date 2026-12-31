@@ -6,6 +6,7 @@ use super::transcript_review_checks::{bounds, click, context};
 use super::*;
 use crate::availability::Blocker;
 use gpui::{Entity, px};
+use jesinia_application::settings::{AudioPreferencesQueries, AudioPreferencesWrites};
 
 const STEPS: [&str; 5] = [
     "dictation-setup",
@@ -147,9 +148,13 @@ fn dictation_setup_leads_from_first_launch_to_ready_and_back() {
     // The microphone: unchosen, gone, none at all, then back. Choosing happens
     // in a native menu, so the saved choice is set directly.
     assert!(shown(&mut visual, "microphone-picker"));
-    change(&cx, &view, |view| {
-        view.audio_preferences.microphone_uid = Some("fixture-mic".into());
-    });
+    let mut chosen = runtime.block_on(store.audio_preferences()).unwrap();
+    chosen.microphone_uid = Some("fixture-mic".into());
+    let chosen = runtime
+        .block_on(store.save_audio_preferences(&chosen))
+        .unwrap()
+        .unwrap();
+    change(&cx, &view, |view| view.audio_preferences = chosen);
     assert!(!shown(&mut visual, "setup-microphone"));
     assert_eq!(read(&cx).enable_dictation, Some(Blocker::ModelNotReady));
     hover_explains(&mut visual, "start-listening", "reason:ModelNotReady");

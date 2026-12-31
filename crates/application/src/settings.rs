@@ -10,7 +10,9 @@ operation_error!(ListShortcutsError,sources{Persistence:PersistenceError=>"persi
 operation_error!(SaveShortcutsError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence"},values{Conflict=>"conflict"});
 operation_error!(TransformTextError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence"},values{});
 operation_error!(ReadAudioPreferencesError,sources{Persistence:PersistenceError=>"persistence"},values{});
-operation_error!(SaveAudioPreferencesError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence"},values{});
+operation_error!(SaveAudioPreferencesError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence"},values{Stale=>"conflict"});
+const STALE_PREFERENCES: &str =
+    "Recording settings changed since they were loaded. Reload them and try again";
 #[derive(Debug, Clone)]
 pub struct TransformTextInput {
     pub bundle_id: String,
@@ -150,10 +152,13 @@ pub trait AudioPreferencesQueries: Send + Sync {
 }
 #[async_trait]
 pub trait AudioPreferencesWrites: Send + Sync {
+    /// Atomically replaces the preferences only while the saved revision is
+    /// still `preferences.revision`. Returns what was saved, with its new
+    /// revision, or `None` when another save came first.
     async fn save_audio_preferences(
         &self,
         preferences: &AudioPreferences,
-    ) -> Result<(), PersistenceError>;
+    ) -> Result<Option<AudioPreferences>, PersistenceError>;
 }
 /// Explicit values the user chose. Nothing here has a default.
 #[derive(Debug, Clone)]
@@ -208,19 +213,28 @@ impl MeetingRecognitionSettingsService {
             input.single_candidate_minimum_score,
         ));
         preferences.validate()?;
-        self.writes.save_audio_preferences(&preferences).await?;
-        Ok(preferences)
+        // Saved against the version read before the model check, so nothing
+        // changed in the meantime is overwritten.
+        self.writes
+            .save_audio_preferences(&preferences)
+            .await?
+            .ok_or_else(|| EnableMeetingRecognitionError::Conflict(STALE_PREFERENCES.into()))
     }
     /// Turns recognition off for future meetings. Saved plans keep their choice.
+    /// Turning off is applied to the latest preferences, whatever changed.
     pub async fn disable(&self) -> Result<AudioPreferences, SaveAudioPreferencesError> {
-        let mut preferences = self
-            .queries
-            .audio_preferences()
-            .await
-            .map_err(SaveAudioPreferencesError::Persistence)?;
-        preferences.meeting_recognition = None;
-        self.writes.save_audio_preferences(&preferences).await?;
-        Ok(preferences)
+        for _ in 0..8 {
+            let mut preferences = self
+                .queries
+                .audio_preferences()
+                .await
+                .map_err(SaveAudioPreferencesError::Persistence)?;
+            preferences.meeting_recognition = None;
+            if let Some(saved) = self.writes.save_audio_preferences(&preferences).await? {
+                return Ok(saved);
+            }
+        }
+        Err(SaveAudioPreferencesError::Stale(STALE_PREFERENCES.into()))
     }
 }
 pub struct AudioSettingsService {
@@ -237,10 +251,17 @@ impl AudioSettingsService {
     pub async fn get(&self) -> Result<AudioPreferences, ReadAudioPreferencesError> {
         Ok(self.queries.audio_preferences().await?)
     }
-    pub async fn save(&self, p: &AudioPreferences) -> Result<(), SaveAudioPreferencesError> {
+    /// Saves edits of the preferences read at `p.revision` and returns the
+    /// saved state. Stale edits are refused and change nothing.
+    pub async fn save(
+        &self,
+        p: &AudioPreferences,
+    ) -> Result<AudioPreferences, SaveAudioPreferencesError> {
         p.validate()?;
-        self.writes.save_audio_preferences(p).await?;
-        Ok(())
+        self.writes
+            .save_audio_preferences(p)
+            .await?
+            .ok_or_else(|| SaveAudioPreferencesError::Stale(STALE_PREFERENCES.into()))
     }
 }
 

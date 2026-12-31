@@ -1981,7 +1981,11 @@ async fn meeting_capture_saves_a_durable_plan_and_finalization_is_idempotent() {
         transcribe_meetings_after_stop: true,
         ..earlier
     };
-    store.save_audio_preferences(&preferences).await.unwrap();
+    store
+        .save_audio_preferences(&preferences)
+        .await
+        .unwrap()
+        .expect("preferences were saved");
     let restored = store.audio_preferences().await.unwrap();
     assert_eq!(restored.meeting_audio_sources, MeetingAudioSources::System);
     assert_eq!(restored.microphone_uid.as_deref(), Some("selected-input"));

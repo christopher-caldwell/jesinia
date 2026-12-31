@@ -1732,7 +1732,7 @@ async fn execute(
                 if let Some(enabled) = system {
                     preferences.system_audio = enabled;
                 }
-                service.save(&preferences).await?;
+                preferences = service.save(&preferences).await?;
             }
             value(preferences)
         }
@@ -1819,7 +1819,7 @@ async fn execute(
                 || clear_backup_microphone
                 || backup_microphone_uid.is_some()
             {
-                service.save(&preferences).await?;
+                preferences = service.save(&preferences).await?;
             }
             value(preferences)
         }

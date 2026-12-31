@@ -29,6 +29,10 @@ struct Models {
     revision: Mutex<String>,
     wrong: AtomicBool,
     missing: AtomicBool,
+    /// Holds the next readiness check until released.
+    stall: AtomicBool,
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
     meeting_asr: Mutex<Option<String>>,
     embedding: Mutex<Option<String>>,
     residency: Mutex<DictationResidency>,
@@ -65,6 +69,10 @@ impl LocalModels for Models {
         unreachable!()
     }
     async fn verify(&self, id: &str) -> Result<ModelInfo, CapabilityError> {
+        if self.stall.swap(false, Ordering::SeqCst) {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
         Ok(ModelInfo {
             id: id.into(),
             category: if id.starts_with("asr") || self.wrong.load(Ordering::SeqCst) {
@@ -292,6 +300,9 @@ impl Fixture {
             revision: Mutex::new("1".into()),
             wrong: AtomicBool::new(false),
             missing: AtomicBool::new(false),
+            stall: AtomicBool::new(false),
+            started: Default::default(),
+            release: Default::default(),
             meeting_asr: Mutex::new(None),
             embedding: Mutex::new(None),
             residency: Default::default(),
@@ -2999,8 +3010,11 @@ async fn analyzing_preferences(f: &Fixture) -> AudioPreferences {
         analyze_meetings_after_stop: true,
         ..Default::default()
     };
-    f.store.save_audio_preferences(&preferences).await.unwrap();
-    preferences
+    f.store
+        .save_audio_preferences(&preferences)
+        .await
+        .unwrap()
+        .expect("preferences were saved")
 }
 
 #[tokio::test]
@@ -3015,6 +3029,7 @@ async fn recognition_opt_in_round_trips_and_pins_the_selected_model() {
     assert_eq!(restored.microphone_uid, before.microphone_uid);
 
     // A meeting planned from the preference keeps it after it is turned off.
+    let restored_revision = restored.revision;
     *f.engine.fail.lock().unwrap() = Some("system:diari".into());
     let mut input = native_meeting_input(false, true);
     input.recognition = restored.meeting_recognition;
@@ -3025,7 +3040,14 @@ async fn recognition_opt_in_round_trips_and_pins_the_selected_model() {
     let off = settings.disable().await.unwrap();
     assert_eq!(off.meeting_recognition, None);
     assert!(off.analyze_meetings_after_stop);
-    assert_eq!(json!(off), json!(before));
+    assert_eq!(off.revision, restored_revision + 1);
+    assert_eq!(
+        json!(AudioPreferences {
+            revision: before.revision,
+            ..off
+        }),
+        json!(before)
+    );
     *f.engine.fail.lock().unwrap() = None;
     let plan = resume(&f).await.unwrap().speaker_analysis.unwrap();
     assert_eq!(plan.recognition, Some(recognition()));
@@ -3106,11 +3128,135 @@ async fn recognition_never_returns_after_speaker_analysis_is_turned_off() {
     inconsistent.analyze_meetings_after_stop = false;
     assert!(audio.save(&inconsistent).await.is_err());
     for (transcribe, analyze) in [(true, false), (false, false)] {
-        let mut next = enabled.clone();
+        let mut next = audio.get().await.unwrap();
+        next.meeting_recognition = enabled.meeting_recognition.clone();
+        next.analyze_meetings_after_stop = true;
+        next.transcribe_meetings_after_stop = true;
+        let mut next = audio.save(&next).await.unwrap();
         next.set_after_stop(transcribe, analyze);
-        audio.save(&next).await.unwrap();
+        let mut next = audio.save(&next).await.unwrap();
         next.set_after_stop(true, true);
         audio.save(&next).await.unwrap();
         assert_eq!(audio.get().await.unwrap().meeting_recognition, None);
     }
+}
+
+#[tokio::test]
+async fn stale_microphone_edit_cannot_restore_disabled_recognition() {
+    let f = Fixture::new(false, false).await;
+    analyzing_preferences(&f).await;
+    let settings = recognition_settings(&f);
+    let mut stale = settings.enable(chosen()).await.unwrap();
+    settings.disable().await.unwrap();
+    stale.microphone_uid = Some("another-fixture-mic".into());
+    let audio = AudioSettingsService::new(f.store.clone(), f.store.clone());
+    // Either refuse the stale form or preserve the current opt-out.
+    let _ = audio.save(&stale).await;
+    assert!(audio.get().await.unwrap().meeting_recognition.is_none());
+}
+
+#[tokio::test]
+async fn competing_saves_keep_the_first_and_return_the_saved_state() {
+    let f = Fixture::new(false, false).await;
+    // Preferences written before revisions existed.
+    let pool = open_existing(&f.tmp.path().join("db")).await.unwrap();
+    sqlx::query("INSERT INTO audio_preferences(id,data) VALUES(1,?1)")
+        .bind(
+            json!({"microphone_uid":"old","system_audio":true,
+                "transcribe_meetings_after_stop":true,"analyze_meetings_after_stop":true})
+            .to_string(),
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    let audio = AudioSettingsService::new(f.store.clone(), f.store.clone());
+    let baseline = audio.get().await.unwrap();
+    assert_eq!(baseline.revision, 0);
+    let forms: Vec<_> = (0..6)
+        .map(|n| AudioPreferences {
+            microphone_uid: Some(format!("mic-{n}")),
+            ..baseline.clone()
+        })
+        .collect();
+    let results = tokio::join!(
+        audio.save(&forms[0]),
+        audio.save(&forms[1]),
+        audio.save(&forms[2]),
+        audio.save(&forms[3]),
+        audio.save(&forms[4]),
+        audio.save(&forms[5]),
+    );
+    let results = [
+        results.0, results.1, results.2, results.3, results.4, results.5,
+    ];
+    let saved: Vec<_> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].revision, 1);
+    assert_eq!(audio.get().await.unwrap(), *saved[0]);
+    for result in &results {
+        if let Err(error) = result {
+            assert_eq!(error.kind(), "conflict");
+            assert!(error.to_string().contains("Reload"));
+        }
+    }
+
+    // A form from before analysis was turned off cannot turn it back on.
+    let stale = saved[0].clone();
+    let mut off = stale.clone();
+    off.set_after_stop(false, false);
+    let off = audio.save(&off).await.unwrap();
+    assert!(audio.save(&stale).await.is_err());
+    assert_eq!(audio.get().await.unwrap(), off);
+}
+
+#[tokio::test]
+async fn changes_during_the_model_check_are_never_overwritten() {
+    for disable_meanwhile in [false, true] {
+        let f = Arc::new(Fixture::new(false, false).await);
+        analyzing_preferences(&f).await;
+        if disable_meanwhile {
+            recognition_settings(&f).enable(chosen()).await.unwrap();
+        }
+        f.models.stall.store(true, Ordering::SeqCst);
+        let enabling = tokio::spawn({
+            let f = f.clone();
+            async move { recognition_settings(&f).enable(chosen()).await }
+        });
+        f.models.started.notified().await;
+        let latest = if disable_meanwhile {
+            recognition_settings(&f).disable().await.unwrap()
+        } else {
+            let audio = AudioSettingsService::new(f.store.clone(), f.store.clone());
+            let mut next = audio.get().await.unwrap();
+            next.microphone_uid = Some("chosen-meanwhile".into());
+            audio.save(&next).await.unwrap()
+        };
+        f.models.release.notify_one();
+        assert_eq!(enabling.await.unwrap().unwrap_err().kind(), "conflict");
+        assert_eq!(f.store.audio_preferences().await.unwrap(), latest);
+        assert_eq!(latest.meeting_recognition, None);
+    }
+}
+
+#[tokio::test]
+async fn disabling_applies_to_the_latest_preferences() {
+    let f = Fixture::new(false, false).await;
+    analyzing_preferences(&f).await;
+    let settings = recognition_settings(&f);
+    let audio = AudioSettingsService::new(f.store.clone(), f.store.clone());
+    let mut edit = settings.enable(chosen()).await.unwrap();
+    edit.microphone_uid = Some("another".into());
+    let (saved, disabled) = tokio::join!(audio.save(&edit), settings.disable());
+    disabled.unwrap();
+    let latest = audio.get().await.unwrap();
+    assert_eq!(latest.meeting_recognition, None);
+    // The competing edit either landed first and was kept, or was refused.
+    assert_eq!(
+        latest.microphone_uid.as_deref(),
+        Some(if saved.is_ok() {
+            "another"
+        } else {
+            "fixture-mic"
+        })
+    );
 }

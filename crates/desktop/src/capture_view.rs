@@ -104,11 +104,11 @@ impl Workbench {
             "Saving recording settings",
             async move {
                 Ok(Update::AudioPreferencesSaved(
-                    service
-                        .save(&preferences)
-                        .await
-                        .map(|()| preferences)
-                        .map_err(|error| error.to_string()),
+                    match service.save(&preferences).await {
+                        Ok(saved) => Ok(saved),
+                        // Show what is saved now, so the next edit starts from it.
+                        Err(error) => Err((error.to_string(), service.get().await.ok())),
+                    },
                 ))
             },
             cx,

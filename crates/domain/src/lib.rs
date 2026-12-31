@@ -356,8 +356,12 @@ impl MeetingAudioSources {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AudioPreferences {
+    /// The saved version these values were read from. A save made from an
+    /// older version is refused.
+    #[serde(default, skip_serializing_if = "is_unsaved")]
+    pub revision: u64,
     pub microphone_uid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meeting_backup_microphone_uid: Option<String>,
@@ -371,6 +375,9 @@ pub struct AudioPreferences {
     /// Voice recognition opted into for future meetings; absent is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meeting_recognition: Option<recognition::RecognitionConfig>,
+}
+fn is_unsaved(revision: &u64) -> bool {
+    *revision == 0
 }
 impl AudioPreferences {
     /// Sets what follows Stop. Recognition needs speaker analysis, so turning
