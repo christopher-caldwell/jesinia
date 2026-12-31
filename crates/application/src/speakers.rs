@@ -8,8 +8,7 @@ mod suggestion_decision;
 pub use suggestion_decision::{ReviewedCorrectionStore, SuggestionDecisionStore};
 
 use jesinia_domain::recognition::{
-    IdentityDecision, MatchPolicy, ReferenceScoring, suggest_by_recording_mean,
-    suggest_with_scoring,
+    IdentityDecision, MatchPolicy, ReferenceScoring, suggest_pinned, suggest_with_scoring,
 };
 pub const REDIMNET2_B2: &str = "redimnet2-b2";
 operation_error!(ListSpeakersError,sources{Persistence:PersistenceError=>"persistence"},values{});
@@ -204,7 +203,7 @@ impl SpeakerService {
         &self,
         input: SuggestSpeakerInput,
         model: &crate::analysis::AnalysisModel,
-        pinned: Option<ReferenceScoring>,
+        recognition: Option<&crate::analysis::RecognitionConfig>,
         id: &str,
     ) -> Result<SpeakerSuggestion, SuggestSpeakerError> {
         if let Some(existing) = self.queries.suggestion(id).await? {
@@ -214,7 +213,7 @@ impl SpeakerService {
                 && existing.end_ms == input.end_ms
                 && existing.source_model.as_ref() == Some(model)
                 && existing.policy == input.policy
-                && pinned.is_none_or(|scoring| existing.decision.reference_scoring == scoring)
+                && existing.recognition.as_ref() == recognition
             {
                 return Ok(existing);
             }
@@ -226,14 +225,14 @@ impl SpeakerService {
         if self.models.readiness(&model.id).await?.revision != model.revision {
             return Err(ValidationError("analysis embedding model revision changed".into()).into());
         }
-        self.suggest_inner(input, Some(model), pinned, Some(id))
+        self.suggest_inner(input, Some(model), recognition, Some(id))
             .await
     }
     async fn suggest_inner(
         &self,
         input: SuggestSpeakerInput,
         model: Option<&crate::analysis::AnalysisModel>,
-        pinned: Option<ReferenceScoring>,
+        recognition: Option<&crate::analysis::RecognitionConfig>,
         id: Option<&str>,
     ) -> Result<SpeakerSuggestion, SuggestSpeakerError> {
         let recording_id = input.recording_id.as_str();
@@ -272,24 +271,27 @@ impl SpeakerService {
             })
             .await?;
         let mut examples = self.queries.examples(None).await?;
-        let scoring = pinned.unwrap_or(if e.model == REDIMNET2_B2 {
-            ReferenceScoring::StrongestIndependent
-        } else {
-            ReferenceScoring::Mean
-        });
+        let scoring = recognition.map_or(
+            if e.model == REDIMNET2_B2 {
+                ReferenceScoring::StrongestIndependent
+            } else {
+                ReferenceScoring::Mean
+            },
+            |r| r.scoring,
+        );
         // A pinned plan never compares a recording with itself.
-        if pinned.is_some() || scoring == ReferenceScoring::StrongestIndependent {
+        if recognition.is_some() || scoring == ReferenceScoring::StrongestIndependent {
             examples.retain(|reference| reference.recording_id != recording_id);
         }
         let domain = format!("{:?}", t.kind).to_lowercase();
-        let decision = if pinned == Some(ReferenceScoring::Mean) {
-            suggest_by_recording_mean(
+        let decision = if let Some(recognition) = recognition {
+            suggest_pinned(
                 &e.vector,
                 &e.model,
                 &e.revision,
                 &domain,
                 &examples,
-                &policy,
+                recognition.rules(),
             )?
         } else {
             suggest_with_scoring(
@@ -311,6 +313,7 @@ impl SpeakerService {
             model: e.model,
             revision: e.revision,
             source_model: model.cloned(),
+            recognition: recognition.cloned(),
             policy,
             decision,
             created_at: now(),
@@ -501,6 +504,9 @@ pub struct SpeakerSuggestion {
     /// Runtime catalog identity is distinct from the embedding vector-space identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_model: Option<crate::analysis::AnalysisModel>,
+    /// The pinned rules that produced `decision`; absent for manual comparisons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recognition: Option<crate::analysis::RecognitionConfig>,
     pub id: String,
     pub recording_id: String,
     pub track_id: String,

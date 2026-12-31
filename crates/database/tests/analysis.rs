@@ -79,7 +79,7 @@ impl LocalModels for Models {
             license: "fixture".into(),
             path: None,
             experimental_word_timestamps: false,
-            detail: json!({"provides_voice_embeddings":id=="embed"}),
+            detail: json!({"provides_voice_embeddings":id=="embed" || id==REDIMNET2_B2}),
         })
     }
 }
@@ -193,7 +193,12 @@ impl VoiceEmbeddings for Engine {
             .unwrap()
             .push(request.model.clone());
         Ok(EmbeddingOutput {
-            model: "fixture-space".into(),
+            model: if request.model == REDIMNET2_B2 {
+                REDIMNET2_B2
+            } else {
+                "fixture-space"
+            }
+            .into(),
             revision: "1".into(),
             vector: vec![1., 0.],
             metrics: json!({"synthetic":true}),
@@ -769,6 +774,13 @@ async fn explicit_matching_stays_unknown_and_never_enrolls_predictions() {
     let suggestions = f.store.suggestions(Some("r")).await.unwrap();
     assert_eq!(suggestions.len(), 1);
     assert!(suggestions[0].decision.suggested_profile.is_none());
+    // Manual receipts keep their saved shape and reason.
+    let receipt = json!(suggestions[0]);
+    assert!(receipt.get("recognition").is_none());
+    assert_eq!(
+        receipt["decision"]["reason"],
+        "unknown_insufficient_or_ambiguous_evidence"
+    );
     assert!(f.store.examples(None).await.unwrap().is_empty());
     assert_eq!(f.analysis.analyze(input).await.unwrap().id, done.id);
     assert_eq!(f.engine.embeddings.load(Ordering::SeqCst), 1);
@@ -2018,6 +2030,7 @@ fn recognition() -> RecognitionConfig {
             minimum_margin: 0.1,
             minimum_examples: 2,
         },
+        single_candidate_minimum_score: Some(0.9),
     }
 }
 fn recognition_input(microphone: bool) -> RecordMeetingInput {
@@ -2183,7 +2196,7 @@ async fn malformed_recognition_is_refused_before_capture_and_on_resume() {
     let f = Fixture::new(false, false).await;
     let service = f.meeting_with_capture(f.native_capture());
     type Change = fn(&mut RecognitionConfig);
-    let changes: [Change; 11] = [
+    let changes: [Change; 12] = [
         |c| c.version = 2,
         |c| c.embedding.id = " ".into(),
         |c| c.embedding.revision = String::new(),
@@ -2194,6 +2207,7 @@ async fn malformed_recognition_is_refused_before_capture_and_on_resume() {
         |c| c.policy.minimum_score = 1.5,
         |c| c.policy.minimum_margin = -0.1,
         |c| c.policy.minimum_examples = 0,
+        |c| c.single_candidate_minimum_score = Some(f64::NAN),
         // This model's existing minimum is two independent recordings.
         |c| {
             c.embedding.id = REDIMNET2_B2.into();
@@ -2232,6 +2246,23 @@ async fn malformed_recognition_is_refused_before_capture_and_on_resume() {
         saved[field] = value;
         assert!(serde_json::from_value::<RecognitionConfig>(saved).is_err());
     }
+    for floor in [f64::INFINITY, 1.1, -1.1, 0.7] {
+        let mut config = recognition();
+        config.single_candidate_minimum_score = Some(floor);
+        assert!(config.validate().is_err(), "{floor}");
+    }
+    let mut absent = json!(recognition());
+    absent
+        .as_object_mut()
+        .unwrap()
+        .remove("single_candidate_minimum_score");
+    let absent: RecognitionConfig = serde_json::from_value(absent).unwrap();
+    assert_eq!(absent.single_candidate_minimum_score, None);
+    assert!(
+        json!(absent)
+            .get("single_candidate_minimum_score")
+            .is_none()
+    );
     let mut incomplete = json!(recognition());
     incomplete.as_object_mut().unwrap().remove("policy");
     assert!(serde_json::from_value::<RecognitionConfig>(incomplete).is_err());
@@ -2359,5 +2390,84 @@ async fn pinned_mean_uses_every_clip_but_one_unit_per_recording() {
         assert!((candidate.score - score).abs() < 1e-6, "{candidate:?}");
         assert_eq!(candidate.examples, recordings);
         assert!(suggestions[0].decision.suggested_profile.is_none());
+    }
+}
+
+#[tokio::test]
+async fn lone_candidate_receipts_keep_the_pinned_floor_through_retry_on_both_models() {
+    for model in ["embed", REDIMNET2_B2] {
+        for floor in [None, Some(0.9)] {
+            let f = Fixture::new(false, false).await;
+            for recording in ["r2", "r3"] {
+                f.enroll_references(recording).await;
+            }
+            let mut config = recognition();
+            config.single_candidate_minimum_score = floor;
+            if model == REDIMNET2_B2 {
+                config.embedding.id = model.into();
+                config.scoring = ReferenceScoring::StrongestIndependent;
+                // Match the references to this model's vector space.
+                let pool = open_existing(&f.tmp.path().join("db")).await.unwrap();
+                sqlx::query("UPDATE voice_examples SET data=json_set(data, '$.model', ?1)")
+                    .bind(model)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            let mut input = recognition_input(false);
+            input.recognition = Some(config.clone());
+            f.meeting()
+                .record(input, Arc::new(AtomicBool::new(true)))
+                .await
+                .unwrap();
+            let receipt = f.store.suggestions(Some("r")).await.unwrap().remove(0);
+            assert_eq!(receipt.recognition, Some(config.clone()));
+            assert_eq!(
+                (
+                    receipt.decision.suggested_profile.as_deref(),
+                    receipt.decision.reason.as_str()
+                ),
+                if floor.is_some() {
+                    (Some("fixture-person"), "meets_single_candidate_floor")
+                } else {
+                    (None, "unknown_single_candidate_without_floor")
+                }
+            );
+
+            // Retry after a crash between saving the receipt and its checkpoint.
+            let done = f.analysis.show("r").await.unwrap().unwrap();
+            let mut interrupted = done.clone();
+            interrupted.status = "failed".into();
+            interrupted.suggestions.clear();
+            assert!(
+                f.store
+                    .replace_analysis(Some(&done), &interrupted)
+                    .await
+                    .unwrap()
+            );
+            let resumed = f.analysis.analyze(f.input()).await.unwrap();
+            assert_eq!(resumed.suggestions, done.suggestions);
+            assert_eq!(f.engine.embeddings.load(Ordering::SeqCst), 1);
+
+            // A receipt made under another floor is never reused.
+            let pool = open_existing(&f.tmp.path().join("db")).await.unwrap();
+            sqlx::query("UPDATE speaker_suggestions SET data=json_set(data, '$.recognition.single_candidate_minimum_score', 1.0)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let mut interrupted = resumed.clone();
+            interrupted.status = "failed".into();
+            interrupted.suggestions.clear();
+            assert!(
+                f.store
+                    .replace_analysis(Some(&resumed), &interrupted)
+                    .await
+                    .unwrap()
+            );
+            assert!(matches!(
+                f.analysis.analyze(f.input()).await,
+                Err(AnalyzeMeetingError::Incomplete(_))
+            ));
+        }
     }
 }

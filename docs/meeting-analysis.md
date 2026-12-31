@@ -41,16 +41,27 @@ After-Stop intent is saved in the existing capture/finalization sidecar before c
 
 ```json
 {"version":1,"embedding":{"id":"MODEL","revision":"REVISION"},"scoring":"mean",
- "policy":{"minimum_score":SCORE,"minimum_margin":MARGIN,"minimum_examples":COUNT}}
+ "policy":{"minimum_score":SCORE,"minimum_margin":MARGIN,"minimum_examples":COUNT},
+ "single_candidate_minimum_score":FLOOR}
 ```
 
-There are no default values. `scoring` must be the model's existing method: `strongest_independent` with at least two references for ReDimNet2 B2, `mean` with at least one otherwise. The model must be installed, verified, at the stated revision and supply voice embeddings. Invalid settings are refused before capture.
+There are no default values. `single_candidate_minimum_score` is optional; when present it must be a finite cosine from −1 to 1 and no lower than `minimum_score`. `scoring` must be the model's existing method: `strongest_independent` with at least two references for ReDimNet2 B2, `mean` with at least one otherwise. The model must be installed, verified, at the stated revision and supply voice embeddings. Invalid settings are refused before capture.
 
 The configuration is saved as `speaker_analysis.recognition` in the finalization plan and capture sidecar, then as `recognition` in the analysis receipt. Resume and recovery use that copy regardless of later model selections. A plan that opted in runs its comparisons when its analysis runs, including after Stop. Results are suggestions or Unknown and never enroll a voice.
 
 Version 1 compares only verified references of the same capture domain and embedding space, excludes the recording under analysis and counts each contributing recording once toward `minimum_examples`. For `mean`, every compatible clip is scored, except one overlapping a longer admitted clip on the same track. Scores are averaged within each person's recording, then those recording means are weighted equally. Clip length does not change a clip's weight. Manual comparisons and analyses without recognition keep their clip-weighted mean. The reference set is not snapshotted: comparison uses the references verified at that time, and saved suggestions are reused unchanged.
 
-Open for review: when only one person is eligible, the existing margin is measured against −1, so `minimum_margin` does not protect against a wrong name.
+For both models, the number of people with compatible references decides the rule:
+
+| People | Suggestion | Saved reason |
+| --- | --- | --- |
+| None | Unknown | `unknown_no_compatible_references` |
+| One, no floor | Unknown | `unknown_single_candidate_without_floor` |
+| One, with floor | Needs the floor and the evidence minimum. No margin applies. | `meets_single_candidate_floor` or `unknown_single_candidate_below_floor_or_evidence` |
+| Several, two best scores exactly equal | Unknown, even with `minimum_margin` 0 | `unknown_tied_candidates` |
+| Several otherwise | Needs `minimum_score`, the evidence minimum and `minimum_margin`. The floor does not apply. | `meets_explicit_policy` or `unknown_insufficient_or_ambiguous_evidence` |
+
+A person with compatible references counts as a competitor even below the evidence minimum. Each pinned suggestion saves its configuration, and retry reuses it only when that configuration matches. Manual comparisons and analyses without recognition still measure a lone candidate's margin against −1.
 
 Without recognition, saved plans have the same shape as before. A build that predates this field ignores it: it would finalize such a plan without comparisons, or resume an existing analysis receipt under the older reference rules.
 

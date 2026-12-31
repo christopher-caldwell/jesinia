@@ -100,27 +100,67 @@ pub fn suggest_with_scoring(
         examples,
         policy,
         weighting,
+        Gate::Manual,
     )
 }
-/// Mean scoring in which each recording is one unit of evidence: clips are
-/// averaged within a person's recording, then those means are weighted equally.
-pub fn suggest_by_recording_mean(
+/// The explicit rules of an opted-in comparison.
+#[derive(Debug, Clone, Copy)]
+pub struct PinnedRules<'a> {
+    pub policy: &'a MatchPolicy,
+    pub scoring: ReferenceScoring,
+    /// Score required when only one person has compatible references. Without
+    /// it, a lone candidate is never suggested.
+    pub single_candidate_minimum_score: Option<f64>,
+}
+impl PinnedRules<'_> {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        self.policy.validate()?;
+        if self.single_candidate_minimum_score.is_some_and(|floor| {
+            !(-1.0..=1.0).contains(&floor) || floor < self.policy.minimum_score
+        }) {
+            return Err(ValidationError(
+                "single-candidate score floor must be a cosine no lower than the minimum score"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+/// Compares under pinned rules. With mean scoring each recording is one unit of
+/// evidence: clips are averaged within a person's recording, then those means
+/// are weighted equally. A lone candidate has no margin, and ties are Unknown.
+pub fn suggest_pinned(
     vector: &[f32],
     model: &str,
     revision: &str,
     capture_domain: &str,
     examples: &[VoiceExample],
-    policy: &MatchPolicy,
+    rules: PinnedRules<'_>,
 ) -> Result<IdentityDecision, ValidationError> {
+    rules.validate()?;
+    let weighting = match rules.scoring {
+        ReferenceScoring::Mean => Weighting::Recordings,
+        ReferenceScoring::StrongestIndependent => Weighting::Strongest,
+    };
     score(
         vector,
         model,
         revision,
         capture_domain,
         examples,
-        policy,
-        Weighting::Recordings,
+        rules.policy,
+        weighting,
+        Gate::Pinned {
+            single_candidate_minimum_score: rules.single_candidate_minimum_score,
+        },
     )
+}
+#[derive(Clone, Copy)]
+enum Gate {
+    Manual,
+    Pinned {
+        single_candidate_minimum_score: Option<f64>,
+    },
 }
 #[derive(Clone, Copy)]
 enum Weighting {
@@ -128,6 +168,12 @@ enum Weighting {
     Recordings,
     Strongest,
 }
+/// Summed in value order, so equal sets of scores give bit-equal means and tie.
+fn mean(mut values: Vec<f64>) -> f64 {
+    values.sort_by(f64::total_cmp);
+    values.iter().sum::<f64>() / values.len() as f64
+}
+#[allow(clippy::too_many_arguments)]
 fn score(
     vector: &[f32],
     model: &str,
@@ -136,6 +182,7 @@ fn score(
     examples: &[VoiceExample],
     policy: &MatchPolicy,
     weighting: Weighting,
+    gate: Gate,
 ) -> Result<IdentityDecision, ValidationError> {
     policy.validate()?;
     if cosine(vector, vector).is_none() {
@@ -188,19 +235,12 @@ fn score(
                     scores.len(),
                 ),
                 Weighting::Recordings => {
-                    let mut recordings = std::collections::BTreeMap::<&str, (f64, usize)>::new();
-                    for (recording, score) in &scores {
-                        let (total, clips) = recordings.entry(recording).or_default();
-                        *total += score;
-                        *clips += 1;
+                    let mut recordings = std::collections::BTreeMap::<&str, Vec<f64>>::new();
+                    for (recording, score) in scores {
+                        recordings.entry(recording).or_default().push(score);
                     }
-                    let means = recordings
-                        .values()
-                        .map(|(total, clips)| total / *clips as f64);
-                    (
-                        means.sum::<f64>() / recordings.len() as f64,
-                        recordings.len(),
-                    )
+                    let count = recordings.len();
+                    (mean(recordings.into_values().map(mean).collect()), count)
                 }
                 Weighting::Strongest => (
                     scores.iter().map(|(_, score)| *score).fold(-1.0, f64::max),
@@ -223,10 +263,6 @@ fn score(
             .total_cmp(&a.score)
             .then(a.profile_id.cmp(&b.profile_id))
     });
-    let best = candidates.first();
-    let margin = best
-        .map(|b| b.score - candidates.get(1).map(|c| c.score).unwrap_or(-1.))
-        .unwrap_or(0.);
     let (minimum_examples, reference_scoring) = match weighting {
         Weighting::Clips | Weighting::Recordings => {
             (policy.minimum_examples, ReferenceScoring::Mean)
@@ -236,21 +272,47 @@ fn score(
             ReferenceScoring::StrongestIndependent,
         ),
     };
-    let accepted = best
-        .filter(|b| {
-            b.score >= policy.minimum_score
-                && b.examples >= minimum_examples
-                && margin >= policy.minimum_margin
-        })
-        .map(|b| b.profile_id.clone());
-    Ok(IdentityDecision {
-        reason: if accepted.is_some() {
-            "meets_explicit_policy"
-        } else {
-            "unknown_insufficient_or_ambiguous_evidence"
+    let qualifies = |candidate: &IdentityCandidate, floor: f64| {
+        candidate.score >= floor && candidate.examples >= minimum_examples
+    };
+    // Only manual comparison measures a lone candidate against -1.
+    let separated = |best: &IdentityCandidate| {
+        best.score - candidates.get(1).map_or(-1., |c| c.score) >= policy.minimum_margin
+    };
+    let (accepted, reason) = match (gate, candidates.as_slice()) {
+        (Gate::Pinned { .. }, []) => (None, "unknown_no_compatible_references"),
+        (
+            Gate::Pinned {
+                single_candidate_minimum_score: None,
+            },
+            [_],
+        ) => (None, "unknown_single_candidate_without_floor"),
+        (
+            Gate::Pinned {
+                single_candidate_minimum_score: Some(floor),
+            },
+            [only],
+        ) => {
+            if qualifies(only, floor) {
+                (Some(only), "meets_single_candidate_floor")
+            } else {
+                (None, "unknown_single_candidate_below_floor_or_evidence")
+            }
         }
-        .into(),
-        suggested_profile: accepted,
+        (Gate::Pinned { .. }, [best, second, ..]) if best.score == second.score => {
+            (None, "unknown_tied_candidates")
+        }
+        _ => match candidates.first() {
+            Some(best) if qualifies(best, policy.minimum_score) && separated(best) => {
+                (Some(best), "meets_explicit_policy")
+            }
+            _ => (None, "unknown_insufficient_or_ambiguous_evidence"),
+        },
+    };
+    let suggested_profile = accepted.map(|candidate| candidate.profile_id.clone());
+    Ok(IdentityDecision {
+        reason: reason.into(),
+        suggested_profile,
         candidates,
         reference_scoring,
     })
@@ -390,7 +452,7 @@ mod tests {
             minimum_examples: 2,
         };
         let evaluate = |examples: &[VoiceExample]| {
-            suggest_by_recording_mean(&[1., 0.], "m", "1", "system", examples, &policy).unwrap()
+            pinned(examples, &policy, ReferenceScoring::Mean, Some(0.5))
         };
         let close = |score: f64, expected: f64| assert!((score - expected).abs() < 1e-6);
 
@@ -431,6 +493,140 @@ mod tests {
         let manual = suggest(&[1., 0.], "m", "1", "system", &two, &policy).unwrap();
         close(manual.candidates[0].score, 2.6 / 4.);
         assert_eq!(manual.candidates[0].examples, 4);
+    }
+    fn pinned(
+        examples: &[VoiceExample],
+        policy: &MatchPolicy,
+        scoring: ReferenceScoring,
+        single_candidate_minimum_score: Option<f64>,
+    ) -> IdentityDecision {
+        let rules = PinnedRules {
+            policy,
+            scoring,
+            single_candidate_minimum_score,
+        };
+        suggest_pinned(&[1., 0.], "m", "1", "system", examples, rules).unwrap()
+    }
+    fn reference(profile: &str, recording: &str, vector: [f32; 2]) -> VoiceExample {
+        let mut reference = e(profile, "system");
+        reference.id = format!("{profile}-{recording}-{vector:?}");
+        reference.recording_id = recording.into();
+        reference.vector = vector.into();
+        reference
+    }
+    const LOOSE: MatchPolicy = MatchPolicy {
+        minimum_score: 0.2,
+        minimum_margin: 0.,
+        minimum_examples: 1,
+    };
+
+    #[test]
+    fn lone_pinned_candidate_needs_its_own_floor_and_evidence() {
+        let one = [reference("a", "first", [0.6, 0.8])];
+        for scoring in [
+            ReferenceScoring::Mean,
+            ReferenceScoring::StrongestIndependent,
+        ] {
+            let mut examples = one.to_vec();
+            examples.push(reference("a", "second", [0.6, 0.8]));
+            let without = pinned(&examples, &LOOSE, scoring, None);
+            assert!(without.suggested_profile.is_none());
+            assert_eq!(without.reason, "unknown_single_candidate_without_floor");
+            let score = without.candidates[0].score;
+
+            let at = pinned(&examples, &LOOSE, scoring, Some(score));
+            assert_eq!(at.suggested_profile.as_deref(), Some("a"));
+            assert_eq!(at.reason, "meets_single_candidate_floor");
+            // A weak stranger can pass the ordinary minimum and still abstain.
+            let above = pinned(&examples, &LOOSE, scoring, Some(score.next_up()));
+            assert!(above.suggested_profile.is_none());
+            assert_eq!(
+                above.reason,
+                "unknown_single_candidate_below_floor_or_evidence"
+            );
+        }
+        // One recording is below the stronger model's minimum, whatever the policy says.
+        let strongest = pinned(
+            &one,
+            &LOOSE,
+            ReferenceScoring::StrongestIndependent,
+            Some(0.2),
+        );
+        assert!(strongest.suggested_profile.is_none());
+
+        let nobody = pinned(&[], &LOOSE, ReferenceScoring::Mean, Some(0.2));
+        assert!(nobody.suggested_profile.is_none());
+        assert!(nobody.candidates.is_empty());
+        assert_eq!(nobody.reason, "unknown_no_compatible_references");
+
+        // Manual comparison keeps measuring a lone candidate against -1.
+        let manual = suggest(&[1., 0.], "m", "1", "system", &one, &LOOSE).unwrap();
+        assert_eq!(manual.suggested_profile.as_deref(), Some("a"));
+        assert_eq!(manual.reason, "meets_explicit_policy");
+    }
+    #[test]
+    fn pinned_competitors_keep_the_margin_and_never_break_ties() {
+        // The same scores in another order must still tie exactly.
+        let vectors = [[1., 0.], [0.6, 0.8], [0.28, 0.96]];
+        let mut tied = vec![];
+        for (n, vector) in vectors.into_iter().enumerate() {
+            tied.push(reference("a", &format!("a{n}"), vector));
+            tied.push(reference("b", &format!("b{}", 2 - n), vector));
+        }
+        for scoring in [
+            ReferenceScoring::Mean,
+            ReferenceScoring::StrongestIndependent,
+        ] {
+            let decision = pinned(&tied, &LOOSE, scoring, Some(0.2));
+            assert!(decision.suggested_profile.is_none());
+            assert_eq!(decision.reason, "unknown_tied_candidates");
+        }
+
+        // The runner-up counts even below the evidence minimum, and the
+        // single-candidate floor plays no part.
+        let examples = [
+            reference("a", "first", [0.6, 0.8]),
+            reference("a", "second", [0.6, 0.8]),
+            reference("b", "first", [0.28, 0.96]),
+        ];
+        let mut policy = MatchPolicy {
+            minimum_examples: 2,
+            ..LOOSE
+        };
+        let decision = pinned(&examples, &policy, ReferenceScoring::Mean, Some(1.));
+        assert_eq!(decision.suggested_profile.as_deref(), Some("a"));
+        assert_eq!(decision.reason, "meets_explicit_policy");
+        let margin = decision.candidates[0].score - decision.candidates[1].score;
+        policy.minimum_margin = margin;
+        assert!(
+            pinned(&examples, &policy, ReferenceScoring::Mean, None)
+                .suggested_profile
+                .is_some()
+        );
+        policy.minimum_margin = margin.next_up();
+        assert!(
+            pinned(&examples, &policy, ReferenceScoring::Mean, None)
+                .suggested_profile
+                .is_none()
+        );
+    }
+    #[test]
+    fn single_candidate_floor_must_be_a_cosine_no_weaker_than_the_minimum() {
+        let valid = |floor| {
+            PinnedRules {
+                policy: &LOOSE,
+                scoring: ReferenceScoring::Mean,
+                single_candidate_minimum_score: floor,
+            }
+            .validate()
+            .is_ok()
+        };
+        for floor in [None, Some(0.2), Some(1.)] {
+            assert!(valid(floor), "{floor:?}");
+        }
+        for floor in [f64::NAN, f64::INFINITY, -1.1, 1.1, 0.2_f64.next_down()] {
+            assert!(!valid(Some(floor)), "{floor}");
+        }
     }
     #[test]
     fn invalid_vectors_are_rejected() {

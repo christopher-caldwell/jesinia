@@ -9,7 +9,7 @@ use crate::{
     },
     speakers::{EnrollmentCandidate, REDIMNET2_B2, SpeakerService, SuggestSpeakerInput},
 };
-use jesinia_domain::recognition::{MatchPolicy, ReferenceScoring};
+use jesinia_domain::recognition::{MatchPolicy, PinnedRules, ReferenceScoring};
 use std::collections::BTreeMap;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AnalysisModel {
@@ -28,6 +28,9 @@ pub struct RecognitionConfig {
     pub embedding: AnalysisModel,
     pub scoring: ReferenceScoring,
     pub policy: MatchPolicy,
+    /// Explicit floor for suggesting the only eligible person; absent abstains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_candidate_minimum_score: Option<f64>,
 }
 impl RecognitionConfig {
     pub const VERSION: u32 = 1;
@@ -55,7 +58,7 @@ impl RecognitionConfig {
                 self.embedding.id
             )));
         }
-        self.policy.validate()?;
+        self.rules().validate()?;
         if self.policy.minimum_examples < minimum_examples {
             return Err(ValidationError(format!(
                 "embedding model {} requires at least {minimum_examples} independent references",
@@ -63,6 +66,13 @@ impl RecognitionConfig {
             )));
         }
         Ok(())
+    }
+    pub(crate) fn rules(&self) -> PinnedRules<'_> {
+        PinnedRules {
+            policy: &self.policy,
+            scoring: self.scoring,
+            single_candidate_minimum_score: self.single_candidate_minimum_score,
+        }
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -747,7 +757,7 @@ impl MeetingAnalysisService {
                             policy: policy.clone(),
                         },
                         &model,
-                        plan.recognition.as_ref().map(|r| r.scoring),
+                        plan.recognition.as_ref(),
                         &id,
                     )
                     .await
