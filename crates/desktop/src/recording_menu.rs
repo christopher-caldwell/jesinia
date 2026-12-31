@@ -57,7 +57,13 @@ impl Workbench {
             .filter(|_| self.area == Area::Library && !self.recording_audio.is_open())?;
         let id = record.id.clone();
         let title = display::title(record);
-        let delete = quiet("context-delete-recording", "Delete recording…")
+        // With several rows selected, say that only this one is meant.
+        let label = if self.selection.is_empty() {
+            "Delete recording…"
+        } else {
+            "Delete this recording only…"
+        };
+        let delete = quiet("context-delete-recording", label)
             .accessibility_label(format!("Delete recording {title}…"))
             .track_focus(&menu.focus)
             .text_color(rgb(WARNING))

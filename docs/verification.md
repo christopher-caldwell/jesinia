@@ -1508,3 +1508,11 @@ Finder and the system clipboard were outside the test. The native Finder API que
 Automated, headless GPUI on disposable synthetic recordings: Escape and outside click dismiss the menu; right-clicking an unselected row reviews that row and leaves the open one selected; cancel and close delete nothing; protection blocks the review; protection added after a review stops its confirmation; opening another recording before the check returns leaves no panel; deleting the other row keeps the selection; deleting the open recording from Actions clears it.
 
 Not covered: a real right-click or Control-click, VoiceOver, the menu in the running app, and a hover of the update or quit reason on the two new controls. Closing without **Cancel review** leaves an unstarted saved review, as the existing panel does. The row menu needs a pointer; keyboard users have Actions.
+
+## Library multiple selection (12a, December 30, 2026)
+
+Command-click toggles a row, Shift-click selects the displayed range from the last plain or Command-clicked row, a plain click returns to one recording, and Escape or **Clear** ends the selection after any menu, dialog or panel above it has been dismissed. The list footer counts the selection at a fixed height. The reader is replaced by a list of the selected titles with start time and duration, so single-recording actions are not offered for a hidden or different set. The row menu names **this recording only**. Selection holds recording identities, drops rows that leave the list through filter, search, refresh or deletion, never adds new rows, and ends on opening a recording or changing area. There is no batch action yet.
+
+Automated, headless GPUI on synthetic recordings with repeated titles: toggle, both range directions, plain click, Escape order with the row menu and deletion panel, single deletion of one selected row, filter, search with no matches, added and reordered rows, Find, narrow and wide windows, and leaving the Library. The list was reordered and extended in memory; a real background refresh that reorders was not run.
+
+Not covered: the running app, a real pointer or keyboard, VoiceOver, and selection by keyboard alone.

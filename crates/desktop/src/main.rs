@@ -27,6 +27,7 @@ mod reader;
 mod recording_audio;
 mod recording_menu;
 mod retained_edits;
+mod selection;
 mod settings_view;
 mod shell;
 mod speaker_view;
@@ -179,6 +180,7 @@ struct Workbench {
     content_storage: storage::ContentStorage,
     recording_audio: recording_audio::View,
     recording_menu: Option<recording_menu::Menu>,
+    selection: selection::Selection,
     cleanup: Arc<jesinia_application::cleanup::CleanupService<SqliteStore, SqliteStore>>,
     cleanup_reviews: Vec<jesinia_application::cleanup::CleanupReview>,
     cleanup_selected: Option<jesinia_application::cleanup::CleanupReview>,
@@ -851,6 +853,7 @@ impl Workbench {
     fn begin_recording(&mut self, id: String, cx: &mut Context<Self>) {
         self.stop_playback(cx);
         self.conversation.reset_selection();
+        self.selection = Default::default();
         let seek = self.conversation.seek.clone();
         let _ = cx.update_window(self.main_window, |_, window, cx| {
             seek.update(cx, |seek, cx| seek.set_value(0., window, cx));
@@ -1023,6 +1026,8 @@ impl Render for Workbench {
                 });
         }
         self.read_meeting_update(cx);
+        // Rows that left the list, for any reason, leave the selection too.
+        self.prune_selection();
         let began = Instant::now();
         let width = window.viewport_size().width;
         self.short_window = window.viewport_size().height < px(SHORT_BELOW);
@@ -1138,6 +1143,7 @@ impl Render for Workbench {
                 if this.area == Area::Dictation {
                     this.dictation_search.focus_handle(cx).focus(window, cx);
                 } else if this.area == Area::Library
+                    && this.selection.is_empty()
                     && this
                         .detail
                         .as_ref()
@@ -1182,6 +1188,14 @@ impl Render for Workbench {
                     this.recording_shortcut = None;
                     this.held_modifier = None;
                     cx.notify();
+                    return;
+                }
+                if this.area == Area::Library
+                    && this.confirm_action.is_none()
+                    && !this.show_media_import
+                    && !this.show_import_path
+                    && this.clear_selection(cx)
+                {
                     return;
                 }
                 this.person_form = None;
@@ -2302,6 +2316,7 @@ fn prepare_desktop(
                             storage,
                             content_storage,
                             recording_menu: None,
+                            selection: Default::default(),
                             recording_audio: recording_audio::View::new(
                                 recording_audio,
                                 store.clone(),

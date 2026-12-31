@@ -954,15 +954,8 @@ impl Workbench {
     }
     fn recording_list(&self, single: bool, cx: &mut Context<Self>) -> Div {
         let collapsed = !single && self.library_drawer_collapsed;
-        let matching = |r: &&Recording| match self.library_filter {
-            LibraryFilter::All => true,
-            LibraryFilter::Meetings => {
-                r.source_kind == "meeting" && !jesinia_presentation::is_dictation(r)
-            }
-            LibraryFilter::Dictations => jesinia_presentation::is_dictation(r),
-            LibraryFilter::Media => r.source_kind != "meeting",
-        };
-        let visible = self.records.iter().filter(matching).collect::<Vec<_>>();
+        let visible = self.visible_recordings();
+        let selecting = !self.selection.is_empty();
         let mut filters = div().flex().flex_wrap().gap_0p5();
         for (i, (filter, label)) in [
             (LibraryFilter::All, "All"),
@@ -994,7 +987,11 @@ impl Workbench {
             .gap_1();
         for (index, recording) in visible.iter().enumerate() {
             let id = recording.id.clone();
-            let active = self.requested_recording.as_deref() == Some(id.as_str());
+            let active = if selecting {
+                self.selection.contains(&id)
+            } else {
+                self.requested_recording.as_deref() == Some(id.as_str())
+            };
             let title = display::title(recording);
             let glyph = match recording.source_kind.as_str() {
                 "meeting" if jesinia_presentation::is_dictation(recording) => "keyboard",
@@ -1003,7 +1000,11 @@ impl Workbench {
                 _ => "file",
             };
             let item = choice(format!("recording-{id}"), "", active)
-                .accessibility_label(title.clone())
+                .accessibility_label(if selecting && active {
+                    format!("{title}, selected")
+                } else {
+                    title.clone()
+                })
                 .w_full()
                 .when(collapsed, |item| {
                     item.h(px(32.))
@@ -1047,9 +1048,9 @@ impl Workbench {
                             ))),
                     )
                 })
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.open(id.clone(), window, cx)),
-                );
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    this.click_recording(id.clone(), event.modifiers(), window, cx);
+                }));
             let target = recording.id.clone();
             let selector = format!("recording-row:{target}");
             let row = div()
@@ -1169,25 +1170,25 @@ impl Workbench {
                 drawer.child(div().px_3().pb_3().child(filters))
             })
             .child(rows)
-            .when(!collapsed, |drawer| {
-                drawer.child(
-                    caption(format!(
-                        "{} {}",
-                        visible.len(),
-                        if visible.len() == 1 {
-                            "recording"
-                        } else {
-                            "recordings"
-                        }
-                    ))
-                    .px_4()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(rgb(BORDER)),
-                )
+            .when(!collapsed || selecting, |drawer| {
+                drawer.child(self.list_footer(visible.len(), collapsed, cx))
             })
     }
-    fn back_to_library(&self, label: &'static str, cx: &mut Context<Self>) -> Button {
+    /// The recordings the list shows, in the order it shows them.
+    pub(super) fn visible_recordings(&self) -> Vec<&Recording> {
+        self.records
+            .iter()
+            .filter(|r| match self.library_filter {
+                LibraryFilter::All => true,
+                LibraryFilter::Meetings => {
+                    r.source_kind == "meeting" && !jesinia_presentation::is_dictation(r)
+                }
+                LibraryFilter::Dictations => jesinia_presentation::is_dictation(r),
+                LibraryFilter::Media => r.source_kind != "meeting",
+            })
+            .collect()
+    }
+    pub(super) fn back_to_library(&self, label: &'static str, cx: &mut Context<Self>) -> Button {
         quiet("back-to-recordings", label)
             .accessibility_label("Back to Library")
             .on_click(cx.listener(|this, _, _, cx| {
@@ -1278,6 +1279,9 @@ impl Workbench {
                     cx.stop_propagation();
                 }
             }));
+        if !self.selection.is_empty() {
+            return self.selection_summary(back, cx);
+        }
         let Some(detail) = &self.detail else {
             let loading = self.requested_recording.is_some() && self.busy();
             return reader.items_center().justify_center().gap_3().p_8()

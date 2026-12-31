@@ -39,6 +39,7 @@ impl Workbench {
     }
     pub(super) fn navigate(&mut self, area: Area, cx: &mut Context<Self>) {
         self.recording_audio.close();
+        self.selection = Default::default();
         self.advance_navigation();
         self.cancel_example_jump();
         self.revealed_segment = None;
