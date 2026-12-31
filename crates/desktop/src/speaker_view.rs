@@ -614,6 +614,11 @@ impl Workbench {
                             .debug_selector(move || format!("evidence-limit-{index}"))
                     }),
             )
+            .child(
+                supporting(evidence.next_step())
+                    .whitespace_normal()
+                    .debug_selector(|| "evidence-next-step".into()),
+            )
             .child(self.verified_examples(cx));
         div()
             .flex()
