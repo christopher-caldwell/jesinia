@@ -333,14 +333,18 @@ fn field(input: &Entity<InputState>) -> Div {
 }
 /// Opens a native menu below a picker and reports a different choice.
 /// `options` returns each value with its label, and the selected position.
+/// Without a native menu the picker is disabled and says so.
 fn popup_menu<T: 'static>(
+    id: &'static str,
     picker: Button,
+    blocker: Option<Blocker>,
     cx: &Context<Workbench>,
     options: impl Fn(&Workbench, &App) -> (Vec<(T, String)>, Option<usize>) + 'static,
     choose: impl Fn(&mut Workbench, T, &mut Window, &mut Context<Workbench>) + 'static,
-) -> Button {
+) -> Stateful<Div> {
+    let blocker = availability::menu_blocker(cfg!(target_os = "macos"), blocker);
     #[cfg(target_os = "macos")]
-    {
+    let picker = {
         use gpui_base::ElementExt as _;
         use std::{cell::Cell, rc::Rc};
 
@@ -373,12 +377,10 @@ fn popup_menu<T: 'static>(
                 })
                 .detach();
             }))
-    }
+    };
     #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (cx, options, choose);
-        picker.disabled(true)
-    }
+    let _ = (cx, options, choose);
+    gated(id, picker, blocker)
 }
 enum WorkKind {
     Ordinary,

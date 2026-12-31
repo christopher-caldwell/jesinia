@@ -609,6 +609,47 @@ fn desktop_automatic_retention_upgrades_preview_only_then_enables_from_saved_pre
             .is_empty()
     });
     assert!(source.files[0].exists());
+    // The due check needs maintenance to report rules that expire. An empty
+    // report channel stands in for maintenance that hasn't run yet.
+    reveal(&mut visual, "run-auto-retention");
+    let (_silent, unreported) = tokio::sync::watch::channel(None);
+    let (report, status) = cx.update(|cx| {
+        workbench.update(cx, |this, cx| {
+            let view = &mut this.content_storage.view;
+            cx.notify();
+            (
+                std::mem::replace(&mut view.services.report, unreported),
+                view.automatic.clone().unwrap(),
+            )
+        })
+    });
+    hover_explains(
+        &mut visual,
+        "run-auto-retention",
+        "reason:MaintenancePending",
+    );
+    click(&mut visual, "run-auto-retention");
+    cx.update(|cx| {
+        workbench.update(cx, |this, cx| {
+            this.content_storage.view.automatic = Some(AutomaticRetentionStatus {
+                has_expiring_rules: false,
+                ..status.clone()
+            });
+            cx.notify();
+        })
+    });
+    hover_explains(&mut visual, "run-auto-retention", "reason:NoExpiringRules");
+    cx.update(|cx| {
+        workbench.update(cx, |this, cx| {
+            this.content_storage.view.services.report = report;
+            this.content_storage.view.automatic = Some(status);
+            cx.notify();
+        })
+    });
+    until(&cx, |_| {
+        cx.update(|cx| workbench.read(cx).automatic_retention_waker().is_some())
+    });
+    assert!(!shown(&mut visual, "blocked:run-auto-retention"));
     reveal(&mut visual, "disable-auto-retention");
     set_pending(&cx, &workbench, true);
     hover_explains(

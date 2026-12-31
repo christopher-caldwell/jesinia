@@ -1,5 +1,7 @@
 #[path = "availability_checks.rs"]
 pub(crate) mod availability_checks;
+#[path = "model_assistance_checks.rs"]
+mod model_assistance_checks;
 #[path = "reader_benchmark.rs"]
 mod reader_benchmark;
 #[path = "reader_checks.rs"]
@@ -2597,9 +2599,19 @@ fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_aft
     click(&mut visual, "confirm-recording-audio");
     wait();
     assert!(!meeting.files[0].exists());
+    until(&cx, |_| {
+        cx.update(|cx| {
+            view.read(cx)
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail.tracks[0].intentional_removal_plan_id().is_some())
+                && !view.read(cx).busy()
+        })
+    });
 
     press(&mut visual, "escape");
     assert!(!cx.update(|cx| view.read(cx).recording_audio.is_open()));
+    hover_explains(&mut visual, "play-conversation", "reason:AudioRemoved");
     cx.update(|cx| view.update(cx, |view, cx| view.navigate(Area::Dictation, cx)));
     until(&cx, |_| {
         cx.update(|cx| view.read(cx).dictations.len() == 1 && !view.read(cx).busy())

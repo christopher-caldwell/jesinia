@@ -845,7 +845,9 @@ impl Workbench {
                 )),
             )
             .child(popup_menu(
+                "import-file",
                 primary("import-file", "Import…"),
+                None,
                 cx,
                 |_, _| {
                     (
@@ -1359,8 +1361,10 @@ impl Workbench {
                     )
                     .when(!detail.segments.is_empty(), |row| {
                         row.child(popup_menu(
+                            "export-transcript",
                             quiet("export-transcript", "Export")
                                 .accessibility_label("Export current transcript"),
+                            None,
                             cx,
                             |_, _| {
                                 (
@@ -1451,12 +1455,8 @@ impl Workbench {
                 heading.child(feedback)
             });
         }
-        if detail.tracks.iter().any(|track| track.available)
-            && !detail
-                .tracks
-                .iter()
-                .any(|track| track.intentional_removal_plan_id().is_some())
-        {
+        // A text-only recording never had a conversation to play.
+        if !detail.tracks.is_empty() {
             heading = heading.child(self.conversation_bar(cx));
         }
         let mut tabs = div()

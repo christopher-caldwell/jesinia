@@ -1434,3 +1434,11 @@ Recording audio, deletion, processing scratch and content retention controls now
 Synthetic GPUI desktop tests hover, click and re-enable: the audio panel and deletion dialog while working, an open and a playback-blocked removal review, a scratch preview that is missing or busy, saved cleanup reviews, loading content settings, an invalid age, and pending preview, reset, save, enable, disable and paging. They check that blocked clicks change nothing and that bounds or sizes hold. Busy and pending states are set directly rather than caught mid-request, and the cleanup reviews are constructed with no files, so no scratch file is moved. An existing test still moves focus by keyboard to Save and applies it. The workspace suite passed 525 tests with 8 ignored with three test threads, and Clippy passed with warnings denied.
 
 Not exercised: the running app, a physical pointer or keyboard, VoiceOver, a real library or real audio.
+
+### Disabled controls, part 7d, December 30, 2026
+
+Local model, meeting assistance and native picker controls now explain themselves, which completes the [inventory](disabled-controls.md). Three behaviors changed. A recording with removed or missing audio now shows `Play conversation` disabled with the reason instead of hiding the bar. `Check due recordings` is disabled until maintenance reports expiring rules, where it previously did nothing. The microphone picker is disabled when no listed input has an identifier, where its menu would have been empty.
+
+Synthetic GPUI desktop tests hover, click and re-enable the model pickers and cards, assistance settings, title, notes and template buttons, conversation playback and the due check. Installed models, sharing, CLI compatibility, generation in progress, an unreported maintenance state and missing sources are set directly. Nothing is downloaded, sent or played, and the assistance generator is the offline test double. Removed audio comes from the real removal workflow on a synthetic recording. The workspace suite passed 529 tests with 8 ignored with three test threads, and Clippy passed with warnings denied.
+
+Not exercised: the running app, a physical pointer or keyboard, VoiceOver, the real native menus, real models or providers, or a platform other than macOS. The missing-menu reason is tested only as a function.

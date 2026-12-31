@@ -9,7 +9,7 @@ A disabled GPUI button ignores input, so a transparent layer above it receives t
 sizing and alignment on the wrapper that `gated` returns, not on the control. A disabled control
 is not a keyboard stop, so keyboard-only users do not see the hover text.
 
-## Migrated (parts 7a, 7b and 7c)
+## Migrated (parts 7a to 7d)
 
 | Where | Controls |
 |---|---|
@@ -24,7 +24,11 @@ is not a keyboard stop, so keyboard-only users do not see the hover text.
 | Confirmation dialog | The confirm button, for every action it confirms |
 | Recording audio and deletion | Protect, review, cancel, remove, resume, restore, refresh, delete transcript or recording, and the deletion review, confirm and cancel |
 | Processing scratch | Refresh usage, previews, save policy, review files, saved reviews, move to recovery, restore |
-| Content retention | Read and refresh saved settings, preview, use saved settings, save, enable and disable automatic deletion, first and next page |
+| Content retention | Read and refresh saved settings, preview, use saved settings, save, enable and disable automatic deletion, check due recordings, first and next page |
+| Local models | Meetings and dictation model pickers, download, use for speaker detection or voice matching, check, remove |
+| Meeting assistance | Turn off sharing, automatic titles and notes, provider and model pickers, test connection, allow sharing, generate title and notes, save template |
+| Conversation playback | Play conversation |
+| Every native pop-up picker | Explains a platform without a native menu |
 
 The application menu and native pop-up menus have no disabled items.
 
@@ -38,8 +42,9 @@ Handler refusals in this scope:
   doing nothing after a click.
 - Text input is still checked on click and answered with a message: clip times, a cluster split
   time, matching thresholds and an empty name.
-- Enrollment `Play clip`, `Play source` and the sliders only appear with available audio. The
-  conversation seek bar and `Play conversation` report a playback error if audio can't be read.
+- Enrollment `Play clip`, `Play source` and their sliders only appear with available audio.
+- `Play conversation` is disabled when audio was removed or no source is available, and the
+  seek bar is hidden. A recording that never had audio shows neither.
 
 Recording audio controls wait while the panel is working. Delete transcript and Delete
 recording also wait for an open removal review; a blocked review has no Cancel button, so the
@@ -56,19 +61,21 @@ Left as they were:
 - `Check due recordings` stays enabled. It does nothing until a maintenance report shows enabled,
   expiring rules.
 
-## Remaining
+## Exceptions
 
-Sites still using a bare `.disabled(...)` with no explanation.
+No bare `.disabled(...)` call is left outside `Gate` in `availability.rs`. These refusals stay
+without a tooltip:
 
-| Part | File | Controls | Current condition |
-|---|---|---|---|
-| 7d | `local_models.rs` | Model pickers; download, use for detection or matching, check, remove | busy, platform, no checked model |
-| 7d | `meeting_assistance.rs` | Sharing, automatic titles, provider and model pickers, test connection, allow sharing, generate title and notes, save template | settings busy, invalid draft, incompatible CLI, already generating, no transcript |
-| 7d | `main.rs` | Fallback picker without a native menu | always |
+| Refusal | Why |
+|---|---|
+| Handlers that ignore input while an update installs | The window shows only its progress message |
+| Handlers that ignore input while quit is confirmed or finishing, including interrupted-capture actions and transcription | Confirmation is a modal system prompt, and finishing replaces the window |
+| Interrupted-capture actions during discovery or recording | The actions are hidden |
+| A native menu with no options, or with no window to open from | Pickers that could be empty are disabled first; the rest always have an option |
+| Conversation playback of a damaged file, a source without a known duration, or more than 16 sources | Found only on playing, which reports an error |
+| `Preview by age`, clip times, split time, thresholds, names, shortcut entry | Checked on click and answered with a message |
+| Handlers that return early when nothing is open or selected | Their controls only exist with something open or selected |
 
-Also for 7d: a native pop-up picker with no options ignores the click (`popup_menu`), and a final
-audit of handlers that return early without a message.
+## Deferred to issue 8
 
-Part 8: Enable dictation with no chosen microphone still turns into an error after the click.
-Interrupted-capture actions are hidden, not disabled, during discovery or recording; their handler
-also refuses while quit is being confirmed.
+Enable dictation with no chosen microphone still turns into an error after the click.

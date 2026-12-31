@@ -42,6 +42,21 @@ enum Connection {
     Failed(String),
 }
 
+#[cfg(all(test, target_os = "macos"))]
+pub(super) enum ForcedState {
+    Settings { busy: bool },
+    Sharing(bool),
+    Cli { compatible: bool },
+    Generating(Option<String>),
+    Template { saving: bool },
+}
+
+fn settings_blocker(state: &MeetingAssistanceView) -> Option<Blocker> {
+    state
+        .settings_busy
+        .then_some(Blocker::AssistanceSettingsBusy)
+}
+
 fn route_label(route: &MeetingRoute) -> String {
     format!("{} · {}", route.provider, route.model_label())
 }
@@ -201,6 +216,36 @@ impl MeetingAssistanceView {
         self.history.as_ref().map(|(_, history)| history)
     }
 
+    /// Puts the view in states that otherwise need a running CLI. Nothing runs.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn force_state(&mut self, state: ForcedState) {
+        match state {
+            ForcedState::Settings { busy } => self.settings_busy = busy,
+            ForcedState::Sharing(authorized) => {
+                self.saved.authorized = authorized;
+                self.saved.route = authorized.then(|| MeetingRoute {
+                    provider: MeetingProvider::Claude,
+                    model: "saved-alias".into(),
+                });
+            }
+            ForcedState::Cli { compatible } => {
+                for provider in &mut self.providers {
+                    provider.compatible = compatible;
+                }
+            }
+            ForcedState::Generating(recording) => self.generating = recording,
+            ForcedState::Template { saving } => {
+                self.template_editor = Some(String::new());
+                self.template_saving = saving;
+            }
+        }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn model_input(&self) -> Entity<InputState> {
+        self.model.clone()
+    }
+
     pub fn change_recording(&mut self) {
         self.invalidate_notes_read();
         self.history = None;
@@ -309,17 +354,19 @@ impl Workbench {
                 None => "No meeting transcripts are sent".into(),
             }))
             .when(state.saved.authorized, |view| {
-                view.child(
-                    button("meeting-disable-sharing", "Turn off sharing")
-                        .disabled(state.settings_busy)
-                        .on_click(cx.listener(|this, _, _, cx| {
+                view.child(gated(
+                    "meeting-disable-sharing",
+                    button("meeting-disable-sharing", "Turn off sharing").on_click(cx.listener(
+                        |this, _, _, cx| {
                             let mut next = this.assistance.saved.clone();
                             next.authorized = false;
                             next.automatic_titles = false;
                             next.automatic_notes = false;
                             this.save_assistance(next, cx);
-                        })),
-                )
+                        },
+                    )),
+                    settings_blocker(state),
+                ))
             });
         let mut rows = vec![setting_row("Saved destination", None, value, stack)];
         if state.saved.authorized {
@@ -329,30 +376,37 @@ impl Workbench {
                 choice(id, if on { "On" } else { "Off" }, on)
                     .accessibility_label(format!("{name}, {}", if on { "on" } else { "off" }))
                     .border_color(rgb(BORDER))
-                    .disabled(state.settings_busy)
             };
             rows.push(setting_row(
                 "Automatic titles",
                 Some("After all planned sources and requested speaker analysis finish.".into()),
-                toggle("meeting-auto-title", "Automatic titles", titles).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        let mut next = this.assistance.saved.clone();
-                        next.automatic_titles = !next.automatic_titles;
-                        this.save_assistance(next, cx);
-                    },
-                )),
+                gated(
+                    "meeting-auto-title",
+                    toggle("meeting-auto-title", "Automatic titles", titles).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            let mut next = this.assistance.saved.clone();
+                            next.automatic_titles = !next.automatic_titles;
+                            this.save_assistance(next, cx);
+                        },
+                    )),
+                    settings_blocker(state),
+                ),
                 stack,
             ));
             rows.push(setting_row(
                 "Automatic notes",
                 None,
-                toggle("meeting-auto-notes", "Automatic notes", notes).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        let mut next = this.assistance.saved.clone();
-                        next.automatic_notes = !next.automatic_notes;
-                        this.save_assistance(next, cx);
-                    },
-                )),
+                gated(
+                    "meeting-auto-notes",
+                    toggle("meeting-auto-notes", "Automatic notes", notes).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            let mut next = this.assistance.saved.clone();
+                            next.automatic_notes = !next.automatic_notes;
+                            this.save_assistance(next, cx);
+                        },
+                    )),
+                    settings_blocker(state),
+                ),
                 stack,
             ));
         }
@@ -376,8 +430,9 @@ impl Workbench {
         let custom = shows_custom_model(state.custom_model, &draft.model, models);
 
         let provider = popup_menu(
-            picker("meeting-provider", "Provider", state.provider.label())
-                .disabled(state.settings_busy),
+            "meeting-provider",
+            picker("meeting-provider", "Provider", state.provider.label()),
+            settings_blocker(state),
             cx,
             |this, _| {
                 let items = MeetingProvider::ALL
@@ -407,7 +462,9 @@ impl Workbench {
             draft.model.clone()
         };
         let model = popup_menu(
-            picker("meeting-model-picker", "Model", model_value).disabled(state.settings_busy),
+            "meeting-model-picker",
+            picker("meeting-model-picker", "Model", model_value),
+            settings_blocker(state),
             cx,
             |this, cx| {
                 let state = &this.assistance;
@@ -449,6 +506,12 @@ impl Workbench {
         );
 
         let (status, color, detail) = connection_status(state.connection.as_ref(), &draft, cli);
+        let test_blocker =
+            settings_blocker(state).or_else(|| (!valid_draft).then_some(Blocker::InvalidModelName));
+        let share_blocker = test_blocker.or_else(|| {
+            cli.is_some_and(|cli| !cli.compatible)
+                .then_some(Blocker::CliUnavailable)
+        });
         let testing = matches!(state.connection, Some((_, Connection::Testing)));
         let test = div()
             .flex()
@@ -456,7 +519,8 @@ impl Workbench {
             .items_center()
             .gap_2()
             .child(status_tag(status, color))
-            .child(
+            .child(gated(
+                "meeting-test-connection",
                 button(
                     "meeting-test-connection",
                     if testing {
@@ -468,7 +532,6 @@ impl Workbench {
                     },
                 )
                 .accessibility_label("Test connection")
-                .disabled(!valid_draft || state.settings_busy)
                 .on_click(cx.listener(|this, _, _, cx| {
                     let route = this.assistance.route(cx);
                     let service = this.assistance.service.clone();
@@ -487,7 +550,8 @@ impl Workbench {
                         cx,
                     );
                 })),
-            );
+                test_blocker,
+            ));
 
         let mut rows = vec![
             setting_row("Provider", None, provider, stack),
@@ -536,14 +600,10 @@ impl Workbench {
                     .py_2()
                     .min_h(px(44.))
                     .child(pending)
-                    .child(
-                        primary("meeting-allow-sharing", "Allow sharing & save")
-                            .disabled(
-                                !valid_draft
-                                    || state.settings_busy
-                                    || cli.is_some_and(|cli| !cli.compatible),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
+                    .child(gated(
+                        "meeting-allow-sharing",
+                        primary("meeting-allow-sharing", "Allow sharing & save").on_click(
+                            cx.listener(|this, _, _, cx| {
                                 this.save_assistance(
                                     MeetingAssistancePreferences {
                                         authorized: true,
@@ -554,8 +614,10 @@ impl Workbench {
                                     },
                                     cx,
                                 );
-                            })),
-                    ),
+                            }),
+                        ),
+                        share_blocker,
+                    )),
             );
         }
         group(rows)
@@ -629,7 +691,16 @@ impl Workbench {
             let id = record.id.clone();
             let active = self.assistance.generating.as_ref() == Some(&id)
                 || self.assistance.automatic.contains(&id);
-            view = view.child(
+            let blocker = if active {
+                Some(Blocker::GeneratingHere)
+            } else {
+                self.assistance
+                    .generating
+                    .is_some()
+                    .then_some(Blocker::GeneratingElsewhere)
+            };
+            view = view.child(gated(
+                "generate-meeting-title",
                 quiet(
                     "generate-meeting-title",
                     if active {
@@ -640,11 +711,11 @@ impl Workbench {
                         "Generate title"
                     },
                 )
-                .disabled(active || self.assistance.generating.is_some())
                 .on_click(
                     cx.listener(move |this, _, _, cx| this.generate_meeting_title(id.clone(), cx)),
                 ),
-            );
+                blocker,
+            ));
         }
         view
     }
@@ -738,7 +809,18 @@ impl Workbench {
         let mut header = div().flex().flex_wrap().items_center().gap_2();
         if state.saved.authorized {
             let recording_id = id.clone();
-            header = header.child(
+            let blocker = if detail.segments.is_empty() {
+                Some(Blocker::NoTranscript)
+            } else if automatic || state.generating.as_ref() == Some(id) {
+                Some(Blocker::GeneratingHere)
+            } else {
+                state
+                    .generating
+                    .is_some()
+                    .then_some(Blocker::GeneratingElsewhere)
+            };
+            header = header.child(gated(
+                "generate-meeting-notes",
                 primary(
                     "generate-meeting-notes",
                     if automatic || state.generating.as_ref() == Some(id) {
@@ -749,11 +831,11 @@ impl Workbench {
                         "Generate notes"
                     },
                 )
-                .disabled(automatic || state.generating.is_some() || detail.segments.is_empty())
                 .on_click(
                     cx.listener(move |this, _, _, cx| this.start_notes(recording_id.clone(), cx)),
                 ),
-            );
+                blocker,
+            ));
         } else {
             header = header.child(
                 quiet("meeting-notes-privacy", "Set up meeting assistance").on_click(cx.listener(
@@ -853,10 +935,10 @@ impl Workbench {
                             .flex()
                             .flex_wrap()
                             .gap_2()
-                            .child(
-                                button("meeting-save-template", "Save template")
-                                    .disabled(state.template_saving)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                            .child(gated(
+                                "meeting-save-template",
+                                button("meeting-save-template", "Save template").on_click(
+                                    cx.listener(move |this, _, _, cx| {
                                         this.assistance.template_saving = true;
                                         let service = this.assistance.service.clone();
                                         let template = NotesTemplate {
@@ -888,8 +970,10 @@ impl Workbench {
                                             },
                                             cx,
                                         );
-                                    })),
-                            )
+                                    }),
+                                ),
+                                state.template_saving.then_some(Blocker::SavingTemplate),
+                            ))
                             .child(quiet("meeting-cancel-template", "Cancel").on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.assistance.template_editor = None;

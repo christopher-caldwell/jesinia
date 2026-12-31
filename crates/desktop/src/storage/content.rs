@@ -317,6 +317,24 @@ impl Workbench {
             .then_some(Blocker::ContentSettingsBusy)
     }
 
+    /// The check only runs once maintenance reports expiring rules.
+    fn due_check_blocker(&self) -> Option<Blocker> {
+        if self.automatic_retention_waker().is_some() {
+            return None;
+        }
+        let expiring = self
+            .content_storage
+            .view
+            .automatic
+            .as_ref()
+            .is_some_and(|status| status.has_expiring_rules);
+        Some(if expiring {
+            Blocker::MaintenancePending
+        } else {
+            Blocker::NoExpiringRules
+        })
+    }
+
     pub(crate) fn subscribe_content_fields(&mut self, cx: &mut Context<Self>) {
         let mut reports = self.content_storage.view.services.report.clone();
         cx.spawn(async move |view, cx| {
@@ -830,7 +848,7 @@ impl Workbench {
                         ),
                         self.content_request_blocker(),
                     ))
-                    .child(content_control(
+                    .child(gated(
                         "run-auto-retention",
                         quiet("run-auto-retention", "Check due recordings").on_click(cx.listener(
                             |this, _, _, cx| {
@@ -838,6 +856,7 @@ impl Workbench {
                                 cx.notify();
                             },
                         )),
+                        self.due_check_blocker(),
                     )),
             );
             if let Some(batch) = report.as_ref() {

@@ -450,7 +450,9 @@ impl Workbench {
             microphone_label.to_owned(),
         );
         let picker = popup_menu(
+            "microphone-picker",
             picker,
+            self.microphone_blocker(),
             cx,
             |this, _| {
                 let devices: Vec<_> = this
@@ -486,11 +488,7 @@ impl Workbench {
             .flex_wrap()
             .items_center()
             .gap_2()
-            .child(gated(
-                "microphone-picker",
-                picker,
-                self.microphone_blocker(),
-            ))
+            .child(picker)
             .child(gated(
                 "refresh-audio-devices",
                 quiet("refresh-audio-devices", "Refresh")
@@ -556,11 +554,13 @@ impl Workbench {
                 .unwrap_or("Backup unavailable")
         });
         let menu = popup_menu(
+            "backup-microphone-picker",
             picker(
                 "backup-microphone-picker",
                 "Backup microphone",
                 label.to_owned(),
             ),
+            self.backup_microphone_blocker(),
             cx,
             |this, _| {
                 let current = &this.audio_preferences.meeting_backup_microphone_uid;
@@ -583,11 +583,7 @@ impl Workbench {
         setting_row(
             "Backup microphone",
             Some("Used at the start of a meeting if the preferred input is unavailable or doesn’t start.".into()),
-            gated(
-                "backup-microphone-picker",
-                menu,
-                self.backup_microphone_blocker(),
-            ),
+            menu,
             stacked(self.group_width),
         )
     }

@@ -64,6 +64,17 @@ pub(super) enum Blocker {
     AudioReviewBlocked,
     ContentSettingsBusy,
     InvalidRetentionAge,
+    NoNativeMenu,
+    NoReadyModel,
+    AssistanceSettingsBusy,
+    InvalidModelName,
+    CliUnavailable,
+    GeneratingHere,
+    GeneratingElsewhere,
+    NoTranscript,
+    SavingTemplate,
+    NoExpiringRules,
+    MaintenancePending,
 }
 
 impl Blocker {
@@ -127,6 +138,19 @@ impl Blocker {
             Self::AudioReviewBlocked => "The blocked audio removal review is still shown.",
             Self::ContentSettingsBusy => "Content retention is finishing another request.",
             Self::InvalidRetentionAge => "A retention age isn’t a whole number from 1 to 3650.",
+            Self::NoNativeMenu => "Jesinia can’t open this menu on this platform.",
+            Self::NoReadyModel => "No dictation model is downloaded and checked.",
+            Self::AssistanceSettingsBusy => "Meeting assistance is saving or testing.",
+            Self::InvalidModelName => "The model name isn’t valid.",
+            Self::CliUnavailable => "This provider’s command-line tool can’t be used.",
+            Self::GeneratingHere => "A title or notes are being generated for this meeting.",
+            Self::GeneratingElsewhere => {
+                "A title or notes are being generated for another meeting."
+            }
+            Self::NoTranscript => "This meeting has no transcript.",
+            Self::SavingTemplate => "The template is being saved.",
+            Self::NoExpiringRules => "No saved rule removes anything over time.",
+            Self::MaintenancePending => "Automatic retention hasn’t caught up yet.",
         }
     }
 
@@ -186,7 +210,19 @@ impl Blocker {
             Self::CancellationPending => "Wait for processing to stop.",
             Self::StorageBusy => "Try again in a moment.",
             Self::StorageNotMeasured => "Choose Refresh storage usage first.",
-            Self::RecordingAudioBusy | Self::ContentSettingsBusy => "Wait for it to finish.",
+            Self::RecordingAudioBusy
+            | Self::ContentSettingsBusy
+            | Self::AssistanceSettingsBusy
+            | Self::GeneratingHere
+            | Self::GeneratingElsewhere
+            | Self::SavingTemplate => "Wait for it to finish.",
+            Self::NoNativeMenu => "Use Jesinia on a Mac.",
+            Self::NoReadyModel => "Download or check one below.",
+            Self::InvalidModelName => "Correct it, or leave it blank for the CLI default.",
+            Self::CliUnavailable => "Check the connection status, or choose another provider.",
+            Self::NoTranscript => "Transcribe the meeting first.",
+            Self::NoExpiringRules => "Save a rule that removes content by age or after success.",
+            Self::MaintenancePending => "Try again in a moment.",
             Self::AudioReviewOpen => "Cancel it or remove the audio first.",
             Self::AudioReviewBlocked => "Choose Refresh to close it.",
             Self::InvalidRetentionAge => {
@@ -197,6 +233,15 @@ impl Blocker {
 
     pub(super) fn explanation(self) -> String {
         format!("{} {}", self.reason(), self.remedy())
+    }
+}
+
+/// A native menu can't open without platform support, whatever else applies.
+pub(super) fn menu_blocker(native: bool, other: Option<Blocker>) -> Option<Blocker> {
+    if native {
+        other
+    } else {
+        Some(Blocker::NoNativeMenu)
     }
 }
 
@@ -344,9 +389,10 @@ impl Workbench {
 
     pub(super) fn microphone_blocker(&self) -> Option<Blocker> {
         self.backup_microphone_blocker().or_else(|| {
+            // The menu lists only inputs with an identifier.
             self.devices["devices"]
                 .as_array()
-                .is_none_or(Vec::is_empty)
+                .is_none_or(|devices| !devices.iter().any(|device| device["uid"].is_string()))
                 .then(|| {
                     if self.capture_setup.input_error.is_some() {
                         Blocker::MicrophoneCheckFailed
@@ -436,6 +482,24 @@ impl Workbench {
             Some(stop) => stop
                 .load(Ordering::SeqCst)
                 .then_some(Blocker::DictationStopping),
+        }
+    }
+
+    /// The cases where conversation playback is already known to be refused.
+    /// Damaged files and unknown durations are only found on playing.
+    pub(super) fn conversation_blocker(detail: &reader::Document) -> Option<Blocker> {
+        if detail
+            .tracks
+            .iter()
+            .any(|track| track.intentional_removal_plan_id().is_some())
+        {
+            Some(Blocker::AudioRemoved)
+        } else {
+            (!detail
+                .tracks
+                .iter()
+                .any(|track| track.available && !track.path.is_empty()))
+            .then_some(Blocker::AudioMissing)
         }
     }
 
@@ -660,6 +724,17 @@ mod tests {
     }
 
     #[test]
+    fn a_picker_without_a_native_menu_says_so_first() {
+        let busy = Some(Blocker::WorkInProgress);
+        assert_eq!(super::menu_blocker(true, None), None);
+        assert_eq!(super::menu_blocker(true, busy), busy);
+        assert_eq!(
+            super::menu_blocker(false, busy),
+            Some(Blocker::NoNativeMenu)
+        );
+    }
+
+    #[test]
     fn every_blocker_gives_a_reason_and_a_remedy() {
         use Blocker::*;
         for blocker in [
@@ -721,6 +796,17 @@ mod tests {
             AudioReviewBlocked,
             ContentSettingsBusy,
             InvalidRetentionAge,
+            NoNativeMenu,
+            NoReadyModel,
+            AssistanceSettingsBusy,
+            InvalidModelName,
+            CliUnavailable,
+            GeneratingHere,
+            GeneratingElsewhere,
+            NoTranscript,
+            SavingTemplate,
+            NoExpiringRules,
+            MaintenancePending,
         ] {
             assert!(blocker.reason().ends_with('.'), "{blocker:?}");
             assert!(blocker.remedy().ends_with('.'), "{blocker:?}");

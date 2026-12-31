@@ -230,28 +230,35 @@ impl Workbench {
             (Some(PlaybackMode::SingleSource), _) => "One source",
             _ => "",
         };
+        // Stopping is always possible.
+        let blocker = self
+            .detail
+            .as_ref()
+            .filter(|_| !running)
+            .and_then(Self::conversation_blocker);
         div()
             .flex()
             .items_center()
             .gap_2()
             .px_2()
             .bg(rgb(PANEL))
-            .child(
-                div().debug_selector(|| "play-conversation".into()).child(
-                    button(
-                        "play-conversation",
-                        if running { "Stop" } else { "Play conversation" },
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if running {
-                            this.stop_playback(cx);
-                        } else {
-                            this.play_recording(cx);
-                        }
-                    })),
-                ),
-            )
-            .when(duration > 0, |bar| {
+            .child(gated(
+                "play-conversation",
+                button(
+                    "play-conversation",
+                    if running { "Stop" } else { "Play conversation" },
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if running {
+                        this.stop_playback(cx);
+                    } else {
+                        this.play_recording(cx);
+                    }
+                })),
+                blocker,
+            ))
+            // Without readable audio there is nothing to seek.
+            .when(duration > 0 && blocker.is_none(), |bar| {
                 bar.child(caption(library::time_label(Some(shown))))
                     .child(
                         div()
