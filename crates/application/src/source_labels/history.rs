@@ -164,7 +164,8 @@ impl SourceLabelService {
         Ok(batches(&detail, &labeled, &profiles, track_id))
     }
 
-    /// Review undoing one batch against the records on screen.
+    /// Review undoing one batch of the selected original source, against the
+    /// records on screen.
     pub async fn review_undo_shown(
         &self,
         recording_id: &str,
@@ -175,7 +176,26 @@ impl SourceLabelService {
         let detail = self
             .shown_detail(recording_id, track_id, shown_evidence)
             .await?;
-        apply::undo_review(&detail, batch_id)
+        // Evidence is per source, so it says nothing about a batch elsewhere.
+        let not_here = || ReviewSourceLabelUndoError::NotFound(batch_id.into());
+        let track = detail
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id && track.recording_id == recording_id)
+            .filter(|track| track.kind != TrackKind::Playback)
+            .ok_or_else(not_here)?;
+        let review = apply::undo_review(&detail, batch_id)?;
+        let on_track = |turn: &LabeledTurn| {
+            detail.segments.iter().any(|segment| {
+                segment.id == turn.segment_id
+                    && segment.recording_id == recording_id
+                    && segment.track_id.as_ref() == Some(&track.id)
+            })
+        };
+        if !review.batch.turns.iter().all(on_track) {
+            return Err(not_here());
+        }
+        Ok(review)
     }
 
     async fn shown_detail(

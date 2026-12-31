@@ -239,6 +239,9 @@ are not changed.
 - The list and the review are refused if the retained records differ from those
   on screen (`batches` and `review_undo_shown` compare `source_evidence`), with
   **Reload recording**. The writer checks the review revision again.
+- A review is returned only when the selected original source exists and every
+  turn of the batch is Current on it. Evidence covers one source, so a batch of
+  another source, or one spread across sources, is not found.
 - Navigation, a tab change or a change to the records withdraws the review. Only
   one undo can be in flight; it completes if the reviewer moves on, without
   replacing the recording then on screen.

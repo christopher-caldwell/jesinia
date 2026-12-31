@@ -729,3 +729,87 @@ async fn a_group_labeled_turn_cannot_teach_a_voice() {
     }
     assert!(speaker.examples(None).await.unwrap().is_empty());
 }
+
+/// Move one turn to another source of the same recording.
+async fn move_turn(scene: &Scene, turn: usize, track: &str) {
+    sqlx::query("UPDATE segments SET data=json_set(data,'$.track_id',?2) WHERE id=?1")
+        .bind(scene.id(turn))
+        .bind(track)
+        .execute(&scene.library.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_undo_review_belongs_to_the_selected_source_only() {
+    let scene = Scene::new().await;
+    let first = scene.seed.track.clone();
+    let second = format!("{first}-second");
+    sqlx::query(
+        "INSERT INTO tracks(id,recording_id,data)
+         SELECT ?1,recording_id,json_set(data,'$.id',?1) FROM tracks WHERE id=?2",
+    )
+    .bind(&second)
+    .bind(&first)
+    .execute(&scene.library.pool)
+    .await
+    .unwrap();
+    move_turn(&scene, 3, &second).await;
+    move_turn(&scene, 4, &second).await;
+
+    let service = service(&scene.library);
+    let mut batches = Vec::new();
+    for track in [&first, &second] {
+        let mut request = scene.group_request("Synthetic room");
+        request.track_id = track.clone();
+        request.exceptions.clear();
+        let reviewed = scene.confirm(request).await;
+        batches.push(service.apply(reviewed).await.unwrap().batch_id);
+    }
+    let (first_batch, second_batch) = (batches[0].clone(), batches[1].clone());
+
+    let review = async |track: &str, batch: &str| {
+        let detail = scene
+            .library
+            .store
+            .detail(&scene.seed.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let evidence = source_evidence(&detail, track).unwrap();
+        service
+            .review_undo_shown(&scene.seed.id, track, batch, &evidence)
+            .await
+    };
+    let before = scene.saved().await;
+    let shown = scene.shown().await;
+
+    // One source's current evidence never reviews another source's batch.
+    for (track, batch) in [(&first, &second_batch), (&second, &first_batch)] {
+        assert!(matches!(
+            review(track, batch).await,
+            Err(ReviewSourceLabelUndoError::NotFound(_))
+        ));
+    }
+    assert!(matches!(
+        review("no-such-source", &first_batch).await,
+        Err(ReviewSourceLabelUndoError::NotFound(_))
+    ));
+    for (track, batch) in [(&first, &first_batch), (&second, &second_batch)] {
+        let review = review(track, batch).await.unwrap();
+        assert_eq!(&review.batch.batch_id, batch);
+    }
+
+    // A batch whose turns sit on two sources belongs to neither.
+    move_turn(&scene, 4, &first).await;
+    for track in [&first, &second] {
+        assert!(matches!(
+            review(track, &second_batch).await,
+            Err(ReviewSourceLabelUndoError::NotFound(_))
+        ));
+    }
+
+    let after = scene.saved().await;
+    assert_eq!((&after.0, after.1), (&before.0, 0), "nothing was written");
+    assert_eq!(scene.shown().await, shown);
+}
