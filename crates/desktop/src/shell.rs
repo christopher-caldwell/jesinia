@@ -735,6 +735,7 @@ impl Workbench {
         self.source_label.detail_changed(&d);
         self.voice_samples.detail_changed(&d);
         self.source_label_history.detail_changed(&d);
+        self.batch_naming.detail_changed(&d);
         self.detail = Some(d);
         self.reset_reader_rows(false);
         self.restore_reader_anchor(anchor, row);

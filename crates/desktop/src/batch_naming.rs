@@ -1,0 +1,405 @@
+//! Naming the picked segments as one person. Only segments the person picked are
+//! sent, as they were shown when the person was chosen. Each row's result is the
+//! shared naming note, so teaching is retried there without naming again.
+use super::*;
+use jesinia_domain::voice_samples::MIN_SAMPLE_MS;
+use std::{
+    collections::HashSet,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+/// A person chosen for the picks, not yet committed.
+struct Armed {
+    recording: String,
+    profile_id: String,
+    turns: Vec<ReviewedTurn>,
+}
+
+struct Running {
+    recording: String,
+    count: usize,
+    cancel: Arc<AtomicBool>,
+}
+
+/// What the last batch did, until the selection is left or cleared.
+struct Done {
+    recording: String,
+    /// Every row sent, so named ones stay in view with their results.
+    rows: HashSet<String>,
+    named: usize,
+    not_saved: usize,
+    not_attempted: usize,
+    /// Why nothing at all was saved.
+    refused: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct BatchNaming {
+    armed: Option<Armed>,
+    running: Option<Running>,
+    done: Option<Done>,
+    /// Why the chosen person was dropped.
+    dropped: bool,
+    /// Holds a committed batch before its first row.
+    #[cfg(test)]
+    pub(super) hold: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+/// One finished batch, with the recording as read afterwards.
+pub(super) struct FinishedBatch {
+    navigation: u64,
+    recording: String,
+    profile_id: String,
+    segments: Vec<String>,
+    result: Result<AssignAndTeachBatchResult, String>,
+    detail: Result<reader::Document, String>,
+}
+
+impl BatchNaming {
+    /// The rows the last batch sent from this recording.
+    pub(super) fn rows(&self, recording: &str) -> Option<&HashSet<String>> {
+        self.done
+            .as_ref()
+            .filter(|done| done.recording == recording)
+            .map(|done| &done.rows)
+    }
+
+    /// The picks changed, so the chosen person no longer covers them.
+    pub(super) fn disarm(&mut self) {
+        self.armed = None;
+        self.dropped = false;
+    }
+
+    /// The selection was opened, left or cleared.
+    pub(super) fn reset(&mut self) {
+        self.disarm();
+        self.done = None;
+    }
+
+    /// A reload that changed a pick drops the chosen person, so nothing is
+    /// named that wasn't shown.
+    pub(super) fn detail_changed(&mut self, detail: &RecordingDetail) {
+        let changed = self.armed.as_ref().is_some_and(|armed| {
+            armed.recording == detail.recording.id
+                && armed
+                    .turns
+                    .iter()
+                    .any(|turn| detail.reviewed_turn(turn.segment_id()).as_ref() != Some(turn))
+        });
+        if changed {
+            self.armed = None;
+            self.dropped = true;
+        }
+    }
+}
+
+impl Workbench {
+    /// Chooses the person and keeps the picked turns as this frame shows them.
+    fn arm_batch(&mut self, seen: u64, profile_id: String, cx: &mut Context<Self>) {
+        // A reload since the frame was drawn: let the person look again.
+        if seen != self.meeting_work.reader_revision {
+            cx.notify();
+            return;
+        }
+        let Some(selected) = self.selected_segments() else {
+            return;
+        };
+        let Some(detail) = &self.detail else {
+            return;
+        };
+        let turns = detail
+            .segments
+            .iter()
+            .filter(|segment| selected.contains(&segment.id))
+            .filter_map(|segment| detail.reviewed_turn(&segment.id))
+            .collect();
+        self.batch_naming.armed = Some(Armed {
+            recording: detail.recording.id.clone(),
+            profile_id,
+            turns,
+        });
+        self.batch_naming.dropped = false;
+        cx.notify();
+    }
+
+    fn commit_batch(&mut self, cx: &mut Context<Self>) {
+        if self.busy_blocker().is_some() || self.batch_naming.running.is_some() {
+            return;
+        }
+        let Some(Armed {
+            recording,
+            profile_id,
+            turns,
+        }) = self.batch_naming.armed.take()
+        else {
+            return;
+        };
+        let segments: Vec<String> = turns.iter().map(|t| t.segment_id().to_owned()).collect();
+        for segment in &segments {
+            self.naming.forget(&recording, segment);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.batch_naming.done = None;
+        self.batch_naming.running = Some(Running {
+            recording: recording.clone(),
+            count: segments.len(),
+            cancel: cancel.clone(),
+        });
+        let navigation = self.navigation_generation;
+        let speakers = self.speakers.clone();
+        let library = self.library.clone();
+        #[cfg(test)]
+        let hold = self.batch_naming.hold.clone();
+        self.task(
+            "Naming the selected segments",
+            async move {
+                #[cfg(test)]
+                if let Some(hold) = hold {
+                    let _released = hold.acquire().await;
+                }
+                let result = speakers
+                    .assign_and_teach_batch(AssignAndTeachBatchInput {
+                        turns,
+                        profile_id: profile_id.clone(),
+                        confirmed: true,
+                        cancel,
+                    })
+                    .await
+                    .map_err(|error| error.to_string());
+                let detail = library
+                    .show(&recording)
+                    .await
+                    .map(reader::Document::new)
+                    .map_err(|error| error.to_string());
+                Ok(Update::BatchNamed(Box::new(FinishedBatch {
+                    navigation,
+                    recording,
+                    profile_id,
+                    segments,
+                    result,
+                    detail,
+                })))
+            },
+            cx,
+        );
+    }
+
+    /// The segment already started finishes; later ones are left alone.
+    fn cancel_batch(&mut self, cx: &mut Context<Self>) {
+        if let Some(running) = &self.batch_naming.running {
+            running.cancel.store(true, Ordering::SeqCst);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn receive_batch(&mut self, finished: FinishedBatch, cx: &mut Context<Self>) {
+        let FinishedBatch {
+            navigation,
+            recording,
+            profile_id,
+            segments,
+            result,
+            detail,
+        } = finished;
+        self.batch_naming.running = None;
+        let anchor = self.review_anchor();
+        let mut done = Done {
+            recording: recording.clone(),
+            rows: segments.into_iter().collect(),
+            named: 0,
+            not_saved: 0,
+            not_attempted: 0,
+            refused: None,
+        };
+        let mut named = vec![];
+        match result {
+            Ok(result) => {
+                for row in result.rows {
+                    let outcome = match row.outcome {
+                        BatchTurnOutcome::Named(result) => {
+                            done.named += 1;
+                            named.push(row.segment_id.clone());
+                            Ok(*result)
+                        }
+                        BatchTurnOutcome::NotSaved(error) => {
+                            done.not_saved += 1;
+                            Err(error.to_string())
+                        }
+                        BatchTurnOutcome::NotAttempted => {
+                            done.not_attempted += 1;
+                            Err("Stopped before this segment was started.".into())
+                        }
+                    };
+                    self.receive_naming(&recording, &row.segment_id, profile_id.clone(), outcome);
+                }
+            }
+            Err(error) => done.refused = Some(error),
+        }
+        // Only saved names leave the selection; the rest can be tried again.
+        self.deselect_segments(&recording, &named);
+        self.batch_naming.done = Some(done);
+        match detail {
+            Ok(detail) if self.navigation_generation == navigation => {
+                self.receive_detail(detail);
+                self.refresh_transcript_review(&recording, cx);
+            }
+            Ok(_) if self.requested_recording.as_ref() == Some(&recording) => {
+                self.meeting_recording_changed(recording, cx);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                self.refresh_review_rows(anchor);
+                self.report_failure(error, "Reopen the recording to see what was saved.");
+            }
+        }
+        if !named.is_empty() {
+            self.speaker_evidence_changed(cx);
+        }
+    }
+
+    /// Said on a picked row before anything is named.
+    pub(super) fn short_turn_label(
+        &self,
+        segment: &TranscriptSegment,
+        index: usize,
+    ) -> Option<Div> {
+        let (start, end) = segment.start_ms.zip(segment.end_ms)?;
+        (end - start < MIN_SAMPLE_MS).then(|| {
+            div()
+                .debug_selector(move || format!("review-short-{index}"))
+                .child(caption(format!(
+                    "{} Naming it won't teach a voice.",
+                    TeachingSkip::TooShort.explanation()
+                )))
+        })
+    }
+
+    fn batch_summary(&self, done: &Done) -> String {
+        if let Some(error) = &done.refused {
+            return format!("Nothing was saved: {error}");
+        }
+        let mut parts = vec![format!("{} named", done.named)];
+        // Read from the rows, so a retry is counted.
+        let (taught, skipped, unfinished) = self
+            .naming
+            .teaching_counts(&done.recording, done.rows.iter());
+        for (count, what) in [
+            (taught, "with a voice example"),
+            (skipped, "not taught"),
+            (unfinished, "with teaching to retry"),
+            (done.not_saved, "not saved"),
+            (done.not_attempted, "not attempted"),
+        ] {
+            if count > 0 {
+                parts.push(format!("{count} {what}"));
+            }
+        }
+        let mut summary = parts.join(" · ");
+        if done.not_saved + done.not_attempted > 0 {
+            summary.push_str(". Segments not saved are still selected.");
+        }
+        summary
+    }
+
+    /// Progress, the choice of person and the last result for the picks.
+    pub(super) fn batch_panel(&self, recording: &str, cx: &mut Context<Self>) -> Stateful<Div> {
+        let batch = &self.batch_naming;
+        let mut panel = div()
+            .id("batch-naming")
+            .flex_shrink_0()
+            .max_h(px(200.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_5();
+        if let Some(running) = &batch.running {
+            if running.recording != recording {
+                return panel;
+            }
+            let stopping = running.cancel.load(Ordering::SeqCst);
+            return panel.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(caption(if stopping {
+                        "Stopping after the segment in progress…".into()
+                    } else {
+                        format!("Naming {} selected…", running.count)
+                    }))
+                    .child(gated(
+                        "batch-cancel",
+                        button("batch-cancel", "Stop")
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_batch(cx))),
+                        None,
+                    )),
+            );
+        }
+        if let Some(done) = batch.done.as_ref().filter(|d| d.recording == recording) {
+            panel = panel.child(
+                div()
+                    .debug_selector(|| "batch-summary".into())
+                    .child(caption(self.batch_summary(done)).whitespace_normal()),
+            );
+        }
+        let count = self.selected_segments().map_or(0, HashSet::len);
+        if !self.speaker_review.selected_only || count == 0 {
+            return panel;
+        }
+        let armed = batch.armed.as_ref().filter(|a| a.recording == recording);
+        let seen = self.meeting_work.reader_revision;
+        let noun = if count == 1 { "segment" } else { "segments" };
+        panel = panel.child(
+            div().debug_selector(|| "batch-disclosure".into()).child(
+                caption(format!(
+                    "Choose one person for the {count} selected {noun}. Each is named and, \
+                         where the audio is clear enough, teaches their voice. Nothing else is \
+                         named."
+                ))
+                .whitespace_normal(),
+            ),
+        );
+        if batch.dropped {
+            panel = panel.child(caption(
+                "A selected segment changed. Look again, then choose the person.",
+            ));
+        }
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(self.profiles.iter().map(|profile| {
+                    let id = format!("batch-person-{}", profile.id);
+                    let profile_id = profile.id.clone();
+                    let chosen = armed.is_some_and(|armed| armed.profile_id == profile.id);
+                    gated(
+                        id.clone(),
+                        choice(id, profile.name.clone(), chosen).on_click(cx.listener(
+                            move |this, _, _, cx| this.arm_batch(seen, profile_id.clone(), cx),
+                        )),
+                        self.busy_blocker(),
+                    )
+                })),
+        );
+        let Some((armed, person)) = armed.and_then(|armed| {
+            let person = self.profiles.iter().find(|p| p.id == armed.profile_id)?;
+            Some((armed, person))
+        }) else {
+            return panel;
+        };
+        panel.child(
+            div().flex().child(gated(
+                "batch-commit",
+                primary(
+                    "batch-commit",
+                    format!("Name {} {noun} as {}", armed.turns.len(), person.name),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.commit_batch(cx))),
+                self.busy_blocker(),
+            )),
+        )
+    }
+}
