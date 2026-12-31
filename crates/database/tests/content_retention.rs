@@ -214,7 +214,7 @@ async fn populated_schema_13_changes_only_through_explicit_additive_migration() 
             }
         );
         let verified = jesinia_database::verify(&path).await.unwrap();
-        assert_eq!(verified["schema_version"], 29);
+        assert_eq!(verified["schema_version"], 31);
         assert_eq!(verified["integrity"], "ok");
         pool.close().await;
     }

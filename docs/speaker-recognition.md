@@ -45,6 +45,10 @@ Every embedding, from the first, must carry the vector space and revision that t
 
 Each comparison carries an evidence ID that stays the same for the same audio interval and voice model, plus a fingerprint of that model's verified clips. Cancelling returns no rows. If the transcript, corrections, speaker detection, verified clips or model change during the pass, it fails and must be run again. A single clip that can't be embedded is skipped; if none can be, the pass fails.
 
+`RematchHistoryService::save` keeps a completed pass. In one SQLite write transaction it checks that the transcript, decisions, speaker detection, suggestions and verified clips still match what the pass read, and that no other pass was saved since it began. It also checks the voice model and audio files first. A refused save leaves earlier results as they were. Saving the same pass again returns the stored copy; each new run is kept. A save changes no transcript, decision, suggestion or verified clip.
+
+A saved pass holds one outcome for each segment: confirmed, suggested, unresolved or skipped, with evidence and scores but no voice vectors or transcript text. Counts are by segment and person. A suggestion is new when the previous saved pass did not suggest that person for that segment, so reprocessed segments count as new. `load` returns the latest and previous passes. Removing a person clears their name from saved passes. Deleting a transcript or recording removes its history.
+
 Short turns are not yet joined. Speech leaking from a source that has no timing or speaker detection can't be noticed.
 
 ## ReDimNet2 pilot

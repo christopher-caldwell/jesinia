@@ -3559,6 +3559,7 @@ fn rematch_service(f: &Fixture, voices: Arc<Voices>) -> RematchService {
         Arc::new(jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(&db)),
         f.store.clone(),
         Arc::new(LocalAudioIdentity),
+        f.store.clone(),
     )
 }
 fn rematch_speakers(f: &Fixture) -> SpeakerService {
@@ -3997,4 +3998,162 @@ fn rematch_accepts_only_the_identity_each_runtime_model_reports() {
         Some((REDIMNET2_B2, "1:onnx-cpu:waveform16k-v1".to_string()))
     );
     assert_eq!(embedding_identity("embed", "1"), None);
+}
+
+fn rematch_history(f: &Fixture) -> RematchHistoryService {
+    let db = f.tmp.path().join("db");
+    RematchHistoryService::new(
+        f.store.clone(),
+        f.models.clone(),
+        Arc::new(jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(&db)),
+        f.store.clone(),
+        Arc::new(LocalAudioIdentity),
+    )
+}
+/// A turn chosen by a person, one to compare and one too short.
+async fn rematch_history_fixture() -> (Fixture, Arc<Voices>) {
+    let f = rematch_fixture(
+        false,
+        &[
+            ("chosen", "system", 0, 4000),
+            ("turn", "system", 5000, 9000),
+            ("short", "system", 10_000, 11_000),
+        ],
+    )
+    .await;
+    detected(&f, "system", &[(0, 11_000, "anonymous-0")]).await;
+    rematch_speakers(&f)
+        .correct(CorrectSegmentInput {
+            segment_id: "chosen".into(),
+            profile_id: Some("fixture-person".into()),
+            text: None,
+            action: "assign".into(),
+        })
+        .await
+        .unwrap();
+    let voices = Arc::new(Voices::default());
+    voices
+        .vectors
+        .lock()
+        .unwrap()
+        .insert(("system".into(), 5000), NEAR_PERSON);
+    (f, voices)
+}
+async fn rematch_once(f: &Fixture, voices: &Arc<Voices>) -> RematchReport {
+    rematch_service(f, voices.clone())
+        .rematch(rematch_input(&Default::default()))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn rematch_history_keeps_two_passes_across_reopen_and_saves_a_retry_once() {
+    let (f, voices) = rematch_history_fixture().await;
+    let history = rematch_history(&f);
+    let first = rematch_once(&f, &voices).await;
+    let saved_first = history.save(&first).await.unwrap();
+    let counts = saved_first.counts();
+    assert_eq!(
+        (counts.segments, counts.confirmed, counts.compared),
+        (3, 1, 1)
+    );
+    assert_eq!(
+        (counts.suggested, counts.unresolved, counts.skipped),
+        (0, 1, 1)
+    );
+
+    verified(&f, "later", "r0", "r0-system", "system").await;
+    let second = rematch_once(&f, &voices).await;
+    let before = retained(&f).await;
+    let saved = history.save(&second).await.unwrap();
+    assert_eq!(history.save(&second).await.unwrap(), saved);
+    assert_eq!(history.save(&first).await.unwrap(), saved_first);
+    let counts = saved.counts();
+    assert_eq!((counts.suggested, counts.newly_suggested), (1, 1));
+    assert_eq!(
+        counts.profiles,
+        vec![RematchProfileCounts {
+            profile_id: Some("fixture-person".into()),
+            confirmed: 1,
+            suggested: 1,
+            newly_suggested: 1,
+        }]
+    );
+
+    // A deliberate later run is kept, and its suggestion is no longer new.
+    let third = rematch_once(&f, &voices).await;
+    assert_ne!(third.pass_id, second.pass_id);
+    let saved_third = history.save(&third).await.unwrap();
+    let counts = saved_third.counts();
+    assert_eq!((counts.suggested, counts.newly_suggested), (1, 0));
+    assert_eq!(retained(&f).await, before);
+
+    let reopened = Arc::new(SqliteStore::new(
+        open_existing(&f.tmp.path().join("db")).await.unwrap(),
+    ));
+    let passes = reopened.latest_rematch_passes("r").await.unwrap();
+    assert_eq!(passes, vec![saved_third, saved]);
+    assert_eq!(
+        reopened.rematch_pass(&first.pass_id).await.unwrap(),
+        Some(saved_first)
+    );
+
+    // Removing the person clears the name without losing the counts.
+    f.store.delete_profile("fixture-person").await.unwrap();
+    let latest = history.load("r").await.unwrap().latest.unwrap();
+    assert!(latest.outcomes.iter().all(|o| o.profile_id.is_none()));
+    assert_eq!(latest.counts().suggested, 1);
+}
+
+#[tokio::test]
+async fn rematch_history_refuses_stale_passes_and_keeps_the_previous_result() {
+    let (f, voices) = rematch_history_fixture().await;
+    let history = rematch_history(&f);
+    let kept = history
+        .save(&rematch_once(&f, &voices).await)
+        .await
+        .unwrap();
+
+    // Two passes start from the same history; only the first to save wins.
+    let older = rematch_once(&f, &voices).await;
+    let newer = rematch_once(&f, &voices).await;
+    let newer = history.save(&newer).await.unwrap();
+    assert_eq!(history.save(&older).await.unwrap_err().kind(), "conflict");
+
+    // Evidence that changes after a pass makes it unsaveable.
+    let outdated = rematch_once(&f, &voices).await;
+    verified(&f, "later", "r0", "r0-system", "system").await;
+    assert_eq!(
+        history.save(&outdated).await.unwrap_err().kind(),
+        "conflict"
+    );
+
+    // A changed voice model does too.
+    let outdated = rematch_once(&f, &voices).await;
+    *f.models.revision.lock().unwrap() = "2".into();
+    assert_eq!(
+        history.save(&outdated).await.unwrap_err().kind(),
+        "conflict"
+    );
+    *f.models.revision.lock().unwrap() = "1".into();
+
+    // A failed pass yields nothing to save.
+    voices.vectors.lock().unwrap().clear();
+    assert!(
+        rematch_service(&f, voices.clone())
+            .rematch(rematch_input(&Default::default()))
+            .await
+            .is_err()
+    );
+
+    let loaded = history.load("r").await.unwrap();
+    assert_eq!(loaded.latest, Some(newer));
+    assert_eq!(loaded.previous, Some(kept));
+    assert!(
+        f.store
+            .rematch_pass(&older.pass_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

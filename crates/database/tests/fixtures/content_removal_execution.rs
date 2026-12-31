@@ -848,6 +848,32 @@ async fn media_producer_and_preparation_exclude_each_other_across_disconnect_and
     assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
 }
 
+/// One pass and one outcome, as a saved history would leave them.
+async fn seed_rematch_history(library: &Library, recording_id: &str) {
+    sqlx::query("INSERT INTO rematch_passes(id,recording_id,data) VALUES('pass-'||?1,?1,'{}')")
+        .bind(recording_id)
+        .execute(&library.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO rematch_outcomes(pass_id,ordinal,segment_id,data) VALUES('pass-'||?1,0,'s','{}')",
+    )
+    .bind(recording_id)
+    .execute(&library.pool)
+    .await
+    .unwrap();
+}
+async fn rematch_history_rows(library: &Library, recording_id: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM rematch_passes WHERE recording_id=?1)
+              + (SELECT count(*) FROM rematch_outcomes WHERE pass_id='pass-'||?1)",
+    )
+    .bind(recording_id)
+    .fetch_one(&library.pool)
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn delete_transcript_native_settles_both_modes_and_replays_after_reopen() {
     use jesinia_application::dictation::{DictationQueries, DictationReceipt, DictationWrites};
@@ -862,6 +888,9 @@ async fn delete_transcript_native_settles_both_modes_and_replays_after_reopen() 
         .await;
     captured_sidecars(&library, &a, A);
     captured_sidecars(&library, &b, B);
+    for seed in [&a, &b] {
+        seed_rematch_history(&library, &seed.id).await;
+    }
     gate(&library).await;
     sqlx::query("UPDATE recordings SET source_kind='dictation', metadata=json_set(metadata,'$.capture_mode','dictation') WHERE id=?1")
         .bind(&b.id).execute(&library.pool).await.unwrap();
@@ -909,6 +938,7 @@ async fn delete_transcript_native_settles_both_modes_and_replays_after_reopen() 
         assert!(detail.segments.is_empty());
         assert!(detail.runs.is_empty());
         assert!(detail.tracks[0].available);
+        assert_eq!(rematch_history_rows(&library, &seed.id).await, 0);
         assert!(
             library
                 .store
@@ -1195,6 +1225,9 @@ async fn delete_recording_resumes_and_keeps_only_minimal_receipt_after_reopen() 
     let unrelated = library.seed(B, None, &["unrelated retained marker"]).await;
     captured_sidecars(&library, &deleted, A);
     captured_sidecars(&library, &unrelated, B);
+    for seed in [&deleted, &unrelated] {
+        seed_rematch_history(&library, &seed.id).await;
+    }
     gate(&library).await;
     let independent_profile = SpeakerProfile {
         id: Uuid::new_v4().to_string(),
@@ -1258,6 +1291,8 @@ async fn delete_recording_resumes_and_keeps_only_minimal_receipt_after_reopen() 
             .iter()
             .any(|profile| profile.id == independent_profile.id)
     );
+    assert_eq!(rematch_history_rows(&library, &deleted.id).await, 0);
+    assert_eq!(rematch_history_rows(&library, &unrelated.id).await, 2);
     assert!(unrelated.path.exists());
     assert!(unrelated.path.with_file_name("transcript.json").exists());
     assert!(

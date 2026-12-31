@@ -5,6 +5,8 @@ use jesinia_application::speakers::{
     ReviewedCorrectionStore, SpeakerQueries, SpeakerSuggestion, SpeakerWrites,
     SuggestionDecisionStore, SuggestionResolution, VoiceExampleCount,
 };
+mod rematch;
+
 #[async_trait]
 impl SpeakerQueries for SqliteStore {
     async fn suggestion(&self, id: &str) -> Result<Option<SpeakerSuggestion>, PersistenceError> {

@@ -2,6 +2,7 @@
 //! first meeting. Automatic recognition and the typed-policy comparison are
 //! separate paths with their own rules.
 use super::*;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The vector space of both speakrs builds. Their revisions stay apart.
@@ -38,7 +39,8 @@ pub struct ReviewCandidate<'a> {
     pub vector: &'a [f32],
 }
 /// Why no name is offered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ReviewUnresolved {
     /// This voice model has no review rules.
     UnsupportedModel,
