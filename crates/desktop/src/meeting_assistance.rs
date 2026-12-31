@@ -253,6 +253,10 @@ impl MeetingAssistanceView {
         self.revision = None;
         self.template_editor = None;
     }
+
+    pub fn editing_template(&self) -> bool {
+        self.template_editor.is_some()
+    }
 }
 
 impl Workbench {

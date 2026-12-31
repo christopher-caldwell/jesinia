@@ -40,6 +40,8 @@ impl Workbench {
     pub(super) fn navigate(&mut self, area: Area, cx: &mut Context<Self>) {
         self.recording_audio.close();
         self.advance_navigation();
+        self.cancel_example_jump();
+        self.revealed_segment = None;
         self.dismiss_transcript_overlay();
         if matches!(self.confirm_action, Some(ConfirmAction::TeachVoice(_))) {
             self.confirm_action = None;
@@ -535,8 +537,8 @@ impl Workbench {
                     .map(|person| person.name.as_str())
                     .unwrap_or("the assigned speaker");
                 format!(
-                    "Listen to this {:.1}-second clip. Save it only if you hear {name} speaking alone.",
-                    input.clip.interval.duration_ms as f64 / 1000.
+                    "Listen to this {} clip. Save it only if you hear {name} speaking alone.",
+                    clock::format(input.clip.interval.duration_ms)
                 )
             }
             None => String::new(),
@@ -653,7 +655,7 @@ impl Workbench {
                                     "Deleting local voice profile",
                                     async move {
                                         service.delete(&id).await?;
-                                        Ok(Update::Profiles(service.profiles().await?))
+                                        Ok(Update::PeopleChanged(None, service.profiles().await?))
                                     },
                                     cx,
                                 );
@@ -664,10 +666,7 @@ impl Workbench {
                                     "Removing voice example",
                                     async move {
                                         service.remove_example(&id).await?;
-                                        Ok(Update::Examples(
-                                            profile.clone(),
-                                            service.examples(Some(&profile)).await?,
-                                        ))
+                                        Ok(Update::ExamplesChanged(profile))
                                     },
                                     cx,
                                 );
