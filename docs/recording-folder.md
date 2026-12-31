@@ -1,6 +1,6 @@
 # Recording folder
 
-**Show in Finder** and **Copy Path** will point an agent or a person at one recording's folder. So far there is a read-only resolver (issue 10a), removal coverage for a transcript snapshot (10c) and the publication adapter and explicit preparation service (10d1–2). The app and CLI have no entry point for this service yet.
+**Show in Finder** and **Copy Path** will point an agent or a person at one recording's folder. So far there is a read-only resolver (issue 10a), removal coverage for a transcript snapshot (10c) and the publication adapter and explicit preparation service (10d1–2). The desktop exposes it through the Library recording’s Actions row (10e).
 
 ## Resolver
 
@@ -85,6 +85,10 @@ The generated file contains the versioned ownership header, a notice that the fi
 
 With no Current or no readable text, the action returns the checked folder and an explicit status. It publishes only the ownership header and a status record, replacing any older generated transcript without exposing its text. If that replacement cannot be made safely, preparation fails. A transcript removal that erased the native identity sidecar still makes the folder unavailable.
 
-## Actions (10e)
+## Library actions
 
-Label the result as a point-in-time snapshot, or report the folder-only result when there is no readable Current. Replace standalone **Copy transcript** once both actions are wired, and keep **Export**. Use the resolver’s reason when a folder is unavailable, including the missing native identity after transcript deletion. The existing importer and native recovery inspection continue to read their original sidecars.
+**Show in Finder** and **Copy Path** lead the horizontal Actions row. **More…** holds actions that do not fit. Opening the row checks the selected folder without writing. Clicking either action prepares the snapshot and checks the folder again before calling Finder or writing the folder path to the clipboard. Changing recordings or leaving the reader cancels a pending action and suppresses late platform effects. An already dispatched atomic publication can still finish.
+
+The hover hint explains that the file is a point-in-time copy readable by anyone with folder access. A later folder action can replace it. Deletion or retention can remove it. When Current is absent or has no readable text, the completion message describes that state and the folder contains only the snapshot’s metadata marker.
+
+Imported recordings, missing or removed audio, unsafe and unknown entries, and missing capture identity have separate explanations. Close and reopen Actions to check again after a repair. Transcript deletion can remove the capture identity even when audio remains, so the actions stay blocked in that case. Use **Audio & sources** for remaining audio. The **Export** menu still offers plain-text, JSONL and XML exports.

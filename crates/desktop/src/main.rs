@@ -7,6 +7,7 @@ mod conversation;
 mod dictation_setup;
 mod dictation_view;
 mod display;
+mod folder_actions;
 mod job_control;
 mod library;
 mod lifecycle;
@@ -145,6 +146,7 @@ struct Workbench {
     performance: Option<performance::Recorder>,
     runtime: Arc<Runtime>,
     library: Arc<LibraryService>,
+    folder_actions: folder_actions::FolderActions,
     legacy_import: Arc<LegacyImportService>,
     locations: Arc<jesinia_application::audio_locations::AudioLocationService>,
     relink_path: Entity<InputState>,
@@ -820,7 +822,7 @@ impl Workbench {
             seek.update(cx, |seek, cx| seek.set_value(0., window, cx));
         });
         self.recording_audio.close();
-        self.navigation_generation += 1;
+        self.advance_navigation();
         if matches!(
             self.confirm_action,
             Some(shell::ConfirmAction::TeachVoice(_))
@@ -1921,6 +1923,25 @@ fn prepare_desktop(
     let recording_work = Arc::new(
         jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(&database),
     );
+    let folders = Arc::new(
+        jesinia_application::recording_folder::RecordingFolderService::new(
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            Arc::new(jesinia_infrastructure::native::LocalRecordingFolders::new(
+                root.clone(),
+            )),
+        ),
+    );
+    let prepare_folder =
+        jesinia_application::transcript_snapshot::PrepareRecordingFolderService::new(
+            folders.clone(),
+            library.as_ref().clone(),
+            store.clone(),
+            store.clone(),
+            Arc::new(jesinia_infrastructure::native::LocalTranscriptSnapshots::new(root.clone())),
+            recording_work.clone(),
+        );
     let speakers = Arc::new(SpeakerService::new(
         store.clone(),
         store.clone(),
@@ -2237,6 +2258,10 @@ fn prepare_desktop(
                             performance,
                             runtime,
                             library,
+                            folder_actions: folder_actions::FolderActions::new(
+                                folders,
+                                prepare_folder,
+                            ),
                             legacy_import,
                             locations,
                             relink_path,

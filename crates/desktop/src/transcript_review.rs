@@ -625,6 +625,9 @@ impl Workbench {
             state.actions_focus.focus(window, cx);
             state.actions_open = !state.actions_open;
             state.overflow_open = false;
+            if state.actions_open {
+                this.check_recording_folder(cx);
+            }
             cx.notify();
         }));
         let row = row.child(transcript_control("recording-actions", toggle));
@@ -695,7 +698,7 @@ impl Workbench {
     /// Each action with the width it keeps, most important first.
     fn recording_actions(&self, cx: &mut Context<Self>) -> Vec<(f32, AnyElement)> {
         let state = &self.transcript_review;
-        let mut actions = vec![];
+        let mut actions = self.recording_folder_buttons(cx);
         if state.inspection.as_ref().is_some_and(|inspection| {
             matches!(
                 inspection.restore,

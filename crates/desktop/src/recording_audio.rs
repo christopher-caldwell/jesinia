@@ -364,7 +364,7 @@ impl Workbench {
                 self.editing_title = false;
                 self.transcript_review.change_recording();
                 self.assistance.change_recording();
-                self.navigation_generation += 1;
+                self.advance_navigation();
                 self.library_list_only = true;
                 self.refresh_reader_matches();
             }

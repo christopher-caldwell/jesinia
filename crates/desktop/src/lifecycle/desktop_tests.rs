@@ -2,6 +2,8 @@
 pub(crate) mod availability_checks;
 #[path = "dictation_setup_checks.rs"]
 mod dictation_setup_checks;
+#[path = "folder_action_checks.rs"]
+mod folder_action_checks;
 #[path = "header_checks.rs"]
 mod header_checks;
 #[path = "model_assistance_checks.rs"]
@@ -1926,14 +1928,14 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
     capture(
         &mut visual,
         "06-current-b-560x420-nav76",
-        &["copy-transcript", "current-transcript-tab"],
+        &["export-transcript", "current-transcript-tab"],
         Some(("current-reader-body", "current-segment-0")),
     );
     visual.update(|_, cx| view.update(cx, |view, _| view.show_reader_row(40)));
     capture(
         &mut visual,
         "07-current-b-row40-560x420-nav76",
-        &["copy-transcript", "current-transcript-tab"],
+        &["export-transcript", "current-transcript-tab"],
         Some(("current-reader-body", "current-segment-40")),
     );
     assert!(bounds(&mut visual, "current-segment-40").size.height > gpui::px(32.));
@@ -1947,7 +1949,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
     capture(
         &mut visual,
         "07b-current-b-scrolled-560x420-nav76",
-        &["copy-transcript", "current-transcript-tab"],
+        &["export-transcript", "current-transcript-tab"],
         None,
     );
 

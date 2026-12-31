@@ -156,7 +156,7 @@ impl Workbench {
                                     move |this, _, _, cx| {
                                         if this.content_storage.scratch != target {
                                             this.content_storage.scratch = target;
-                                            this.navigation_generation += 1;
+                                            this.advance_navigation();
                                             this.enter_storage(cx);
                                             cx.notify();
                                         }

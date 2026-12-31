@@ -5,7 +5,9 @@ use super::transcript_review_checks::{bounds, click, open_actions, press};
 use super::*;
 use gpui::{Bounds, Entity, Pixels, px, size};
 
-const ACTIONS: [&str; 5] = [
+const ACTIONS: [&str; 7] = [
+    "show-recording-folder",
+    "copy-recording-path",
     "restore-original",
     "recording-audio-actions",
     "refresh-transcript-options",
@@ -83,6 +85,8 @@ pub(super) fn actions_hold_still(visual: &mut VisualTestContext) {
             assert!(shown(visual, "more-actions"), "{case}");
         }
         // Whatever fits or not, the same actions are reachable.
+        assert!(all.contains(&"show-recording-folder"));
+        assert!(all.contains(&"copy-recording-path"));
         assert!(all.contains(&"recording-audio-actions"), "{case} {all:?}");
         assert!(
             all.contains(&"refresh-transcript-options"),

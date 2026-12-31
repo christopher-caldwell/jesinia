@@ -39,7 +39,7 @@ impl Workbench {
     }
     pub(super) fn navigate(&mut self, area: Area, cx: &mut Context<Self>) {
         self.recording_audio.close();
-        self.navigation_generation += 1;
+        self.advance_navigation();
         self.dismiss_transcript_overlay();
         if matches!(self.confirm_action, Some(ConfirmAction::TeachVoice(_))) {
             self.confirm_action = None;

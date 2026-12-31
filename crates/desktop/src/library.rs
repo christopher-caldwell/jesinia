@@ -137,7 +137,7 @@ impl Workbench {
     }
 
     pub(super) fn focus_library_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.navigation_generation += 1;
+        self.advance_navigation();
         self.dismiss_transcript_overlay();
         self.area = Area::Library;
         self.library_list_only = true;
@@ -1191,7 +1191,7 @@ impl Workbench {
         quiet("back-to-recordings", label)
             .accessibility_label("Back to Library")
             .on_click(cx.listener(|this, _, _, cx| {
-                this.navigation_generation += 1;
+                this.advance_navigation();
                 this.dismiss_transcript_overlay();
                 this.library_list_only = true;
                 cx.notify();
@@ -1382,30 +1382,6 @@ impl Workbench {
                                 )
                             },
                             |this, format, _, cx| this.export_transcript(format, cx),
-                        ))
-                        .child(transcript_review::transcript_control(
-                            "copy-transcript",
-                            quiet(
-                                "copy-transcript",
-                                if self.recording_tab == RecordingTab::Preview {
-                                    "Copy Current"
-                                } else {
-                                    "Copy transcript"
-                                },
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(detail) = &this.detail {
-                                    let id = detail.recording.id.clone();
-                                    let library = this.library.clone();
-                                    this.task(
-                                        "Preparing corrected transcript",
-                                        async move {
-                                            Ok(Update::CopyText(library.export_text(&id).await?))
-                                        },
-                                        cx,
-                                    );
-                                }
-                            })),
                         ))
                     }),
             );

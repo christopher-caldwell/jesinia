@@ -1494,3 +1494,9 @@ Synthetic SQLite and native filesystem tests drive the application service direc
 A gate after staging checks rejection of title and correction changes and cancellation before publication. An exclusive recording-work request is refused while staging is held, including after the caller cancels. A real reviewed deletion deliberately left in its durable prepared state blocks a later snapshot request. No automatic caller was added.
 
 There is no UI or Finder test. Recovery verification covers discovery evidence, and does not run adoption. The test for concurrent removal checks the shared lease used by deletion and expiry and does not run a scheduled expiry alongside staging. A database edit that commits after the final selection read can make a published snapshot historical.
+
+## Library recording folder actions (10e)
+
+Headless GPUI uses synthetic capture folders and a platform spy for Finder and the clipboard. Drawing the reader and opening Actions leave the folder unchanged. Copy Path and Show in Finder both prepare the snapshot and pass the same checked directory to their platform branch. A corrected transcript with no readable text produces a metadata-only file and a distinct completion message. A foreign file appearing after the availability check results in a visible error and a disabled explanation, with no platform effect. The test hovers disabled controls for imported and missing-media cases. Switching recordings after staging suppresses the late effect and preserves the previous snapshot. The header regression checks unchanged playback and reader bounds at wide, narrow and short window sizes, including overflow and guarded Restore.
+
+Finder and the system clipboard were outside the test. The native Finder API queues a reveal and does not report whether Finder presented the result. No live devices or personal libraries were used.
