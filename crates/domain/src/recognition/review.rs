@@ -7,6 +7,22 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The vector space of both speakrs builds. Their revisions stay apart.
 pub const WESPEAKER_SPACE: &str = "wespeaker-voxceleb-resnet34";
 
+/// The vector space and revision a runtime voice model reports when it runs from
+/// this catalog revision. Output labeled otherwise comes from other weights or
+/// another pipeline. Changing how a model embeds changes its revision here.
+pub fn embedding_identity(
+    runtime_model: &str,
+    catalog_revision: &str,
+) -> Option<(&'static str, String)> {
+    let (space, pipeline) = match runtime_model {
+        "speakrs-community-1-coreml" => (WESPEAKER_SPACE, "speakrs-0.7.0:masked-window-v1:coreml"),
+        "speakrs-community-1-cpu" => (WESPEAKER_SPACE, "speakrs-0.7.0:masked-window-v1:cpu"),
+        REDIMNET2_B2 => (REDIMNET2_B2, "onnx-cpu:waveform16k-v1"),
+        _ => return None,
+    };
+    Some((space, format!("{catalog_revision}:{pipeline}")))
+}
+
 /// Speech to compare. The caller vouches that it holds one voice without overlap.
 #[derive(Debug, Clone, Copy)]
 pub struct ReviewCandidate<'a> {

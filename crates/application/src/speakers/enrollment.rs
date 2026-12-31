@@ -241,7 +241,7 @@ fn source_changed() -> EnrollSpeakerError {
 }
 
 /// The file behind a taught turn must exist and match its retained facts.
-async fn source_file(
+pub(super) async fn source_file(
     files: &dyn AudioFileIdentityReader,
     track: &AudioTrack,
 ) -> Result<AudioFileIdentity, EnrollSpeakerError> {

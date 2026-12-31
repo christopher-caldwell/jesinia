@@ -443,13 +443,8 @@ impl VoiceEmbeddings for LocalSpeech {
                 };
                 let vector = normalize_vector(model.embed(&samples)?, crate::redimnet::DIMENSIONS)?;
                 *last_used = Instant::now();
-                (
-                    REDIMNET2_B2,
-                    format!("{REDIMNET2_REV}:{}", crate::redimnet::RUNTIME),
-                    vector,
-                    1,
-                    false,
-                )
+                let (name, revision) = output_identity(&model_id, REDIMNET2_REV)?;
+                (name, revision, vector, 1, false)
             } else {
                 let vectors = embed_windows(
                     &mut turn,
@@ -479,14 +474,10 @@ impl VoiceEmbeddings for LocalSpeech {
                         *sum += value;
                     }
                 }
-                let backend = if model_id == SPEAKRS_ID {
-                    "coreml"
-                } else {
-                    "cpu"
-                };
+                let (name, revision) = output_identity(&model_id, SPEAKRS_REV)?;
                 (
-                    "wespeaker-voxceleb-resnet34",
-                    format!("{SPEAKRS_REV}:speakrs-0.7.0:masked-window-v1:{backend}"),
+                    name,
+                    revision,
                     normalize_vector(vector, 256)?,
                     vectors.len(),
                     true,
@@ -510,6 +501,14 @@ impl VoiceEmbeddings for LocalSpeech {
         .await
         .map_err(CapabilityError::new)?
     }
+}
+
+fn output_identity(
+    model_id: &str,
+    catalog_revision: &str,
+) -> Result<(&'static str, String), CapabilityError> {
+    jesinia_domain::recognition::embedding_identity(model_id, catalog_revision)
+        .ok_or_else(|| CapabilityError::message("voice model has no embedding identity"))
 }
 
 /// One normalized vector per usable ten-second window. The upstream single-window

@@ -1612,3 +1612,9 @@ The integration run passed 22 recognition tests and three database tests. Synthe
 ## Taught evidence follows its speaker decision (December 31, 2026)
 
 Backend only; see [teaching integrity](teaching-integrity.md). Schema 29. Synthetic SQLite tests cover reopen, duplicates, hand verification, rebuild, reassign, unknown, reject, undo, source-label undo, comparison undo, unrelated and text edits, and stale and refused writes. The full workspace suite (770 passed, 9 ignored) and Clippy with warnings denied passed; CLI tests used a locally built native helper. No UI, native app, real model, real recording or upgrade of a real library was exercised.
+
+## Rematch one recording, service slice (speaker review item 9, December 31, 2026)
+
+Application only: a read-only pass with no screen, command or saved history. The rules are described under [comparing one recording again](speaker-recognition.md#comparing-one-recording-again).
+
+Eight integration tests with SQLite and synthetic vectors passed. They cover a first meeting with another voice mid-call, two sources with an offset, a second pass after a new verified clip, cancellation, evidence changing during a pass, mislabeled model output and a damaged second source. The adapter now takes its reported vector space and revision from the same Domain rule the pass checks against. Workspace Clippy and formatting passed. No real model or recording was used.
