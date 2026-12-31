@@ -178,7 +178,7 @@ impl Workbench {
 
     /// Forgets selected segments the transcript no longer has. Nothing else
     /// takes their place.
-    fn prune_selection(&mut self) {
+    fn prune_review_selection(&mut self) {
         let Some(detail) = &self.detail else { return };
         let Some(selected) = self
             .speaker_review
@@ -296,7 +296,7 @@ impl Workbench {
     /// suggestions. With an anchor, the queue stays at that place: on the same
     /// segment, or on the next one after it.
     pub(super) fn refresh_review_rows(&mut self, mut anchor: Option<ReviewAnchor>) {
-        self.prune_selection();
+        self.prune_review_selection();
         let selected = self.selected_segments().cloned().unwrap_or_default();
         // With nothing left selected, the queue returns to where it was.
         if self.speaker_review.selected_only && selected.is_empty() && self.detail.is_some() {
