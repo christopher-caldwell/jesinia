@@ -2307,6 +2307,9 @@ impl Workbench {
                         if this.selected_track.as_ref() != Some(&id) {
                             this.reset_playback_position(window, cx);
                         }
+                        if this.selected_track.as_ref() != Some(&id) {
+                            this.source_label.close();
+                        }
                         this.selected_track = Some(id.clone());
                         this.cluster_review = None;
                         this.selected_clusters.clear();
@@ -2325,6 +2328,37 @@ impl Workbench {
                     .child(gated("diarize-source",button("diarize-source","Detect speakers").on_click(cx.listener(|this,_,_,cx|this.process(true,false,cx))),Self::source_blocker(track).or_else(||self.busy_blocker())))
                     .child(quiet("review-source-clusters","Review clusters").on_click(cx.listener(|this,_,_,cx|{this.speaker_mode=SpeakerMode::Clusters;this.navigate(Area::Speakers,cx);this.inspect_clusters(cx);}))))
                 .child(caption("Processing creates a new result. Existing audio, title, and corrections are retained.")));
+            if track.kind != TrackKind::Playback {
+                let labeling = self
+                    .source_label
+                    .is_open_for(&detail.recording.id, &track.id);
+                let source = track.id.clone();
+                let has_turns = detail
+                    .segments
+                    .iter()
+                    .any(|segment| segment.track_id.as_ref() == Some(&track.id));
+                view = view.child(
+                    gated(
+                        "label-source",
+                        button(
+                            "label-source",
+                            if labeling {
+                                "Close source label"
+                            } else {
+                                "Label this source…"
+                            },
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.toggle_source_label(source.clone(), window, cx)
+                            },
+                        )),
+                        (!has_turns).then_some(Blocker::NoTranscript),
+                    )
+                    .self_start(),
+                );
+                view = view.children(self.source_label_panel(detail, cx));
+            }
             view = view.when(track.available, |view| {
                 view.child(self.source_playback_bar(track, cx)).child(
                     quiet(

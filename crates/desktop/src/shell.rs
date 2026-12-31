@@ -735,6 +735,7 @@ impl Workbench {
         let row = self.reader_list.logical_scroll_top().item_ix;
         let anchor = self.reader_anchor();
         self.reader_matches = d.matching(&self.transcript_query);
+        self.source_label.detail_changed(&d);
         self.detail = Some(d);
         self.reset_reader_rows(false);
         self.restore_reader_anchor(anchor, row);

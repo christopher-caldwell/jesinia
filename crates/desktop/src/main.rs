@@ -3,6 +3,8 @@ mod analysis;
 mod availability;
 mod capture_recovery;
 mod capture_view;
+#[cfg_attr(not(test), allow(dead_code))]
+mod clock;
 mod conversation;
 mod dictation_setup;
 mod dictation_view;
@@ -25,6 +27,7 @@ mod recording_audio;
 mod retained_edits;
 mod settings_view;
 mod shell;
+mod source_label_view;
 mod speaker_view;
 mod startup;
 mod storage;
@@ -127,6 +130,7 @@ enum Update {
     ),
     Suggestions(String, Vec<SpeakerSuggestion>),
     SuggestionReview(SpeakerSuggestionReview),
+    SourceLabel(Box<source_label_view::Change>),
     Settings(Vec<gestures::Shortcut>, Vec<PromptProfile>),
     Devices(Result<serde_json::Value, String>),
     DictationRequirements {
@@ -165,6 +169,7 @@ struct Workbench {
     storage: Arc<jesinia_application::storage::StorageService>,
     content_storage: storage::ContentStorage,
     recording_audio: recording_audio::View,
+    source_label: source_label_view::View,
     cleanup: Arc<jesinia_application::cleanup::CleanupService<SqliteStore, SqliteStore>>,
     cleanup_reviews: Vec<jesinia_application::cleanup::CleanupReview>,
     cleanup_selected: Option<jesinia_application::cleanup::CleanupReview>,
@@ -522,6 +527,7 @@ impl Workbench {
                         match update {
                             Update::ConversationFinished(progress) => this.conversation_finished(progress, cx),
                             Update::RecordingAudio(change) => this.apply_recording_audio(*change, cx),
+                            Update::SourceLabel(change) => this.apply_source_label_preview(*change),
                             Update::Clusters(review) => {
                                 if this.requested_recording.as_deref()==Some(review.recording_id.as_str()) && this.selected_track.as_deref()==Some(review.track_id.as_str()) {
                                     let id=review.recording_id.clone();this.cluster_review=Some(review);this.selected_clusters.clear();
@@ -820,6 +826,7 @@ impl Workbench {
             seek.update(cx, |seek, cx| seek.set_value(0., window, cx));
         });
         self.recording_audio.close();
+        self.source_label.close();
         self.navigation_generation += 1;
         if matches!(
             self.confirm_action,
@@ -1858,6 +1865,11 @@ fn prepare_desktop(
         }),
     ));
     let recording_audio = recording_audio::service(&store, &root, &database);
+    let source_labels = Arc::new(jesinia_application::source_labels::SourceLabelService::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+    ));
     let content_services = storage::ContentServices::new(
         &store,
         &root,
@@ -2252,6 +2264,7 @@ fn prepare_desktop(
                             ),
                             storage,
                             content_storage,
+                            source_label: source_label_view::View::new(source_labels, window, cx),
                             recording_audio: recording_audio::View::new(
                                 recording_audio,
                                 store.clone(),
@@ -2433,6 +2446,7 @@ fn prepare_desktop(
                             #[cfg(feature = "performance")]
                             this.start_performance_observer(window, cx);
                             this.subscribe_search(cx);
+                            this.subscribe_source_label(cx);
                             this.subscribe_conversation(cx);
                             this.subscribe_content_fields(cx);
                             this.subscribe_assistance_model(cx);

@@ -149,3 +149,34 @@ inspected by eye.
 The domain, application, presentation, database, CLI and desktop suites passed
 502 tests with 3 ignored, using a simulated native bridge for the CLI. Clippy with
 warnings denied, offline SQLx metadata and formatting passed.
+
+## Desktop form and preview (20c1)
+
+Library, Audio & sources, **Label this source…** opens the form for the selected
+original source (not the mixed playback file). It only reads: there is no apply
+or undo control yet.
+
+- Nothing is preselected. The reviewer chooses a saved person or a group name,
+  then the whole source or chosen Current turns (20 per page, with playback).
+- Left-out times use the meeting clock (m:ss or h:mm:ss, start included, end
+  excluded). A typed time that hasn't been added blocks the preview.
+- The preview shows proposed and skipped counts, a count per reason, and both
+  lists of turns with playback. It warns when the source has no speaker
+  detection, when detection covered only part of it, and when proposed turns
+  have no detected voice.
+- When several voices are detected, a person label proposes nothing until the
+  reviewer confirms voices and previews again. Each voice offers one example
+  turn, preferring one where no other voice was detected.
+- Any change to the request removes the preview, and a preview that returns
+  late is dropped. Changing the turns or left-out times also removes voice
+  confirmations. Changing the source or recording closes the form. A change to
+  the transcript, corrections or processing runs removes the preview.
+
+The meeting clock is the module accepted for recording review (`clock.rs`, copied
+unchanged from `d2bd9a3`).
+
+Verified with a synthetic GPUI test
+(`lifecycle/source_label_checks.rs`): generated text and speaker intervals, no
+audio. It covers disabled states, voice confirmation, exclusions, chosen turns
+across pages, a group, a late result, layout at 760 px and no saved corrections.
+Playback of these turns, a running app and a real recording were not checked.

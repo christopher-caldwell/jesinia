@@ -360,6 +360,7 @@ impl Workbench {
                 .retain(|receipt| receipt.recording_id != change.recording);
             if self.requested_recording.as_deref() == Some(&change.recording) {
                 self.requested_recording = None;
+                self.source_label.close();
                 self.detail = None;
                 self.editing_segment = None;
                 self.editing_title = false;

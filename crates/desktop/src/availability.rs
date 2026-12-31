@@ -77,11 +77,25 @@ pub(super) enum Blocker {
     MaintenancePending,
     DictationMicrophoneUnavailable,
     CheckingDictationSetup,
+    NoLabelKind,
+    NoLabelPerson,
+    NoLabelName,
+    NoLabelScope,
+    NoLabelTurns,
+    UnaddedExclusion,
+    InvalidExclusion,
 }
 
 impl Blocker {
     pub(super) fn reason(self) -> &'static str {
         match self {
+            Self::NoLabelKind => "The label has no target yet.",
+            Self::NoLabelPerson => "No person is chosen.",
+            Self::NoLabelName => "The group has no name.",
+            Self::NoLabelScope => "No turns are in scope yet.",
+            Self::NoLabelTurns => "No turn is chosen.",
+            Self::UnaddedExclusion => "A time is typed but not left out yet.",
+            Self::InvalidExclusion => "The time to leave out isn’t complete.",
             Self::Quitting => "Jesinia is quitting.",
             Self::InstallingUpdate => "An update is being installed.",
             Self::RecordingMeeting => "A meeting is being recorded.",
@@ -193,6 +207,13 @@ impl Blocker {
             Self::AudioNotAligned => "Play the source in Audio & sources.",
             Self::NoRecordingOpen => "Open one in Library.",
             Self::NoSourceSelected => "Choose one in the recording’s Audio & sources.",
+            Self::NoLabelKind => "Choose Saved person or Group.",
+            Self::NoLabelPerson => "Choose a saved person.",
+            Self::NoLabelName => "Type a name for the group.",
+            Self::NoLabelScope => "Choose Whole source or Chosen turns.",
+            Self::NoLabelTurns => "Choose at least one turn.",
+            Self::UnaddedExclusion => "Choose Leave out this time, or clear both fields.",
+            Self::InvalidExclusion => "Enter two times as m:ss, the end after the start.",
             Self::NothingToUndo => "Correct its text or speaker first.",
             Self::SelectOneCluster => "Select one voice.",
             Self::SelectTwoClusters => "Select at least two voices.",
@@ -818,6 +839,13 @@ mod tests {
             MaintenancePending,
             DictationMicrophoneUnavailable,
             CheckingDictationSetup,
+            NoLabelKind,
+            NoLabelPerson,
+            NoLabelName,
+            NoLabelScope,
+            NoLabelTurns,
+            UnaddedExclusion,
+            InvalidExclusion,
         ] {
             assert!(blocker.reason().ends_with('.'), "{blocker:?}");
             assert!(blocker.remedy().ends_with('.'), "{blocker:?}");
