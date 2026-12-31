@@ -76,6 +76,9 @@ the selection revision for 21b2 and 21c to compare again.
 
 `VoiceAuditionService` plays one sample the user picked from a screened review.
 The turn must be one of that review's samples; nothing else is substituted.
+Only screening can make a screened review and it can't be changed afterwards, so
+selection from records alone, which hasn't listened to anything, can't be passed
+off as screened.
 
 Before playing, under a shared recording lease, it selects again and requires
 the same review revision, the same exact source-local bounds and reviewed
@@ -116,7 +119,8 @@ speech, room noise or any capture device, and no memory or time measurement was
 taken on a long recording.
 
 Audition was checked with a playback spy over generated audio and a real store,
-ownership and file hashing: a source offset from the meeting clock, other turns,
-source, person, bounds and file identity, failed and cancelled playback, a file
+ownership and file hashing: a source offset from the meeting clock, other turns
+and another person, a silent turn that records alone would offer, failed and cancelled playback, a file
 changed during and after playback, a new voice example and a changed assignment.
-Nothing was played aloud.
+Compile-fail examples cover building or changing a screened
+review. Nothing was played aloud.

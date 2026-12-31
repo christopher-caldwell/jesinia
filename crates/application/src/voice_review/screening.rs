@@ -30,10 +30,57 @@ pub trait ClipScreener: Send + Sync {
 
 /// Samples that passed screening and the exact file they were measured in. A
 /// later audition or verification must find both unchanged.
+///
+/// Only screening makes one and nothing can change it, so a sample in it has
+/// passed acoustic screening. It can be read:
+///
+/// ```
+/// use jesinia_application::voice_review::{ScreenedVoiceReview, VoiceSampleReview};
+/// fn read(screened: &ScreenedVoiceReview) -> &VoiceSampleReview {
+///     screened.review()
+/// }
+/// ```
+///
+/// An unscreened selection can't be wrapped as screened:
+///
+/// ```compile_fail
+/// use jesinia_application::audio_locations::AudioFileIdentity;
+/// use jesinia_application::voice_review::{ScreenedVoiceReview, VoiceSampleReview};
+/// fn forge(review: VoiceSampleReview, source: AudioFileIdentity) -> ScreenedVoiceReview {
+///     ScreenedVoiceReview { review, source }
+/// }
+/// ```
+///
+/// Nor put in place of a screened one:
+///
+/// ```compile_fail
+/// use jesinia_application::voice_review::{ScreenedVoiceReview, VoiceSampleReview};
+/// fn replace(screened: &mut ScreenedVoiceReview, unscreened: VoiceSampleReview) {
+///     screened.review = unscreened;
+/// }
+/// ```
+///
+/// Nor can one of its candidates be added:
+///
+/// ```compile_fail
+/// use jesinia_application::voice_review::{ScreenedVoiceReview, VoiceSampleCandidate};
+/// fn add(screened: &mut ScreenedVoiceReview, rejected: VoiceSampleCandidate) {
+///     screened.review().samples.push(rejected);
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScreenedVoiceReview {
-    pub review: VoiceSampleReview,
-    pub source: AudioFileIdentity,
+    review: VoiceSampleReview,
+    source: AudioFileIdentity,
+}
+
+impl ScreenedVoiceReview {
+    pub fn review(&self) -> &VoiceSampleReview {
+        &self.review
+    }
+    pub fn source(&self) -> &AudioFileIdentity {
+        &self.source
+    }
 }
 
 operation_error!(ScreenVoiceSamplesError,sources{Persistence:PersistenceError=>"persistence",Selection:SelectVoiceSamplesError=>"nested",Capability:CapabilityError=>"capability"},values{Conflict=>"conflict"});

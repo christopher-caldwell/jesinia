@@ -85,18 +85,18 @@ impl VoiceAuditionService {
         screened: &ScreenedVoiceReview,
         segment_id: &str,
     ) -> Result<VoiceSampleAudition, AuditionVoiceSampleError> {
-        let sample = screened
-            .review
+        let review = screened.review();
+        let sample = review
             .samples
             .iter()
             .find(|sample| sample.segment_id == segment_id)
             .ok_or_else(|| AuditionVoiceSampleError::NotFound(segment_id.into()))?;
         let heard = Bound {
-            request: screened.review.request.clone(),
+            request: review.request.clone(),
             segment_id: sample.segment_id.clone(),
             clip: sample.clip.clone(),
-            review_revision: screened.review.review_revision.clone(),
-            source: screened.source.clone(),
+            review_revision: review.review_revision.clone(),
+            source: screened.source().clone(),
         };
         let lease = self.admit(&heard).await?;
         let track = self.current(&heard).await?;

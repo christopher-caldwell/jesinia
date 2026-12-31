@@ -1014,7 +1014,7 @@ async fn screening_drops_unusable_audio_and_refuses_a_changed_source() {
         .unwrap();
     assert_eq!(
         screened
-            .review
+            .review()
             .samples
             .iter()
             .map(|s| &s.segment_id)
@@ -1022,7 +1022,7 @@ async fn screening_drops_unusable_audio_and_refuses_a_changed_source() {
         [&scene.id(0)]
     );
     assert_eq!(
-        screened.review.skipped,
+        screened.review().skipped,
         [
             (scene.id(3), VoiceSkip::Audio(AudioRejection::Silent)),
             (scene.id(4), VoiceSkip::Audio(AudioRejection::Truncated))
@@ -1030,11 +1030,11 @@ async fn screening_drops_unusable_audio_and_refuses_a_changed_source() {
     );
     assert!(
         screened
-            .review
+            .review()
             .limits
             .contains(&VoiceSampleLimit::LevelScreeningOnly)
     );
-    assert_eq!(screened.source.size_bytes, audio.len() as u64);
+    assert_eq!(screened.source().size_bytes, audio.len() as u64);
     assert_eq!(std::fs::read(&scene.seed.path).unwrap(), audio);
 
     // The recording stays owned while decoding outlives its caller.
@@ -1183,8 +1183,8 @@ async fn audition_plays_only_the_exact_screened_clip_while_it_is_still_true() {
         (180_000, 4_000)
     );
     assert_eq!(heard.request(), &request);
-    assert_eq!(heard.source(), &screened.source);
-    assert_eq!(heard.review_revision(), screened.review.review_revision);
+    assert_eq!(heard.source(), screened.source());
+    assert_eq!(heard.review_revision(), screened.review().review_revision);
 
     // Hearing is not confirming; confirmed input is what guarded teaching accepts.
     assert!(matches!(
@@ -1227,17 +1227,28 @@ async fn audition_plays_only_the_exact_screened_clip_while_it_is_still_true() {
             Err(AuditionVoiceSampleError::NotFound(_))
         ));
     }
-    let tampered: [fn(&mut ScreenedVoiceReview, &str); 4] = [
-        |s, _| s.review.request.track_id = "another-source".into(),
-        |s, other| s.review.request.profile_id = other.into(),
-        |s, _| s.review.samples[1].clip.interval.start_ms += 1,
-        |s, _| s.source.sha256 = "0".repeat(64),
-    ];
-    for change in tampered {
-        let mut changed = screened.clone();
-        change(&mut changed, &scene.other.id);
-        assert!(auditions.audition(&changed, &turn).await.is_err());
-    }
+    // Records alone would offer the silent turn; screening doesn't.
+    let unscreened = VoiceSampleService::new(store.clone(), store.clone(), store.clone())
+        .select(request.clone())
+        .await
+        .unwrap();
+    let silent = scene.id(4);
+    let offers = |review: &VoiceSampleReview| review.samples.iter().any(|s| s.segment_id == silent);
+    assert_eq!(
+        unscreened.review_revision,
+        screened.review().review_revision
+    );
+    assert!(offers(&unscreened));
+    assert!(!offers(screened.review()));
+    // Another person has no screened review of this label.
+    let other = SelectVoiceSamplesInput {
+        profile_id: scene.other.id.clone(),
+        ..request.clone()
+    };
+    assert!(matches!(
+        screening.screen(other).await,
+        Err(ScreenVoiceSamplesError::Selection(_))
+    ));
     assert!(played().is_empty());
 
     // Failed playback and a file changed mid-play yield no audition.
