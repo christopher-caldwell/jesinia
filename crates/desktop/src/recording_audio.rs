@@ -400,6 +400,30 @@ impl Workbench {
         );
     }
 
+    pub(super) fn close_reader_of(&mut self, id: &str) {
+        if self.requested_recording.as_deref() != Some(id) {
+            return;
+        }
+        self.requested_recording = None;
+        self.detail = None;
+        self.editing_segment = None;
+        self.editing_title = false;
+        self.transcript_review.change_recording();
+        self.assistance.change_recording();
+        self.advance_navigation();
+        self.library_list_only = true;
+        self.refresh_reader_matches();
+    }
+
+    /// Drops a wholly deleted recording from what is shown.
+    pub(super) fn forget_deleted_recording(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.clear_dictation_notice(id, cx);
+        self.records.retain(|recording| recording.id != id);
+        self.dictations.retain(|receipt| receipt.recording_id != id);
+        self.close_reader_of(id);
+        self.meeting_recording_changed(id.to_owned(), cx);
+    }
+
     pub(super) fn apply_recording_audio(&mut self, change: Change, cx: &mut Context<Self>) {
         if matches!(
             change.result,
@@ -416,23 +440,7 @@ impl Workbench {
                 ContentInventoryScope::WholeRecording
             ))
         ) {
-            self.clear_dictation_notice(&change.recording, cx);
-            self.records
-                .retain(|recording| recording.id != change.recording);
-            self.dictations
-                .retain(|receipt| receipt.recording_id != change.recording);
-            if self.requested_recording.as_deref() == Some(&change.recording) {
-                self.requested_recording = None;
-                self.detail = None;
-                self.editing_segment = None;
-                self.editing_title = false;
-                self.transcript_review.change_recording();
-                self.assistance.change_recording();
-                self.advance_navigation();
-                self.library_list_only = true;
-                self.refresh_reader_matches();
-            }
-            self.meeting_recording_changed(change.recording.clone(), cx);
+            self.forget_deleted_recording(&change.recording, cx);
             self.reload(cx);
             if change.generation == self.recording_audio.generation {
                 self.recording_audio.close();

@@ -936,7 +936,8 @@ impl Workbench {
                                     retention.send_replace(());
                                 }
                                 let search = (!query.is_empty()).then_some(query.as_str());
-                                Ok(Update::LibrarySearch(generation, library.list(search).await))
+                                let rows = library.list(search).await;
+                                Ok(Update::LibrarySearch(generation, query, rows))
                             },
                             cx,
                         );

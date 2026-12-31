@@ -2,6 +2,8 @@
 pub(crate) mod availability_checks;
 #[path = "bulk_deletion_checks.rs"]
 mod bulk_deletion_checks;
+#[path = "bulk_execution_checks.rs"]
+mod bulk_execution_checks;
 #[path = "deletion_entry_checks.rs"]
 mod deletion_entry_checks;
 #[path = "dictation_setup_checks.rs"]

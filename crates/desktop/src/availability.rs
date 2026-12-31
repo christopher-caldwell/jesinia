@@ -65,6 +65,7 @@ pub(super) enum Blocker {
     AudioReviewOpen,
     AudioReviewBlocked,
     DeletionReviewFinishing,
+    SearchPending,
     ContentSettingsBusy,
     InvalidRetentionAge,
     NoNativeMenu,
@@ -174,6 +175,7 @@ impl Blocker {
             Self::AudioReviewOpen => "An audio removal review is open.",
             Self::AudioReviewBlocked => "The blocked audio removal review is still shown.",
             Self::DeletionReviewFinishing => "The last deletion review is still finishing.",
+            Self::SearchPending => "The list hasn’t caught up with the search.",
             Self::ContentSettingsBusy => "Content retention is finishing another request.",
             Self::InvalidRetentionAge => "A retention age isn’t a whole number from 1 to 3650.",
             Self::NoNativeMenu => "Jesinia can’t open this menu on this platform.",
@@ -277,6 +279,7 @@ impl Blocker {
             Self::StorageNotMeasured => "Choose Refresh storage usage first.",
             Self::RecordingAudioBusy
             | Self::DeletionReviewFinishing
+            | Self::SearchPending
             | Self::ContentSettingsBusy
             | Self::AssistanceSettingsBusy
             | Self::GeneratingHere
@@ -868,6 +871,7 @@ mod tests {
             AudioReviewOpen,
             AudioReviewBlocked,
             DeletionReviewFinishing,
+            SearchPending,
             ContentSettingsBusy,
             InvalidRetentionAge,
             NoNativeMenu,

@@ -38,6 +38,9 @@ impl Workbench {
         self.pending > usize::from(self.dictation_stop.is_some())
     }
     pub(super) fn navigate(&mut self, area: Area, cx: &mut Context<Self>) {
+        if area != Area::Library {
+            self.stop_bulk_deletion(cx);
+        }
         self.recording_audio.close();
         self.selection = Default::default();
         self.advance_navigation();
@@ -752,6 +755,8 @@ impl Workbench {
             InputEvent::Change => {
                 this.search_generation += 1;
                 let generation = this.search_generation;
+                // A deletion review must see the new search before its rows.
+                cx.notify();
                 cx.spawn(async move |this, cx| {
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(220))

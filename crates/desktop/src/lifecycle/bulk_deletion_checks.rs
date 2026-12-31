@@ -138,6 +138,7 @@ fn bulk_deletion_review_stays_bound_to_the_selection_and_deletes_nothing() {
     review(&mut visual);
     assert!(shown(&mut visual, named("bulk-blocked", &ids[1])));
     assert!(!shown(&mut visual, named("bulk-ready", &ids[1])));
+    assert!(!shown(&mut visual, "confirm-bulk-deletion"));
     for row in [0, 2] {
         assert!(shown(&mut visual, named("bulk-ready", &ids[row])));
     }
@@ -196,7 +197,7 @@ fn bulk_deletion_review_stays_bound_to_the_selection_and_deletes_nothing() {
         assert!(!shown(&mut visual, "bulk-deletion"), "{change}");
         cx.update(|cx| {
             assert_eq!(
-                view.read(cx).bulk_review_blocker(),
+                view.read(cx).bulk_review_blocker(cx),
                 Some(Blocker::DeletionReviewFinishing),
                 "{change}"
             );
@@ -212,7 +213,7 @@ fn bulk_deletion_review_stays_bound_to_the_selection_and_deletes_nothing() {
         });
         wait();
         assert!(!shown(&mut visual, "bulk-deletion"), "{change}");
-        cx.update(|cx| assert_eq!(view.read(cx).bulk_review_blocker(), None));
+        cx.update(|cx| assert_eq!(view.read(cx).bulk_review_blocker(cx), None));
         assert_eq!(receipts().1, 0, "{change}");
         assert!(intact());
         cx.update(|cx| {

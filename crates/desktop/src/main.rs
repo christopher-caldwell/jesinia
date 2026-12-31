@@ -91,7 +91,8 @@ enum Update {
     Preferences(ModelSelection, Vec<ModelInfo>),
     Clusters(jesinia_application::cluster_edits::ClusterReview),
     CopyText(String),
-    LibrarySearch(u64, Result<Vec<Recording>, ListRecordingsError>),
+    /// The request generation, its search and the rows.
+    LibrarySearch(u64, String, Result<Vec<Recording>, ListRecordingsError>),
     TitleSaved(reader::Document),
     Imported(ImportReport, Option<String>),
     Transcribed(String, Result<bool, String>, Option<Vec<ModelInfo>>),
@@ -260,6 +261,8 @@ struct Workbench {
     rows_built: std::cell::Cell<usize>,
     reader_matches: std::rc::Rc<Vec<usize>>,
     search_generation: u64,
+    /// The search whose rows `records` holds.
+    listed_query: String,
     show_media_import: bool,
     show_import_path: bool,
     show_status_details: bool,
@@ -426,6 +429,8 @@ fn popup_menu<T: 'static>(
 enum WorkKind {
     Ordinary,
     Playback,
+    /// Housekeeping that leaves the status line to newer work.
+    Quiet,
     Capture,
     Dictation,
     Processing(u64),
@@ -439,6 +444,13 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.launch(label, Box::pin(future), WorkKind::Ordinary, cx);
+    }
+    fn quiet_task(
+        &mut self,
+        future: impl Future<Output = anyhow::Result<Update>> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.launch("", Box::pin(future), WorkKind::Quiet, cx);
     }
     fn playback_task(
         &mut self,
@@ -470,7 +482,9 @@ impl Workbench {
         if self.update_installing {
             return;
         }
-        self.status = label.into();
+        if !matches!(kind, WorkKind::Quiet) {
+            self.status = label.into();
+        }
         self.pending += 1;
         self.monitor_jobs(cx);
         self.start_heartbeat(cx);
@@ -549,7 +563,7 @@ impl Workbench {
                         }
                     }
                     WorkKind::Processing(token) => this.processing_task_settled(token),
-                    WorkKind::Ordinary | WorkKind::Playback => {}
+                    WorkKind::Ordinary | WorkKind::Playback | WorkKind::Quiet => {}
                 }
 
                 match result {
@@ -557,7 +571,11 @@ impl Workbench {
                         match update {
                             Update::ConversationFinished(progress) => this.conversation_finished(progress, cx),
                             Update::RecordingAudio(change) => this.apply_recording_audio(*change, cx),
-                            Update::BulkDeletion(change) => this.apply_bulk_deletion(*change, cx),
+                            // It says its own status, or none.
+                            Update::BulkDeletion(change) => {
+                                this.apply_bulk_deletion(*change, cx);
+                                return;
+                            }
                             Update::Clusters(review) => {
                                 if this.requested_recording.as_deref()==Some(review.recording_id.as_str()) && this.selected_track.as_deref()==Some(review.track_id.as_str()) {
                                     let id=review.recording_id.clone();this.cluster_review=Some(review);this.selected_clusters.clear();
@@ -672,13 +690,16 @@ impl Workbench {
                             }
                             Update::Assistance(change) => { this.status = "Ready".into(); this.receive_assistance(*change, cx); cx.notify(); return; }
                             Update::CopyText(text) => {cx.write_to_clipboard(ClipboardItem::new_string(text));this.status="Transcript copied".into();cx.notify();return;},
-                            Update::LibrarySearch(generation, result) => {
+                            Update::LibrarySearch(generation, query, result) => {
                                 if this.meeting_work.library_loading == Some(generation) {
                                     this.meeting_work.library_loading = None;
                                 }
                                 if generation == this.search_generation {
                                     match result {
-                                        Ok(rows) => this.records = rows,
+                                        Ok(rows) => {
+                                            this.records = rows;
+                                            this.listed_query = query;
+                                        }
                                         Err(error) => this.last_error = Some(error.to_string()),
                                     }
                                 }
@@ -811,15 +832,14 @@ impl Workbench {
         self.task(
             "Loading library",
             async move {
-                Ok(Update::LibrarySearch(
-                    generation,
-                    lib.list(if search.is_empty() {
+                let rows = lib
+                    .list(if search.is_empty() {
                         None
                     } else {
                         Some(&search)
                     })
-                    .await,
-                ))
+                    .await;
+                Ok(Update::LibrarySearch(generation, search, rows))
             },
             cx,
         );
@@ -1021,7 +1041,9 @@ impl Render for Workbench {
                 .justify_center()
                 .bg(rgb(BACKGROUND))
                 .text_color(rgb(TEXT))
-                .child(if self.capture_stop.is_some() {
+                .child(if self.bulk_deletion.deleting() {
+                    "Finishing the current deletion before quitting…"
+                } else if self.capture_stop.is_some() {
                     "Finishing the recording before quitting…"
                 } else if self.dictation_stop.is_some() {
                     "Finishing dictation before quitting. Release any held shortcut."
@@ -1294,7 +1316,7 @@ impl Render for Workbench {
                     })
                     .child(if self.recording_audio.is_open() {
                         self.recording_audio_panel(cx).into_any_element()
-                    } else if self.bulk_deletion.is_open() {
+                    } else if self.bulk_deletion.is_open() && self.area == Area::Library {
                         self.bulk_deletion_panel(cx).into_any_element()
                     } else {
                         content.into_any_element()
@@ -2420,6 +2442,7 @@ fn prepare_desktop(
                             rows_built: Default::default(),
                             reader_matches: Default::default(),
                             search_generation: 0,
+                            listed_query: String::new(),
                             show_media_import: false,
                             show_import_path: false,
                             show_status_details: false,
