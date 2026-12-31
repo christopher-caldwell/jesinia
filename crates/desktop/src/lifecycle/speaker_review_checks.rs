@@ -1068,7 +1068,7 @@ fn comparison_counts_are_given_against_what_they_were_counted_from() {
 
 /// Deterministic voice ports for Re-identify. No model or device is used.
 #[derive(Default)]
-struct FakeVoices {
+pub(super) struct FakeVoices {
     /// Embedding fails while set.
     unavailable: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -1085,9 +1085,10 @@ impl jesinia_application::processing::VoiceEmbeddings for FakeVoices {
         let (model, revision) =
             jesinia_domain::recognition::embedding_identity(&request.model, "1")
                 .expect("a supported model");
-        // The first turn sounds close to the saved person, the next doesn't.
+        // Turns before 10 s sound close to the saved person, later ones don't.
+        // Each start differs slightly, as no two clips share a voice vector.
         let vector = if request.start_ms < 10_000 {
-            vec![0.999, 0.04, 0.]
+            vec![0.999, 0.04 + request.start_ms as f32 / 1e6, 0.]
         } else {
             vec![0.1, 0., 0.99]
         };
