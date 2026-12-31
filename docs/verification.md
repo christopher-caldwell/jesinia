@@ -1608,3 +1608,9 @@ Not exercised: real models, real recordings, a signed app, VoiceOver or a person
 Domain and Application only: no extraction, run storage, screen or command. The rules are described under [comparison for review](speaker-recognition.md#comparison-for-review).
 
 The integration run passed 22 recognition tests and three database tests. Synthetic vectors covered repeated and overlapping clips in different input orders, source alignment, self-matches, conflicting names, ties, a stranger and a later pass with new evidence. The database check found no new suggestion, correction or voice example after comparison. No real model or personal recording was used. Reimporting the same audio under another recording ID can still count as independent evidence if its vectors differ.
+
+## Rematch one recording, service slice (speaker review item 9, December 31, 2026)
+
+Application only: a read-only pass with no screen, command or saved history. The rules are described under [comparing one recording again](speaker-recognition.md#comparing-one-recording-again).
+
+Four database tests with real SQLite and synthetic vectors are written for a first meeting with another voice mid-call, two sources with an offset, a second pass after a new verified clip, cancellation and evidence changing during a pass. They have only been formatted. They have not been compiled or run, so none of this behaviour is verified yet. No real model or recording was used.

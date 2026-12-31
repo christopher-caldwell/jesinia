@@ -1,0 +1,531 @@
+//! A read-only comparison of one recording's existing transcript against the
+//! verified voices, for review. It never transcribes and saves nothing; the
+//! service holds no port that could do either. Choosing which speech to compare
+//! is separate from automatic recognition and never changes it.
+use super::*;
+use crate::audio_locations::AudioFileIdentity;
+use crate::recording_work::{RecordingAdmissionError, RecordingWorkQueries, finish_recording_work};
+use jesinia_domain::recognition::{ReviewCandidate, ReviewComparison, compare_for_review};
+use jesinia_domain::reconciliation::{SpeakerEvidence, reconcile};
+use jesinia_domain::{corrections, stable_id};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Debug, Clone)]
+pub struct RematchInput {
+    pub recording_id: String,
+    /// Set to stop the pass. A cancelled pass returns no rows.
+    pub cancel: Arc<AtomicBool>,
+}
+/// Why a Current segment was not compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RematchSkip {
+    /// A person, Unknown or a group was already chosen for this speech.
+    HumanDecision,
+    /// A suggestion for this speech was rejected.
+    RejectedSuggestion,
+    /// This speech is already a verified voice clip.
+    AlreadyVerified,
+    NoAudioSource,
+    SourceRemoved,
+    UnresolvedTiming,
+    /// Shorter than 3 seconds or longer than 30.
+    OutsideClipLength,
+    /// No speaker detection covers the whole source.
+    SpeakersNotAnalyzed,
+    SpeakerAnalysisDamaged,
+    NoVoice,
+    PartialCoverage,
+    SeveralVoices,
+    OverlappingVoices,
+    /// Other transcribed or detected speech shares this time.
+    CompetingSpeech,
+    /// The audio file is missing or no longer the one that was analyzed.
+    SourceChanged,
+    EmbeddingFailed,
+}
+/// What was compared. A later save can keep this without the voice data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RematchEvidence {
+    /// The same audio and voice model give the same id on every pass.
+    pub id: String,
+    pub recording_id: String,
+    pub track_id: String,
+    /// Times on the source.
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub source_sha256: String,
+    pub transcription_run_id: String,
+    pub speaker_run_id: String,
+    /// The embedding's vector space and revision.
+    pub model: String,
+    pub revision: String,
+    /// Changes when a verified clip for this model changes, including one from
+    /// this recording.
+    pub reference_fingerprint: String,
+}
+#[derive(Debug, Clone)]
+pub enum RematchOutcome {
+    /// Holds a suggested name exactly when the comparison is not unresolved.
+    Compared {
+        evidence: Box<RematchEvidence>,
+        comparison: Box<ReviewComparison>,
+    },
+    Skipped(RematchSkip),
+}
+#[derive(Debug, Clone)]
+pub struct RematchRow {
+    pub segment_id: String,
+    pub outcome: RematchOutcome,
+}
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RematchCounts {
+    pub suggested: usize,
+    pub unresolved: usize,
+    pub skipped: usize,
+}
+#[derive(Debug, Clone)]
+pub struct RematchReport {
+    pub recording_id: String,
+    pub transcript_revision: i64,
+    /// One row for each Current segment, in transcript order.
+    pub rows: Vec<RematchRow>,
+    pub counts: RematchCounts,
+    /// Replaced segments holding a human choice that has no timing, so it can't
+    /// be matched to Current speech.
+    pub unplaced_human_decisions: Vec<String>,
+}
+operation_error!(RematchError,sources{Persistence:PersistenceError=>"persistence",Model:CapabilityError=>"model",Admission:RecordingAdmissionError=>"recording_admission",RecordingWork:RecordingWorkError=>"recording_work_ownership",Invalid:ValidationError=>"invalid_input"},values{NotFound=>"not_found",ModelUnavailable=>"model_unavailable",EmbeddingFailed=>"embedding_failed",Cancelled=>"cancelled",Conflict=>"conflict"});
+
+#[derive(Clone)]
+pub struct RematchService {
+    library: Arc<dyn LibraryQueries>,
+    speakers: Arc<dyn SpeakerQueries>,
+    embeddings: Arc<dyn VoiceEmbeddings>,
+    models: Arc<dyn LocalModels>,
+    admission: RecordingWorkAdmission,
+    files: Arc<dyn AudioFileIdentityReader>,
+}
+
+/// The retained records a pass reads, loaded together.
+struct Records {
+    detail: RecordingDetail,
+    examples: Vec<VoiceExample>,
+    suggestions: Vec<SpeakerSuggestion>,
+}
+impl Records {
+    fn fingerprint(&self) -> Result<String, ValidationError> {
+        let runs: Vec<_> = self
+            .detail
+            .runs
+            .iter()
+            .filter(|run| run.kind == "diarization")
+            .collect();
+        digest(&(
+            self.detail.transcript_revision,
+            &self.detail.tracks,
+            &self.detail.segments,
+            &self.detail.corrections,
+            runs,
+            &self.examples,
+            &self.suggestions,
+        ))
+    }
+}
+/// One segment whose speech may be compared.
+struct Window {
+    row: usize,
+    track: AudioTrack,
+    start_ms: i64,
+    end_ms: i64,
+    transcription_run_id: String,
+    speaker_run_id: String,
+}
+fn digest(value: &impl serde::Serialize) -> Result<String, ValidationError> {
+    let bytes = serde_json::to_vec(value).map_err(|e| ValidationError(e.to_string()))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+fn overlapping(first: (i64, i64), second: (i64, i64)) -> bool {
+    first.0 < second.1 && first.1 > second.0
+}
+fn meeting_span(segment: &TranscriptSegment) -> Option<(i64, i64)> {
+    Some((segment.start_ms?, segment.end_ms?))
+}
+fn check_cancel(cancel: &AtomicBool) -> Result<(), RematchError> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(RematchError::Cancelled("The comparison was stopped".into()));
+    }
+    Ok(())
+}
+fn changed() -> RematchError {
+    RematchError::Conflict("The recording or voice evidence changed. Compare again".into())
+}
+
+impl RematchService {
+    pub fn new(
+        library: Arc<dyn LibraryQueries>,
+        speakers: Arc<dyn SpeakerQueries>,
+        embeddings: Arc<dyn VoiceEmbeddings>,
+        models: Arc<dyn LocalModels>,
+        ownership: Arc<dyn RecordingWorkOwnership>,
+        work: Arc<dyn RecordingWorkQueries>,
+        files: Arc<dyn AudioFileIdentityReader>,
+    ) -> Self {
+        Self {
+            library,
+            speakers,
+            embeddings,
+            models,
+            admission: RecordingWorkAdmission::new(ownership, work),
+            files,
+        }
+    }
+
+    pub async fn rematch(&self, input: RematchInput) -> Result<RematchReport, RematchError> {
+        check_cancel(&input.cancel)?;
+        let lease = self.admission.admit(&input.recording_id).await?;
+        let records = self.records(&input.recording_id).await?;
+        let before = records.fingerprint()?;
+        let (replaced, unplaced_human_decisions) = self.replaced_decisions(&records.detail).await?;
+
+        let mut rows = vec![];
+        let mut windows = vec![];
+        for segment in &records.detail.segments {
+            let skip = match window(&records, &replaced, segment) {
+                Ok(mut window) => {
+                    window.row = rows.len();
+                    windows.push(window);
+                    // Replaced below once the speech has been compared.
+                    RematchSkip::EmbeddingFailed
+                }
+                Err(skip) => skip,
+            };
+            rows.push(RematchRow {
+                segment_id: segment.id.clone(),
+                outcome: RematchOutcome::Skipped(skip),
+            });
+        }
+
+        if !windows.is_empty() {
+            let model = self.models.selection().await?.embedding;
+            let revision = self.ready_revision(&model).await?;
+            let offsets: BTreeMap<String, i64> = records
+                .detail
+                .tracks
+                .iter()
+                .filter_map(|track| Some((track.id.clone(), track.meeting_offset_ms()?)))
+                .collect();
+            let mut sources = BTreeMap::<String, Option<AudioFileIdentity>>::new();
+            let mut space: Option<(String, String, String)> = None;
+            let mut compared = 0usize;
+            let mut failure = None;
+            for window in windows {
+                check_cancel(&input.cancel)?;
+                if !sources.contains_key(&window.track.id) {
+                    let identity = enrollment::source_file(&*self.files, &window.track)
+                        .await
+                        .ok();
+                    sources.insert(window.track.id.clone(), identity);
+                }
+                let Some(source) = &sources[&window.track.id] else {
+                    rows[window.row].outcome = RematchOutcome::Skipped(RematchSkip::SourceChanged);
+                    continue;
+                };
+                let request = EmbeddingRequest {
+                    track: window.track.clone(),
+                    start_ms: window.start_ms,
+                    end_ms: window.end_ms,
+                    model: model.clone(),
+                    yields_to_dictation: true,
+                };
+                let embeddings = self.embeddings.clone();
+                let embedded = finish_recording_work(lease.clone(), move |_lease| async move {
+                    embeddings.embed(&request).await
+                })
+                .await
+                .map_err(|e| CapabilityError::message(e.to_string()))?;
+                check_cancel(&input.cancel)?;
+                let output = match embedded {
+                    Ok(output) => output,
+                    Err(error) => {
+                        failure = Some(error.to_string());
+                        continue;
+                    }
+                };
+                if space.is_none() {
+                    let mut references: Vec<_> = records
+                        .examples
+                        .iter()
+                        .filter(|e| e.model == output.model && e.revision == output.revision)
+                        .collect();
+                    references.sort_by(|a, b| a.id.cmp(&b.id));
+                    space = Some((
+                        output.model.clone(),
+                        output.revision.clone(),
+                        digest(&("rematch-references-v1", references))?,
+                    ));
+                }
+                let Some((space_model, space_revision, reference_fingerprint)) = &space else {
+                    return Err(changed());
+                };
+                if *space_model != output.model || *space_revision != output.revision {
+                    return Err(changed());
+                }
+                let domain = capture_domain(&window.track);
+                let comparison = match compare_for_review(
+                    ReviewCandidate {
+                        recording_id: &input.recording_id,
+                        track_id: &window.track.id,
+                        capture_domain: &domain,
+                        start_ms: window.start_ms,
+                        end_ms: window.end_ms,
+                        model: &output.model,
+                        revision: &output.revision,
+                        vector: &output.vector,
+                    },
+                    &offsets,
+                    &records.examples,
+                ) {
+                    Ok(comparison) => comparison,
+                    Err(error) => {
+                        failure = Some(error.to_string());
+                        continue;
+                    }
+                };
+                compared += 1;
+                let id = stable_id(
+                    "rematch-evidence",
+                    &digest(&(
+                        &input.recording_id,
+                        &window.track.id,
+                        window.start_ms,
+                        window.end_ms,
+                        &source.sha256,
+                        &output.model,
+                        &output.revision,
+                    ))?,
+                );
+                rows[window.row].outcome = RematchOutcome::Compared {
+                    evidence: Box::new(RematchEvidence {
+                        id,
+                        recording_id: input.recording_id.clone(),
+                        track_id: window.track.id,
+                        start_ms: window.start_ms,
+                        end_ms: window.end_ms,
+                        source_sha256: source.sha256.clone(),
+                        transcription_run_id: window.transcription_run_id,
+                        speaker_run_id: window.speaker_run_id,
+                        model: output.model,
+                        revision: output.revision,
+                        reference_fingerprint: reference_fingerprint.clone(),
+                    }),
+                    comparison: Box::new(comparison),
+                };
+            }
+            if compared == 0
+                && let Some(error) = failure
+            {
+                return Err(RematchError::EmbeddingFailed(error));
+            }
+            for track in &records.detail.tracks {
+                if let Some(Some(identity)) = sources.get(&track.id) {
+                    let current = enrollment::source_file(&*self.files, track).await.ok();
+                    if current.is_none_or(|current| current.sha256 != identity.sha256) {
+                        return Err(changed());
+                    }
+                }
+            }
+            if self.models.selection().await?.embedding != model
+                || self.ready_revision(&model).await? != revision
+            {
+                return Err(changed());
+            }
+        }
+
+        check_cancel(&input.cancel)?;
+        if self.records(&input.recording_id).await?.fingerprint()? != before {
+            return Err(changed());
+        }
+        lease.verify().await?;
+        let mut counts = RematchCounts::default();
+        for row in &rows {
+            match &row.outcome {
+                RematchOutcome::Skipped(_) => counts.skipped += 1,
+                RematchOutcome::Compared { comparison, .. } if comparison.unresolved.is_none() => {
+                    counts.suggested += 1
+                }
+                RematchOutcome::Compared { .. } => counts.unresolved += 1,
+            }
+        }
+        Ok(RematchReport {
+            recording_id: input.recording_id,
+            transcript_revision: records.detail.transcript_revision,
+            rows,
+            counts,
+            unplaced_human_decisions,
+        })
+    }
+
+    async fn records(&self, recording_id: &str) -> Result<Records, RematchError> {
+        let detail = self
+            .library
+            .detail(recording_id)
+            .await?
+            .ok_or_else(|| RematchError::NotFound(recording_id.into()))?;
+        Ok(Records {
+            detail,
+            examples: self.speakers.examples(None).await?,
+            suggestions: self.speakers.suggestions(Some(recording_id)).await?,
+        })
+    }
+
+    /// Human choices left on segments that reprocessing replaced. Returns those
+    /// with a time, and the ids of those without one.
+    async fn replaced_decisions(
+        &self,
+        detail: &RecordingDetail,
+    ) -> Result<(Vec<TranscriptSegment>, Vec<String>), RematchError> {
+        let current: BTreeSet<&str> = detail.segments.iter().map(|s| s.id.as_str()).collect();
+        let replaced: BTreeSet<&str> = detail
+            .corrections
+            .iter()
+            .map(|c| c.segment_id.as_str())
+            .filter(|id| !current.contains(id))
+            .collect();
+        let mut timed = vec![];
+        let mut unplaced = vec![];
+        for id in replaced {
+            if corrections::resolve(id, &detail.corrections)
+                .speaker
+                .is_none()
+            {
+                continue;
+            }
+            match self.speakers.segment(id).await? {
+                Some(segment) if meeting_span(&segment).is_some() => timed.push(segment),
+                _ => unplaced.push(id.to_owned()),
+            }
+        }
+        Ok((timed, unplaced))
+    }
+
+    async fn ready_revision(&self, model: &str) -> Result<String, RematchError> {
+        let info = self.models.readiness(model).await?;
+        if !info.installed || !info.verified || info.detail["provides_voice_embeddings"] != true {
+            return Err(RematchError::ModelUnavailable(format!(
+                "Install and verify the voice model {model} first"
+            )));
+        }
+        Ok(info.revision)
+    }
+}
+
+/// The source interval of one segment, when it can be trusted to hold one voice
+/// alone that nobody has decided about. A voice is never carried over from
+/// another segment of the same detected cluster.
+fn window(
+    records: &Records,
+    replaced: &[TranscriptSegment],
+    segment: &TranscriptSegment,
+) -> Result<Window, RematchSkip> {
+    let detail = &records.detail;
+    let span = meeting_span(segment);
+    if corrections::resolve(&segment.id, &detail.corrections)
+        .speaker
+        .is_some()
+        || span.is_some_and(|span| {
+            replaced.iter().any(|old| {
+                (old.track_id.is_none() || old.track_id == segment.track_id)
+                    && meeting_span(old).is_some_and(|old| overlapping(span, old))
+            })
+        })
+    {
+        return Err(RematchSkip::HumanDecision);
+    }
+    let track = detail
+        .tracks
+        .iter()
+        .find(|track| {
+            Some(&track.id) == segment.track_id.as_ref() && track.kind != TrackKind::Playback
+        })
+        .ok_or(RematchSkip::NoAudioSource)?;
+    if !track.available || track.intentional_removal_plan_id().is_some() {
+        return Err(RematchSkip::SourceRemoved);
+    }
+    let (start_ms, end_ms) =
+        crate::reliable_local_bounds(segment, track).ok_or(RematchSkip::UnresolvedTiming)?;
+    let here = (start_ms, end_ms);
+    let rejected = records.suggestions.iter().any(|suggestion| {
+        suggestion.track_id == track.id
+            && overlapping(here, (suggestion.start_ms, suggestion.end_ms))
+            && suggestion
+                .resolutions
+                .last()
+                .is_some_and(|resolution| resolution.action == "reject")
+    });
+    if rejected {
+        return Err(RematchSkip::RejectedSuggestion);
+    }
+    if records.examples.iter().any(|example| {
+        example.recording_id == detail.recording.id
+            && example.track_id == track.id
+            && overlapping(here, (example.start_ms, example.end_ms))
+    }) {
+        return Err(RematchSkip::AlreadyVerified);
+    }
+    if !(3_000..=30_000).contains(&(end_ms - start_ms)) {
+        return Err(RematchSkip::OutsideClipLength);
+    }
+    let mut runs = crate::current_speaker_runs(detail, None);
+    let selected = runs
+        .remove(&track.id)
+        .filter(|selected| selected.full)
+        .ok_or(RematchSkip::SpeakersNotAnalyzed)?;
+    let intervals = selected
+        .teaching_intervals(track)
+        .ok_or(RematchSkip::SpeakerAnalysisDamaged)?;
+    match reconcile(std::slice::from_ref(segment), intervals)
+        .remove(0)
+        .speaker_evidence
+    {
+        SpeakerEvidence::OneVoice => {}
+        SpeakerEvidence::PartialCoverage => return Err(RematchSkip::PartialCoverage),
+        SpeakerEvidence::SpeakerTurns => return Err(RematchSkip::SeveralVoices),
+        SpeakerEvidence::OverlappingVoices => return Err(RematchSkip::OverlappingVoices),
+        _ => return Err(RematchSkip::NoVoice),
+    }
+    let span = span.ok_or(RematchSkip::UnresolvedTiming)?;
+    // What remains in `runs` belongs to the other sources.
+    let other_voice = runs.iter().any(|(id, run)| {
+        detail
+            .tracks
+            .iter()
+            .find(|other| &other.id == id && other.kind != TrackKind::Playback)
+            .and_then(|other| run.teaching_intervals(other))
+            .is_some_and(|voices| {
+                voices
+                    .iter()
+                    .any(|voice| overlapping(span, (voice.start_ms, voice.end_ms)))
+            })
+    });
+    let competing = other_voice
+        || detail.segments.iter().any(|other| {
+            other.id != segment.id
+                && meeting_span(other).is_some_and(|other| overlapping(span, other))
+        });
+    if competing {
+        return Err(RematchSkip::CompetingSpeech);
+    }
+    detail
+        .reviewed_voice_clip(segment)
+        .map_err(|_| RematchSkip::UnresolvedTiming)?;
+    Ok(Window {
+        row: 0,
+        track: track.clone(),
+        start_ms,
+        end_ms,
+        transcription_run_id: segment.run_id.clone(),
+        speaker_run_id: selected.run.id.clone(),
+    })
+}

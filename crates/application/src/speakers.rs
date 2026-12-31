@@ -5,6 +5,8 @@ use crate::recording_work::{RecordingWorkAdmission, RecordingWorkError, Recordin
 use jesinia_domain::corrections::SpeakerOverride;
 mod enrollment;
 pub use enrollment::*;
+mod rematch;
+pub use rematch::*;
 mod review_comparison;
 pub use review_comparison::*;
 mod suggestion_decision;

@@ -3408,3 +3408,441 @@ async fn disabling_applies_to_the_latest_preferences() {
         })
     );
 }
+
+/// Synthetic voices: each clip's vector is chosen by where it starts.
+#[derive(Default)]
+struct Voices {
+    vectors: Mutex<std::collections::BTreeMap<(String, i64), [f32; 3]>>,
+    calls: AtomicUsize,
+    stall: AtomicBool,
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+#[async_trait]
+impl VoiceEmbeddings for Voices {
+    async fn embed(&self, request: &EmbeddingRequest) -> Result<EmbeddingOutput, CapabilityError> {
+        assert!(request.yields_to_dictation);
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.stall.swap(false, Ordering::SeqCst) {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
+        let vector = self
+            .vectors
+            .lock()
+            .unwrap()
+            .get(&(request.track.id.clone(), request.start_ms))
+            .copied()
+            .ok_or_else(|| CapabilityError::message("no synthetic voice for this clip"))?;
+        Ok(EmbeddingOutput {
+            model: "wespeaker-voxceleb-resnet34".into(),
+            revision: "1".into(),
+            vector: vector.into(),
+            metrics: json!({}),
+        })
+    }
+}
+/// The named person, another voice and a near match of the named person.
+const PERSON: [f32; 3] = [1., 0., 0.];
+const STRANGER: [f32; 3] = [0.1, 0., 0.99];
+const NEAR_PERSON: [f32; 3] = [0.8, 0.6, 0.];
+
+/// A meeting with timed turns, given as (id, track, source start, source end).
+async fn rematch_fixture(two: bool, turns: &[(&str, &str, i64, i64)]) -> Fixture {
+    let mut f = Fixture::new(two, false).await;
+    for track in &mut f.bundle.tracks {
+        track.duration_ms = Some(40_000);
+    }
+    f.bundle.recording.duration_ms = Some(41_250);
+    f.bundle.segments = turns
+        .iter()
+        .enumerate()
+        .map(|(ordinal, (id, track, start, end))| {
+            let offset = if *track == "mic" { 1250 } else { 0 };
+            TranscriptSegment {
+                id: (*id).into(),
+                recording_id: "r".into(),
+                run_id: "import:r".into(),
+                track_id: Some((*track).into()),
+                ordinal,
+                start_ms: Some(start + offset),
+                end_ms: Some(end + offset),
+                text: format!("Synthetic words {id}"),
+                speaker_claim: None,
+                evidence: json!({"local_start_ms":start,"local_end_ms":end}),
+            }
+        })
+        .collect();
+    f.store.import(&f.bundle).await.unwrap();
+    f.store
+        .create_profile(&SpeakerProfile {
+            id: "fixture-person".into(),
+            name: "Synthetic identity".into(),
+            created_at: now(),
+        })
+        .await
+        .unwrap();
+    f
+}
+/// Saves a full-source speaker detection, given in source times.
+async fn detected(f: &Fixture, track: &str, voices: &[(i64, i64, &str)]) {
+    let offset = if track == "mic" { 1250 } else { 0 };
+    let mut run = ProcessingRun {
+        id: format!("speakers-{track}"),
+        recording_id: "r".into(),
+        kind: "diarization".into(),
+        model: "diari".into(),
+        model_revision: "1".into(),
+        status: "running".into(),
+        started_at: now(),
+        completed_at: None,
+        configuration: json!({"track":{"id":track},"request":{}}),
+        result: json!({}),
+        error: None,
+    };
+    f.store.start(&run).await.unwrap();
+    run.status = "completed".into();
+    let intervals: Vec<_> = voices
+        .iter()
+        .map(|(start, end, speaker)| SpeakerInterval {
+            start_ms: start + offset,
+            end_ms: end + offset,
+            speaker: (*speaker).into(),
+            track_id: Some(track.into()),
+        })
+        .collect();
+    run.result = json!({ "intervals": intervals });
+    f.store.finish(&run, &[]).await.unwrap();
+}
+async fn verified(f: &Fixture, id: &str, recording: &str, track: &str, domain: &str) {
+    f.store
+        .enroll(&VoiceExample {
+            id: id.into(),
+            profile_id: "fixture-person".into(),
+            recording_id: recording.into(),
+            track_id: track.into(),
+            start_ms: 0,
+            end_ms: 4000,
+            model: "wespeaker-voxceleb-resnet34".into(),
+            revision: "1".into(),
+            capture_domain: domain.into(),
+            vector: PERSON.into(),
+            verified_at: now(),
+        })
+        .await
+        .unwrap();
+}
+fn rematch_service(f: &Fixture, voices: Arc<Voices>) -> RematchService {
+    let db = f.tmp.path().join("db");
+    RematchService::new(
+        f.store.clone(),
+        f.store.clone(),
+        voices,
+        f.models.clone(),
+        Arc::new(jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(&db)),
+        f.store.clone(),
+        Arc::new(LocalAudioIdentity),
+    )
+}
+fn rematch_speakers(f: &Fixture) -> SpeakerService {
+    let db = f.tmp.path().join("db");
+    SpeakerService::new(
+        f.store.clone(),
+        f.store.clone(),
+        f.store.clone(),
+        f.engine.clone(),
+        f.models.clone(),
+        f.store.clone(),
+        Arc::new(jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(&db)),
+        Arc::new(LocalAudioIdentity),
+    )
+}
+fn rematch_input(cancel: &Arc<AtomicBool>) -> RematchInput {
+    RematchInput {
+        recording_id: "r".into(),
+        cancel: cancel.clone(),
+    }
+}
+fn rematch_outcome<'a>(report: &'a RematchReport, segment: &str) -> &'a RematchOutcome {
+    &report
+        .rows
+        .iter()
+        .find(|row| row.segment_id == segment)
+        .unwrap()
+        .outcome
+}
+fn skipped(report: &RematchReport, segment: &str) -> RematchSkip {
+    match rematch_outcome(report, segment) {
+        RematchOutcome::Skipped(reason) => *reason,
+        other => panic!("{segment} was compared: {other:?}"),
+    }
+}
+fn compared<'a>(
+    report: &'a RematchReport,
+    segment: &str,
+) -> (&'a RematchEvidence, &'a ReviewComparison) {
+    match rematch_outcome(report, segment) {
+        RematchOutcome::Compared {
+            evidence,
+            comparison,
+        } => (evidence, comparison),
+        other => panic!("{segment} was not compared: {other:?}"),
+    }
+}
+/// Everything a pass must leave as it found it.
+async fn retained(f: &Fixture) -> serde_json::Value {
+    json!({
+        "detail": f.store.detail("r").await.unwrap().unwrap(),
+        "examples": f.store.examples(None).await.unwrap(),
+        "suggestions": f.store.suggestions(None).await.unwrap(),
+    })
+}
+
+#[tokio::test]
+async fn rematch_names_a_first_meeting_and_leaves_a_voice_heard_mid_call_unknown() {
+    let f = rematch_fixture(
+        false,
+        &[
+            ("taught", "system", 0, 4000),
+            ("again", "system", 5000, 9000),
+            ("stranger", "system", 10_000, 14_000),
+            ("short", "system", 15_000, 16_000),
+            ("mixed", "system", 17_000, 23_000),
+            ("unknown", "system", 24_000, 28_000),
+            ("rejected", "system", 29_000, 33_000),
+        ],
+    )
+    .await;
+    detected(
+        &f,
+        "system",
+        &[
+            (0, 9000, "anonymous-0"),
+            (10_000, 14_000, "anonymous-1"),
+            (15_000, 20_000, "anonymous-0"),
+            (20_000, 23_000, "anonymous-1"),
+            (24_000, 33_000, "anonymous-0"),
+        ],
+    )
+    .await;
+    verified(&f, "first", "r", "system", "system").await;
+    let speakers = rematch_speakers(&f);
+    speakers
+        .correct(CorrectSegmentInput {
+            segment_id: "unknown".into(),
+            profile_id: None,
+            text: None,
+            action: "unknown".into(),
+        })
+        .await
+        .unwrap();
+    let suggestion = speakers
+        .suggest(SuggestSpeakerInput {
+            recording_id: "r".into(),
+            track_id: "system".into(),
+            start_ms: 29_000,
+            end_ms: 33_000,
+            policy: MatchPolicy {
+                minimum_score: 0.8,
+                minimum_margin: 0.1,
+                minimum_examples: 2,
+            },
+        })
+        .await
+        .unwrap();
+    let review = speakers.review_suggestion(&suggestion.id).await.unwrap();
+    speakers
+        .resolve_suggestion(ResolveSuggestionInput {
+            id: suggestion.id,
+            review_revision: review.review_revision,
+            action: "reject".into(),
+            segment_id: None,
+            profile_id: None,
+        })
+        .await
+        .unwrap();
+    let voices = Arc::new(Voices::default());
+    voices.vectors.lock().unwrap().extend([
+        (("system".to_string(), 5000), NEAR_PERSON),
+        (("system".to_string(), 10_000), STRANGER),
+    ]);
+    let before = retained(&f).await;
+    let report = rematch_service(&f, voices.clone())
+        .rematch(rematch_input(&Default::default()))
+        .await
+        .unwrap();
+    assert_eq!(
+        compared(&report, "again")
+            .1
+            .decision
+            .suggested_profile
+            .as_deref(),
+        Some("fixture-person")
+    );
+    let stranger = compared(&report, "stranger").1;
+    assert_eq!(stranger.decision.suggested_profile, None);
+    assert_eq!(stranger.unresolved, Some(ReviewUnresolved::BelowScore));
+    assert_eq!(skipped(&report, "taught"), RematchSkip::AlreadyVerified);
+    assert_eq!(skipped(&report, "short"), RematchSkip::OutsideClipLength);
+    assert_eq!(skipped(&report, "mixed"), RematchSkip::SeveralVoices);
+    assert_eq!(skipped(&report, "unknown"), RematchSkip::HumanDecision);
+    assert_eq!(
+        skipped(&report, "rejected"),
+        RematchSkip::RejectedSuggestion
+    );
+    assert_eq!(
+        report.counts,
+        RematchCounts {
+            suggested: 1,
+            unresolved: 1,
+            skipped: 5,
+        }
+    );
+    assert_eq!(voices.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(retained(&f).await, before);
+    assert!(f.engine.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn rematch_reads_two_sources_by_source_time_and_meeting_overlap() {
+    let f = rematch_fixture(
+        true,
+        &[
+            ("remote", "system", 5000, 9000),
+            ("local", "mic", 10_000, 14_000),
+            ("both-remote", "system", 20_000, 24_000),
+            ("both-local", "mic", 19_000, 23_000),
+            ("heard", "system", 31_000, 35_000),
+        ],
+    )
+    .await;
+    let remote = [(5000, 9000), (20_000, 24_000), (31_000, 35_000)];
+    detected(
+        &f,
+        "system",
+        &remote.map(|(start, end)| (start, end, "anonymous-0")),
+    )
+    .await;
+    // The last voice shares time with "heard" only once the offset is applied.
+    detected(
+        &f,
+        "mic",
+        &[
+            (10_000, 23_000, "anonymous-0"),
+            (29_800, 30_200, "anonymous-0"),
+        ],
+    )
+    .await;
+    verified(&f, "remote-voice", "r0", "r0-system", "system").await;
+    verified(&f, "local-voice", "r0", "r0-mic", "microphone").await;
+    let voices = Arc::new(Voices::default());
+    voices.vectors.lock().unwrap().extend([
+        (("system".to_string(), 5000), NEAR_PERSON),
+        (("mic".to_string(), 10_000), NEAR_PERSON),
+    ]);
+    let report = rematch_service(&f, voices.clone())
+        .rematch(rematch_input(&Default::default()))
+        .await
+        .unwrap();
+    let local = compared(&report, "local").0;
+    assert_eq!((local.start_ms, local.end_ms), (10_000, 14_000));
+    assert_eq!(local.track_id, "mic");
+    assert_eq!(local.speaker_run_id, "speakers-mic");
+    assert_ne!(local.id, compared(&report, "remote").0.id);
+    assert_eq!(report.counts.suggested, 2);
+    for segment in ["both-remote", "both-local", "heard"] {
+        assert_eq!(skipped(&report, segment), RematchSkip::CompetingSpeech);
+    }
+    assert_eq!(voices.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn rematch_again_uses_a_newly_verified_clip_under_the_same_evidence_id() {
+    let f = rematch_fixture(false, &[("turn", "system", 5000, 9000)]).await;
+    detected(&f, "system", &[(5000, 9000, "anonymous-0")]).await;
+    let voices = Arc::new(Voices::default());
+    voices
+        .vectors
+        .lock()
+        .unwrap()
+        .insert(("system".into(), 5000), NEAR_PERSON);
+    let service = rematch_service(&f, voices);
+    let first = service
+        .rematch(rematch_input(&Default::default()))
+        .await
+        .unwrap();
+    let (first_evidence, comparison) = compared(&first, "turn");
+    assert_eq!(
+        comparison.unresolved,
+        Some(ReviewUnresolved::NoCompatibleReferences)
+    );
+    verified(&f, "later", "r0", "r0-system", "system").await;
+    let second = service
+        .rematch(rematch_input(&Default::default()))
+        .await
+        .unwrap();
+    let (second_evidence, comparison) = compared(&second, "turn");
+    assert_eq!(comparison.unresolved, None);
+    assert_eq!(first_evidence.id, second_evidence.id);
+    assert_ne!(
+        first_evidence.reference_fingerprint,
+        second_evidence.reference_fingerprint
+    );
+}
+
+#[tokio::test]
+async fn rematch_stops_when_cancelled_or_when_the_evidence_changes() {
+    let f = rematch_fixture(
+        false,
+        &[
+            ("first", "system", 5000, 9000),
+            ("second", "system", 10_000, 14_000),
+        ],
+    )
+    .await;
+    detected(&f, "system", &[(0, 14_000, "anonymous-0")]).await;
+    let voices = Arc::new(Voices::default());
+    voices.vectors.lock().unwrap().extend([
+        (("system".to_string(), 5000), NEAR_PERSON),
+        (("system".to_string(), 10_000), STRANGER),
+    ]);
+    let cancel = Arc::new(AtomicBool::new(true));
+    let service = rematch_service(&f, voices.clone());
+    let stopped = service.rematch(rematch_input(&cancel)).await.unwrap_err();
+    assert_eq!(stopped.kind(), "cancelled");
+    assert_eq!(voices.calls.load(Ordering::SeqCst), 0);
+
+    cancel.store(false, Ordering::SeqCst);
+    let before = retained(&f).await;
+    voices.stall.store(true, Ordering::SeqCst);
+    let running = tokio::spawn({
+        let service = service.clone();
+        let input = rematch_input(&cancel);
+        async move { service.rematch(input).await }
+    });
+    voices.started.notified().await;
+    cancel.store(true, Ordering::SeqCst);
+    voices.release.notify_one();
+    assert_eq!(running.await.unwrap().unwrap_err().kind(), "cancelled");
+    assert_eq!(voices.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(retained(&f).await, before);
+
+    cancel.store(false, Ordering::SeqCst);
+    voices.stall.store(true, Ordering::SeqCst);
+    let running = tokio::spawn({
+        let input = rematch_input(&cancel);
+        async move { service.rematch(input).await }
+    });
+    voices.started.notified().await;
+    rematch_speakers(&f)
+        .correct(CorrectSegmentInput {
+            segment_id: "second".into(),
+            profile_id: None,
+            text: None,
+            action: "unknown".into(),
+        })
+        .await
+        .unwrap();
+    voices.release.notify_one();
+    assert_eq!(running.await.unwrap().unwrap_err().kind(), "conflict");
+}

@@ -35,6 +35,16 @@ It uses the Cautious score, separation and lone-candidate guards. WeSpeaker acce
 
 Within the recording being reviewed, a clip is left out if it overlaps the speech in time, or sits on another source that can't be placed on the meeting clock. A vector identical to the candidate's is treated as the same audio. The same speech verified as two people counts for neither. One person's clips that overlap in time count once, keeping the longest and then the lowest ID. Different sources are compared only within the reviewed recording, where their meeting positions are known. A re-imported recording whose vectors differ is not recognized as a repeat. The caller must ensure the candidate holds one voice; this comparison does not detect overlap inside it.
 
+## Comparing one recording again
+
+`RematchService::rematch` compares the Current transcript of one recording against verified clips with the rules above and the selected voice model. It does not transcribe, change automatic recognition or save anything, and no screen or command calls it yet. It returns one row for each segment, either a comparison or the reason it was skipped, with counts.
+
+A segment is compared only when its source time matches its meeting time and lasts 3–30 seconds, full-source speaker detection hears one voice over at least 80% of it, and no other transcribed segment or other source's detected voice shares its time. Segments with a chosen person, Unknown or group are skipped, as are speech overlapping such a choice on a replaced segment, rejected suggestions and speech already verified. A removed or changed audio file is skipped. Each segment is embedded on its own; a name never carries over to the rest of a detected cluster.
+
+Each comparison carries an evidence ID that stays the same for the same audio interval and voice model, plus a fingerprint of that model's verified clips. Cancelling returns no rows. If the transcript, corrections, speaker detection, verified clips or model change during the pass, it fails and must be run again. A single clip that can't be embedded is skipped; if none can be, the pass fails.
+
+Short turns are not yet joined. Speech leaking from a source that has no timing or speaker detection can't be noticed.
+
 ## ReDimNet2 pilot
 
 In **Settings → Models → Voice matching**, download ReDimNet2 B2, expand its card and choose **Use for voice matching**. In **Speakers**, use **Use with ReDimNet2** beside a previously verified example to extract a new embedding from its exact source clip. Both vectors remain available for their respective models. Teaching a new example from the transcript uses the selected model. The same actions are available through `models install redimnet2-b2`, `models select-embedding redimnet2-b2`, and `speakers rebuild-example EXAMPLE_ID`.
