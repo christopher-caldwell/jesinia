@@ -93,6 +93,7 @@ pub trait RecordingFolderInspection: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordingFolder {
     pub recording_id: String,
+    pub session: CaptureSessionId,
     pub folder: ObservedRecordingFolder,
     /// Audio deliberately removed, so not expected on disk.
     pub removed_audio: Vec<TrackKind>,
@@ -125,6 +126,13 @@ impl RecordingFolderService {
         }
     }
 
+    pub(crate) fn work_admission(
+        &self,
+        ownership: Arc<dyn crate::recording_work::RecordingWorkOwnership>,
+    ) -> crate::recording_work::RecordingWorkAdmission {
+        crate::recording_work::RecordingWorkAdmission::new(ownership, self.removal.clone())
+    }
+
     pub async fn resolve(
         &self,
         recording_id: &str,
@@ -154,6 +162,7 @@ impl RecordingFolderService {
         }
         Ok(RecordingFolder {
             recording_id: recording_id.to_owned(),
+            session: expected.0,
             folder,
             removed_audio: selection.removed,
         })
@@ -166,7 +175,8 @@ impl RecordingFolderService {
         earlier: &RecordingFolder,
     ) -> Result<RecordingFolder, ResolveRecordingFolderError> {
         let current = self.resolve(&earlier.recording_id).await?;
-        if current.folder.path != earlier.folder.path
+        if current.session != earlier.session
+            || current.folder.path != earlier.folder.path
             || current.folder.identity != earlier.folder.identity
         {
             return Err(RecordingFolderUnavailable::Changed.into());

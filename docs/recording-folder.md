@@ -1,6 +1,6 @@
 # Recording folder
 
-**Show in Finder** and **Copy Path** will point an agent or a person at one recording's folder. So far there is a read-only resolver (issue 10a), removal coverage for a transcript snapshot (10c) and the file adapter that publishes one (10d1). No use case renders a transcript into it yet, and nothing in the app or CLI uses the resolver or the adapter.
+**Show in Finder** and **Copy Path** will point an agent or a person at one recording's folder. So far there is a read-only resolver (issue 10a), removal coverage for a transcript snapshot (10c) and the publication adapter and explicit preparation service (10d1–2). The app and CLI have no entry point for this service yet.
 
 ## Resolver
 
@@ -77,9 +77,14 @@ A change between a check and the unlink that follows it can't be ruled out. The 
 - **Sidecars are private.** `session.json` holds the requested title and microphone identifier. A copied path contains the account name. A transcript file adds readable speech and speaker names, which backup or sync tools can copy.
 - **Paths are absolute.** Saved locators name the library where capture happened.
 
-## Recommended next slices
+## Preparing a folder for access
 
-1. **Writer use case (10d2).** Only on an explicit **Show in Finder** or **Copy Path**. Hold shared recording work from before `stage` until after `publish` and check the removal fence, including an interrupted deletion: a snapshot first written after a review is not in that review and would survive its retry. Resolve the folder and revalidate it. After line 1 write a generated-file notice, the title and recording time, the generation time, selection and correction provenance and the existing JSONL export of Current; no Preview, vectors, secrets or source paths. Without Current text, report it explicitly and ensure an older snapshot cannot be presented as current. Reread the revisions between `stage` and `publish`.
-2. **Actions and wording (10e).** Say the file is a snapshot from when the button was pressed. Later edits don't update it until it is pressed again. Replace standalone **Copy transcript** only when both actions work, and keep **Export**. For recordings without a folder, show the reason and leave **Export** as the way out.
+`PrepareRecordingFolderService::prepare` is the entry point for a future explicit folder action. It acquires shared recording work before checking the durable removal fence and resolving the folder. It holds the lease through staging, revalidation, publication and temporary-file cleanup. Cancellation observed before publication drops the staged copy. A dispatched publication keeps the lease until it finishes, even when the caller stops waiting.
 
-A snapshot needs no import or recovery change because it uses new names: folder import reads only the manifest, report and `transcript.json`. That expectation should be tested with the writer.
+The generated file contains the versioned ownership header, a notice that the file may be refreshed or removed, the current title and recording time, the generation time, selection revision and correction sequence, and the same corrected Current turns as JSONL export. It uses the export's speaker and timing labels. Preview and internal run and audio metadata are excluded. The service checks revisions around each read, compares the rendered Current again after staging, and rechecks the folder, lease and selection before publishing. A subsequent edit can make the snapshot historical, including an edit that commits after the final revision read.
+
+With no Current or no readable text, the action returns the checked folder and an explicit status. It publishes only the ownership header and a status record, replacing any older generated transcript without exposing its text. If that replacement cannot be made safely, preparation fails. A transcript removal that erased the native identity sidecar still makes the folder unavailable.
+
+## Actions (10e)
+
+Label the result as a point-in-time snapshot, or report the folder-only result when there is no readable Current. Replace standalone **Copy transcript** once both actions are wired, and keep **Export**. Use the resolver’s reason when a folder is unavailable, including the missing native identity after transcript deletion. The existing importer and native recovery inspection continue to read their original sidecars.

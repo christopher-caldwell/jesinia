@@ -26,13 +26,7 @@ impl LibraryService {
         profiles: &[SpeakerProfile],
     ) -> Result<String, ExportJsonlError> {
         let detail = self.show(id).await?;
-        let mut output = String::new();
-        for_each_turn(&detail, profiles, |turn| {
-            output.push_str(&serde_json::to_string(&turn)?);
-            output.push('\n');
-            Ok::<_, serde_json::Error>(())
-        })?;
-        Ok(output)
+        Ok(render_jsonl(&detail, profiles)?.0)
     }
 
     /// Export the same corrected turns as XML 1.0.
@@ -65,6 +59,23 @@ impl LibraryService {
         output.push_str("</transcript>\n");
         Ok(output)
     }
+}
+
+/// Render from an already checked Current detail. Also report whether any
+/// corrected turn contains readable text.
+pub(crate) fn render_jsonl(
+    detail: &RecordingDetail,
+    profiles: &[SpeakerProfile],
+) -> Result<(String, bool), serde_json::Error> {
+    let mut output = String::new();
+    let mut has_text = false;
+    for_each_turn(detail, profiles, |turn| {
+        has_text |= !turn.text.trim().is_empty();
+        output.push_str(&serde_json::to_string(&turn)?);
+        output.push('\n');
+        Ok::<_, serde_json::Error>(())
+    })?;
+    Ok((output, has_text))
 }
 
 fn for_each_turn<E>(

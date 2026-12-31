@@ -3394,3 +3394,390 @@ async fn a_published_transcript_snapshot_is_removed_by_later_deletion() {
         }
     }
 }
+
+fn snapshot_access(
+    library: &FinderLibrary,
+    files: std::sync::Arc<dyn jesinia_application::transcript_snapshot::TranscriptSnapshotFiles>,
+) -> jesinia_application::transcript_snapshot::PrepareRecordingFolderService {
+    use jesinia_application::{
+        LibraryService, recording_folder::RecordingFolderService,
+        transcript_snapshot::PrepareRecordingFolderService,
+    };
+    use jesinia_infrastructure::{
+        artifacts::MacParakeetArtifacts, native::LocalRecordingFolders,
+        recording_work::LocalRecordingWorkOwnership,
+    };
+    use std::sync::Arc;
+    let store = &library.store;
+    PrepareRecordingFolderService::new(
+        Arc::new(RecordingFolderService::new(
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            Arc::new(LocalRecordingFolders::new(library.root.clone())),
+        )),
+        LibraryService::new(store.clone(), store.clone(), Arc::new(MacParakeetArtifacts)),
+        store.clone(),
+        store.clone(),
+        files,
+        Arc::new(LocalRecordingWorkOwnership::new(
+            &library.root.join("jesinia.db"),
+        )),
+    )
+}
+
+#[tokio::test]
+async fn explicit_folder_access_snapshots_corrected_current() {
+    use jesinia_application::{
+        LibraryQueries, speakers::SpeakerWrites, transcript_snapshot::FolderTranscript,
+    };
+    use jesinia_infrastructure::native::LocalTranscriptSnapshots;
+    use std::{fs, sync::Arc};
+    let library = FinderLibrary::new().await;
+    let capture = library.capture(false).await;
+    let path = capture.folder.join(SNAPSHOT);
+    let sidecar = capture.folder.join("session.json");
+    let original = fs::read(&sidecar).unwrap();
+    let audio = fs::read(&capture.audio[0]).unwrap();
+    let detail = library.store.detail(&capture.id).await.unwrap().unwrap();
+    use jesinia_application::{RecordingSource, capture::CaptureRecoveryFiles, transcripts::*};
+    use jesinia_infrastructure::{artifacts::MacParakeetArtifacts, native::NativeBridge};
+    let mut preview_run = detail.runs[0].clone();
+    preview_run.id = jesinia_application::new_id();
+    preview_run.status = "running".into();
+    preview_run.completed_at = None;
+    let configuration = preview_run.configuration.as_object_mut().unwrap();
+    configuration.remove(TRANSCRIPT_CANDIDATE_KEY);
+    configuration.remove("transcript_initialization");
+    let track = detail.tracks[0].id.clone();
+    let selection = library
+        .store
+        .transcript_selection(&capture.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let candidate = library
+        .store
+        .create_transcript_candidate(&CreateTranscriptCandidate {
+            recording_id: capture.id.clone(),
+            expected_revision: selection.revision,
+            track_ids: vec![track.clone()],
+            model: preview_run.model.clone(),
+            model_revision: preview_run.model_revision.clone(),
+        })
+        .await
+        .unwrap();
+    let owner = CandidateRunOwner {
+        candidate_id: candidate.id,
+        track_id: track,
+    };
+    let mut preview_run = library
+        .store
+        .start_candidate_run(&owner, &preview_run, None)
+        .await
+        .unwrap();
+    preview_run.status = "completed".into();
+    preview_run.completed_at = Some("2026-01-01T00:00:01Z".into());
+    let mut preview = detail.segments[0].clone();
+    preview.id = jesinia_application::new_id();
+    preview.run_id = preview_run.id.clone();
+    preview.text = "Preview-only text".into();
+    library
+        .store
+        .finish_candidate_run(&owner, &preview_run, &[preview])
+        .await
+        .unwrap();
+    let legacy_sidecar = capture.folder.join("transcript.json");
+    let legacy_bytes =
+        br#"{"transcriptSegments":[{"text":"Original sidecar text","startMs":0,"endMs":500}]}"#;
+    fs::write(&legacy_sidecar, legacy_bytes).unwrap();
+    let imported_before = MacParakeetArtifacts
+        .discover(&capture.folder)
+        .await
+        .unwrap();
+    assert_eq!(
+        imported_before.recordings[0].segments[0].text,
+        "Original sidecar text"
+    );
+    let bridge = NativeBridge::new(library.root.join("unused-helper"), library.root.clone());
+    let recovery = bridge.read_access().await.unwrap().unwrap();
+    let session = bridge.session_id_for_directory(&capture.folder).unwrap();
+    let recovered_before = recovery.inspect(&session).unwrap().unwrap();
+
+    assert!(!path.exists());
+    assert!(
+        library
+            .store
+            .correct(
+                &jesinia_domain::Correction {
+                    id: jesinia_application::new_id(),
+                    segment_id: detail.segments[0].id.clone(),
+                    action: "unknown".into(),
+                    profile_id: None,
+                    replacement_text: Some("Corrected synthetic turn".into()),
+                    created_at: "2026-01-01T00:00:01Z".into(),
+                },
+                0
+            )
+            .await
+            .unwrap()
+    );
+    assert!(!path.exists());
+    let service = snapshot_access(
+        &library,
+        Arc::new(LocalTranscriptSnapshots::new(library.root.clone())),
+    );
+    let prepared = service.prepare(&capture.id).await.unwrap();
+    assert_eq!(prepared.transcript, FolderTranscript::Snapshot);
+    assert_eq!(prepared.recording.folder.path, capture.folder);
+    let snapshot = fs::read_to_string(path).unwrap();
+    let lines: Vec<Value> = snapshot
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[1]["title"], "Saved meeting title");
+    assert_eq!(lines[1]["recorded_at"], "2026-01-01T00:00:00Z");
+    assert_eq!(lines[1]["correction_sequence"], 1);
+    assert_eq!(lines[2]["text"], "Corrected synthetic turn");
+    assert_eq!(lines[2]["speaker"], "Unknown");
+    assert!(!snapshot.contains(library.root.to_str().unwrap()));
+    assert!(!snapshot.contains("Preview-only text"));
+    assert!(!snapshot.contains("Original sidecar text"));
+    assert_eq!(fs::read(&legacy_sidecar).unwrap(), legacy_bytes);
+    let imported_after = MacParakeetArtifacts
+        .discover(&capture.folder)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(imported_before).unwrap(),
+        serde_json::to_value(imported_after).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(recovered_before).unwrap(),
+        serde_json::to_value(recovery.inspect(&session).unwrap().unwrap()).unwrap(),
+    );
+    assert!(
+        library
+            .store
+            .correct(
+                &jesinia_domain::Correction {
+                    id: jesinia_application::new_id(),
+                    segment_id: detail.segments[0].id.clone(),
+                    action: "text".into(),
+                    profile_id: None,
+                    replacement_text: Some(" ".into()),
+                    created_at: "2026-01-01T00:00:02Z".into(),
+                },
+                1
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        service.prepare(&capture.id).await.unwrap().transcript,
+        FolderTranscript::NoText
+    );
+    let marker = fs::read_to_string(capture.folder.join(SNAPSHOT)).unwrap();
+    assert_eq!(marker.lines().count(), 2);
+    assert!(marker.contains(r#""no_text""#));
+    assert!(!marker.contains("Corrected synthetic turn"));
+
+    assert_eq!(fs::read(sidecar).unwrap(), original);
+    assert_eq!(fs::read(&capture.audio[0]).unwrap(), audio);
+}
+
+struct GatedSnapshot {
+    native: jesinia_infrastructure::native::LocalTranscriptSnapshots,
+    staged: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl jesinia_application::transcript_snapshot::TranscriptSnapshotFiles for GatedSnapshot {
+    async fn stage(
+        &self,
+        target: jesinia_application::transcript_snapshot::TranscriptSnapshotTarget,
+        body: Vec<u8>,
+    ) -> Result<
+        Box<dyn jesinia_application::transcript_snapshot::StagedTranscriptSnapshot>,
+        jesinia_application::transcript_snapshot::TranscriptSnapshotFileError,
+    > {
+        let staged = self.native.stage(target, body).await?;
+        self.staged.notify_one();
+        self.resume.notified().await;
+        Ok(staged)
+    }
+}
+
+#[tokio::test]
+async fn snapshot_access_holds_removal_out_and_rejects_stale_or_cancelled_work() {
+    use jesinia_application::{
+        LibraryQueries, LibraryWrites,
+        recording_work::{RecordingWorkAccess, RecordingWorkOwnership},
+        speakers::SpeakerWrites,
+        transcript_snapshot::PrepareRecordingFolderError,
+    };
+    use jesinia_infrastructure::{
+        native::LocalTranscriptSnapshots, recording_work::LocalRecordingWorkOwnership,
+    };
+    use std::sync::Arc;
+    for change in ["rename", "correction", "cancel"] {
+        let library = FinderLibrary::new().await;
+        let capture = library.capture(false).await;
+        let files = Arc::new(GatedSnapshot {
+            native: LocalTranscriptSnapshots::new(library.root.clone()),
+            staged: Default::default(),
+            resume: Default::default(),
+        });
+        let service = snapshot_access(&library, files.clone());
+        let id = capture.id.clone();
+        let request = tokio::spawn(async move { service.prepare(&id).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), files.staged.notified())
+            .await
+            .unwrap();
+        let owner = LocalRecordingWorkOwnership::new(&library.root.join("jesinia.db"));
+        assert!(
+            owner
+                .try_acquire(&capture.id, RecordingWorkAccess::Exclusive)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        if change == "cancel" {
+            request.abort();
+            assert!(request.await.unwrap_err().is_cancelled());
+            assert!(
+                owner
+                    .try_acquire(&capture.id, RecordingWorkAccess::Exclusive)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            files.resume.notify_one();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while owner
+                    .try_acquire(&capture.id, RecordingWorkAccess::Exclusive)
+                    .await
+                    .unwrap()
+                    .is_none()
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        } else {
+            if change == "rename" {
+                assert!(
+                    library
+                        .store
+                        .rename(&capture.id, "Changed during staging")
+                        .await
+                        .unwrap()
+                );
+            } else {
+                let detail = library.store.detail(&capture.id).await.unwrap().unwrap();
+                assert!(
+                    library
+                        .store
+                        .correct(
+                            &jesinia_domain::Correction {
+                                id: jesinia_application::new_id(),
+                                segment_id: detail.segments[0].id.clone(),
+                                action: "unknown".into(),
+                                profile_id: None,
+                                replacement_text: None,
+                                created_at: "2026-01-01T00:00:01Z".into(),
+                            },
+                            0
+                        )
+                        .await
+                        .unwrap()
+                );
+            }
+            files.resume.notify_one();
+            assert!(matches!(
+                request.await.unwrap(),
+                Err(PrepareRecordingFolderError::Changed)
+            ));
+        }
+        assert!(!capture.folder.join(SNAPSHOT).exists());
+        assert!(!capture.folder.join(SNAPSHOT_TEMP).exists());
+    }
+}
+
+#[tokio::test]
+async fn snapshot_access_refuses_an_interrupted_prepared_deletion() {
+    use jesinia_application::{
+        recording_work::RecordingAdmissionError,
+        storage::content::{
+            inventory::ContentInventoryScope, removal::OwnedAudioScopeInspection, removal_review::*,
+        },
+        transcript_snapshot::PrepareRecordingFolderError,
+    };
+    use jesinia_infrastructure::{
+        native::LocalTranscriptSnapshots,
+        storage::{LocalExactOwnedFileInspection, LocalStorageInspection},
+    };
+    use std::sync::Arc;
+    let library = FinderLibrary::new().await;
+    let capture = library.capture(false).await;
+    let database = library.root.join("jesinia.db");
+    let review = library.review("delete-transcript", &capture.id);
+    let scope = LocalStorageInspection {
+        root: library.root.clone(),
+        database: database.clone(),
+    }
+    .owned_audio_scope()
+    .await
+    .unwrap();
+    let ownership = Arc::new(LocalExactOwnedFileInspection {
+        root: library.root.clone(),
+        database,
+    });
+    let removal = ContentRemovalReviewService::new(
+        library.store.clone(),
+        ContentRemovalReviewPlanner::new(library.store.clone(), ownership.clone()),
+        ownership,
+    );
+    let selection = content_deletion_selection(
+        capture.id.clone(),
+        scope,
+        review["review"]["id"].as_str().unwrap().parse().unwrap(),
+        review["operation_id"].as_str().unwrap().parse().unwrap(),
+        0,
+        ContentInventoryScope::TranscriptOnly,
+    );
+    let at_ms = chrono::Utc::now().timestamp_millis();
+    let result = removal
+        .confirm(ConfirmContentRemovalInput {
+            selection: selection.clone(),
+            at_ms,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        result,
+        ConfirmContentRemovalOutcome::Authorized(_)
+    ));
+    let result = removal
+        .prepare_execution(PrepareContentRemovalInput { selection, at_ms })
+        .await
+        .unwrap();
+    assert!(matches!(result, PrepareContentRemovalOutcome::Prepared(_)));
+    drop(removal);
+    let service = snapshot_access(
+        &library,
+        Arc::new(LocalTranscriptSnapshots::new(library.root.clone())),
+    );
+    assert!(matches!(
+        service.prepare(&capture.id).await,
+        Err(PrepareRecordingFolderError::Admission(
+            RecordingAdmissionError::Blocked
+        ))
+    ));
+    assert!(!capture.folder.join(SNAPSHOT).exists());
+    assert!(!capture.folder.join(SNAPSHOT_TEMP).exists());
+    assert!(capture.audio[0].exists());
+}
