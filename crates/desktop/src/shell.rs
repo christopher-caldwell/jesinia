@@ -432,6 +432,7 @@ impl Workbench {
                                     "Details"
                                 },
                             )
+                            .debug_selector(|| "activity-details".into())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_status_details = !this.show_status_details;
                                 cx.notify();
@@ -443,6 +444,7 @@ impl Workbench {
             status = status.child(
                 div()
                     .id("activity-detail-body")
+                    .debug_selector(|| "activity-detail-body".into())
                     .max_h(px(if short { 44. } else { 140. }))
                     .overflow_y_scroll()
                     .map(|body| {
@@ -514,6 +516,7 @@ impl Workbench {
             .child(
                 div()
                     .id("error-text")
+                    .debug_selector(|| "error-text".into())
                     .flex_1()
                     .map(|text| {
                         if short {
@@ -533,19 +536,23 @@ impl Workbench {
                     .child(supporting(summary).text_color(rgb(TEXT))),
             )
             .when(has_details, |banner| {
-                banner.child(quiet("error-details", "Details").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.show_status_details = true;
-                        cx.notify();
-                    },
-                )))
+                banner.child(
+                    quiet("error-details", "Details")
+                        .debug_selector(|| "error-details".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_status_details = true;
+                            cx.notify();
+                        })),
+                )
             })
             .child(
-                quiet("dismiss-error", "Dismiss").on_click(cx.listener(|this, _, _, cx| {
-                    this.last_error = None;
-                    this.show_status_details = false;
-                    cx.notify();
-                })),
+                quiet("dismiss-error", "Dismiss")
+                    .debug_selector(|| "dismiss-error".into())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.last_error = None;
+                        this.show_status_details = false;
+                        cx.notify();
+                    })),
             )
     }
     pub(super) fn confirmation(&self, cx: &mut Context<Self>) -> Div {

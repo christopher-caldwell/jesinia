@@ -61,10 +61,11 @@ fn assert_tooltip_geometry(
     );
 }
 
-#[gpui::test]
-fn long_shared_tooltips_wrap_and_stay_within_the_viewport(cx: &mut TestAppContext) {
+#[test]
+fn long_shared_tooltips_wrap_and_stay_within_the_viewport() {
+    let mut cx = context();
     let long = "Saves a snapshot of Current in the recording folder. Anyone with folder access can read it. Later actions, deletion or retention can replace or remove it.";
-    let (_, mut visual) = cx.add_window_view(|_, _| TooltipHarness(long));
+    let (_, visual) = cx.add_window_view(|_, _| TooltipHarness(long));
     for (viewport, edge) in [
         (size(px(560.), px(420.)), point(px(554.), px(414.))),
         (size(px(180.), px(240.)), point(px(176.), px(236.))),
@@ -77,13 +78,14 @@ fn long_shared_tooltips_wrap_and_stay_within_the_viewport(cx: &mut TestAppContex
             visual.run_until_parked();
         }
         visual.update(|window, cx| window.draw(cx).clear(cx));
-        assert_tooltip_geometry(&mut visual, "text-tooltip", viewport);
+        assert_tooltip_geometry(visual, "text-tooltip", viewport);
     }
 }
 
-#[gpui::test]
-fn blocker_tooltips_wrap_and_stay_within_the_viewport(cx: &mut TestAppContext) {
-    let (_, mut visual) = cx.add_window_view(|_, _| BlockerHarness);
+#[test]
+fn blocker_tooltips_wrap_and_stay_within_the_viewport() {
+    let mut cx = context();
+    let (_, visual) = cx.add_window_view(|_, _| BlockerHarness);
     let viewport = size(px(560.), px(420.));
     visual.simulate_resize(viewport);
     visual.update(|window, cx| window.draw(cx).clear(cx));
@@ -96,7 +98,7 @@ fn blocker_tooltips_wrap_and_stay_within_the_viewport(cx: &mut TestAppContext) {
         visual.run_until_parked();
     }
     visual.update(|window, cx| window.draw(cx).clear(cx));
-    assert_tooltip_geometry(&mut visual, "reason:MissingRecordingFolder", viewport);
+    assert_tooltip_geometry(visual, "reason:MissingRecordingFolder", viewport);
 }
 
 fn launch_status_fixture() -> (
