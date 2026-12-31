@@ -2149,6 +2149,122 @@ fn a_joined_retry_from_either_row_updates_the_group_and_counts_one_example() {
 }
 
 #[test]
+fn a_detail_refresh_clears_a_shared_note_group_after_an_external_change() {
+    use jesinia_application::speakers::CorrectSegmentInput;
+    for saved in [true, false] {
+        let unavailable = Arc::new(std::sync::atomic::AtomicBool::new(!saved));
+        let mut app = open_short_voices(unavailable);
+        let (library, speakers, runtime) = app.cx.update(|cx| {
+            let view = app.view.read(cx);
+            (
+                view.library.clone(),
+                view.speakers.clone(),
+                view.runtime.clone(),
+            )
+        });
+        let held = |app: &Opened, row: usize| {
+            app.cx
+                .update(|cx| app.view.read(cx).naming.held(ID, &format!("row-{row}")))
+        };
+        let summary = |app: &Opened| {
+            app.cx.update(|cx| {
+                app.view
+                    .read(cx)
+                    .batch_summary_text(ID)
+                    .expect("the batch keeps its summary")
+            })
+        };
+        let refresh = |app: &Opened| {
+            let detail = runtime.block_on(library.show(ID)).unwrap();
+            app.cx.update(|cx| {
+                app.view.update(cx, |view, cx| {
+                    view.receive_detail(crate::reader::Document::new(detail));
+                    cx.notify();
+                })
+            });
+            app.settle();
+        };
+
+        // An unrelated turn on the same recording keeps its own result.
+        app.click("review-identify-row-2");
+        app.click("assign-row-2-sam");
+        app.settle();
+        let unrelated = held(&app, 2).expect("the unrelated turn keeps its note");
+        app.click("review-identify-row-2");
+        app.settle();
+
+        // Name the adjacent pair together.
+        app.click("review-select-row-0");
+        app.click("review-select-row-1");
+        app.click("review-selection");
+        app.click("batch-person-alex");
+        let commit = leak(format!(
+            "batch-commit-{}",
+            app.cx
+                .update(|cx| app.view.read(cx).batch_naming.armed_choice())
+                .expect("the person is armed")
+        ));
+        app.click(commit);
+        app.settle();
+        let before = held(&app, 0).expect("the first row holds the group's result");
+        assert_eq!(held(&app, 1), Some(before.clone()));
+        let initial_summary = if saved {
+            assert_eq!(before, "Named alex. Voice example saved.");
+            assert!(app.shown("naming-note-0"));
+            assert!(app.shown("naming-note-1"));
+            "2 named · 1 voice example".to_owned()
+        } else {
+            assert!(before.contains("Teaching didn't finish"));
+            assert!(app.shown("retry-teaching-row-0"));
+            assert!(app.shown("retry-teaching-row-1"));
+            "2 named · 2 with teaching to retry".to_owned()
+        };
+        assert_eq!(summary(&app), initial_summary);
+
+        // A text edit keeps the same speaker decision, so the group stays.
+        runtime
+            .block_on(speakers.correct(CorrectSegmentInput {
+                segment_id: "row-0".into(),
+                profile_id: None,
+                text: Some("Edited words".into()),
+                action: "text".into(),
+            }))
+            .unwrap();
+        refresh(&app);
+        assert_eq!(held(&app, 0).as_deref(), Some(before.as_str()));
+        assert_eq!(held(&app, 1).as_deref(), Some(before.as_str()));
+        assert_eq!(summary(&app), initial_summary);
+        assert_eq!(held(&app, 2).as_deref(), Some(unrelated.as_str()));
+
+        // Another window reassigns the second contributor. The first row's
+        // decision is unchanged, but its shared note and count no longer hold.
+        runtime
+            .block_on(speakers.correct(CorrectSegmentInput {
+                segment_id: "row-1".into(),
+                profile_id: Some("sam".into()),
+                text: None,
+                action: "assign".into(),
+            }))
+            .unwrap();
+        refresh(&app);
+        assert_eq!(held(&app, 1), None);
+        assert_eq!(held(&app, 0), None);
+        assert!(!app.shown("naming-note-0"));
+        assert!(!app.shown("naming-note-1"));
+        assert!(!app.shown("retry-teaching-row-0"));
+        assert!(!app.shown("retry-teaching-row-1"));
+        assert_eq!(summary(&app), "2 named");
+        assert_eq!(held(&app, 2).as_deref(), Some(unrelated.as_str()));
+
+        // The unrelated row is still reachable with its own note.
+        assert!(app.shown("review-back-to-queue"));
+        app.click("review-back-to-queue");
+        app.click("review-filter-confirmed");
+        assert!(app.shown("naming-note-2"));
+    }
+}
+
+#[test]
 fn a_stale_batch_button_names_neither_another_person_nor_another_selection() {
     let mut app = open_with_people(
         tempfile::tempdir().unwrap(),

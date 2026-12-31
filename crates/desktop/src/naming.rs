@@ -57,6 +57,28 @@ impl Naming {
         });
     }
 
+    /// A refresh showed other speaker decisions, so results for turns that
+    /// changed are history. A shared example or retry goes with every turn it
+    /// covered; unrelated notes and text-only edits stay.
+    pub(super) fn reconcile(&mut self, recording: &str, corrections: &[Correction]) {
+        let stale: Vec<String> = self
+            .notes
+            .iter()
+            .filter_map(|((owner, segment), note)| {
+                let Note::Named { result, .. } = note else {
+                    return None;
+                };
+                (owner == recording
+                    && speaker_decision(segment, corrections).map(|decision| &decision.id)
+                        != Some(&result.correction_id))
+                .then(|| segment.clone())
+            })
+            .collect();
+        for segment in stale {
+            self.forget(recording, &segment);
+        }
+    }
+
     /// What is held for one turn.
     #[cfg(test)]
     pub(super) fn held(&self, recording: &str, segment: &str) -> Option<String> {
