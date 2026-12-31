@@ -1602,3 +1602,9 @@ Named choices show the recording count. Only Custom shows raw scores. The combin
 The reader checks also cover original-source playback, draft protection when opening a different row through Edit or Identify speaker, and a single percentage labeled as time overlap in Details. The CLI explanation is unchanged.
 
 Not exercised: real models, real recordings, a signed app, VoiceOver or a person's review. No accuracy claim follows from synthetic vectors.
+
+## Comparison for review, policy slice (speaker review item 9, December 31, 2026)
+
+Domain and Application only: no extraction, run storage, screen or command. The rules are described under [comparison for review](speaker-recognition.md#comparison-for-review).
+
+The integration run passed 22 recognition tests and three database tests. Synthetic vectors covered repeated and overlapping clips in different input orders, source alignment, self-matches, conflicting names, ties, a stranger and a later pass with new evidence. The database check found no new suggestion, correction or voice example after comparison. No real model or personal recording was used. Reimporting the same audio under another recording ID can still count as independent evidence if its vectors differ.
