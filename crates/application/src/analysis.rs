@@ -20,7 +20,7 @@ pub struct AnalysisModel {
 ///
 /// Version 1 compares only verified references from the same capture domain and
 /// the same embedding space, never from the recording under analysis, and counts
-/// one reference per person per recording.
+/// each recording as one unit of evidence.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RecognitionConfig {

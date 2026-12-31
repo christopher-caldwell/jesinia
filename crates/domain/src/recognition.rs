@@ -59,46 +59,6 @@ pub struct IdentityDecision {
     #[serde(default, skip_serializing_if = "ReferenceScoring::is_mean")]
     pub reference_scoring: ReferenceScoring,
 }
-/// Compatible verified references, longest first.
-fn eligible_references<'a>(
-    examples: &'a [VoiceExample],
-    model: &str,
-    revision: &str,
-    capture_domain: &str,
-) -> Vec<&'a VoiceExample> {
-    let mut eligible: Vec<_> = examples
-        .iter()
-        .filter(|e| {
-            e.model == model
-                && e.revision == revision
-                && e.capture_domain == capture_domain
-                && !e.verified_at.is_empty()
-                && e.start_ms >= 0
-                && e.end_ms - e.start_ms >= 3000
-        })
-        .collect();
-    eligible.sort_by(|a, b| {
-        (b.end_ms - b.start_ms)
-            .cmp(&(a.end_ms - a.start_ms))
-            .then(a.id.cmp(&b.id))
-    });
-    eligible
-}
-/// Keeps the longest compatible reference for each person and recording, so a
-/// mean over the result counts only independent recordings.
-pub fn one_reference_per_recording(
-    examples: &[VoiceExample],
-    model: &str,
-    revision: &str,
-    capture_domain: &str,
-) -> Vec<VoiceExample> {
-    let mut seen = std::collections::BTreeSet::new();
-    eligible_references(examples, model, revision, capture_domain)
-        .into_iter()
-        .filter(|e| seen.insert((&e.profile_id, &e.recording_id)))
-        .cloned()
-        .collect()
-}
 /// Suggestions never modify verified examples. Different model versions or capture domains are excluded.
 pub fn suggest(
     vector: &[f32],
@@ -128,6 +88,55 @@ pub fn suggest_with_scoring(
     policy: &MatchPolicy,
     reference_scoring: ReferenceScoring,
 ) -> Result<IdentityDecision, ValidationError> {
+    let weighting = match reference_scoring {
+        ReferenceScoring::Mean => Weighting::Clips,
+        ReferenceScoring::StrongestIndependent => Weighting::Strongest,
+    };
+    score(
+        vector,
+        model,
+        revision,
+        capture_domain,
+        examples,
+        policy,
+        weighting,
+    )
+}
+/// Mean scoring in which each recording is one unit of evidence: clips are
+/// averaged within a person's recording, then those means are weighted equally.
+pub fn suggest_by_recording_mean(
+    vector: &[f32],
+    model: &str,
+    revision: &str,
+    capture_domain: &str,
+    examples: &[VoiceExample],
+    policy: &MatchPolicy,
+) -> Result<IdentityDecision, ValidationError> {
+    score(
+        vector,
+        model,
+        revision,
+        capture_domain,
+        examples,
+        policy,
+        Weighting::Recordings,
+    )
+}
+#[derive(Clone, Copy)]
+enum Weighting {
+    Clips,
+    Recordings,
+    Strongest,
+}
+fn score(
+    vector: &[f32],
+    model: &str,
+    revision: &str,
+    capture_domain: &str,
+    examples: &[VoiceExample],
+    policy: &MatchPolicy,
+    weighting: Weighting,
+) -> Result<IdentityDecision, ValidationError> {
     policy.validate()?;
     if cosine(vector, vector).is_none() {
         return Err(ValidationError(
@@ -135,7 +144,22 @@ pub fn suggest_with_scoring(
         ));
     }
     let mut grouped = std::collections::BTreeMap::<String, Vec<(&str, f64)>>::new();
-    let eligible = eligible_references(examples, model, revision, capture_domain);
+    let mut eligible: Vec<_> = examples
+        .iter()
+        .filter(|e| {
+            e.model == model
+                && e.revision == revision
+                && e.capture_domain == capture_domain
+                && !e.verified_at.is_empty()
+                && e.start_ms >= 0
+                && e.end_ms - e.start_ms >= 3000
+        })
+        .collect();
+    eligible.sort_by(|a, b| {
+        (b.end_ms - b.start_ms)
+            .cmp(&(a.end_ms - a.start_ms))
+            .then(a.id.cmp(&b.id))
+    });
     let mut admitted: Vec<&VoiceExample> = vec![];
     for e in eligible {
         if admitted.iter().any(|previous| {
@@ -158,12 +182,27 @@ pub fn suggest_with_scoring(
     let mut candidates: Vec<_> = grouped
         .into_iter()
         .map(|(profile_id, scores)| {
-            let (score, examples) = match reference_scoring {
-                ReferenceScoring::Mean => (
+            let (score, examples) = match weighting {
+                Weighting::Clips => (
                     scores.iter().map(|(_, score)| score).sum::<f64>() / scores.len() as f64,
                     scores.len(),
                 ),
-                ReferenceScoring::StrongestIndependent => (
+                Weighting::Recordings => {
+                    let mut recordings = std::collections::BTreeMap::<&str, (f64, usize)>::new();
+                    for (recording, score) in &scores {
+                        let (total, clips) = recordings.entry(recording).or_default();
+                        *total += score;
+                        *clips += 1;
+                    }
+                    let means = recordings
+                        .values()
+                        .map(|(total, clips)| total / *clips as f64);
+                    (
+                        means.sum::<f64>() / recordings.len() as f64,
+                        recordings.len(),
+                    )
+                }
+                Weighting::Strongest => (
                     scores.iter().map(|(_, score)| *score).fold(-1.0, f64::max),
                     scores
                         .iter()
@@ -188,9 +227,14 @@ pub fn suggest_with_scoring(
     let margin = best
         .map(|b| b.score - candidates.get(1).map(|c| c.score).unwrap_or(-1.))
         .unwrap_or(0.);
-    let minimum_examples = match reference_scoring {
-        ReferenceScoring::Mean => policy.minimum_examples,
-        ReferenceScoring::StrongestIndependent => policy.minimum_examples.max(2),
+    let (minimum_examples, reference_scoring) = match weighting {
+        Weighting::Clips | Weighting::Recordings => {
+            (policy.minimum_examples, ReferenceScoring::Mean)
+        }
+        Weighting::Strongest => (
+            policy.minimum_examples.max(2),
+            ReferenceScoring::StrongestIndependent,
+        ),
     };
     let accepted = best
         .filter(|b| {
@@ -214,6 +258,7 @@ pub fn suggest_with_scoring(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     fn e(id: &str, domain: &str) -> VoiceExample {
         VoiceExample {
             id: id.into(),
@@ -321,6 +366,71 @@ mod tests {
                 .suggested_profile
                 .is_none()
         );
+    }
+    #[test]
+    fn recording_mean_keeps_every_clip_and_weights_recordings_equally() {
+        let clip = |id: &str, recording: &str, start: i64, length: i64, vector: [f32; 2]| {
+            let mut clip = e("person", "system");
+            clip.id = id.into();
+            clip.recording_id = recording.into();
+            clip.start_ms = start;
+            clip.end_ms = start + length;
+            clip.vector = vector.into();
+            clip
+        };
+        // Cosines against [1, 0]: 0, 0.6 and 1, with the longest scoring lowest.
+        let meeting = [
+            clip("long", "first", 0, 20_000, [0., 1.]),
+            clip("middle", "first", 30_000, 8_000, [0.6, 0.8]),
+            clip("short", "first", 50_000, 3_000, [1., 0.]),
+        ];
+        let policy = MatchPolicy {
+            minimum_score: 0.5,
+            minimum_margin: 0.1,
+            minimum_examples: 2,
+        };
+        let evaluate = |examples: &[VoiceExample]| {
+            suggest_by_recording_mean(&[1., 0.], "m", "1", "system", examples, &policy).unwrap()
+        };
+        let close = |score: f64, expected: f64| assert!((score - expected).abs() < 1e-6);
+
+        let one = evaluate(&meeting);
+        close(one.candidates[0].score, 1.6 / 3.);
+        assert_eq!(one.candidates[0].examples, 1);
+        assert!(one.suggested_profile.is_none());
+        assert_eq!(one.reference_scoring, ReferenceScoring::Mean);
+
+        let mut two = meeting.to_vec();
+        two.push(clip("other", "second", 0, 4_000, [1., 0.]));
+        let decision = evaluate(&two);
+        close(decision.candidates[0].score, (1.6 / 3. + 1.) / 2.);
+        assert_eq!(decision.candidates[0].examples, 2);
+        assert_eq!(decision.suggested_profile.as_deref(), Some("person"));
+
+        // Overlapping, short, unverified and incompatible clips change nothing.
+        let mut noisy = two.clone();
+        noisy.push(clip("overlap", "first", 1_000, 5_000, [-1., 0.]));
+        for (n, spoil) in [
+            (|c| c.model = "other".into()) as fn(&mut VoiceExample),
+            |c| c.revision = "2".into(),
+            |c| c.capture_domain = "microphone".into(),
+            |c| c.verified_at = String::new(),
+            |c| c.end_ms = c.start_ms + 2_999,
+            |c| c.vector = vec![1.],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut bad = clip(&format!("bad-{n}"), "third", 0, 5_000, [-1., 0.]);
+            spoil(&mut bad);
+            noisy.push(bad);
+        }
+        assert_eq!(json!(evaluate(&noisy)), json!(decision));
+
+        // Manual mean scoring still weights and counts clips.
+        let manual = suggest(&[1., 0.], "m", "1", "system", &two, &policy).unwrap();
+        close(manual.candidates[0].score, 2.6 / 4.);
+        assert_eq!(manual.candidates[0].examples, 4);
     }
     #[test]
     fn invalid_vectors_are_rejected() {

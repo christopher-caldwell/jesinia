@@ -2307,3 +2307,57 @@ async fn plans_without_recognition_keep_their_saved_shape_and_stay_off() {
     assert_eq!(f.engine.embeddings.load(Ordering::SeqCst), 0);
     assert!(f.store.suggestions(Some("r")).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn pinned_mean_uses_every_clip_but_one_unit_per_recording() {
+    // Cosines against the synthetic query [1, 0]: 1, 0 and 0.6 in one meeting.
+    for (second_meeting, score, recordings) in
+        [(false, 1.6 / 3., 1), (true, (1.6 / 3. + 1.) / 2., 2)]
+    {
+        let f = Fixture::new(false, false).await;
+        f.enroll_references("r2").await;
+        for n in 0..2 {
+            f.store.remove_example(&format!("r2-{n}")).await.unwrap();
+        }
+        let clip = |recording: &str, n: i64, vector: [f32; 2]| VoiceExample {
+            id: format!("{recording}-clip-{n}"),
+            profile_id: "fixture-person".into(),
+            recording_id: recording.into(),
+            track_id: format!("{recording}-system"),
+            start_ms: n * 4000,
+            end_ms: n * 4000 + 4000,
+            model: "fixture-space".into(),
+            revision: "1".into(),
+            capture_domain: "system".into(),
+            vector: vector.into(),
+            verified_at: now(),
+        };
+        for (n, vector) in [[1., 0.], [0., 1.], [0.6, 0.8]].into_iter().enumerate() {
+            f.store.enroll(&clip("r2", n as i64, vector)).await.unwrap();
+        }
+        if second_meeting {
+            f.enroll_references("r3").await;
+        }
+        *f.engine.fail.lock().unwrap() = Some("system:diari".into());
+        let service = f.meeting();
+        service
+            .record(recognition_input(false), Arc::new(AtomicBool::new(true)))
+            .await
+            .unwrap_err();
+        // The analyzed recording's own references must not contribute.
+        f.enroll_references("r").await;
+        *f.engine.fail.lock().unwrap() = None;
+        service
+            .finalize(FinalizeMeetingInput {
+                id: "r".into(),
+                model: None,
+            })
+            .await
+            .unwrap();
+        let suggestions = f.store.suggestions(Some("r")).await.unwrap();
+        let candidate = &suggestions[0].decision.candidates[0];
+        assert!((candidate.score - score).abs() < 1e-6, "{candidate:?}");
+        assert_eq!(candidate.examples, recordings);
+        assert!(suggestions[0].decision.suggested_profile.is_none());
+    }
+}

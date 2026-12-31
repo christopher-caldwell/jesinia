@@ -8,7 +8,7 @@ mod suggestion_decision;
 pub use suggestion_decision::{ReviewedCorrectionStore, SuggestionDecisionStore};
 
 use jesinia_domain::recognition::{
-    IdentityDecision, MatchPolicy, ReferenceScoring, one_reference_per_recording,
+    IdentityDecision, MatchPolicy, ReferenceScoring, suggest_by_recording_mean,
     suggest_with_scoring,
 };
 pub const REDIMNET2_B2: &str = "redimnet2-b2";
@@ -282,18 +282,26 @@ impl SpeakerService {
             examples.retain(|reference| reference.recording_id != recording_id);
         }
         let domain = format!("{:?}", t.kind).to_lowercase();
-        if pinned == Some(ReferenceScoring::Mean) {
-            examples = one_reference_per_recording(&examples, &e.model, &e.revision, &domain);
-        }
-        let decision = suggest_with_scoring(
-            &e.vector,
-            &e.model,
-            &e.revision,
-            &domain,
-            &examples,
-            &policy,
-            scoring,
-        )?;
+        let decision = if pinned == Some(ReferenceScoring::Mean) {
+            suggest_by_recording_mean(
+                &e.vector,
+                &e.model,
+                &e.revision,
+                &domain,
+                &examples,
+                &policy,
+            )?
+        } else {
+            suggest_with_scoring(
+                &e.vector,
+                &e.model,
+                &e.revision,
+                &domain,
+                &examples,
+                &policy,
+                scoring,
+            )?
+        };
         let receipt = SpeakerSuggestion {
             id: id.map(str::to_owned).unwrap_or_else(new_id),
             recording_id: recording_id.into(),

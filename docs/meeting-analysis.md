@@ -48,7 +48,9 @@ There are no default values. `scoring` must be the model's existing method: `str
 
 The configuration is saved as `speaker_analysis.recognition` in the finalization plan and capture sidecar, then as `recognition` in the analysis receipt. Resume and recovery use that copy regardless of later model selections. A plan that opted in runs its comparisons when its analysis runs, including after Stop. Results are suggestions or Unknown and never enroll a voice.
 
-Version 1 compares only verified references of the same capture domain and embedding space, excludes the recording under analysis and counts one reference per person per recording. For `mean`, that is the longest compatible clip. The reference set is not snapshotted: comparison uses the references verified at that time, and saved suggestions are reused unchanged.
+Version 1 compares only verified references of the same capture domain and embedding space, excludes the recording under analysis and counts each contributing recording once toward `minimum_examples`. For `mean`, every compatible clip is scored, except one overlapping a longer admitted clip on the same track. Scores are averaged within each person's recording, then those recording means are weighted equally. Clip length does not change a clip's weight. Manual comparisons and analyses without recognition keep their clip-weighted mean. The reference set is not snapshotted: comparison uses the references verified at that time, and saved suggestions are reused unchanged.
+
+Open for review: when only one person is eligible, the existing margin is measured against −1, so `minimum_margin` does not protect against a wrong name.
 
 Without recognition, saved plans have the same shape as before. A build that predates this field ignores it: it would finalize such a plan without comparisons, or resume an existing analysis receipt under the older reference rules.
 
