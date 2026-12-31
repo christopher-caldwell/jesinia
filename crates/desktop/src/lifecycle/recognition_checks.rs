@@ -787,6 +787,10 @@ fn from_settings_to_suggestion(floor: &'static str, reference_source: &str, expe
     until(&cx, |state| {
         state.meeting == MeetingStatus::Idle && !comparisons().is_empty()
     });
+    // The comparison is saved before processing reports that it finished, and
+    // that report reads the meeting again. A read landing later would withdraw
+    // the restart offer while it is being clicked.
+    until(&cx, |_| cx.update(|cx| view.read(cx).meeting_work_idle()));
     settled(&cx, &view);
     let suggestion = comparisons().remove(0);
     let meeting = suggestion.recording_id.clone();
