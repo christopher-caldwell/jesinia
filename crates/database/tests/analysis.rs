@@ -3052,8 +3052,8 @@ async fn recognition_opt_in_round_trips_and_pins_the_selected_model() {
     assert!(off.analyze_meetings_after_stop);
     assert_eq!(off.revision, restored_revision + 1);
     // Its values are kept for a later opt-in, and nothing else changed.
-    assert_eq!(off.last_recognition, Some(recognition()));
-    assert_eq!(off.custom_recognition, Some(recognition()));
+    assert_eq!(off.last_recognition, [recognition()]);
+    assert_eq!(off.custom_recognition, [recognition()]);
     assert_eq!(
         json!(f.store.audio_preferences().await.unwrap()),
         json!(off)
@@ -3061,8 +3061,8 @@ async fn recognition_opt_in_round_trips_and_pins_the_selected_model() {
     assert_eq!(
         json!(AudioPreferences {
             revision: before.revision,
-            last_recognition: None,
-            custom_recognition: None,
+            last_recognition: vec![],
+            custom_recognition: vec![],
             ..off.clone()
         }),
         json!(before)

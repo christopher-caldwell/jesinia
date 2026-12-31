@@ -1585,6 +1585,6 @@ Not exercised: a running signed app, native rendering by eye, VoiceOver, keyboar
 
 One action turns suggestions on with a named [strictness choice](speaker-recognition.md#suggestion-strictness), initially Cautious. Custom numbers are optional and flat within the panel. Turning off, or turning speaker identification off, keeps the values without turning anything on.
 
-Written but **not compiled or run** by their author: domain tests `strictness_choices_*`; desktop GPUI tests `one_action_opts_in_and_custom_values_survive_toggles`, `saved_custom_values_return_on_reopening_without_turning_suggestions_on` and the updated `recognition_checks`; the updated database test `recognition_opt_in_round_trips_and_pins_the_selected_model`. Reopening is exercised from seeded preferences, not a second launch.
+Written but **not compiled or run** by their author: domain tests `strictness_choices_*`; desktop GPUI tests `one_action_opts_in_and_custom_values_survive_toggles`, `an_active_custom_setup_from_before_re_enables_unchanged`, `field_values_stay_with_their_model_across_restart_and_switching`, `a_new_revision_of_a_model_does_not_inherit_its_scores` and the updated `recognition_checks`; the updated database test `recognition_opt_in_round_trips_and_pins_the_selected_model`. Reopening is exercised from seeded preferences, not a second launch. The revision change is simulated by altering the status the form holds.
 
 Not exercised: real models, real recordings, a signed app, VoiceOver or a person's review. No accuracy claim follows from synthetic vectors.

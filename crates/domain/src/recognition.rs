@@ -158,20 +158,25 @@ pub enum SuggestionStrictness {
 }
 impl SuggestionStrictness {
     pub const ALL: [Self; 3] = [Self::Cautious, Self::Balanced, Self::Frequent];
-    /// The matching policy and lone-candidate floor for a model, or `None` for a
-    /// model with no checked values. Every choice needs two recordings per person.
+    /// The matching policy and lone-candidate floor for a model, or `None` where
+    /// the model has no such choice. Every choice needs two recordings per person.
     pub fn rules(self, model: &str) -> Option<(MatchPolicy, f64)> {
-        // Minimum score, separation and lone-candidate floor, in `ALL` order.
-        let values = match model {
-            REDIMNET2_B2 => [(0.60, 0.10, 0.65), (0.55, 0.05, 0.60), (0.525, 0.05, 0.55)],
-            "speakrs-community-1-coreml" | "speakrs-community-1-cpu" => [
-                (0.65, 0.10, 0.70),
-                (0.575, 0.075, 0.625),
-                (0.475, 0.05, 0.525),
-            ],
+        use SuggestionStrictness::{Balanced, Cautious, Frequent};
+        // Minimum score, separation and lone-candidate floor. WeSpeaker has no
+        // `Frequent`: its minimum score must stay above 0.558, a recorded
+        // unfamiliar speaker, which leaves no useful step below `Balanced`.
+        let (minimum_score, minimum_margin, single) = match (model, self) {
+            (REDIMNET2_B2, Cautious) => (0.60, 0.10, 0.65),
+            (REDIMNET2_B2, Balanced) => (0.55, 0.05, 0.60),
+            (REDIMNET2_B2, Frequent) => (0.525, 0.05, 0.55),
+            ("speakrs-community-1-coreml" | "speakrs-community-1-cpu", Cautious) => {
+                (0.65, 0.10, 0.70)
+            }
+            ("speakrs-community-1-coreml" | "speakrs-community-1-cpu", Balanced) => {
+                (0.575, 0.075, 0.625)
+            }
             _ => return None,
         };
-        let (minimum_score, minimum_margin, single) = values[self as usize];
         let policy = MatchPolicy {
             minimum_score,
             minimum_margin,
@@ -894,8 +899,10 @@ mod tests {
             SuggestionStrictness::Cautious
         );
         for model in MODELS {
-            let rules = SuggestionStrictness::ALL.map(|choice| choice.rules(model).unwrap());
-            for (choice, (policy, single)) in SuggestionStrictness::ALL.into_iter().zip(&rules) {
+            let rules: Vec<_> = offered(model)
+                .map(|choice| (choice, choice.rules(model).unwrap()))
+                .collect();
+            for (choice, (policy, single)) in &rules {
                 assert!(*single > policy.minimum_score && policy.minimum_margin > 0.);
                 assert_eq!(policy.minimum_examples, 2);
                 let config = RecognitionConfig::new(
@@ -907,15 +914,17 @@ mod tests {
                     Some(*single),
                 );
                 config.validate().unwrap();
-                assert_eq!(SuggestionStrictness::of(&config), Some(choice));
+                assert_eq!(SuggestionStrictness::of(&config), Some(*choice));
                 let mut own = config;
                 own.single_candidate_minimum_score = None;
                 assert_eq!(SuggestionStrictness::of(&own), None);
             }
             for pair in rules.windows(2) {
-                assert!(pair[0].0.minimum_score > pair[1].0.minimum_score);
-                assert!(pair[0].0.minimum_margin >= pair[1].0.minimum_margin);
-                assert!(pair[0].1 > pair[1].1);
+                let ((_, (strict, strict_single)), (_, (loose, loose_single))) =
+                    (&pair[0], &pair[1]);
+                assert!(strict.minimum_score > loose.minimum_score);
+                assert!(strict.minimum_margin >= loose.minimum_margin);
+                assert!(strict_single > loose_single);
             }
         }
         assert!(SuggestionStrictness::Cautious.rules("unchecked").is_none());
@@ -926,7 +935,7 @@ mod tests {
             let one = references(model, &["alex"], 2);
             let two = references(model, &["alex", "sam"], 2);
             let single_recording = references(model, &["alex"], 1);
-            for choice in SuggestionStrictness::ALL {
+            for choice in offered(model) {
                 let (_, floor) = choice.rules(model).unwrap();
                 let floor = floor as f32;
                 let name = Some("alex".to_owned());
@@ -940,20 +949,35 @@ mod tests {
     }
     #[test]
     fn strictness_choices_against_recorded_public_scores() {
-        use SuggestionStrictness::{Balanced, Cautious, Frequent};
         // Scores from the public desktop replay: a familiar and an unfamiliar
         // speaker for each model. These are not a calibration.
-        let wespeaker = "speakrs-community-1-cpu";
-        let one = references(wespeaker, &["alex"], 2);
-        assert!(suggested(wespeaker, Cautious, &one, 0.777, 0.).is_some());
-        assert!(suggested(wespeaker, Cautious, &one, 0.558, 0.).is_none());
-        assert!(suggested(wespeaker, Balanced, &one, 0.558, 0.).is_none());
-        // The least careful choice would name that stranger. The UI says so.
-        assert!(suggested(wespeaker, Frequent, &one, 0.558, 0.).is_some());
+        for model in ["speakrs-community-1-coreml", "speakrs-community-1-cpu"] {
+            assert_eq!(
+                offered(model).collect::<Vec<_>>(),
+                [
+                    SuggestionStrictness::Cautious,
+                    SuggestionStrictness::Balanced
+                ]
+            );
+            let one = references(model, &["alex"], 2);
+            let two = references(model, &["alex", "sam"], 2);
+            assert!(suggested(model, SuggestionStrictness::Cautious, &one, 0.777, 0.).is_some());
+            for choice in offered(model) {
+                assert!(suggested(model, choice, &one, 0.558, 0.).is_none());
+                for weaker in [0., 0.30, 0.45] {
+                    assert!(suggested(model, choice, &two, 0.558, weaker).is_none());
+                }
+            }
+        }
         let one = references(REDIMNET2_B2, &["alex"], 2);
-        for choice in SuggestionStrictness::ALL {
+        for choice in offered(REDIMNET2_B2) {
             assert!(suggested(REDIMNET2_B2, choice, &one, 0.663, 0.).is_some());
             assert!(suggested(REDIMNET2_B2, choice, &one, 0.049, 0.).is_none());
         }
+    }
+    fn offered(model: &str) -> impl Iterator<Item = SuggestionStrictness> + '_ {
+        SuggestionStrictness::ALL
+            .into_iter()
+            .filter(move |choice| choice.rules(model).is_some())
     }
 }

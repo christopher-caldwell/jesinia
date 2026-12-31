@@ -28,8 +28,12 @@ pub(super) struct View {
     checking: bool,
     /// Something changed while a check was running.
     recheck: bool,
-    /// Picked in this window. Otherwise the saved values decide.
-    chosen: Option<Choice>,
+    /// Picked in this window, per model. Otherwise the saved values decide.
+    chosen: Vec<(AnalysisModel, Choice)>,
+    /// The model and revision the field text belongs to.
+    owner: Option<AnalysisModel>,
+    /// Field text set aside while another model is selected.
+    drafts: Vec<(AnalysisModel, [String; 4])>,
     score: Entity<InputState>,
     margin: Entity<InputState>,
     recordings: Entity<InputState>,
@@ -56,7 +60,9 @@ impl View {
             error: None,
             checking: false,
             recheck: false,
-            chosen: None,
+            chosen: Vec::new(),
+            owner: None,
+            drafts: Vec::new(),
             score: input("-1 to 1"),
             margin: input("0 to 2"),
             recordings: input("Count"),
@@ -67,6 +73,14 @@ impl View {
     #[cfg(test)]
     pub(super) fn error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    /// Stands in for a voice model update, which fixtures can't install.
+    #[cfg(test)]
+    pub(super) fn pretend_revision(&mut self, revision: &str) {
+        if let Some(status) = &mut self.status {
+            status.selected.model.revision = revision.into();
+        }
     }
 
     #[cfg(test)]
@@ -146,6 +160,18 @@ fn describe(choice: Choice) -> (&'static str, &'static str, &'static str) {
     }
 }
 
+fn field_texts(saved: &RecognitionConfig) -> [String; 4] {
+    [
+        saved.policy.minimum_score.to_string(),
+        saved.policy.minimum_margin.to_string(),
+        saved.policy.minimum_examples.to_string(),
+        saved
+            .single_candidate_minimum_score
+            .map(|score| score.to_string())
+            .unwrap_or_default(),
+    ]
+}
+
 fn values_text(policy: &MatchPolicy, single: Option<f64>) -> String {
     let single = single.map_or_else(|| "none".into(), |score| score.to_string());
     format!(
@@ -159,19 +185,19 @@ impl Workbench {
     fn custom_recognition_for(&self, model: &AnalysisModel) -> Option<&RecognitionConfig> {
         self.audio_preferences
             .custom_recognition
-            .as_ref()
-            .filter(|saved| saved.embedding == *model)
+            .iter()
+            .find(|saved| saved.embedding == *model)
     }
 
     fn recognition_choice(&self, model: &AnalysisModel) -> Choice {
-        if let Some(chosen) = self.recognition.chosen {
-            return chosen;
+        if let Some((_, chosen)) = self.recognition.chosen.iter().find(|(m, _)| m == model) {
+            return *chosen;
         }
         let last = self
             .audio_preferences
             .last_recognition
-            .as_ref()
-            .filter(|saved| saved.embedding == *model);
+            .iter()
+            .find(|saved| saved.embedding == *model);
         let named = match last {
             Some(saved) => SuggestionStrictness::of(saved),
             None => Some(SuggestionStrictness::default()),
@@ -181,60 +207,67 @@ impl Workbench {
             .map_or(Choice::Custom, Choice::Named)
     }
 
-    /// Puts saved custom values in fields the user hasn't typed in.
-    pub(super) fn restore_recognition_fields(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(saved) = self.audio_preferences.custom_recognition.clone() else {
-            return;
-        };
-        self.fill_recognition_fields(&saved, window, cx);
-    }
-
-    fn fill_recognition_fields(
-        &mut self,
-        saved: &RecognitionConfig,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let fields = [
+    fn recognition_field_inputs(&self) -> [&Entity<InputState>; 4] {
+        [
             &self.recognition.score,
             &self.recognition.margin,
             &self.recognition.recordings,
             &self.recognition.floor,
-        ];
-        if fields
-            .iter()
-            .any(|field| !field.read(cx).value().is_empty())
-        {
+        ]
+    }
+
+    fn recognition_field_texts(&self, cx: &App) -> [String; 4] {
+        self.recognition_field_inputs()
+            .map(|input| input.read(cx).value().to_string())
+    }
+
+    /// Makes the field text belong to the selected model and revision, setting
+    /// aside the previous model's text and restoring this one's.
+    pub(super) fn sync_recognition_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(active) = &self.audio_preferences.meeting_recognition {
+            // What is in use replaces any draft once it is turned off.
+            let active = &active.embedding;
+            self.recognition.drafts.retain(|(model, _)| model != active);
+            self.recognition.chosen.retain(|(model, _)| model != active);
+            self.recognition.owner = None;
             return;
         }
-        let values = [
-            saved.policy.minimum_score.to_string(),
-            saved.policy.minimum_margin.to_string(),
-            saved.policy.minimum_examples.to_string(),
-            saved
-                .single_candidate_minimum_score
-                .map(|score| score.to_string())
-                .unwrap_or_default(),
-        ];
-        for (field, value) in fields.into_iter().zip(values) {
-            field.update(cx, |state, cx| state.set_value(value, window, cx));
+        let Some(model) = self
+            .recognition_status()
+            .map(|status| status.selected.model.clone())
+        else {
+            return;
+        };
+        if self.recognition.owner.as_ref() == Some(&model) {
+            return;
+        }
+        let shown = self.recognition_field_texts(cx);
+        if let Some(previous) = self.recognition.owner.replace(model.clone()) {
+            self.recognition.drafts.retain(|(m, _)| *m != previous);
+            self.recognition.drafts.push((previous, shown));
+        }
+        let values = self
+            .recognition
+            .drafts
+            .iter()
+            .find(|(m, _)| *m == model)
+            .map(|(_, draft)| draft.clone())
+            .or_else(|| self.custom_recognition_for(&model).map(field_texts))
+            .unwrap_or_default();
+        for (input, value) in self.recognition_field_inputs().into_iter().zip(values) {
+            input.update(cx, |state, cx| state.set_value(value, window, cx));
         }
     }
 
-    fn choose_recognition(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
-        self.recognition.chosen = Some(choice);
-        if choice == Choice::Custom
-            && let Some(model) = self
-                .recognition_status()
-                .map(|status| status.selected.model.clone())
-            && let Some(saved) = self.custom_recognition_for(&model).cloned()
-        {
-            self.fill_recognition_fields(&saved, window, cx);
-        }
+    fn choose_recognition(&mut self, choice: Choice, cx: &mut Context<Self>) {
+        let Some(model) = self
+            .recognition_status()
+            .map(|status| status.selected.model.clone())
+        else {
+            return;
+        };
+        self.recognition.chosen.retain(|(m, _)| *m != model);
+        self.recognition.chosen.push((model, choice));
         cx.notify();
     }
 
@@ -322,13 +355,12 @@ impl Workbench {
                 .map(|(policy, single)| (policy, Some(single)))
                 .ok_or_else(|| "This voice model has no preset values. Choose Custom.".into());
         }
-        let text = |input: &Entity<InputState>| input.read(cx).value().to_string();
-        let fields = [
-            text(&self.recognition.score),
-            text(&self.recognition.margin),
-            text(&self.recognition.recordings),
-            text(&self.recognition.floor),
-        ];
+        // Text belonging to another model or revision never counts here.
+        let fields = if self.recognition.owner.as_ref() == Some(model) {
+            self.recognition_field_texts(cx)
+        } else {
+            Default::default()
+        };
         // Untouched fields stand for the saved values shown above them.
         if fields.iter().all(|field| field.trim().is_empty())
             && let Some(saved) = self.custom_recognition_for(model)
@@ -402,25 +434,9 @@ impl Workbench {
         );
     }
 
-    fn disable_recognition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn disable_recognition(&mut self, cx: &mut Context<Self>) {
         if self.recording_settings_blocker().is_some() {
             return;
-        }
-        // The form returns with what was just in use.
-        self.recognition.chosen = None;
-        if let Some(saved) = self.audio_preferences.meeting_recognition.clone()
-            && SuggestionStrictness::of(&saved).is_none()
-        {
-            let fields = [
-                &self.recognition.score,
-                &self.recognition.margin,
-                &self.recognition.recordings,
-                &self.recognition.floor,
-            ];
-            for field in fields {
-                field.update(cx, |state, cx| state.set_value("", window, cx));
-            }
-            self.fill_recognition_fields(&saved, window, cx);
         }
         let service = self.recognition.service.clone();
         let settings = self.audio_settings.clone();
@@ -567,9 +583,7 @@ impl Workbench {
                 gated(
                     "recognition-disable",
                     button("recognition-disable", "Turn off suggestions")
-                        .on_click(
-                        cx.listener(|this, _, window, cx| this.disable_recognition(window, cx)),
-                    ),
+                        .on_click(cx.listener(|this, _, _, cx| this.disable_recognition(cx))),
                     self.recording_settings_blocker(),
                 )
                 .self_start(),
@@ -622,9 +636,9 @@ impl Workbench {
                 let (id, name, _) = describe(option);
                 choice(id, name, option == selected)
                     .debug_selector(move || id.into())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.choose_recognition(option, window, cx)
-                    }))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.choose_recognition(option, cx)),
+                    )
             })))
             .child(supporting(describe(selected).2))
             .child(caption(

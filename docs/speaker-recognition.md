@@ -14,18 +14,18 @@ Meeting suggestions stay off until **Turn on suggestions** is pressed. The setup
 
 | Voice model | Cautious | Balanced | More suggestions |
 | --- | --- | --- | --- |
-| WeSpeaker (both speakrs builds) | 0.65 / 0.10 / 0.70 | 0.575 / 0.075 / 0.625 | 0.475 / 0.05 / 0.525 |
+| WeSpeaker (both speakrs builds) | 0.65 / 0.10 / 0.70 | 0.575 / 0.075 / 0.625 | not offered |
 | ReDimNet2 B2 | 0.60 / 0.10 / 0.65 | 0.55 / 0.05 / 0.60 | 0.525 / 0.05 / 0.55 |
 
 These are cautious engineering choices, not calibrated values or probabilities. Their basis is the [public evaluation](speaker-recognition-evaluation-results.md):
 
-- Every value is above the floors frozen on its development session (WeSpeaker 0.4 to 0.475, ReDimNet2 0.525 to 0.55 with 0.05 separation), except that **More suggestions** for ReDimNet2 uses the 0.525 file floor and Balanced the 0.55 microphone floor.
-- At those frozen floors WeSpeaker made wrong assignments on held-out audio. In the desktop replay it scored a familiar speaker 0.777 and an unfamiliar one 0.558. Cautious and Balanced leave the second Unknown; More suggestions would name it.
+- WeSpeaker values are above the floors frozen on its development session (0.4 to 0.475). ReDimNet2 values start from its frozen floors: **More suggestions** uses the 0.525 file floor, Balanced the 0.55 microphone floor with 0.05 separation.
+- At those frozen floors WeSpeaker made wrong assignments on held-out audio. In the desktop replay it scored a familiar speaker 0.777 and an unfamiliar one 0.558. Every offered WeSpeaker choice leaves the second Unknown, alone or ahead of weaker competitors. WeSpeaker has no **More suggestions**, because a minimum above 0.558 leaves no useful step below Balanced. This rejects one recorded score; it does not show that other strangers score lower. Custom values can be set lower.
 - ReDimNet2 scored the same intervals 0.663 and 0.049.
 - Results keep no scores for the wrong assignments, so it is not shown that any choice would have prevented them.
 - Separation of 0.10 and the steps between choices are judgment, not measurement. How many genuine voices each choice leaves Unknown on real meetings has not been measured.
 
-**Custom** takes explicit values. A saved custom configuration applies only to the model and revision it was chosen for.
+**Custom** takes explicit values. Typed and saved values belong to the model and revision they were entered for, and return when that one is selected again.
 
 ## ReDimNet2 pilot
 

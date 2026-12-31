@@ -296,15 +296,17 @@ fn speaker_name_suggestions_are_set_up_recorded_and_turned_off() {
     assert_eq!(plans(), 1);
 }
 
-/// Launches the desktop on a ready library whose saved preferences were first
-/// adjusted by `prepare`, on the Recording settings screen.
+/// Launches the desktop with `embedding` selected on a library whose saved
+/// preferences were first adjusted by `prepare`, on Recording settings.
 fn recording_settings_check(
+    embedding: &str,
     prepare: impl FnOnce(&mut jesinia_domain::AudioPreferences),
     check: impl FnOnce(
         &TestAppContext,
         &Entity<Workbench>,
         &mut VisualTestContext,
         &dyn Fn() -> jesinia_domain::AudioPreferences,
+        &Path,
     ),
 ) {
     let fixture = tempfile::tempdir().unwrap();
@@ -313,6 +315,7 @@ fn recording_settings_check(
     let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
     fixture_library(&root, &runtime);
     selected_models(&root);
+    select_embedding(&root, embedding);
     model_fixture(&root, &runtime, "whisper-base.en");
     model_fixture(&root, &runtime, SPEAKRS);
     let store = runtime
@@ -354,7 +357,15 @@ fn recording_settings_check(
     visual.simulate_resize(gpui::size(px(1100.), px(3200.)));
     settled(&cx, &view);
     go(&cx, &view, Area::Settings(SettingsTab::Recording));
-    check(&cx, &view, &mut visual, &saved);
+    check(&cx, &view, &mut visual, &saved, &root);
+}
+
+fn select_embedding(root: &Path, id: &str) {
+    let path = root.join("models/selection.json");
+    let mut selection: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    selection["embedding"] = id.into();
+    fs::write(path, selection.to_string()).unwrap();
 }
 
 fn press(
@@ -367,11 +378,48 @@ fn press(
     settled(cx, view);
 }
 
+fn field_values(cx: &TestAppContext, view: &Entity<Workbench>) -> [String; 4] {
+    let fields = cx.update(|cx| view.read(cx).recognition.fields());
+    fields.map(|field| cx.update(|cx| field.read(cx).value().to_string()))
+}
+
+/// The pinned revision of the fixture's voice model.
+fn speakrs_revision() -> String {
+    let empty = tempfile::tempdir().unwrap();
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(jesinia_infrastructure::models::ModelFiles::new(empty.path().into()).list())
+        .unwrap()
+        .into_iter()
+        .find(|model| model.id == SPEAKRS)
+        .unwrap()
+        .revision
+}
+
+fn custom_config(revision: String, floor: Option<f64>, examples: usize) -> RecognitionConfig {
+    RecognitionConfig::new(
+        AnalysisModel {
+            id: SPEAKRS.into(),
+            revision,
+        },
+        MatchPolicy {
+            minimum_score: 0.81,
+            minimum_margin: 0.12,
+            minimum_examples: examples,
+        },
+        floor,
+    )
+}
+
+const SAVED_FIELDS: [&str; 4] = ["0.81", "0.12", "4", "0.83"];
+const BLANK_FIELDS: [&str; 4] = ["", "", "", ""];
+
 #[test]
 fn one_action_opts_in_and_custom_values_survive_toggles() {
     recording_settings_check(
+        SPEAKRS,
         |_| {},
-        |cx, view, visual, saved| {
+        |cx, view, visual, saved, _| {
             let named = |choice: SuggestionStrictness| {
                 let config = saved().meeting_recognition.expect("suggestions are on");
                 assert_eq!(SuggestionStrictness::of(&config), Some(choice));
@@ -380,12 +428,14 @@ fn one_action_opts_in_and_custom_values_survive_toggles() {
             assert_eq!(saved().meeting_recognition, None);
             assert!(!shown(visual, "recognition-fields"));
             assert!(!shown(visual, "recognition-problem"));
+            // This model offers no more permissive choice.
+            assert!(!shown(visual, "recognition-strictness-frequent"));
             press(cx, view, visual, "recognition-enable");
             named(SuggestionStrictness::Cautious);
 
             press(cx, view, visual, "recognition-disable");
             assert_eq!(saved().meeting_recognition, None);
-            assert_eq!(saved().custom_recognition, None);
+            assert!(saved().custom_recognition.is_empty());
             press(cx, view, visual, "recognition-strictness-balanced");
             press(cx, view, visual, "recognition-enable");
             named(SuggestionStrictness::Balanced);
@@ -405,7 +455,7 @@ fn one_action_opts_in_and_custom_values_survive_toggles() {
 
             // Off and on again gives back exactly those values.
             press(cx, view, visual, "recognition-disable");
-            assert_eq!(saved().custom_recognition, Some(custom.clone()));
+            assert_eq!(saved().custom_recognition, [custom.clone()]);
             assert!(shown(visual, "recognition-saved"));
             press(cx, view, visual, "recognition-enable");
             assert_eq!(saved().meeting_recognition, Some(custom.clone()));
@@ -416,7 +466,7 @@ fn one_action_opts_in_and_custom_values_survive_toggles() {
             press(cx, view, visual, "recognition-enable");
             named(SuggestionStrictness::Cautious);
             press(cx, view, visual, "recognition-disable");
-            assert_eq!(saved().custom_recognition, Some(custom.clone()));
+            assert_eq!(saved().custom_recognition, [custom.clone()]);
             press(cx, view, visual, "recognition-strictness-custom");
             press(cx, view, visual, "recognition-enable");
             assert_eq!(saved().meeting_recognition, Some(custom));
@@ -425,41 +475,99 @@ fn one_action_opts_in_and_custom_values_survive_toggles() {
 }
 
 #[test]
-fn saved_custom_values_return_on_reopening_without_turning_suggestions_on() {
-    let empty = tempfile::tempdir().unwrap();
-    let revision = tokio::runtime::Runtime::new()
-        .unwrap()
-        .block_on(jesinia_infrastructure::models::ModelFiles::new(empty.path().into()).list())
-        .unwrap()
-        .into_iter()
-        .find(|model| model.id == SPEAKRS)
-        .unwrap()
-        .revision;
-    let config = RecognitionConfig::new(
-        AnalysisModel {
-            id: SPEAKRS.into(),
-            revision,
+fn an_active_custom_setup_from_before_re_enables_unchanged() {
+    // No floor and one recording: values no named choice would use.
+    let legacy = custom_config(speakrs_revision(), None, 1);
+    let active = legacy.clone();
+    recording_settings_check(
+        SPEAKRS,
+        |preferences| preferences.meeting_recognition = Some(active),
+        move |cx, view, visual, saved, _| {
+            press(cx, view, visual, "recognition-disable");
+            assert!(shown(visual, "recognition-fields"));
+            assert_eq!(field_values(cx, view), ["0.81", "0.12", "1", ""]);
+            press(cx, view, visual, "recognition-enable");
+            assert_eq!(saved().meeting_recognition, Some(legacy));
         },
-        MatchPolicy {
-            minimum_score: 0.81,
-            minimum_margin: 0.12,
-            minimum_examples: 4,
-        },
-        Some(0.83),
     );
+}
+
+#[test]
+fn field_values_stay_with_their_model_across_restart_and_switching() {
+    let config = custom_config(speakrs_revision(), Some(0.83), 4);
     let earlier = config.clone();
     recording_settings_check(
+        "redimnet2-b2",
         |preferences| {
-            preferences.last_recognition = Some(earlier.clone());
-            preferences.custom_recognition = Some(earlier);
+            preferences.last_recognition = vec![earlier.clone()];
+            preferences.custom_recognition = vec![earlier];
         },
-        move |cx, view, visual, saved| {
-            assert_eq!(saved().meeting_recognition, None);
+        move |cx, view, visual, saved, root| {
+            let switch = |id: &str| {
+                select_embedding(root, id);
+                go(cx, view, Area::Library);
+                go(cx, view, Area::Settings(SettingsTab::Recording));
+            };
+            // Started with another model: none of the saved scores appear.
             assert!(shown(visual, "recognition-off"));
+            assert!(!shown(visual, "recognition-fields"));
+            assert_eq!(field_values(cx, view), BLANK_FIELDS);
+            press(cx, view, visual, "recognition-strictness-custom");
+            assert!(!shown(visual, "recognition-saved"));
+            assert!(shown(visual, "recognition-problem"));
+            type_values(cx, view, visual, ["0.7", "0.2", "2", ""]);
+
+            switch(SPEAKRS);
+            assert!(shown(visual, "recognition-saved"));
+            assert_eq!(field_values(cx, view), SAVED_FIELDS);
+            switch("redimnet2-b2");
             assert!(shown(visual, "recognition-fields"));
-            let fields = cx.update(|cx| view.read(cx).recognition.fields());
-            let values = fields.map(|field| cx.update(|cx| field.read(cx).value().to_string()));
-            assert_eq!(values, ["0.81", "0.12", "4", "0.83"]);
+            assert_eq!(field_values(cx, view), ["0.7", "0.2", "2", ""]);
+            switch(SPEAKRS);
+            assert!(shown(visual, "recognition-fields"));
+            assert_eq!(field_values(cx, view), SAVED_FIELDS);
+            assert_eq!(saved().meeting_recognition, None);
+            press(cx, view, visual, "recognition-enable");
+            assert_eq!(saved().meeting_recognition, Some(config));
+        },
+    );
+}
+
+#[test]
+fn a_new_revision_of_a_model_does_not_inherit_its_scores() {
+    let config = custom_config(speakrs_revision(), Some(0.83), 4);
+    let current = config.clone();
+    let older = custom_config("older-revision".into(), Some(0.83), 4);
+    recording_settings_check(
+        SPEAKRS,
+        |preferences| {
+            preferences.last_recognition = vec![older.clone(), current.clone()];
+            preferences.custom_recognition = vec![older, current];
+        },
+        move |cx, view, visual, saved, _| {
+            assert!(shown(visual, "recognition-fields"));
+            assert_eq!(field_values(cx, view), SAVED_FIELDS);
+            type_values(cx, view, visual, ["0.9", "0.3", "5", ""]);
+
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.recognition.pretend_revision("newer-revision");
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            assert!(shown(visual, "recognition-off"));
+            assert_eq!(field_values(cx, view), BLANK_FIELDS);
+            press(cx, view, visual, "recognition-strictness-custom");
+            assert!(!shown(visual, "recognition-saved"));
+            assert!(shown(visual, "recognition-problem"));
+
+            // The real revision returns with the text it had.
+            go(cx, view, Area::Library);
+            go(cx, view, Area::Settings(SettingsTab::Recording));
+            assert!(shown(visual, "recognition-fields"));
+            assert_eq!(field_values(cx, view), ["0.9", "0.3", "5", ""]);
+            type_values(cx, view, visual, BLANK_FIELDS);
             press(cx, view, visual, "recognition-enable");
             assert_eq!(saved().meeting_recognition, Some(config));
         },

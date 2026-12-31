@@ -375,13 +375,18 @@ pub struct AudioPreferences {
     /// Voice recognition opted into for future meetings; absent is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meeting_recognition: Option<recognition::RecognitionConfig>,
-    /// What recognition last used before it was turned off. It only prefills the
-    /// form and never turns recognition on.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_recognition: Option<recognition::RecognitionConfig>,
-    /// The last values that were not one of the named choices.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub custom_recognition: Option<recognition::RecognitionConfig>,
+    /// What recognition last used, per voice model and revision, before it was
+    /// turned off. It only fills the form and never turns recognition on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_recognition: Vec<recognition::RecognitionConfig>,
+    /// The last values per model and revision that were not a named choice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_recognition: Vec<recognition::RecognitionConfig>,
+}
+/// One entry per embedding space: scores never carry between them.
+fn keep(saved: &mut Vec<recognition::RecognitionConfig>, config: recognition::RecognitionConfig) {
+    saved.retain(|earlier| earlier.embedding != config.embedding);
+    saved.push(config);
 }
 fn is_unsaved(revision: &u64) -> bool {
     *revision == 0
@@ -403,9 +408,9 @@ impl AudioPreferences {
             return;
         };
         if recognition::SuggestionStrictness::of(&config).is_none() {
-            self.custom_recognition = Some(config.clone());
+            keep(&mut self.custom_recognition, config.clone());
         }
-        self.last_recognition = Some(config);
+        keep(&mut self.last_recognition, config);
     }
 
     /// Resolve a meeting input from the devices visible at start. Keep the
