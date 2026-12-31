@@ -1572,3 +1572,9 @@ A fully ready review offers **Delete N recordings** once. It passes the listed d
 The page then reports each recording as deleted, not deleted with a reason, unfinished or not started. An unfinished one offers its ordinary single-recording resume or cancel; nothing resumes by itself. Deleted recordings leave the list, dictation history and reader, and other selected rows stay selected. Closing an earlier review no longer writes over newer status text. There is no per-recording progress while the set runs.
 
 Automated GPUI on synthetic same-title recordings at 1240 and 560 px: Escape and navigation before the first deletion (held database writer), a pending search, late retirement, a partial stop from an injected database failure with explicit recovery, a successful two-recording run, and unrelated files and selection surviving. A blocked set has no delete button (12c1 test). Not driven on the desktop: stopping while a deletion is in flight (covered below the UI), a failed search, quitting mid-run, or a double click. Not checked by a person or with VoiceOver.
+
+## People evidence summaries and folded clips (December 31, 2026)
+
+People lists count verified examples and distinct recordings, profiles state readable evidence limits, grouped clips and model details are folded, and longer lists can be searched by name. Matching policy and enrollment are unchanged. The three-second reference minimum is now a named Domain constant.
+
+Added Presentation unit tests for the counts and limits, and synthetic GPUI checks for no, one and many recordings at 1100 and 640 points. At the time of this entry only `cargo fmt --check` and `git diff --check` had run: the code and tests had not been compiled or run, and Clippy, the native app, VoiceOver and human review were not exercised.

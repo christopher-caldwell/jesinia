@@ -90,6 +90,10 @@ Speakers → People starts with adding a person. Selecting someone shows their v
 
 People shows the list beside the selected person when there is room. A narrower window shows one at a time, with **‹ All people** to return to the list.
 
+Each row in the list counts that person’s verified examples and the distinct recordings they came from. From eight people, **Find a person** filters the list by name. A profile states what its examples can’t show: everything from one recording, no two recordings comparable by kind of audio and voice model, or clips under three seconds that matching skips. These are counts, never accuracy or confidence.
+
+Clips are grouped by recording and start folded, except when a person has a single clip. **Show technical details** adds each clip’s voice model and verification date. Playback, **Show in transcript**, rebuilding and removal stay on the clip.
+
 ### Settings and recovery consistency
 
 Use the [desktop design system](desktop-design.md) for new layouts and the migration of all five Settings tabs. Keep the workflow and keyboard guarantees above. Check wrapping at the narrowest window width with either sidebar state.

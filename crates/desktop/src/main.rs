@@ -60,6 +60,7 @@ use jesinia_infrastructure::{
     artifacts::MacParakeetArtifacts, audio::LocalPlayback, executables::native_helper,
     models::ModelFiles, speech::LocalSpeech, transformation::AuthorizedCli,
 };
+use jesinia_presentation::people::VoiceEvidence;
 use lifecycle::{AppEvent, Control, Desktop, QuitFlow};
 use settings_view::SettingsTab;
 use std::{
@@ -338,6 +339,12 @@ struct Workbench {
     /// The entered clip was prepared for someone who has since been removed.
     voice_clip_stale: bool,
     example_recordings: std::collections::HashMap<String, Recording>,
+    /// Example counts per person, absent until first loaded.
+    voice_evidence: Option<std::collections::HashMap<String, VoiceEvidence>>,
+    /// Recording groups the user opened or closed for the selected person.
+    example_groups: std::collections::HashMap<String, bool>,
+    show_example_details: bool,
+    person_filter: Entity<InputState>,
     example_jump_generation: u64,
     /// Why one example's line couldn't be shown, under that example.
     example_jump_note: Option<(String, String)>,
@@ -657,7 +664,11 @@ impl Workbench {
                             }
                             Update::ExamplesChanged(profile_id) => {
                                 this.voice_examples_changed(cx);
-                                if this.selected_profile.as_ref() == Some(&profile_id) {
+                                // On People the list counts everyone, not only the person
+                                // selected.
+                                if this.selected_profile.as_ref() == Some(&profile_id)
+                                    || this.area == Area::Speakers
+                                {
                                     this.load_examples(cx);
                                 }
                             }
@@ -2483,6 +2494,7 @@ fn prepare_desktop(
                         let transcript_find = input(window, cx, "", "Search transcript");
                         let title = name_input(window, cx, "Recording title");
                         let person_name = name_input(window, cx, "Person's name");
+                        let person_filter = name_input(window, cx, "Find a person");
                         let start = input(window, cx, "0:00", "m:ss or seconds");
                         let end = input(window, cx, "0:10", "m:ss or seconds");
                         let edit_text = cx.new(|cx| {
@@ -2691,6 +2703,10 @@ fn prepare_desktop(
                             examples_generation: 0,
                             voice_clip_stale: false,
                             example_recordings: Default::default(),
+                            voice_evidence: None,
+                            example_groups: Default::default(),
+                            show_example_details: false,
+                            person_filter,
                             example_jump_generation: 0,
                             example_jump_note: None,
                             revealed_segment: None,
@@ -2773,6 +2789,7 @@ fn prepare_desktop(
                             this.start_performance_observer(window, cx);
                             this.subscribe_search(cx);
                             this.subscribe_voice_clip(cx);
+                            this.subscribe_person_filter(cx);
                             this.subscribe_source_label(cx);
                             this.subscribe_conversation(cx);
                             this.subscribe_content_fields(cx);

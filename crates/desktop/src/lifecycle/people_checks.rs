@@ -298,6 +298,7 @@ fn late_responses_cannot_replace_a_newer_selection_or_list() {
                 let late = VoiceExamples {
                     examples: vec![VoiceExampleSummary::from(example("late"))],
                     recordings: Default::default(),
+                    evidence: Default::default(),
                 };
                 Ok(Update::Examples(old_examples, "person-a".into(), late))
             },
@@ -333,6 +334,12 @@ fn late_responses_cannot_replace_a_newer_selection_or_list() {
 }
 
 impl Fixture {
+    fn expand(&mut self, toggles: &[&'static str]) {
+        for toggle in toggles {
+            click(&mut self.visual, toggle);
+        }
+    }
+
     fn rendered(&mut self, selector: &'static str) -> bool {
         self.visual.update(|window, cx| window.draw(cx).clear(cx));
         self.visual.debug_bounds(selector).is_some()
@@ -534,6 +541,8 @@ fn grouped_clips_keep_their_own_recording_source_and_times_in_a_narrow_window() 
         assert!(app.rendered(selector), "{selector}");
     }
     assert!(!app.rendered("example-group-3"), "grouped by recording ID");
+    assert!(!app.rendered("example-play-0"), "clips start folded");
+    app.expand(&["example-toggle-0", "example-toggle-1", "example-toggle-2"]);
     let width = app.visual.update(|window, _| window.viewport_size().width);
     for selector in ["example-group-0", "example-play-0", "example-remove-3"] {
         let rect = bounds(&mut app.visual, selector);
@@ -734,6 +743,7 @@ fn an_example_reveals_its_own_source_line_after_the_source_offset() {
     add_clip(&app, "target", "long", "microphone", 20_000, 20_900);
     app.visual.simulate_resize(size(px(640.), px(700.)));
     app.go(Area::Speakers);
+    app.expand(&["example-toggle-0"]);
     app.show("example-show-0");
     assert_eq!(app.revealed(), "long-microphone-30");
     app.cx.update(|cx| {
@@ -777,6 +787,7 @@ fn another_recording_never_discards_an_open_edit_and_reasons_stay_on_people() {
     add_clip(&app, "target", "long", "system", 5_000, 5_900);
     app.visual.simulate_resize(size(px(640.), px(1400.)));
     app.go(Area::Speakers);
+    app.expand(&["example-toggle-0", "example-toggle-1"]);
 
     // Clips in time order, then the fixture's clip from a recording without text.
     for (selector, expected) in [
@@ -1296,4 +1307,111 @@ fn an_open_rename_survives_another_click_and_escape_elsewhere() {
     press(&mut app.visual, "escape");
     assert!(!open_form(&app.cx));
     assert!(state(&mut app.visual).3);
+}
+
+/// The counts shown beside one person in the list.
+fn counts(app: &Fixture, name: &str) -> Option<String> {
+    app.cx.update(|cx| {
+        let people = app.view.read(cx).voice_evidence.as_ref().expect("counted");
+        people
+            .get(&format!("person-{name}"))
+            .map(|evidence| evidence.brief())
+    })
+}
+
+#[test]
+fn a_person_without_recordings_shows_no_evidence_at_either_width() {
+    let mut app = open(&["a"]);
+    app.runtime
+        .block_on(app.store.remove_example("example-a"))
+        .unwrap();
+    app.go(Area::Speakers);
+    for width in [1100., 640.] {
+        app.visual.simulate_resize(size(px(width), px(900.)));
+        assert!(app.rendered("evidence-summary"), "{width}");
+        assert!(!app.rendered("evidence-limit-0"), "{width}");
+        assert!(!app.rendered("example-group-0"), "{width}");
+        assert!(!app.rendered("example-details"), "{width}");
+    }
+    assert_eq!(counts(&app, "a"), None);
+    assert!(!app.rendered("person-filter"));
+}
+
+#[test]
+fn one_recording_states_its_limit_and_keeps_technical_details_folded() {
+    let mut app = open(&["a"]);
+    app.go(Area::Speakers);
+    for width in [1100., 640.] {
+        app.visual.simulate_resize(size(px(width), px(1400.)));
+        assert!(app.rendered("evidence-limit-0"), "{width}");
+        assert!(
+            app.rendered("example-play-0"),
+            "one clip needs no unfolding"
+        );
+        assert!(!app.rendered("example-technical-0"), "{width}");
+        let window = app.visual.update(|window, _| window.viewport_size().width);
+        for selector in ["evidence-limit-0", "example-toggle-0", "example-play-0"] {
+            let rect = bounds(&mut app.visual, selector);
+            assert!(rect.right() <= window, "{selector}: {rect:?}");
+        }
+    }
+    click(&mut app.visual, "example-details");
+    assert!(app.rendered("example-technical-0"));
+    click(&mut app.visual, "example-toggle-0");
+    assert!(!app.rendered("example-play-0"));
+    app.update(|view, cx| view.refresh_profiles(cx));
+    app.settle();
+    assert!(
+        !app.rendered("example-play-0"),
+        "a refresh keeps the choice"
+    );
+    assert_eq!(counts(&app, "a"), Some("1 example · 1 recording".into()));
+}
+
+#[test]
+fn many_recordings_and_people_are_counted_folded_and_searchable() {
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let mut app = open(&names);
+    for (id, created) in [("second", "2026-02-01"), ("third", "2026-03-01")] {
+        add_recording(
+            &app,
+            id,
+            "Synthetic review",
+            &format!("{created}T10:00:00Z"),
+        );
+        add_clip(&app, &format!("{id}-1"), id, "microphone", 0, 4_000);
+        add_clip(&app, &format!("{id}-2"), id, "microphone", 5_000, 9_000);
+    }
+    app.visual.simulate_resize(size(px(1100.), px(1600.)));
+    app.go(Area::Speakers);
+    assert_eq!(counts(&app, "a"), Some("5 examples · 3 recordings".into()));
+    assert_eq!(counts(&app, "h"), Some("1 example · 1 recording".into()));
+    for width in [1100., 640.] {
+        app.visual.simulate_resize(size(px(width), px(1600.)));
+        app.update(|view, cx| {
+            view.speaker_list_only = false;
+            cx.notify();
+        });
+        for selector in ["example-group-0", "example-group-1", "example-group-2"] {
+            assert!(app.rendered(selector), "{width} {selector}");
+        }
+        assert!(!app.rendered("example-play-0"), "{width}");
+    }
+    // Opening one group leaves the others folded and keeps clip numbers.
+    click(&mut app.visual, "example-toggle-1");
+    assert!(app.rendered("example-play-2"));
+    assert!(!app.rendered("example-play-0"));
+    assert!(!app.rendered("example-play-4"));
+
+    // Another person starts folded as their own profile requires.
+    click(&mut app.visual, "back-to-people");
+    assert!(app.rendered("person-filter"));
+    set_field(&mut app, |view| &view.person_filter, "  SYNTHETIC H ");
+    assert!(app.rendered("person-row-7"));
+    assert!(!app.rendered("person-row-0"));
+    set_field(&mut app, |view| &view.person_filter, "nobody");
+    assert!(!app.rendered("person-row-7"));
+    click(&mut app.visual, "add-person");
+    assert!(app.rendered("person-row-0"), "adding clears the search");
+    assert_eq!(app.stored_examples(), 12, "browsing changes nothing");
 }

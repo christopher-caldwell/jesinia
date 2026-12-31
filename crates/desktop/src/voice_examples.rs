@@ -6,6 +6,7 @@ use std::collections::HashMap;
 pub(super) struct VoiceExamples {
     pub examples: Vec<VoiceExampleSummary>,
     pub recordings: HashMap<String, Recording>,
+    pub evidence: HashMap<String, VoiceEvidence>,
 }
 
 fn source_name(capture_domain: &str) -> String {
@@ -69,7 +70,9 @@ impl Workbench {
 
     pub(super) fn verified_examples(&self, cx: &mut Context<Self>) -> Div {
         let mut position = 0;
-        let mut list = div().flex().flex_col().gap_4();
+        let mut list = div().flex().flex_col().gap_3();
+        // A single clip has nothing to fold away.
+        let open_by_default = self.examples.len() == 1;
         for (group, (recording_id, clips)) in grouped(&self.examples, &self.example_recordings)
             .into_iter()
             .enumerate()
@@ -85,12 +88,36 @@ impl Workbench {
                     "Its title and date can’t be found.".into(),
                 ),
             };
+            let open = self
+                .example_groups
+                .get(recording_id)
+                .copied()
+                .unwrap_or(open_by_default);
+            let count = match clips.len() {
+                1 => "1 clip".to_owned(),
+                n => format!("{n} clips"),
+            };
+            let verb = if open { "Hide" } else { "Show" };
+            let group_id = recording_id.to_owned();
+            let toggle = quiet(
+                SharedString::from(format!("example-toggle-{group}")),
+                format!("{verb} {count}"),
+            )
+            .accessibility_label(format!("{verb} {count} from {title}, {date}"))
+            .text_color(rgb(ACCENT))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.example_groups.insert(group_id.clone(), !open);
+                cx.notify();
+            }));
+            // Positions count hidden clips too, so a clip keeps its number.
+            let first = position;
+            position += clips.len();
             let rows: Vec<_> = clips
                 .into_iter()
-                .map(|example| {
-                    let row = self.example_row(position, example, recording.is_some(), cx);
-                    position += 1;
-                    row
+                .enumerate()
+                .filter(|_| open)
+                .map(|(offset, example)| {
+                    self.example_row(first + offset, example, recording.is_some(), cx)
                 })
                 .collect();
             list = list.child(
@@ -105,11 +132,46 @@ impl Workbench {
                             .whitespace_normal()
                             .child(label(title)),
                     )
-                    .child(caption(date))
-                    .child(hairlines(div(), rows)),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(caption(date))
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("example-toggle-{group}"))
+                                    .child(toggle),
+                            ),
+                    )
+                    .when(open, |column| column.child(hairlines(div(), rows))),
             );
         }
-        list
+        if self.examples.is_empty() {
+            return list;
+        }
+        let shown = self.show_example_details;
+        list.child(
+            div()
+                .self_start()
+                .debug_selector(|| "example-details".into())
+                .child(
+                    quiet(
+                        "example-details",
+                        if shown {
+                            "Hide technical details"
+                        } else {
+                            "Show technical details"
+                        },
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.show_example_details = !shown;
+                        cx.notify();
+                    })),
+                ),
+        )
     }
 
     fn example_row(
@@ -156,7 +218,17 @@ impl Workbench {
                         clock::format(example.end_ms - example.start_ms),
                         source_name(&example.capture_domain)
                     )))
-                    .child(caption(model_name(&example.model)))
+                    .when(self.show_example_details, |column| {
+                        column.child(
+                            caption(format!(
+                                "{} · verified {}",
+                                model_name(&example.model),
+                                display::when(&example.verified_at)
+                            ))
+                            .debug_selector(move || format!("example-technical-{index}"))
+                            .whitespace_normal(),
+                        )
+                    })
                     .when_some(note, |column, note| {
                         column.child(
                             supporting(note)
