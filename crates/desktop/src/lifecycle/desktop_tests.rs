@@ -971,6 +971,7 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
             DesktopCapture {
                 bridge: bridge.clone(),
                 speech: Some(speech.clone()),
+                voices: None,
             },
             None,
             true,
@@ -1441,6 +1442,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
             crate::DesktopCapture {
                 bridge: bridge.clone(),
                 speech: Some(speech.clone()),
+                voices: None,
             },
             None,
             true,
@@ -2593,6 +2595,7 @@ fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_aft
             crate::DesktopCapture {
                 bridge: bridge.clone(),
                 speech: None,
+                voices: None,
             },
             None,
             true,
@@ -2809,6 +2812,7 @@ fn desktop_imports_and_follows_conversation_until_manual_scroll_and_stop() {
         crate::DesktopCapture {
             bridge,
             speech: None,
+            voices: None,
         },
         None,
         true,
@@ -2976,6 +2980,7 @@ fn desktop_delete_recording_and_transcript_for_meeting_and_dictation() {
         crate::DesktopCapture {
             bridge,
             speech: None,
+            voices: None,
         },
         None,
         true,

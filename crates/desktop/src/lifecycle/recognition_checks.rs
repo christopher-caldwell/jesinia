@@ -8,7 +8,13 @@ use crate::SettingsTab;
 use crate::availability::Blocker;
 use gpui::{Entity, px};
 use jesinia_application::settings::{AudioPreferencesQueries, AudioPreferencesWrites};
-use jesinia_application::{LibraryQueries, LocalModels};
+use jesinia_application::{
+    LibraryQueries, LocalModels,
+    audio_locations::AudioFileIdentityReader,
+    processing::{EmbeddingOutput, EmbeddingRequest, VoiceEmbeddings},
+    speakers::{SpeakerQueries, SpeakerWrites},
+};
+use jesinia_domain::{SpeakerProfile, VoiceExample};
 
 const SPEAKRS: &str = "speakrs-community-1-cpu";
 
@@ -280,4 +286,283 @@ fn speaker_name_suggestions_are_set_up_recorded_and_turned_off() {
     assert_eq!(read(&cx).start_meeting, None);
     // The recorded meeting's plan is unchanged.
     assert_eq!(plans(), 1);
+}
+
+/// Synthetic inference: one voice speaking alone for eight seconds.
+struct OneVoice;
+
+#[async_trait::async_trait]
+impl crate::SpeechProcessing for OneVoice {
+    async fn process(
+        &self,
+        request: &crate::RunProcessingInput,
+        track: &crate::AudioTrack,
+        run: &crate::ProcessingRun,
+    ) -> Result<crate::EngineOutput, crate::CapabilityError> {
+        let hash = jesinia_infrastructure::audio::LocalAudioIdentity
+            .identify(Path::new(&track.path))
+            .await?
+            .sha256;
+        let offset = track.start_offset_ms.unwrap();
+        let transcript = request.model.starts_with("whisper");
+        Ok(crate::EngineOutput {
+            segments: transcript
+                .then(|| crate::TranscriptSegment {
+                    id: format!("{}-s", run.id),
+                    recording_id: run.recording_id.clone(),
+                    run_id: run.id.clone(),
+                    track_id: Some(track.id.clone()),
+                    ordinal: 0,
+                    start_ms: Some(offset + 500),
+                    end_ms: Some(offset + 7500),
+                    text: "Synthetic words".into(),
+                    speaker_claim: None,
+                    evidence: serde_json::json!({"local_start_ms":500,"local_end_ms":7500}),
+                })
+                .into_iter()
+                .collect(),
+            intervals: (!transcript)
+                .then(|| crate::SpeakerInterval {
+                    start_ms: offset,
+                    end_ms: offset + 8000,
+                    speaker: "anonymous-0".into(),
+                    track_id: Some(track.id.clone()),
+                })
+                .into_iter()
+                .collect(),
+            raw: serde_json::json!({"synthetic":true}),
+            metrics: serde_json::json!({"source_sha256":hash}),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl VoiceEmbeddings for OneVoice {
+    async fn embed(&self, _: &EmbeddingRequest) -> Result<EmbeddingOutput, crate::CapabilityError> {
+        Ok(EmbeddingOutput {
+            model: "fixture-space".into(),
+            revision: "1".into(),
+            vector: vec![1., 0.],
+            metrics: serde_json::json!({"synthetic":true}),
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Expect {
+    Name,
+    NoFloor,
+    NoEvidence,
+}
+
+/// Turns suggestions on, records, lets the meeting process itself, then reads
+/// the result on the transcript. One person has one verified clip from an
+/// earlier recording, captured from `reference_source`.
+fn from_settings_to_suggestion(floor: &'static str, reference_source: &str, expect: Expect) {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let bridge = helper(&root);
+    // Ten seconds of audio in place of the shared one-second fixture.
+    let mut wav = fs::read(root.join("fixture.wav")).unwrap()[..44].to_vec();
+    wav[4..8].copy_from_slice(&320_036u32.to_le_bytes());
+    wav[40..44].copy_from_slice(&320_000u32.to_le_bytes());
+    wav.resize(44 + 320_000, 0);
+    fs::write(root.join("fixture.wav"), wav).unwrap();
+    let script = fs::read_to_string(&bridge).unwrap().replace(
+        r#""writtenFrameCount":16000,"timelineFrameCount":16000,"droppedBuffers""#,
+        r#""writtenFrameCount":160000,"timelineFrameCount":160000,"droppedBuffers""#,
+    );
+    fs::write(&bridge, script).unwrap();
+
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    fixture_library(&root, &runtime);
+    selected_models(&root);
+    model_fixture(&root, &runtime, "whisper-base.en");
+    model_fixture(&root, &runtime, SPEAKRS);
+    let store = runtime.block_on(async {
+        let store = SqliteStore::new(open_existing(&root.join("jesinia.db")).await.unwrap());
+        let mut preferences = store.audio_preferences().await.unwrap();
+        preferences.set_after_stop(true, true);
+        store
+            .save_audio_preferences(&preferences)
+            .await
+            .unwrap()
+            .expect("preferences were saved");
+        let reference = recording_audio_fixture::seed(&store, &root, "earlier", false, None)
+            .await
+            .recording;
+        let earlier = store.detail(&reference).await.unwrap().unwrap();
+        store
+            .create_profile(&SpeakerProfile {
+                id: "alex".into(),
+                name: "Alex Fixture".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .await
+            .unwrap();
+        store
+            .enroll(&VoiceExample {
+                id: "reference".into(),
+                profile_id: "alex".into(),
+                recording_id: reference,
+                track_id: earlier.tracks[0].id.clone(),
+                start_ms: 0,
+                end_ms: 5000,
+                model: "fixture-space".into(),
+                revision: "1".into(),
+                capture_domain: reference_source.into(),
+                vector: vec![1., 0.],
+                verified_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .await
+            .unwrap();
+        store
+    });
+
+    let reservation =
+        jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, &root)
+            .unwrap();
+    let (_events, launch) = prepare_desktop(
+        root.clone(),
+        runtime.clone(),
+        reservation,
+        #[cfg(feature = "performance")]
+        None,
+        #[cfg(not(feature = "performance"))]
+        (),
+        crate::DesktopCapture {
+            bridge,
+            speech: Some(Arc::new(OneVoice)),
+            voices: Some(Arc::new(OneVoice)),
+        },
+        None,
+        false,
+    )
+    .unwrap();
+    let cx = context();
+    cx.update(|cx| launch(cx, false));
+    let (window, view) = cx.update(|cx| {
+        let desktop = cx.global::<Desktop>();
+        (desktop.window, desktop.view.clone())
+    });
+    let mut visual = VisualTestContext::from_window(window, &cx);
+    visual.simulate_resize(gpui::size(px(1100.), px(3200.)));
+    settled(&cx, &view);
+
+    go(&cx, &view, Area::Settings(SettingsTab::Recording));
+    type_values(&cx, &view, &mut visual, ["0.8", "0.1", "1", floor]);
+    click(&mut visual, "recognition-enable");
+    settled(&cx, &view);
+    go(&cx, &view, Area::Capture);
+    window_action(&cx, Control::StartMeeting);
+    until(&cx, |state| state.meeting == MeetingStatus::Recording);
+    window_action(&cx, Control::StopMeeting);
+
+    // Nothing else is asked of the user: processing compares the voice.
+    let comparisons = || runtime.block_on(store.suggestions(None)).unwrap();
+    until(&cx, |state| {
+        state.meeting == MeetingStatus::Idle && !comparisons().is_empty()
+    });
+    settled(&cx, &view);
+    let suggestion = comparisons().remove(0);
+    let meeting = suggestion.recording_id.clone();
+    assert_eq!(
+        (
+            suggestion.decision.suggested_profile.as_deref(),
+            suggestion.decision.reason.as_str()
+        ),
+        match expect {
+            Expect::Name => (Some("alex"), "meets_single_candidate_floor"),
+            Expect::NoFloor => (None, "unknown_single_candidate_without_floor"),
+            Expect::NoEvidence => (None, "unknown_no_compatible_references"),
+        }
+    );
+    let detail = || runtime.block_on(store.detail(&meeting)).unwrap().unwrap();
+    // Comparing named, assigned and enrolled nobody.
+    assert!(detail().corrections.is_empty());
+    assert_eq!(runtime.block_on(store.examples(None)).unwrap().len(), 1);
+
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| view.open(meeting.clone(), window, cx));
+    });
+    settled(&cx, &view);
+    assert!(shown(&mut visual, "suggestion-summary"));
+    assert!(shown(&mut visual, "review-suggestion-0"));
+
+    click(&mut visual, "review-suggestion-0");
+    settled(&cx, &view);
+    assert!(shown(&mut visual, "comparison-review"));
+    cx.update(|cx| {
+        let review = view.read(cx).suggestion_review.as_ref().unwrap();
+        assert_eq!(review.suggestion.id, suggestion.id);
+    });
+    if expect != Expect::Name {
+        assert!(!shown(&mut visual, "accept-comparison"));
+        click(&mut visual, "back-to-recording");
+        settled(&cx, &view);
+        assert!(shown(&mut visual, "suggestion-summary"));
+        return;
+    }
+    assert!(shown(&mut visual, "accept-comparison"));
+
+    // An explicit Unknown is the user's decision, and the suggestion can't undo it.
+    let segment = detail().segments[0].id.clone();
+    let speakers = cx.update(|cx| view.read(cx).speakers.clone());
+    runtime
+        .block_on(
+            speakers.correct(jesinia_application::speakers::CorrectSegmentInput {
+                segment_id: segment.clone(),
+                profile_id: None,
+                text: None,
+                action: "unknown".into(),
+            }),
+        )
+        .unwrap();
+    click(&mut visual, "back-to-recording");
+    settled(&cx, &view);
+    go(&cx, &view, Area::Library);
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| view.open(meeting.clone(), window, cx));
+    });
+    settled(&cx, &view);
+    click(&mut visual, "review-suggestion-0");
+    settled(&cx, &view);
+    assert!(shown(&mut visual, "comparison-review"));
+    assert!(!shown(&mut visual, "accept-comparison"));
+    assert_eq!(detail().corrections.len(), 1);
+
+    // Undoing that choice offers the suggestion again; only a click applies it.
+    runtime.block_on(speakers.undo(&segment)).unwrap();
+    click(&mut visual, "back-to-recording");
+    settled(&cx, &view);
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| view.open(meeting.clone(), window, cx));
+    });
+    settled(&cx, &view);
+    click(&mut visual, "review-suggestion-0");
+    settled(&cx, &view);
+    click(&mut visual, "accept-comparison");
+    settled(&cx, &view);
+    let corrections = detail().corrections;
+    let last = corrections.last().unwrap();
+    assert_eq!(
+        (last.action.as_str(), last.profile_id.as_deref()),
+        ("assign", Some("alex"))
+    );
+    assert_eq!(runtime.block_on(store.examples(None)).unwrap().len(), 1);
+}
+
+#[test]
+fn one_person_above_the_explicit_floor_is_suggested_and_only_confirmed_by_hand() {
+    from_settings_to_suggestion("0.9", "microphone", Expect::Name);
+}
+
+#[test]
+fn one_person_without_a_floor_is_not_named() {
+    from_settings_to_suggestion("", "microphone", Expect::NoFloor);
+}
+
+#[test]
+fn a_reference_from_another_kind_of_source_is_not_compared() {
+    from_settings_to_suggestion("0.9", "system", Expect::NoEvidence);
 }

@@ -58,6 +58,7 @@ impl Workbench {
         self.area = area;
         if area == Area::Library {
             self.library_list_only = true;
+            self.suggestion_summary_outdated();
         }
         if area != Area::Settings(SettingsTab::Dictation) {
             self.recording_shortcut = None;

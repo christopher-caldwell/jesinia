@@ -1635,6 +1635,7 @@ impl Workbench {
         if self.show_timing_details && !detail.word_attributions.is_empty() {
             rows = rows.child(caption("Original estimated word timing is separate from your corrections. Unknown words remain unattributed.").px_5().py_3());
         }
+        rows = rows.children(self.suggestion_summary(detail, cx));
         let work = self.recording_work(&detail.recording.id);
         // A rerun keeps the current transcript readable and says what is happening.
         if let Some(work) = &work

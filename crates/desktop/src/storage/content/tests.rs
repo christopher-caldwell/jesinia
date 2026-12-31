@@ -144,6 +144,7 @@ fn desktop_content_retention_reviews_current_evidence_and_preserves_draft() {
         crate::DesktopCapture {
             bridge: root.join("unused-test-bridge"),
             speech: None,
+            voices: None,
         },
         None,
         true,
@@ -555,6 +556,7 @@ fn desktop_automatic_retention_upgrades_preview_only_then_enables_from_saved_pre
         crate::DesktopCapture {
             bridge: root.join("unused-test-bridge"),
             speech: None,
+            voices: None,
         },
         None,
         true,

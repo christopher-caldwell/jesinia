@@ -37,6 +37,7 @@ mod source_label_view;
 mod speaker_view;
 mod startup;
 mod storage;
+mod suggestion_summary;
 mod transcript_review;
 mod ui;
 #[cfg(target_os = "macos")]
@@ -160,6 +161,7 @@ enum Update {
     /// Nothing was started: the saved settings differ from those on screen.
     RecordingSettingsChanged(Box<AudioPreferences>),
     RecognitionStatus(Result<Box<jesinia_application::settings::MeetingRecognitionStatus>, String>),
+    SuggestionSummary(String, u64, Result<suggestion_summary::Summary, String>),
     RecognitionSaved(Result<AudioPreferences, (String, Option<AudioPreferences>)>),
     Captured(Result<SavedMeeting, String>, u64),
     MeetingReminderChanged(String),
@@ -211,6 +213,7 @@ struct Workbench {
     job_monitor_running: bool,
     suggestions: Vec<SpeakerSuggestion>,
     suggestion_review: Option<SpeakerSuggestionReview>,
+    suggestion_summary: suggestion_summary::View,
     match_score: Entity<InputState>,
     match_margin: Entity<InputState>,
     match_examples: Entity<InputState>,
@@ -646,6 +649,11 @@ impl Workbench {
                                 this.load_meeting_plans(cx);
                                 this.status = format!("{} interrupted tasks recovered · {} active · {} need review",report.interrupted.len(),report.active.len(),report.unmanaged.len());
                                 cx.notify(); return;
+                            }
+                            Update::SuggestionSummary(recording, revision, result) => {
+                                this.receive_suggestion_summary(recording, revision, result);
+                                cx.notify();
+                                return;
                             }
                             Update::Suggestions(recording, suggestions) => {
                                 if this.requested_recording.as_deref() == Some(recording.as_str()) {this.suggestions=suggestions;}
@@ -1967,6 +1975,8 @@ struct DesktopCapture {
     bridge: PathBuf,
     #[cfg(test)]
     speech: Option<Arc<dyn SpeechProcessing>>,
+    #[cfg(test)]
+    voices: Option<Arc<dyn jesinia_application::processing::VoiceEmbeddings>>,
 }
 
 impl From<PathBuf> for DesktopCapture {
@@ -1975,6 +1985,8 @@ impl From<PathBuf> for DesktopCapture {
             bridge,
             #[cfg(test)]
             speech: None,
+            #[cfg(test)]
+            voices: None,
         }
     }
 }
@@ -2083,11 +2095,14 @@ fn prepare_desktop(
             Arc::new(jesinia_infrastructure::native::LocalTranscriptSnapshots::new(root.clone())),
             recording_work.clone(),
         );
+    let voices: Arc<dyn jesinia_application::processing::VoiceEmbeddings> = engine.clone();
+    #[cfg(test)]
+    let voices = adapters.voices.unwrap_or(voices);
     let speakers = Arc::new(SpeakerService::new(
         store.clone(),
         store.clone(),
         store.clone(),
-        engine.clone(),
+        voices,
         models.clone(),
         store.clone(),
         recording_work.clone(),
@@ -2467,6 +2482,7 @@ fn prepare_desktop(
                             job_monitor_running: false,
                             suggestions: vec![],
                             suggestion_review: None,
+                            suggestion_summary: Default::default(),
                             match_score,
                             match_margin,
                             match_examples,
@@ -2649,6 +2665,7 @@ fn prepare_desktop(
                             this.subscribe_content_fields(cx);
                             this.subscribe_assistance_model(cx);
                             this.subscribe_recognition_fields(cx);
+                            this.watch_suggestion_summary(cx);
                             this.recognition_outdated(cx);
                             // Read-only checks, so the status menu is right
                             // before the Dictation page has been opened.
@@ -2887,6 +2904,9 @@ impl Workbench {
             ));
         };
         let recording_id = detail.recording.id.clone();
+        if let Some(review) = &self.suggestion_review {
+            panel = panel.child(self.comparison_review(review, cx));
+        }
         panel = panel
             .child(format!(
                 "Recording: {} · audio: {}",
@@ -3016,9 +3036,24 @@ impl Workbench {
         if self.suggestions.len() > 20 {
             panel = panel.child("Showing the 20 most recent comparisons.");
         }
-        let Some(review) = &self.suggestion_review else {
-            return panel;
-        };
+        panel
+    }
+
+    fn comparison_review(&self, review: &SpeakerSuggestionReview, cx: &mut Context<Self>) -> Div {
+        let mut panel = div()
+            .debug_selector(|| "comparison-review".into())
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                quiet("back-to-recording", "‹ Back to recording")
+                    .debug_selector(|| "back-to-recording".into())
+                    .self_start()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.navigate(Area::Library, cx);
+                        this.library_list_only = false;
+                    })),
+            );
         let suggestion = &review.suggestion;
         let resolved = suggestion
             .resolutions
@@ -3037,6 +3072,9 @@ impl Workbench {
             "No clear match".to_owned()
         };
         panel = panel.child(section_heading(heading));
+        if let Some(reason) = suggestion_summary::reason_for(suggestion) {
+            panel = panel.child(supporting(reason));
+        }
         let independent = suggestion.decision.reference_scoring
             == jesinia_domain::recognition::ReferenceScoring::StrongestIndependent;
         if self.show_status_details {
@@ -3065,7 +3103,12 @@ impl Workbench {
             } else {
                 "examples"
             };
-            let mut description = if independent {
+            let mut description = if suggestion.recognition.is_some() {
+                format!(
+                    "{name} · {}",
+                    suggestion_summary::recordings_of_evidence(candidate.examples)
+                )
+            } else if independent {
                 format!(
                     "{name} · Verified clips from {} {}",
                     candidate.examples,
@@ -3157,6 +3200,7 @@ impl Workbench {
                         format!("accept-comparison-{}", segment.id),
                         "I listened — confirm speaker",
                     )
+                    .debug_selector(|| "accept-comparison".into())
                     .self_start()
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.resolve_review(accept.clone(), cx)),

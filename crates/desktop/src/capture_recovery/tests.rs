@@ -88,6 +88,7 @@ fn interrupted_capture_startup_busy_review_and_scoped_import() {
             DesktopCapture {
                 bridge: root.join("unused-helper"),
                 speech: None,
+                voices: None,
             },
             None,
             true,
@@ -352,6 +353,7 @@ fn capture_discovery_retries_missed_work_and_skips_saved_hidden_holds() {
         DesktopCapture {
             bridge: root.join("unavailable-helper"),
             speech: None,
+            voices: None,
         },
         None,
         true,
