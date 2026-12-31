@@ -97,3 +97,21 @@ Source rows show source type, saved device name where available, duration and pr
 Synthetic verification passed on the local Apple Silicon Mac. The native capture-health self-test verified the primary and backup names with simulated devices, including a device name change after startup and separate devices with identical names. Eight capture recovery integration tests passed, including event-only recovery, a switch without a bound backup, matching and conflicting report/event UIDs, and explicit null report fields. The desktop and startup suites passed 76 tests with two ignored desktop tests. Seven presentation tests passed, including missing and blank names, legacy and external import fallback, and a zero-frame source. The desktop synthetic capture test checks the saved source name and duration through the normal saved-recording path. Scoped Clippy with warnings denied and the format check passed. The first offline Rust link attempt needed the existing cached ONNX Runtime archive explicitly selected through `ORT_LIB_PATH`.
 
 The native self-test used disposable synthetic audio and simulated routing. Live hardware, real recordings and rendered appearance were not verified. The temporary Swift build and fixtures were removed. The existing lane cache was retained for review.
+
+## Issue 15b — Responsive Audio & sources
+
+Source cards wrap using the reader panel's width. A single card fills its row, multiple cards share a row when each has room, and additional sources wrap in order. Historical device names wrap inside the card. Source selection and availability are independent, so a missing source can still be selected for its file details and relinking. Transcribe, Play a clip, File details and the speaker actions share a wrapping action row. Play source and the timeline stay above the expandable panels. The scrubber has its own full-width row with start and end times below it. Opening either panel keeps the selected source and scrub position. The redundant source button that led back to the already open Audio tab was removed.
+
+### Desktop layout audit
+
+- Current recording stacks microphone and system status in its live health panel. Those parallel statuses are the closest candidate for the same width-based wrapping. Keep warnings and saving feedback on full-width rows so they remain visible during capture.
+- People and Compare voices share a clip form whose labels and inputs are individual wrap items. Keeping each label with its field would prevent orphaned labels at narrow widths, as in the Library clip form.
+- Dictation history and processing actions already wrap. The Library transcript already switches between columns and stacked rows. Changes to these surfaces were outside this slice.
+
+### Verification
+
+The synthetic GPUI fixture measures rendered element bounds at 1280 and 470 pixels, with a long historical microphone name, a second available source and a third source with missing audio and metadata. It checks card and action wrapping, the full-width timeline, a pointer seek near the end, and stable action bounds and playback position while revealing file details. Clicking the second card and playing a clip records the correct source ID, start at 1125 ms and duration of 1250 ms. Selecting the missing source keeps File details available and shows Detect speakers as blocked. The existing hover test verifies the missing-audio reason. The one-source fixture verifies that its card fills the player width and checks the existing invalid-time path.
+
+GPUI checks use computed bounds and simulated input. They do not exercise rendered pixels on a live window, physical keyboards or audio playback.
+
+The final offline desktop run passed 74 desktop tests and 3 startup tests, with 2 desktop tests ignored. Scoped Clippy with warnings denied, pinned formatting and Git whitespace checks passed. The existing lane cache was retained, with 91 GB free on the volume.

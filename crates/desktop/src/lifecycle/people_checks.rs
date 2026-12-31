@@ -974,6 +974,12 @@ fn suggested_and_typed_clock_times_reach_playback_to_the_millisecond() {
         view.show_clip = true;
         cx.notify();
     });
+    assert_eq!(
+        bounds(&mut app.visual, "source-card-people-track")
+            .size
+            .width,
+        bounds(&mut app.visual, "source-player").size.width,
+    );
     set_field(&mut app, |view| &view.clip_start, "0:00.25");
     set_field(&mut app, |view| &view.clip_end, "0:00.9");
     click(&mut app.visual, "play-interval");
@@ -1030,5 +1036,113 @@ fn a_cluster_split_takes_clock_time_and_never_reads_bare_milliseconds() {
             &app.view.read(cx).test_cluster_edits[..],
             [ClusterEdit::Split { speaker, at_ms: 3_690_007 }] if speaker == "SPEAKER_00"
         ));
+    });
+}
+
+#[test]
+fn audio_sources_wrap_to_the_reader_and_keep_the_selected_timeline_stable() {
+    let mut app = open(&[]);
+    app.go(Area::Library);
+    app.visual.simulate_resize(size(px(1280.), px(1300.)));
+    app.update(|view, cx| view.open_recording(RECORDING.into(), cx));
+    app.settle();
+    app.update(|view, cx| {
+        let mut detail = (**view.detail.as_ref().unwrap()).clone();
+        detail.recording.source_key = "parakeet:capture:synthetic".into();
+        detail.recording.metadata = serde_json::json!({"capture": {
+            "effectiveMicrophoneUID": "fixture",
+            "effectiveMicrophoneName": "Long synthetic historical input ".repeat(8),
+        }});
+        detail.tracks[0].duration_ms = Some(3_600_250);
+        let mut system = detail.tracks[0].clone();
+        system.id = "layout-system".into();
+        system.kind = TrackKind::System;
+        system.duration_ms = Some(8_750);
+        detail.tracks.push(system.clone());
+        system.id = "layout-missing".into();
+        system.kind = TrackKind::File;
+        system.available = false;
+        system.duration_ms = None;
+        system.sample_rate = None;
+        detail.tracks.push(system);
+        view.detail = Some(jesinia_presentation::Document::new(detail));
+        let mut model = view.model_list[0].clone();
+        model.category = "asr".into();
+        model.installed = true;
+        model.verified = true;
+        model.detail = serde_json::json!({"selected_for_meetings": true});
+        view.model_list = vec![model];
+        view.library_list_only = false;
+        view.recording_tab = RecordingTab::Audio;
+        view.selected_track = Some(TRACK.into());
+        cx.notify();
+    });
+    let mic = bounds(&mut app.visual, "source-card-people-track");
+    let system = bounds(&mut app.visual, "source-card-layout-system");
+    assert_eq!(mic.top(), system.top());
+    assert!(mic.right() < system.left());
+    let transcribe = bounds(&mut app.visual, "transcribe-recording");
+    let clip = bounds(&mut app.visual, "show-clip");
+    let file = bounds(&mut app.visual, "audio-locations");
+    assert_eq!(transcribe.center().y, clip.center().y);
+    assert_eq!(clip.center().y, file.center().y);
+    assert!(transcribe.right() < clip.left() && clip.right() < file.left());
+
+    let timeline = bounds(&mut app.visual, "source-timeline");
+    let player = bounds(&mut app.visual, "source-player");
+    assert_eq!(timeline.size.width, player.size.width - px(16.));
+    app.visual.simulate_click(
+        gpui::point(timeline.right() - px(10.), timeline.center().y),
+        gpui::Modifiers::none(),
+    );
+    let position = app
+        .visual
+        .update(|_, cx| app.view.read(cx).playback_position.read(cx).value().end());
+    assert!(position > 950., "{position}");
+    click(&mut app.visual, "audio-locations");
+    assert_eq!(bounds(&mut app.visual, "audio-locations"), file);
+    assert_eq!(bounds(&mut app.visual, "show-clip"), clip);
+    assert_eq!(bounds(&mut app.visual, "source-timeline"), timeline);
+    assert_eq!(
+        app.visual
+            .update(|_, cx| app.view.read(cx).playback_position.read(cx).value().end()),
+        position
+    );
+
+    app.visual.simulate_resize(size(px(470.), px(1300.)));
+    let mic = bounds(&mut app.visual, "source-card-people-track");
+    let system = bounds(&mut app.visual, "source-card-layout-system");
+    assert!(mic.bottom() < system.top());
+    assert_eq!(mic.size.width, system.size.width);
+    for selector in [
+        "transcribe-recording",
+        "show-clip",
+        "audio-locations",
+        "source-timeline",
+    ] {
+        let control = bounds(&mut app.visual, selector);
+        assert!(
+            control.left() >= mic.left() && control.right() <= mic.right(),
+            "{selector}: {control:?}"
+        );
+    }
+
+    click(&mut app.visual, "source-card-layout-system");
+    click(&mut app.visual, "show-clip");
+    set_field(&mut app, |view| &view.clip_start, "0:01.125");
+    set_field(&mut app, |view| &view.clip_end, "0:02.375");
+    click(&mut app.visual, "play-interval");
+    assert_eq!(app.played(), [("layout-system".into(), 1125, 1250)]);
+
+    click(&mut app.visual, "source-card-layout-missing");
+    assert!(!app.rendered("source-timeline"));
+    assert!(!app.rendered("show-clip"));
+    assert!(app.rendered("audio-locations"));
+    assert!(app.rendered("blocked:diarize-source"));
+    app.cx.update(|cx| {
+        assert_eq!(
+            app.view.read(cx).selected_track.as_deref(),
+            Some("layout-missing")
+        );
     });
 }

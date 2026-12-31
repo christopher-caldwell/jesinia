@@ -364,90 +364,90 @@ impl Workbench {
         let playing = self.playing_source.as_ref() == Some(&track.id);
         div()
             .flex()
-            .items_center()
-            .gap_3()
-            .map(|bar| {
-                if self.short_window {
-                    bar.px_2()
-                } else {
-                    bar.p_2()
-                }
-            })
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .p_2()
             .rounded_md()
             .bg(rgb(PANEL))
+            .debug_selector(|| "source-player".into())
             .child(
-                button(
-                    "play-source-audio",
-                    if playing { "Stop" } else { "Play source" },
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if playing {
-                        this.stop_playback(cx);
-                    } else {
-                        this.play_selected_source(cx);
-                    }
-                })),
+                div()
+                    .debug_selector(|| "play-source-audio".into())
+                    .self_start()
+                    .child(
+                        button(
+                            "play-source-audio",
+                            if playing { "Stop" } else { "Play source" },
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if playing {
+                                this.stop_playback(cx);
+                            } else {
+                                this.play_selected_source(cx);
+                            }
+                        })),
+                    ),
             )
             .when_some(
                 track.duration_ms.filter(|duration| *duration > 0),
                 |row, duration| {
-                    row.child(caption(time_label(Some(self.playback_start(track, cx)))))
-                        .child(
-                            Slider::new(state)
-                                .accessibility_label("Playback start position")
-                                .flex_1()
-                                .min_w(px(40.))
-                                .cursor_pointer()
-                                .child(
-                                    SliderTrack::new(state).h(px(20.)).px_2().child(
-                                        SliderIndicator::new(state)
-                                            .relative()
-                                            .size_full()
-                                            .child(
-                                                div()
-                                                    .absolute()
-                                                    .top(px(8.))
-                                                    .h(px(4.))
-                                                    .w_full()
-                                                    .rounded_full()
-                                                    .bg(rgb(BORDER)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .absolute()
-                                                    .top(px(8.))
-                                                    .h(px(4.))
-                                                    .w(relative(position))
-                                                    .rounded_full()
-                                                    .bg(rgb(ACCENT)),
-                                            )
-                                            .child(
-                                                SliderThumb::new(state)
-                                                    .absolute()
-                                                    .top(px(4.))
-                                                    .left(relative(position))
-                                                    .ml(px(-6.))
-                                                    .size(px(12.))
-                                                    .rounded_full()
-                                                    .bg(rgb(ACCENT)),
-                                            ),
+                    row.child(
+                        div()
+                            .w_full()
+                            .debug_selector(|| "source-timeline".into())
+                            .child(
+                                Slider::new(state)
+                                    .accessibility_label("Playback start position")
+                                    .w_full()
+                                    .min_w_0()
+                                    .cursor_pointer()
+                                    .child(
+                                        SliderTrack::new(state).h(px(20.)).px_2().child(
+                                            SliderIndicator::new(state)
+                                                .relative()
+                                                .size_full()
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(8.))
+                                                        .h(px(4.))
+                                                        .w_full()
+                                                        .rounded_full()
+                                                        .bg(rgb(BORDER)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(8.))
+                                                        .h(px(4.))
+                                                        .w(relative(position))
+                                                        .rounded_full()
+                                                        .bg(rgb(ACCENT)),
+                                                )
+                                                .child(
+                                                    SliderThumb::new(state)
+                                                        .absolute()
+                                                        .top(px(4.))
+                                                        .left(relative(position))
+                                                        .ml(px(-6.))
+                                                        .size(px(12.))
+                                                        .rounded_full()
+                                                        .bg(rgb(ACCENT)),
+                                                ),
+                                        ),
                                     ),
-                                ),
-                        )
-                        .child(caption(time_label(Some(duration))))
-                },
-            )
-            .when(
-                self.detail
-                    .as_ref()
-                    .is_some_and(|d| d.tracks.iter().filter(|track| track.available).count() > 1),
-                |row| {
-                    row.child(quiet("player-source", track_name(&track.kind)).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.recording_tab = RecordingTab::Audio;
-                            cx.notify();
-                        }),
-                    ))
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .gap_2()
+                            .child(caption(time_label(Some(self.playback_start(track, cx)))))
+                            .child(caption(time_label(Some(duration)))),
+                    )
                 },
             )
     }
@@ -484,6 +484,7 @@ impl Workbench {
         let Some(model) = model else {
             return div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .child(caption("Choose a local transcription model to continue."))
@@ -2229,92 +2230,155 @@ impl Workbench {
         {
             view = view.child(self.processing_job(run, cx));
         }
+        let mut sources = div().flex().flex_wrap().gap_2();
         for track in &detail.tracks {
             let id = track.id.clone();
             let selected = self.selected_track.as_deref() == Some(id.as_str());
             let source_name = audio_source_name(&detail.recording, track).to_owned();
-            view = view.child(
-                button(format!("source-{id}"), "")
-                    .accessibility_label(format!("Select {source_name}"))
-                    .aria_selected(selected)
-                    .w_full()
-                    .justify_start()
-                    .p_3()
-                    .gap_3()
-                    .when(selected, |b| b.bg(rgb(SELECTED)).border_color(rgb(ACCENT)))
-                    .child(
-                        icon(if track.kind == TrackKind::Microphone {
-                            "mic"
-                        } else {
-                            "wave"
-                        })
-                        .text_color(rgb(ACCENT)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(track_name(&track.kind))
-                            .when_some(
-                                jesinia_presentation::capture_health::recorded_microphone_name(
-                                    &detail.recording,
-                                    track,
-                                ),
-                                |labels, name| labels.child(caption(name.to_owned())),
-                            )
-                            .child(caption(audio_source_details(track))),
-                    )
-                    .when(!track.available, |row| {
-                        row.child(pill(
-                            if track.intentional_removal_plan_id().is_some() {
-                                "Audio removed"
-                            } else {
-                                "Source missing"
-                            },
-                            WARNING,
-                        ))
+            let selector = format!("source-card-{id}");
+            let card = button(format!("source-{id}"), "")
+                .accessibility_label(format!("Select {source_name}"))
+                .aria_selected(selected)
+                .w_full()
+                .min_w_0()
+                .items_start()
+                .justify_start()
+                .p_3()
+                .gap_3()
+                .when(selected, |b| b.bg(rgb(SELECTED)).border_color(rgb(ACCENT)))
+                .child(
+                    icon(if track.kind == TrackKind::Microphone {
+                        "mic"
+                    } else {
+                        "wave"
                     })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.selected_track.as_ref() != Some(&id) {
-                            this.reset_playback_position(window, cx);
-                        }
-                        this.selected_track = Some(id.clone());
-                        this.cluster_review = None;
-                        this.selected_clusters.clear();
-                        cx.notify();
-                    })),
+                    .text_color(rgb(ACCENT)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(track_name(&track.kind))
+                        .when_some(
+                            jesinia_presentation::capture_health::recorded_microphone_name(
+                                &detail.recording,
+                                track,
+                            ),
+                            |labels, name| labels.child(caption(name.to_owned()).overflow_hidden()),
+                        )
+                        .child(caption(audio_source_details(track)))
+                        .when(!track.available, |labels| {
+                            labels.child(div().self_start().child(pill(
+                                if track.intentional_removal_plan_id().is_some() {
+                                    "Audio removed"
+                                } else {
+                                    "Source missing"
+                                },
+                                WARNING,
+                            )))
+                        }),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.selected_track.as_ref() != Some(&id) {
+                        this.reset_playback_position(window, cx);
+                    }
+                    this.selected_track = Some(id.clone());
+                    this.cluster_review = None;
+                    this.selected_clusters.clear();
+                    cx.notify();
+                }));
+            sources = sources.child(
+                div()
+                    .debug_selector(move || selector.clone())
+                    .w(px(232.))
+                    .max_w_full()
+                    .min_w_0()
+                    .flex_grow_1()
+                    .flex()
+                    .child(card),
             );
         }
+        view = view.child(sources);
         if let Some(track) = self
             .selected_track
             .as_ref()
             .and_then(|id| detail.tracks.iter().find(|t| &t.id == id))
         {
-            view=view.child(div().mt_2().flex().flex_col().gap_2().child(caption(format!("Selected source: {}",audio_source_name(&detail.recording, track))))
-                .when(track.available, |panel| panel.child(self.transcription_action(detail, Some(track), if source_count > 1 { "Transcribe this source" } else { "Transcribe" }, cx)))
-                .child(div().flex().flex_wrap().gap_2()
-                    .child(gated("diarize-source",button("diarize-source","Detect speakers").on_click(cx.listener(|this,_,_,cx|this.process(true,false,cx))),Self::source_blocker(track).or_else(||self.busy_blocker())))
-                    .child(quiet("review-source-clusters","Review clusters").on_click(cx.listener(|this,_,_,cx|{this.speaker_mode=SpeakerMode::Clusters;this.navigate(Area::Speakers,cx);this.inspect_clusters(cx);}))))
-                .child(caption("Processing creates a new result. Existing audio, title, and corrections are retained.")));
-            view = view.when(track.available, |view| {
-                view.child(self.source_playback_bar(track, cx)).child(
-                    quiet(
-                        "show-clip",
-                        if self.show_clip {
-                            "Hide clip controls"
+            let mut actions = div().flex().flex_wrap().items_center().gap_2();
+            if track.available {
+                actions = actions
+                    .child(self.transcription_action(
+                        detail,
+                        Some(track),
+                        if source_count > 1 {
+                            "Transcribe this source"
                         } else {
-                            "Play a clip…"
+                            "Transcribe"
                         },
+                        cx,
+                    ))
+                    .child(
+                        div().debug_selector(|| "show-clip".into()).child(
+                            quiet("show-clip", "Play a clip…")
+                                .accessibility_label(if self.show_clip {
+                                    "Hide clip controls"
+                                } else {
+                                    "Play a clip…"
+                                })
+                                .child(div().w(px(10.)).child(if self.show_clip {
+                                    "▾"
+                                } else {
+                                    "▸"
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_clip = !this.show_clip;
+                                    cx.notify();
+                                })),
+                        ),
+                    );
+            }
+            actions =
+                actions
+                    .child(
+                        div().debug_selector(|| "audio-locations".into()).child(
+                            quiet("audio-locations", "File details & moved audio")
+                                .accessibility_label(if self.show_location_tools {
+                                    "Hide file details"
+                                } else {
+                                    "File details & moved audio"
+                                })
+                                .child(div().w(px(10.)).child(if self.show_location_tools {
+                                    "▾"
+                                } else {
+                                    "▸"
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_location_tools = !this.show_location_tools;
+                                    cx.notify();
+                                })),
+                        ),
                     )
-                    .self_start()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_clip = !this.show_clip;
-                        cx.notify();
-                    })),
-                )
-            });
+                    .child(gated(
+                        "diarize-source",
+                        button("diarize-source", "Detect speakers")
+                            .on_click(cx.listener(|this, _, _, cx| this.process(true, false, cx))),
+                        Self::source_blocker(track).or_else(|| self.busy_blocker()),
+                    ))
+                    .child(quiet("review-source-clusters", "Review clusters").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.speaker_mode = SpeakerMode::Clusters;
+                            this.navigate(Area::Speakers, cx);
+                            this.inspect_clusters(cx);
+                        }),
+                    ));
+            view = view
+                .child(caption(format!("Selected source: {}", track_name(&track.kind))))
+                .when(track.available, |view| view.child(self.source_playback_bar(track, cx)))
+                .child(actions)
+                .child(caption("Processing creates a new result. Existing audio, title, and corrections are retained."));
             if self.show_clip && track.available {
                 view = view.child(
                     div()
@@ -2335,10 +2399,12 @@ impl Workbench {
                                 .flex_wrap()
                                 .items_center()
                                 .gap_2()
-                                .child(caption("Start"))
-                                .child(field(&self.clip_start).w(px(110.)))
-                                .child(caption("End"))
-                                .child(field(&self.clip_end).w(px(110.)))
+                                .child(div().flex().items_center().gap_2()
+                                    .child(caption("Start"))
+                                    .child(field(&self.clip_start).w(px(110.))))
+                                .child(div().flex().items_center().gap_2()
+                                    .child(caption("End"))
+                                    .child(field(&self.clip_end).w(px(110.))))
                                 .child(
                                     div().debug_selector(|| "play-interval".into()).child(
                                         button("play-interval", "Play clip").on_click(
@@ -2349,21 +2415,6 @@ impl Workbench {
                         ),
                 );
             }
-            view = view.child(
-                quiet(
-                    "audio-locations",
-                    if self.show_location_tools {
-                        "Hide file details"
-                    } else {
-                        "File details & moved audio"
-                    },
-                )
-                .self_start()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.show_location_tools = !this.show_location_tools;
-                    cx.notify();
-                })),
-            );
             if self.show_location_tools {
                 view=view.child(div().p_4().bg(rgb(PANEL)).rounded_lg().flex().flex_col().gap_2()
                     .child(caption(track.path.clone()))
