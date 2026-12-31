@@ -145,7 +145,7 @@ impl<S: TranscriptDeletionStore + 'static> ContentRemovalReviewService<S> {
 
     /// Whether confirmation would refuse this recording as not a native
     /// capture. A missing or unreadable record is left to the review to report.
-    pub(super) async fn cannot_delete(&self, recording: &str) -> Result<bool, PersistenceError> {
+    pub async fn cannot_delete(&self, recording: &str) -> Result<bool, PersistenceError> {
         let Some(exact) = self
             .planner
             .queries

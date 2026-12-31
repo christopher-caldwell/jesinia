@@ -52,6 +52,7 @@ struct Panel {
     transcript_review: Option<(ContentRemovalIntentSelection, ContentRemovalManifestSummary)>,
     transcript_live: Option<LiveTranscriptDeletion>,
     deletion_scope: Option<ContentInventoryScope>,
+    unsupported: bool,
     busy: bool,
     message: Option<String>,
 }
@@ -139,6 +140,8 @@ enum ResultData {
     TranscriptStatus(Option<LiveTranscriptDeletion>, Option<String>),
     TranscriptReview(ContentRemovalIntentSelection, ContentRemovalManifestSummary),
     TranscriptMessage(String),
+    /// Confirmation would refuse, so no review is offered.
+    TranscriptUnsupported,
     ContentDeleted(ContentInventoryScope),
 }
 
@@ -222,6 +225,7 @@ impl Workbench {
             transcript_review: None,
             transcript_live: None,
             deletion_scope: None,
+            unsupported: false,
             busy: false,
             message: None,
         });
@@ -257,6 +261,7 @@ impl Workbench {
         panel.busy = true;
         panel.message = None;
         if let Request::DeleteContent(_, scope) = request {
+            panel.unsupported = false;
             panel.deletion_scope = Some(scope);
         }
         let transcript_selection = panel
@@ -494,6 +499,12 @@ impl Workbench {
                 panel.transcript_review = None;
                 panel.transcript_live = None;
                 panel.message = Some(message);
+            }
+            Ok(ResultData::TranscriptUnsupported) => {
+                panel.unsupported = true;
+                panel.transcript_review = None;
+                panel.transcript_live = None;
+                panel.message = Some(Blocker::NotRecordedHere.explanation());
             }
             Ok(ResultData::ContentDeleted(scope)) => {
                 panel.transcript_review = None;
@@ -888,11 +899,22 @@ impl TranscriptActions {
         let planner = ContentRemovalReviewPlanner::new(self.store.clone(), inspection.clone());
         let service = ContentRemovalReviewService::new(self.store.clone(), planner, inspection);
         match request {
-            TranscriptRequest::Status => service
-                .live_content_deletion(recording, &scope, kind)
-                .await
-                .map(|status| ResultData::TranscriptStatus(status, None))
-                .map_err(|error| error.to_string()),
+            TranscriptRequest::Status => {
+                let live = service
+                    .live_content_deletion(recording, &scope, kind)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                // An unfinished deletion stays resumable.
+                if live.is_none()
+                    && service
+                        .cannot_delete(recording)
+                        .await
+                        .map_err(|error| error.to_string())?
+                {
+                    return Ok(ResultData::TranscriptUnsupported);
+                }
+                Ok(ResultData::TranscriptStatus(live, None))
+            }
             TranscriptRequest::Review => {
                 let selection = content_deletion_selection(
                     recording.into(),
@@ -1078,7 +1100,7 @@ impl Workbench {
                         )
                     },
                 )),
-                blocked,
+                blocked.or(panel.unsupported.then_some(Blocker::NotRecordedHere)),
             ));
         }
         if panel.busy {

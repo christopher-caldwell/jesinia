@@ -1,7 +1,7 @@
 //! Multiple selection in the Library list, on synthetic recordings that share a
 //! title.
 use super::availability_checks::shown;
-use super::transcript_review_checks::{bounds, click, context, press};
+use super::transcript_review_checks::{bounds, click, context, open_actions, press};
 use super::*;
 use crate::library::LibraryFilter;
 use gpui::{Modifiers, MouseButton};
@@ -217,22 +217,86 @@ fn selection_scenario(media_at: usize) {
         wait();
     };
 
-    // Imported media is refused at confirmation and everything stays.
-    delete(&mut visual, &media);
-    cx.update(|cx| {
-        assert_eq!(
-            view.read(cx).recording_audio.message(),
-            Some("Deletion requires a native capture with exact ownership evidence")
-        );
-    });
-    assert!(!shown(&mut visual, "confirm-transcript-deletion"));
-    assert_eq!(listed(), records);
-    assert_eq!(retained(&media), (1, true));
+    // Every way in explains why imported media can't be deleted, before any
+    // confirmation, and nothing of it changes.
+    let count = |sql: &'static str, id: &str| -> i64 {
+        runtime
+            .block_on(sqlx::query_scalar(sql).bind(id).fetch_one(&pool))
+            .unwrap()
+    };
+    let stored = |id: &str| {
+        [
+            "SELECT count(*) FROM tracks WHERE recording_id = ?",
+            "SELECT count(*) FROM transcript_member_segments WHERE recording_id = ?",
+        ]
+        .map(|sql| count(sql, id))
+    };
+    let reviews = || {
+        count(
+            "SELECT count(*) FROM content_removal_reviews WHERE recording_id = ?",
+            &media,
+        )
+    };
+    let kept_rows = stored(&media);
+    assert!(kept_rows.iter().all(|rows| *rows > 0), "{kept_rows:?}");
+    let refused = |visual: &mut VisualTestContext| {
+        wait();
+        cx.update(|cx| {
+            assert_eq!(
+                view.read(cx).recording_audio.message(),
+                Some(
+                    "Only recordings made in Jesinia can be deleted. \
+                     This one stays in your library as it is."
+                )
+            );
+        });
+        assert!(!shown(visual, "confirm-transcript-deletion"));
+        assert!(shown(visual, "blocked:review-transcript-deletion"));
+        assert_eq!(listed(), records);
+        assert_eq!(retained(&media), (1, true));
+        assert_eq!(stored(&media), kept_rows);
+        assert_eq!(reviews(), 0);
+    };
+    right_click(&mut visual, &media);
+    click(&mut visual, "context-delete-recording");
+    refused(&mut visual);
     click(&mut visual, "close-transcript-deletion");
     assert_eq!(selected(), three);
 
+    // The open recording's Actions and management lead to the same answer.
+    plain(&mut visual, &media);
+    open_actions(&mut visual, "delete-recording");
+    click(&mut visual, "delete-recording");
+    refused(&mut visual);
+    click(&mut visual, "close-transcript-deletion");
+    for entry in ["open-recording-deletion", "open-transcript-deletion"] {
+        // Actions stays open across the panel; More does not.
+        if !shown(&mut visual, "recording-audio-actions") {
+            if !shown(&mut visual, "more-actions") {
+                click(&mut visual, "recording-actions");
+            }
+            if !shown(&mut visual, "recording-audio-actions") {
+                click(&mut visual, "more-actions");
+            }
+        }
+        click(&mut visual, "recording-audio-actions");
+        wait();
+        click(&mut visual, entry);
+        refused(&mut visual);
+        click(&mut visual, "close-transcript-deletion");
+    }
+    plain(&mut visual, &ids[1]);
+    command(&mut visual, &ids[0]);
+    command(&mut visual, &ids[2]);
+    let mut three = selected();
+    three.sort_by_key(|id| ids.iter().position(|listed| listed == id));
+    assert_eq!(three, ids[0..3]);
+
     let target = three.iter().find(|id| **id != media).unwrap().clone();
+    // A recording made in Jesinia is still reviewed and deleted.
     delete(&mut visual, &target);
+    assert_eq!(stored(&target), [0, 0]);
+    assert_eq!(stored(&media), kept_rows);
     let remaining = ids.iter().filter(|id| **id != target).collect::<Vec<_>>();
     assert_eq!(
         listed().iter().map(|row| &row.0).collect::<Vec<_>>(),
