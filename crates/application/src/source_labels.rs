@@ -1,0 +1,187 @@
+//! Read-only preview of labeling one source of one recording. Nothing is saved,
+//! and no voice example is read or created.
+use crate::speakers::SpeakerQueries;
+use crate::{LibraryQueries, PersistenceError, RecordingDetail};
+use jesinia_domain::source_labels::{
+    SkipReason, SourceLabelSelection, SourceLabelTarget, SourceTurn, TimeException, select_turns,
+};
+use jesinia_domain::{
+    SpeakerProfile, TrackKind, TranscriptSegment, ValidationError, corrections, reconciliation,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+/// The turns the reviewer chose to label. There is no default scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceLabelScope {
+    WholeSource,
+    Turns(BTreeSet<String>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewSourceLabelInput {
+    pub recording_id: String,
+    pub track_id: String,
+    pub target: SourceLabelTarget,
+    pub scope: SourceLabelScope,
+    /// Meeting-clock intervals to leave alone.
+    pub exceptions: Vec<TimeException>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceLabelPreview {
+    /// Binds the request and the evidence behind this result, for a later apply.
+    pub review_revision: String,
+    /// The reviewed request, with exceptions sorted and deduplicated.
+    pub request: PreviewSourceLabelInput,
+    pub speaker_run_id: Option<String>,
+    /// False when detected voices may be missing from part of the source.
+    pub full_source_analysis: bool,
+    pub selection: SourceLabelSelection,
+    pub skipped_counts: BTreeMap<SkipReason, usize>,
+}
+
+operation_error!(PreviewSourceLabelError,sources{Persistence:PersistenceError=>"persistence",Invalid:ValidationError=>"invalid_input"},values{NotFound=>"not_found",Conflict=>"conflict"});
+
+#[derive(Clone)]
+pub struct SourceLabelService {
+    library: Arc<dyn LibraryQueries>,
+    speakers: Arc<dyn SpeakerQueries>,
+}
+
+impl SourceLabelService {
+    pub fn new(library: Arc<dyn LibraryQueries>, speakers: Arc<dyn SpeakerQueries>) -> Self {
+        Self { library, speakers }
+    }
+
+    pub async fn preview(
+        &self,
+        input: PreviewSourceLabelInput,
+    ) -> Result<SourceLabelPreview, PreviewSourceLabelError> {
+        let detail = self
+            .library
+            .detail(&input.recording_id)
+            .await?
+            .ok_or_else(|| PreviewSourceLabelError::NotFound(input.recording_id.clone()))?;
+        let profiles = self.speakers.profiles().await?;
+        preview_records(&detail, &profiles, input)
+    }
+}
+
+/// The preview of records already read, so a writer can repeat it exactly.
+fn preview_records(
+    detail: &RecordingDetail,
+    profiles: &[SpeakerProfile],
+    mut input: PreviewSourceLabelInput,
+) -> Result<SourceLabelPreview, PreviewSourceLabelError> {
+    input.exceptions.sort();
+    input.exceptions.dedup();
+    if let SourceLabelTarget::Person { profile_id, .. } = &input.target
+        && !profiles.iter().any(|profile| &profile.id == profile_id)
+    {
+        return Err(PreviewSourceLabelError::NotFound(profile_id.clone()));
+    }
+    let track = detail
+        .tracks
+        .iter()
+        .find(|track| track.id == input.track_id && track.recording_id == input.recording_id)
+        .ok_or_else(|| PreviewSourceLabelError::NotFound(input.track_id.clone()))?;
+    if track.kind == TrackKind::Playback {
+        return Err(ValidationError("choose an original audio source".into()).into());
+    }
+    let source: Vec<TranscriptSegment> = detail
+        .segments
+        .iter()
+        .filter(|segment| {
+            segment.recording_id == input.recording_id
+                && segment.track_id.as_ref() == Some(&track.id)
+        })
+        .cloned()
+        .collect();
+    let scoped: Vec<TranscriptSegment> = match &input.scope {
+        SourceLabelScope::WholeSource => source.clone(),
+        SourceLabelScope::Turns(ids) => {
+            if ids.is_empty() {
+                return Err(ValidationError("choose at least one turn".into()).into());
+            }
+            if ids.iter().any(|id| !source.iter().any(|s| &s.id == id)) {
+                return Err(PreviewSourceLabelError::Conflict(
+                    "A chosen turn is not in the current transcript of this source".into(),
+                ));
+            }
+            source
+                .iter()
+                .filter(|segment| ids.contains(&segment.id))
+                .cloned()
+                .collect()
+        }
+    };
+    let run = crate::current_speaker_runs(detail, None).remove(&track.id);
+    let intervals = match &run {
+        Some(run) => run.teaching_intervals(track),
+        None => Some(&[][..]),
+    };
+    let detected = reconciliation::reconcile(&scoped, intervals.unwrap_or_default());
+    let turns: Vec<SourceTurn> = scoped
+        .iter()
+        .zip(detected)
+        .map(|(segment, evidence)| SourceTurn {
+            segment_id: segment.id.clone(),
+            span: crate::reliable_local_bounds(segment, track)
+                .and(segment.start_ms.zip(segment.end_ms)),
+            voices: intervals.map(|_| evidence.anonymous_speakers.into_iter().collect()),
+            overlapping: evidence.overlapping_speech,
+            speaker: corrections::resolve(&segment.id, &detail.corrections).speaker,
+        })
+        .collect();
+    let selection = select_turns(&turns, &input.target, &input.exceptions)?;
+    let mut skipped_counts = BTreeMap::new();
+    for skipped in &selection.skipped {
+        *skipped_counts.entry(skipped.reason).or_default() += 1;
+    }
+    Ok(SourceLabelPreview {
+        review_revision: revision(detail, track, &source, &input)?,
+        speaker_run_id: run.as_ref().map(|run| run.run.id.clone()),
+        full_source_analysis: run.is_some_and(|run| run.full),
+        request: input,
+        selection,
+        skipped_counts,
+    })
+}
+
+/// Covers every Current turn of the source, including those out of scope.
+fn revision(
+    detail: &RecordingDetail,
+    track: &jesinia_domain::AudioTrack,
+    source: &[TranscriptSegment],
+    input: &PreviewSourceLabelInput,
+) -> Result<String, PersistenceError> {
+    use sha2::{Digest, Sha256};
+
+    let runs: Vec<_> = detail
+        .runs
+        .iter()
+        .filter(|run| run.kind == "diarization")
+        .collect();
+    let history: Vec<_> = detail
+        .corrections
+        .iter()
+        .filter(|correction| source.iter().any(|s| s.id == correction.segment_id))
+        .collect();
+    let evidence = serde_json::to_vec(&(
+        "source-label-preview-v1",
+        input,
+        detail.transcript_revision,
+        track,
+        source,
+        runs,
+        history,
+    ))
+    .map_err(PersistenceError::new)?;
+    Ok(format!("{:x}", Sha256::digest(evidence)))
+}
+
+#[cfg(test)]
+mod tests;

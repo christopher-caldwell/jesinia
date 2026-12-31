@@ -7,6 +7,7 @@ pub mod evaluation;
 pub mod gestures;
 pub mod meeting_assistance;
 pub mod recognition;
+pub mod source_labels;
 pub mod speaker_wer;
 pub mod word_timing;
 

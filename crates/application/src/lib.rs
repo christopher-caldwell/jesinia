@@ -24,6 +24,7 @@ pub mod processing_control;
 pub mod recording_work;
 pub mod reservation;
 pub mod settings;
+pub mod source_labels;
 pub mod speakers;
 mod transcript_export;
 pub mod transcripts;
@@ -1210,6 +1211,25 @@ fn segment_local_bounds(segment: &TranscriptSegment, track: &AudioTrack) -> Opti
         bound("local_start_ms", segment.start_ms)?,
         bound("local_end_ms", segment.end_ms)?,
     ))
+}
+
+/// Source-local bounds only when every retained time for the turn agrees with
+/// the source timeline.
+fn reliable_local_bounds(segment: &TranscriptSegment, track: &AudioTrack) -> Option<(i64, i64)> {
+    let offset = track.meeting_offset_ms()?;
+    let (start, end) = segment_local_bounds(segment, track)?;
+    let consistent = start >= 0
+        && end > start
+        && track.duration_ms.is_none_or(|duration| end <= duration)
+        && start.checked_add(offset) == Some(segment.start_ms?)
+        && end.checked_add(offset) == Some(segment.end_ms?)
+        && ["local_start_ms", "local_end_ms"].iter().all(|key| {
+            segment
+                .evidence
+                .get(key)
+                .is_none_or(|value| value.is_null() || value.is_i64())
+        });
+    consistent.then_some((start, end))
 }
 
 impl PlaybackService {

@@ -560,29 +560,8 @@ fn covered_by_suggestion(
     }) else {
         return false;
     };
-    let Some(offset) = track.meeting_offset_ms() else {
-        return false;
-    };
-    let Some((start, end)) = crate::segment_local_bounds(segment, track) else {
-        return false;
-    };
-    start >= suggestion.start_ms
-        && start >= 0
-        && end > start
-        && end <= suggestion.end_ms
-        && track.duration_ms.is_none_or(|duration| end <= duration)
-        && start
-            .checked_add(offset)
-            .is_some_and(|time| Some(time) == segment.start_ms)
-        && end
-            .checked_add(offset)
-            .is_some_and(|time| Some(time) == segment.end_ms)
-        && ["local_start_ms", "local_end_ms"].iter().all(|key| {
-            segment
-                .evidence
-                .get(key)
-                .is_none_or(|value| value.is_null() || value.is_i64())
-        })
+    crate::reliable_local_bounds(segment, track)
+        .is_some_and(|(start, end)| start >= suggestion.start_ms && end <= suggestion.end_ms)
 }
 fn suggestion_can_assign(
     segment: &TranscriptSegment,

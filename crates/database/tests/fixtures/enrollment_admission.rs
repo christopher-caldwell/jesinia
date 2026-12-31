@@ -207,6 +207,9 @@ impl RecordingEnrollmentStore<Unit> for EnrollmentWrites {
     }
 }
 
+#[path = "source_label_preview.rs"]
+mod source_label_preview;
+
 #[path = "suggestion_admission.rs"]
 mod suggestion_admission;
 
