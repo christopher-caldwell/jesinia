@@ -654,7 +654,11 @@ impl Workbench {
             }
         });
     }
+    /// Keys reach this even while the Save button is disabled.
     pub(super) fn save_title(&mut self, cx: &mut Context<Self>) {
+        if self.busy_blocker().is_some() {
+            return;
+        }
         let Some(detail) = &self.detail else { return };
         let id = detail.recording.id.clone();
         let title = self.title.read(cx).value().to_string();
@@ -673,7 +677,11 @@ impl Workbench {
             cx,
         );
     }
+    /// Keys reach this even while the Save button is disabled.
     pub(super) fn save_segment_text(&mut self, cx: &mut Context<Self>) {
+        if self.busy_blocker().is_some() {
+            return;
+        }
         let Some(segment_id) = self.editing_segment.clone() else {
             return;
         };
