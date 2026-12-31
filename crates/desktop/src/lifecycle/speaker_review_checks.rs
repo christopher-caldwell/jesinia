@@ -1476,3 +1476,86 @@ fn a_live_suggestion_is_rejected_and_restored_in_place_without_training() {
     assert!(!app.shown("review-live-0"));
     assert!(!app.shown("review-rejected-0"));
 }
+
+#[test]
+fn reject_never_lands_on_a_suggestion_that_replaced_the_one_shown() {
+    use jesinia_application::speakers::{RematchCandidate, RematchInput};
+    let mut app = open_voices(true, true);
+    reidentify(&mut app);
+    until(&app.cx, |_| {
+        app.visual.update(|window, cx| window.draw(cx).clear(cx));
+        !live(&app.cx, &app.view).is_empty()
+    });
+    let (runtime, rematch, history, review, library) = app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        (
+            view.runtime.clone(),
+            view.rematch_service.clone(),
+            view.rematch_history_service.clone(),
+            view.rematch_review_service.clone(),
+            view.library.clone(),
+        )
+    });
+    let shown = app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        view.rematch_candidate(ID, "row-0").unwrap().clone()
+    });
+    // A newer pass is saved without the screen hearing of it.
+    let replacement = runtime.block_on(async {
+        let report = rematch
+            .rematch(RematchInput {
+                recording_id: ID.into(),
+                cancel: Default::default(),
+            })
+            .await
+            .unwrap();
+        history.save(&report).await.unwrap();
+        review.candidates(ID).await.unwrap().remove(0)
+    });
+    assert_ne!(replacement.pass_id, shown.pass_id);
+    // Held without a redraw, as when a read lands between a frame and a click.
+    let put = |app: &Opened, candidate: &RematchCandidate| {
+        app.cx.update(|cx| {
+            app.view.update(cx, |view, _| {
+                let held = [(candidate.segment_id.clone(), candidate.clone())];
+                view.rematch.live = Some((ID.into(), std::rc::Rc::new(held.into())));
+            })
+        })
+    };
+    let undecided = || {
+        let detail = runtime.block_on(library.show(ID)).unwrap();
+        detail.corrections.is_empty()
+    };
+    let held_pass = |cx: &TestAppContext, view: &gpui::Entity<Workbench>| {
+        cx.update(|cx| {
+            let view = view.read(cx);
+            view.rematch_candidate(ID, "row-0")
+                .map(|candidate| candidate.pass_id.clone())
+        })
+    };
+
+    let button = bounds(&mut app.visual, "review-reject-row-0");
+    put(&app, &replacement);
+    app.visual
+        .simulate_click(button.center(), Modifiers::none());
+    app.visual.run_until_parked();
+    app.settle();
+    assert!(undecided(), "the replacement was not the one shown");
+
+    // The earlier suggestion is refused and the current one is read again.
+    put(&app, &shown);
+    app.cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.last_error = None;
+            view.reject_rematch(shown.clone(), cx);
+        })
+    });
+    app.settle();
+    assert!(undecided());
+    app.cx
+        .update(|cx| assert!(app.view.read(cx).last_error.is_some()));
+    until(&app.cx, |_| {
+        app.visual.update(|window, cx| window.draw(cx).clear(cx));
+        held_pass(&app.cx, &app.view) == Some(replacement.pass_id.clone())
+    });
+}

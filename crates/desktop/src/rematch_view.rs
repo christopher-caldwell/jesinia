@@ -21,7 +21,7 @@ pub(super) struct Rematch {
     history_generation: u64,
     /// The open recording's suggestions that still stand, by segment. Read
     /// once per change and kept apart from the saved snapshots.
-    live: Option<(String, Rc<HashMap<String, RematchCandidate>>)>,
+    pub(super) live: Option<(String, Rc<HashMap<String, RematchCandidate>>)>,
     live_generation: u64,
     /// The transcript state the suggestions were last read for.
     live_basis: Option<(String, i64, usize)>,
@@ -305,13 +305,14 @@ impl Workbench {
         .detach();
     }
 
-    fn reject_rematch(&mut self, segment: String, cx: &mut Context<Self>) {
-        let Some(recording) = self.requested_recording.clone() else {
+    /// Rejects exactly the suggestion that was on screen. The service refuses
+    /// it if it has since been replaced.
+    pub(super) fn reject_rematch(&mut self, candidate: RematchCandidate, cx: &mut Context<Self>) {
+        let recording = candidate.recording_id.clone();
+        if self.requested_recording.as_ref() != Some(&recording) {
             return;
-        };
-        let Some(candidate) = self.rematch_candidate(&recording, &segment).cloned() else {
-            return;
-        };
+        }
+        let segment = candidate.segment_id.clone();
         let service = self.rematch_review_service.clone();
         let library = self.library.clone();
         let navigation = self.navigation_generation;
@@ -406,8 +407,11 @@ impl Workbench {
             } else {
                 "Also in the previous comparison"
             };
-            let segment = segment.clone();
-            let id = format!("review-reject-{segment}");
+            let selector = format!("review-reject-{segment}");
+            // A different suggestion is a different button, so a click begun on
+            // one never lands on its replacement.
+            let id = format!("{selector}-{}-{profile}", candidate.pass_id);
+            let shown = candidate.clone();
             return Some(
                 card.debug_selector(move || format!("review-live-{index}"))
                     .child(caption(format!(
@@ -428,9 +432,9 @@ impl Workbench {
                         .whitespace_normal(),
                     )
                     .child(gated(
-                        id.clone(),
+                        selector,
                         button(id, "Reject suggestion").on_click(cx.listener(
-                            move |this, _, _, cx| this.reject_rematch(segment.clone(), cx),
+                            move |this, _, _, cx| this.reject_rematch(shown.clone(), cx),
                         )),
                         self.busy_blocker(),
                     )),
