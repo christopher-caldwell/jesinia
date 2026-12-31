@@ -892,3 +892,168 @@ fn the_reader_marks_me_from_startup_and_follows_switch_rename_and_deletion() {
     assert!(!app.shown("review-me-1"));
     assert!(!app.shown("review-me-0"));
 }
+
+#[test]
+fn reidentify_saves_only_finished_passes_for_their_own_recording() {
+    use jesinia_application::speakers::CorrectSegmentInput;
+    const OTHER: &str = "speaker-review-other";
+    let bundle = transcript(ID, 4);
+    let ids: Vec<String> = bundle.segments.iter().map(|s| s.id.clone()).collect();
+    let mut app = open(tempfile::tempdir().unwrap(), bundle);
+    app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
+    let (runtime, speakers) = app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        (view.runtime.clone(), view.speakers.clone())
+    });
+    runtime.block_on(async {
+        let path = app.fixture.path().join("jesinia.db");
+        let store = SqliteStore::new(open_existing(&path).await.unwrap());
+        store.import(&transcript(OTHER, 2)).await.unwrap();
+    });
+    let idle = |app: &Opened| {
+        until(&app.cx, |_| {
+            app.cx
+                .update(|cx| app.view.read(cx).rematch.running.is_none())
+        });
+        app.settle();
+    };
+    // The newest and previous pass IDs shown for the open recording.
+    let saved = |app: &Opened| {
+        app.cx.update(|cx| {
+            let view = app.view.read(cx);
+            view.rematch.history.as_ref().map(|(_, history)| {
+                let id = |pass: &Option<jesinia_application::speakers::SavedRematchPass>| {
+                    pass.as_ref().map(|pass| pass.pass_id.clone())
+                };
+                (id(&history.latest), id(&history.previous))
+            })
+        })
+    };
+    let wait_for_history = |app: &Opened| until(&app.cx, |_| saved(app).is_some());
+    let hold = |app: &Opened| {
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        app.cx.update(|cx| {
+            app.view
+                .update(cx, |view, _| view.rematch.hold = Some(hold.clone()))
+        });
+        hold
+    };
+    app.click("speaker-review-view");
+    wait_for_history(&app);
+    assert_eq!(saved(&app), Some((None, None)));
+    assert!(!app.shown("rematch-latest"));
+
+    // Cancelled before its save, a pass leaves nothing.
+    let held = hold(&app);
+    app.click("rematch-start");
+    assert!(app.shown("rematch-busy"));
+    assert!(!app.shown("rematch-start"));
+    app.click("rematch-cancel");
+    held.add_permits(1);
+    idle(&app);
+    assert!(app.shown("rematch-note"));
+    assert_eq!(saved(&app), Some((None, None)));
+
+    // A finished pass is saved, and an open draft and selection stay put.
+    app.cx
+        .update(|cx| app.view.update(cx, |view, _| view.rematch.hold = None));
+    app.click(leak(format!("review-select-{}", ids[1])));
+    app.click(leak(format!("review-identify-{}", ids[0])));
+    let kept = |app: &Opened| {
+        app.cx.update(|cx| {
+            let view = app.view.read(cx);
+            (
+                view.editing_segment.clone(),
+                view.selected_segments().cloned(),
+                view.speaker_review.rows.to_vec(),
+                view.speaker_review.filter,
+            )
+        })
+    };
+    let before = kept(&app);
+    app.click("rematch-start");
+    idle(&app);
+    until(&app.cx, |_| matches!(saved(&app), Some((Some(_), None))));
+    let first = saved(&app).unwrap().0;
+    assert!(app.shown("rematch-latest"));
+    assert!(!app.shown("rematch-note"));
+    app.click("rematch-start");
+    idle(&app);
+    until(&app.cx, |_| matches!(saved(&app), Some((Some(_), Some(_)))));
+    assert_eq!(saved(&app).unwrap().1, first);
+    assert!(app.shown("rematch-previous"));
+    assert_eq!(kept(&app), before);
+    let shown = saved(&app);
+
+    // A decision made mid-pass refuses the save and keeps both snapshots.
+    let held = hold(&app);
+    let reached = app.cx.update(|cx| app.view.read(cx).rematch.held.clone());
+    reached.store(false, std::sync::atomic::Ordering::SeqCst);
+    app.click("rematch-start");
+    until(&app.cx, |_| {
+        reached.load(std::sync::atomic::Ordering::SeqCst)
+    });
+    runtime
+        .block_on(speakers.correct(CorrectSegmentInput {
+            segment_id: ids[2].clone(),
+            profile_id: None,
+            text: None,
+            action: "unknown".into(),
+        }))
+        .unwrap();
+    held.add_permits(1);
+    idle(&app);
+    assert!(app.shown("rematch-note"));
+    assert_eq!(saved(&app), shown);
+
+    // A pass finishing after another recording is opened doesn't show there.
+    let held = hold(&app);
+    app.click("rematch-start");
+    app.cx.update(|cx| {
+        app.view
+            .update(cx, |view, cx| view.open_recording(OTHER.into(), cx))
+    });
+    app.settle();
+    wait_for_history(&app);
+    assert!(app.shown("rematch-busy"));
+    assert!(!app.shown("rematch-start"));
+    held.add_permits(1);
+    idle(&app);
+    assert_eq!(saved(&app), Some((None, None)));
+    assert!(!app.shown("rematch-note"));
+
+    // Reopening reads the snapshots back.
+    app.cx.update(|cx| {
+        app.view
+            .update(cx, |view, cx| view.open_recording(ID.into(), cx))
+    });
+    app.settle();
+    until(&app.cx, |_| matches!(saved(&app), Some((Some(_), Some(_)))));
+    assert_eq!(saved(&app).unwrap().1, shown.unwrap().0);
+}
+
+#[test]
+fn comparison_counts_are_given_against_what_they_were_counted_from() {
+    use jesinia_application::speakers::RematchPassCounts;
+    let counts = RematchPassCounts {
+        segments: 10,
+        confirmed: 2,
+        compared: 5,
+        suggested: 3,
+        newly_suggested: 1,
+        unresolved: 2,
+        skipped: 3,
+        profiles: vec![],
+    };
+    assert_eq!(
+        crate::rematch_view::summary_lines(&counts),
+        [
+            "10 segments: 2 confirmed by you, 5 compared, 3 skipped",
+            "Of 5 compared: 3 suggested (1 new), 2 unresolved",
+        ]
+    );
+    assert_eq!(
+        crate::rematch_view::summary_lines(&Default::default())[1],
+        "None were compared"
+    );
+}

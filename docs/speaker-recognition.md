@@ -37,7 +37,7 @@ Within the recording being reviewed, a clip is left out if it overlaps the speec
 
 ## Comparing one recording again
 
-`RematchService::rematch` compares the Current transcript of one recording against verified clips with the rules above and the selected voice model. It does not transcribe, change automatic recognition or save anything, and no screen or command calls it yet. It returns one row for each segment, either a comparison or the reason it was skipped, with counts.
+`RematchService::rematch` compares the Current transcript of one recording against verified clips with the rules above and the selected voice model. It does not transcribe, change automatic recognition or save anything. In the desktop app, Library > Speaker review > Re-identify speakers runs it, saves the completed pass as a snapshot and shows the latest and previous counts. No command calls it yet. It returns one row for each segment, either a comparison or the reason it was skipped, with counts.
 
 A segment is compared only when its source time matches its meeting time and lasts 3–30 seconds, full-source speaker detection hears one voice over at least 80% of it, and no other transcribed segment or other source's detected voice shares its time. Segments with a chosen person, Unknown or group are skipped, as are speech overlapping such a choice on a replaced segment, rejected suggestions and speech already verified. A removed or changed audio file is skipped. So is speech that can't be shown to be alone because another source's speaker detection is damaged or can't be placed in time. Each segment is embedded on its own; a name never carries over to the rest of a detected cluster.
 
