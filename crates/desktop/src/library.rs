@@ -1914,6 +1914,9 @@ impl Workbench {
                     None => ("Unknown · profile removed".into(), false, WARNING),
                 }
             }
+            Some(SpeakerOverride::Unknown) if detail.speaker_profile_removed(index) => {
+                ("Unknown · profile removed".into(), false, WARNING)
+            }
             Some(SpeakerOverride::Unknown) => ("Unknown · reviewed".into(), false, WARNING),
             Some(SpeakerOverride::Group(name)) => (format!("Group: {name}"), false, MUTED),
             None => match detail.speaker_provenance(index) {

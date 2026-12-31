@@ -3,7 +3,7 @@
 //! segments, corrections, editor and playback as Segments, and saves nothing of
 //! its own.
 use super::*;
-use crate::library::{time_label, track_name};
+use crate::library::time_label;
 use jesinia_domain::corrections::SpeakerOverride;
 use std::{collections::HashMap, rc::Rc};
 
@@ -15,6 +15,9 @@ pub(super) enum ReviewState {
     Suggested,
     Uncertain,
     Unresolved,
+    /// Named for a person whose profile is gone, so it needs a name again.
+    ProfileRemoved,
+    /// Named for a person who still has a profile.
     Confirmed,
     /// A group label a person chose. It names nobody.
     Grouped,
@@ -27,6 +30,7 @@ impl ReviewState {
             Self::Suggested => ("Suggestion pending", ACCENT),
             Self::Uncertain => ("Uncertain", WARNING),
             Self::Unresolved => ("Unconfirmed", MUTED),
+            Self::ProfileRemoved => ("Profile removed", WARNING),
             Self::Confirmed => ("Confirmed", SUCCESS),
             Self::Grouped => ("Group label", MUTED),
             Self::Unknown => ("Marked Unknown", MUTED),
@@ -42,16 +46,18 @@ pub(super) enum ReviewFilter {
     Uncertain,
     Unresolved,
     Confirmed,
+    Grouped,
     Unknown,
 }
 
 impl ReviewFilter {
-    const ALL: [(Self, &'static str, &'static str); 6] = [
+    const ALL: [(Self, &'static str, &'static str); 7] = [
         (Self::Open, "review-filter-open", "To review"),
         (Self::Suggested, "review-filter-suggested", "Suggested"),
         (Self::Uncertain, "review-filter-uncertain", "Uncertain"),
         (Self::Unresolved, "review-filter-unresolved", "Unconfirmed"),
         (Self::Confirmed, "review-filter-confirmed", "Confirmed"),
+        (Self::Grouped, "review-filter-grouped", "Group labels"),
         (Self::Unknown, "review-filter-unknown", "Unknown"),
     ];
 
@@ -59,12 +65,18 @@ impl ReviewFilter {
         match self {
             Self::Open => matches!(
                 state,
-                ReviewState::Suggested | ReviewState::Uncertain | ReviewState::Unresolved
+                ReviewState::Suggested
+                    | ReviewState::Uncertain
+                    | ReviewState::Unresolved
+                    | ReviewState::ProfileRemoved
             ),
             Self::Suggested => state == ReviewState::Suggested,
             Self::Uncertain => state == ReviewState::Uncertain,
-            Self::Unresolved => state == ReviewState::Unresolved,
-            Self::Confirmed => matches!(state, ReviewState::Confirmed | ReviewState::Grouped),
+            Self::Unresolved => {
+                matches!(state, ReviewState::Unresolved | ReviewState::ProfileRemoved)
+            }
+            Self::Confirmed => state == ReviewState::Confirmed,
+            Self::Grouped => state == ReviewState::Grouped,
             Self::Unknown => state == ReviewState::Unknown,
         }
     }
@@ -92,7 +104,7 @@ pub(super) struct SpeakerReview {
     pub(super) source: Option<String>,
     /// Indices of the queued segments, in transcript order.
     pub(super) rows: Rc<Vec<usize>>,
-    counts: [usize; 6],
+    pub(super) counts: [usize; 7],
     suggestions: Rc<HashMap<String, PendingSuggestion>>,
     pub(super) list: ListState,
     /// The row "Next" last moved to.
@@ -108,7 +120,7 @@ impl SpeakerReview {
             filter: ReviewFilter::default(),
             source: None,
             rows: Default::default(),
-            counts: [0; 6],
+            counts: [0; 7],
             suggestions: Default::default(),
             list: ListState::new(0, ListAlignment::Top, px(300.)),
             current: None,
@@ -120,7 +132,7 @@ impl SpeakerReview {
         self.filter = ReviewFilter::default();
         self.source = None;
         self.rows = Default::default();
-        self.counts = [0; 6];
+        self.counts = [0; 7];
         self.suggestions = Default::default();
         self.list.reset(0);
         self.current = None;
@@ -136,8 +148,16 @@ impl Workbench {
 
     pub(super) fn review_state(&self, detail: &reader::Document, index: usize) -> ReviewState {
         match &detail.row_corrections[index].speaker {
-            Some(SpeakerOverride::Profile(_)) => ReviewState::Confirmed,
+            Some(SpeakerOverride::Profile(id))
+                if self.profiles.iter().any(|profile| &profile.id == id) =>
+            {
+                ReviewState::Confirmed
+            }
+            Some(SpeakerOverride::Profile(_)) => ReviewState::ProfileRemoved,
             Some(SpeakerOverride::Group(_)) => ReviewState::Grouped,
+            Some(SpeakerOverride::Unknown) if detail.speaker_profile_removed(index) => {
+                ReviewState::ProfileRemoved
+            }
             Some(SpeakerOverride::Unknown) => ReviewState::Unknown,
             None if self
                 .speaker_review
@@ -168,15 +188,16 @@ impl Workbench {
     /// suggestions. With an anchor, the queue stays at that place: on the same
     /// segment, or on the next one after it.
     pub(super) fn refresh_review_rows(&mut self, anchor: Option<ReviewAnchor>) {
-        let suggestions = Rc::new(
-            self.detail
-                .as_ref()
-                .map(|detail| self.pending_suggestions(&detail.recording.id))
-                .unwrap_or_default(),
-        );
-        self.speaker_review.suggestions = suggestions;
+        // While saved suggestions are being read again, the last ones stand, so
+        // the queue doesn't empty and lose its place.
+        if let Some(suggestions) = match &self.detail {
+            Some(detail) => self.pending_suggestions(&detail.recording.id),
+            None => Some(Default::default()),
+        } {
+            self.speaker_review.suggestions = Rc::new(suggestions);
+        }
         let mut rows = vec![];
-        let mut counts = [0; 6];
+        let mut counts = [0; 7];
         if let Some(detail) = &self.detail {
             for &index in self.reader_matches.iter() {
                 let segment = &detail.segments[index];
@@ -422,11 +443,7 @@ impl Workbench {
         let state = self.review_state(detail, index);
         let (speaker, _, color) = self.speaker_caption(detail, segment, index);
         let (tag, tag_color) = state.tag();
-        let source = segment
-            .track_id
-            .as_ref()
-            .and_then(|id| detail.tracks.iter().find(|track| &track.id == id))
-            .map_or("Unresolved source", |track| track_name(&track.kind));
+        let source = detail.source_name(segment.track_id.as_deref());
         let time = if detail.timing_confidence(index) == "source_local_only" {
             "Source only".into()
         } else {
@@ -436,10 +453,14 @@ impl Workbench {
             state,
             ReviewState::Confirmed | ReviewState::Grouped | ReviewState::Unknown
         );
-        let reason = detail.speaker_notice(index).or_else(|| {
-            (!decided && segment.evidence["uncertain_speech"] == true)
-                .then_some("The words here are uncertain. Listen before naming.")
-        });
+        let removed = (state == ReviewState::ProfileRemoved)
+            .then_some("The named profile was removed. Listen and choose a speaker again.");
+        let reason = removed
+            .or_else(|| detail.speaker_notice(index))
+            .or_else(|| {
+                (!decided && segment.evidence["uncertain_speech"] == true)
+                    .then_some("The words here are uncertain. Listen before naming.")
+            });
         let suggestion = (state == ReviewState::Suggested)
             .then(|| self.speaker_review.suggestions.get(&id).cloned())
             .flatten();
@@ -513,7 +534,10 @@ impl Workbench {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(caption(format!("{time} · {source}")))
+                    .child({
+                        let selector = format!("review-row-source-{index}-{source}");
+                        caption(format!("{time} · {source}")).debug_selector(move || selector)
+                    })
                     .child(
                         div()
                             .min_w_0()

@@ -96,7 +96,7 @@ fn open(fixture: tempfile::TempDir, bundle: crate::ImportBundle) -> Opened {
         let desktop = cx.global::<Desktop>();
         (desktop.window, desktop.view.clone())
     });
-    let mut visual = VisualTestContext::from_window(window, &cx);
+    let visual = VisualTestContext::from_window(window, &cx);
     visual.simulate_resize(gpui::size(px(1100.), px(900.)));
     cx.update(|cx| view.update(cx, |view, cx| view.open_recording(ID.into(), cx)));
     let opened = Opened {
@@ -136,6 +136,16 @@ fn long_queue_scrolls_filters_steps_and_keeps_its_place_across_modes() {
     app.click("segments-view");
     assert_eq!(app.segments_top(), 51);
     app.click("speaker-review-view");
+    for area in [Area::Speakers, Area::Library] {
+        app.cx.update(|cx| {
+            app.view.update(cx, |view, cx| {
+                view.navigate(area, cx);
+                view.library_list_only = false;
+            })
+        });
+        app.settle();
+    }
+    assert_eq!(app.review_top(), 51);
 
     for width in [560., 720., 1100.] {
         app.visual.simulate_resize(gpui::size(px(width), px(900.)));
@@ -202,7 +212,7 @@ fn queued_segments_play_keep_drafts_and_reflect_decisions() {
     // The helper writes this one-second fixture again before it is played.
     let audio = fixture.path().join("voice.wav");
     let mut bundle = transcript(ID, 3);
-    bundle.tracks = vec![AudioTrack {
+    let track = AudioTrack {
         id: "voice".into(),
         recording_id: ID.into(),
         kind: TrackKind::System,
@@ -214,13 +224,22 @@ fn queued_segments_play_keep_drafts_and_reflect_decisions() {
         size_bytes: None,
         modified_unix_ms: None,
         provenance: serde_json::json!({}),
-    }];
+    };
+    // The last segment is on a second source of the same kind.
+    bundle.tracks = vec![
+        track.clone(),
+        AudioTrack {
+            id: "voice-2".into(),
+            path: fixture.path().join("voice-2.wav").display().to_string(),
+            ..track
+        },
+    ];
     bundle.segments = bundle
         .segments
         .into_iter()
         .enumerate()
         .map(|(row, segment)| TranscriptSegment {
-            track_id: Some("voice".into()),
+            track_id: Some(if row == 2 { "voice-2" } else { "voice" }.into()),
             speaker_claim: None,
             start_ms: Some(row as i64 * 300),
             end_ms: Some(row as i64 * 300 + 300),
@@ -270,6 +289,20 @@ fn queued_segments_play_keep_drafts_and_reflect_decisions() {
     app.click("speaker-review-view");
     assert_eq!(draft(&app), "Unsaved draft");
     app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
+    // Rows name their source as the filter does. The open editor stays queued
+    // under another source, and switching modes keeps filter and draft.
+    assert!(app.shown("review-row-source-0-System audio 1"));
+    assert!(app.shown("review-row-source-2-System audio 2"));
+    app.click("review-source-2");
+    assert_eq!(app.queue(), [0, 2]);
+    app.click("segments-view");
+    assert_eq!(draft(&app), "Unsaved draft");
+    app.click("speaker-review-view");
+    assert_eq!(app.queue(), [0, 2]);
+    assert_eq!(editing(&app), Some(ids[0].clone()));
+    assert_eq!(draft(&app), "Unsaved draft");
+    app.click("review-source-0");
+    assert_eq!(app.queue(), [0, 1, 2]);
     app.click(selector("review-identify", 1));
     assert_eq!(editing(&app), Some(ids[0].clone()));
     assert!(app.shown("edit-blocked-1"));
@@ -328,4 +361,107 @@ fn queued_segments_play_keep_drafts_and_reflect_decisions() {
                 .all(|correction| correction.speaker.is_none())
         );
     });
+}
+
+#[test]
+fn filters_count_live_profiles_groups_removed_profiles_and_unknown_apart() {
+    use jesinia_application::speakers::CorrectSegmentInput;
+    let bundle = transcript(ID, 4);
+    let ids: Vec<String> = bundle.segments.iter().map(|s| s.id.clone()).collect();
+    let mut app = open(tempfile::tempdir().unwrap(), bundle);
+    let (runtime, speakers, library) = app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        (
+            view.runtime.clone(),
+            view.speakers.clone(),
+            view.library.clone(),
+        )
+    });
+    let reload = |app: &Opened| {
+        let detail = runtime.block_on(library.show(ID)).unwrap();
+        app.cx.update(|cx| {
+            app.view.update(cx, |view, cx| {
+                view.receive_detail(crate::reader::Document::new(detail));
+                cx.notify();
+            })
+        });
+        app.cx.run_until_parked();
+    };
+    let refresh_people = |app: &Opened| {
+        app.cx
+            .update(|cx| app.view.update(cx, |view, cx| view.refresh_profiles(cx)));
+        app.settle();
+    };
+    // To review, suggested, uncertain, unconfirmed, confirmed, group, Unknown.
+    let counts = |app: &Opened| app.cx.update(|cx| app.view.read(cx).speaker_review.counts);
+    app.click("speaker-review-view");
+    assert_eq!(counts(&app), [4, 0, 0, 4, 0, 0, 0]);
+
+    let alex = runtime
+        .block_on(speakers.create("Alex Fixture"))
+        .unwrap()
+        .id;
+    let sam = runtime.block_on(speakers.create("Sam Fixture")).unwrap().id;
+    refresh_people(&app);
+    for (row, profile, action) in [
+        (0, Some(alex.clone()), "assign"),
+        (1, Some(sam.clone()), "assign"),
+        (2, None, "unknown"),
+    ] {
+        runtime
+            .block_on(speakers.correct(CorrectSegmentInput {
+                segment_id: ids[row].clone(),
+                profile_id: profile,
+                text: None,
+                action: action.into(),
+            }))
+            .unwrap();
+    }
+    reload(&app);
+    assert_eq!(counts(&app), [1, 0, 0, 1, 2, 0, 1]);
+    app.click("review-filter-confirmed");
+    assert_eq!(app.queue(), [0, 1]);
+
+    // A removed profile stops counting as confirmed, before and after the
+    // transcript is read again, and isn't mistaken for an explicit Unknown.
+    runtime.block_on(speakers.delete(&sam)).unwrap();
+    refresh_people(&app);
+    for reread in [false, true] {
+        if reread {
+            reload(&app);
+        }
+        assert_eq!(counts(&app), [2, 0, 0, 2, 1, 0, 1], "{reread}");
+        assert_eq!(app.queue(), [0], "{reread}");
+    }
+    app.click("review-filter-open");
+    assert_eq!(app.queue(), [1, 3]);
+    assert!(app.shown("review-state-1-ProfileRemoved"));
+    app.click("review-filter-unknown");
+    assert_eq!(app.queue(), [2]);
+
+    // A group label is found under its own filter. It is injected last, because
+    // another read would drop this synthetic correction.
+    app.cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            let mut detail = (**view.detail.as_ref().unwrap()).clone();
+            detail.corrections.push(jesinia_domain::Correction {
+                id: "group-label".into(),
+                segment_id: ids[3].clone(),
+                profile_id: None,
+                replacement_text: None,
+                action: "group".into(),
+                created_at: "now".into(),
+                batch: Some(jesinia_domain::CorrectionBatch {
+                    id: "batch".into(),
+                    size: 1,
+                    group: Some("Room".into()),
+                }),
+            });
+            view.receive_detail(crate::reader::Document::new(detail));
+            cx.notify();
+        })
+    });
+    assert_eq!(counts(&app), [1, 0, 0, 1, 1, 1, 1]);
+    app.click("review-filter-grouped");
+    assert_eq!(app.queue(), [3]);
 }

@@ -20,6 +20,8 @@ pub(super) struct View {
     request: u64,
     review_request: u64,
     list_request: u64,
+    /// Saved suggestions are being read again and none are in hand.
+    awaiting: bool,
     /// A decision is being saved, so no other can start.
     deciding: bool,
     /// Comparisons whose saved decision couldn't be reread, with their
@@ -62,6 +64,7 @@ impl View {
         self.recording = Some(recording);
         self.reviews = reviews;
         self.people = people;
+        self.awaiting = false;
         self.unread.clear();
     }
 
@@ -248,6 +251,7 @@ impl Workbench {
         view.read_revision = None;
         view.request += 1;
         view.reviews.clear();
+        view.awaiting = true;
         view.error = None;
     }
 
@@ -278,6 +282,7 @@ impl Workbench {
             }
         }
         view.recording = Some(recording);
+        view.awaiting = view.reviews.is_empty() && !ids.is_empty();
         if ids.is_empty() {
             return;
         }
@@ -310,6 +315,7 @@ impl Workbench {
         if view.request != request {
             return;
         }
+        view.awaiting = false;
         match result {
             Ok((reviews, people)) => {
                 view.reviews = reviews;
@@ -347,16 +353,21 @@ impl Workbench {
     }
 
     /// The segments each saved, undecided suggestion of this recording would
-    /// name, from what the summary has already read.
+    /// name, from what the summary has already read. `None` while they are being
+    /// read again.
     pub(super) fn pending_suggestions(
         &self,
         recording: &str,
-    ) -> std::collections::HashMap<String, speaker_review::PendingSuggestion> {
+    ) -> Option<std::collections::HashMap<String, speaker_review::PendingSuggestion>> {
         let view = &self.suggestion_summary;
-        if view.recording.as_deref() != Some(recording) || self.restart_unread() {
-            return Default::default();
+        if view.awaiting {
+            return None;
         }
-        view.reviews
+        if view.recording.as_deref() != Some(recording) || self.restart_unread() {
+            return Some(Default::default());
+        }
+        let pending = view
+            .reviews
             .iter()
             .filter(|review| {
                 review.outcome == SuggestionOutcome::Open
@@ -378,7 +389,8 @@ impl Workbench {
                     )
                 })
             })
-            .collect()
+            .collect();
+        Some(pending)
     }
 
     pub(super) fn deciding(&self) -> bool {
@@ -441,6 +453,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.suggestion_summary.deciding = false;
+        self.suggestion_summary.awaiting = false;
         let wanted = self.still_wanted(&token, self.suggestion_summary.review_request);
         if !matches!(&decided, Decided::Refused(_)) && token.recording == self.requested_recording {
             self.suggestion_summary.list_request += 1;
