@@ -615,6 +615,27 @@ impl Workbench {
         })
     }
 
+    /// Why one turn can't be heard from its own source, which is how source
+    /// labeling plays it. Audio comes before timing, as for a reader line.
+    pub(super) fn source_turn_blocker(detail: &reader::Document, index: usize) -> Option<Blocker> {
+        let segment = &detail.segments[index];
+        let Some(track) = detail
+            .tracks
+            .iter()
+            .find(|track| segment.track_id.as_ref() == Some(&track.id))
+        else {
+            return Some(Blocker::NoAudio);
+        };
+        Self::source_blocker(track).or_else(|| match detail.timing_confidence(index) {
+            "source_local_only" => None,
+            "unavailable" => Some(Blocker::NoSpeechTiming),
+            _ => track
+                .meeting_offset_ms()
+                .is_none()
+                .then_some(Blocker::AudioNotAligned),
+        })
+    }
+
     /// Explains a line whose speech can't be played. Missing audio comes before
     /// missing timing, since nothing can be heard without it.
     pub(super) fn unplayable_speech(

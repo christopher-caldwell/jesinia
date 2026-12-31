@@ -1,5 +1,6 @@
 //! The source label form over synthetic sources: choosing, previewing, voice
 //! confirmation, exclusions, stale results and narrow widths. Nothing is saved.
+use super::availability_checks::hover_explains;
 use super::reader_benchmark::transcript;
 use super::transcript_review_checks::{bounds, click, context};
 use super::*;
@@ -661,4 +662,217 @@ fn source_label_is_saved_only_when_confirmed() {
         let form = view.read(cx).source_label.form.as_ref().unwrap();
         assert_eq!(form.heard.as_deref(), Some("turn-24"));
     });
+}
+
+/// A change to the loaded recording, as removal or damaged records leave it.
+type Damage = fn(&mut crate::RecordingDetail);
+
+fn remove(detail: &mut crate::RecordingDetail) {
+    for track in &mut detail.tracks {
+        track.available = false;
+        track.path.clear();
+        track.provenance = serde_json::json!({"intentional_removal_plan_id":"fixture"});
+    }
+}
+fn lose(detail: &mut crate::RecordingDetail) {
+    detail.tracks.iter_mut().for_each(|t| t.available = false);
+}
+fn unalign(detail: &mut crate::RecordingDetail) {
+    detail
+        .tracks
+        .iter_mut()
+        .for_each(|t| t.start_offset_ms = None);
+}
+fn untime(detail: &mut crate::RecordingDetail) {
+    for segment in &mut detail.segments {
+        segment.start_ms = None;
+        segment.end_ms = None;
+        segment.evidence = serde_json::json!({});
+    }
+}
+fn open_ended(detail: &mut crate::RecordingDetail) {
+    for segment in &mut detail.segments {
+        segment.end_ms = None;
+        segment.evidence = serde_json::json!({});
+    }
+}
+
+#[test]
+fn source_label_playback_explains_itself_like_the_reader() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let bridge = helper(root);
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    fixture_library(root, &runtime);
+    runtime.block_on(async {
+        let store = SqliteStore::new(open_existing(&root.join("jesinia.db")).await.unwrap());
+        seed(&store, root).await;
+    });
+    let reservation =
+        jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, root)
+            .unwrap();
+    let (_events, launch) = prepare_desktop(
+        root.to_path_buf(),
+        runtime.clone(),
+        reservation,
+        #[cfg(feature = "performance")]
+        None,
+        #[cfg(not(feature = "performance"))]
+        (),
+        bridge.into(),
+        None,
+        false,
+    )
+    .unwrap();
+    let cx = context();
+    cx.update(|cx| launch(cx, false));
+    let (window, view) = cx.update(|cx| {
+        let desktop = cx.global::<Desktop>();
+        (desktop.window, desktop.view.clone())
+    });
+    let mut visual = VisualTestContext::from_window(window, &cx);
+    visual.simulate_resize(gpui::size(px(1100.), px(6000.)));
+    let settle = || {
+        until(&cx, |_| {
+            cx.update(|cx| {
+                let view = view.read(cx);
+                view.detail.is_some() && !view.busy()
+            })
+        })
+    };
+    let shows = |visual: &mut VisualTestContext, selector: &'static str| {
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.debug_bounds(selector).is_some()
+    };
+    let choose = |visual: &mut VisualTestContext, selector: &'static str| {
+        visual.run_until_parked();
+        click(visual, selector);
+        visual.run_until_parked();
+        settle();
+        visual.run_until_parked();
+    };
+    cx.update(|cx| view.update(cx, |view, cx| view.open_recording(ID.into(), cx)));
+    settle();
+    let tab = |tab: RecordingTab| {
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.recording_tab = tab;
+                view.selected_track = Some("label-mic".into());
+                cx.notify();
+            })
+        });
+    };
+    tab(RecordingTab::Audio);
+
+    // A preview with two voices, one confirmed, so there are proposed rows,
+    // skipped rows and a button under each voice.
+    for selector in [
+        "label-source",
+        "label-person",
+        "label-person-person",
+        "label-whole",
+        "label-preview",
+        "label-voice-0",
+        "label-preview",
+        "label-show-skipped",
+    ] {
+        choose(&mut visual, selector);
+    }
+    // Each button with the result list that holds it. Voice buttons stay put.
+    let buttons = [
+        (
+            "label-show-proposed",
+            "label-hear-turn-00",
+            "blocked:label-hear-turn-00",
+            "turn-00",
+        ),
+        (
+            "label-show-skipped",
+            "label-hear-turn-20",
+            "blocked:label-hear-turn-20",
+            "turn-20",
+        ),
+        (
+            "label-show-skipped",
+            "label-voice-hear-0-turn-00",
+            "blocked:label-voice-hear-0-turn-00",
+            "turn-00",
+        ),
+    ];
+    let original = cx.update(|cx| (**view.read(cx).detail.as_ref().unwrap()).clone());
+    let show = |damage: &dyn Fn(&mut crate::RecordingDetail)| {
+        let mut detail = original.clone();
+        damage(&mut detail);
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.detail = Some(crate::reader::Document::new(detail));
+                view.refresh_reader_matches();
+                cx.notify();
+            })
+        });
+    };
+    let heard = || {
+        cx.update(|cx| {
+            view.update(cx, |view, _| {
+                view.source_label.form.as_mut().unwrap().heard.take()
+            })
+        })
+    };
+
+    for (damage, reason) in [
+        (remove as Damage, "reason:AudioRemoved"),
+        (lose, "reason:AudioMissing"),
+        (unalign, "reason:AudioNotAligned"),
+        (untime, "reason:NoSpeechTiming"),
+        (open_ended, "reason:NoSpeechTiming"),
+    ] {
+        show(&damage);
+        tab(RecordingTab::Audio);
+        for (list, button, blocked, _) in buttons {
+            choose(&mut visual, list);
+            assert!(shows(&mut visual, blocked), "{button}: {reason}");
+            hover_explains(&mut visual, button, reason);
+            choose(&mut visual, button);
+            assert_eq!(heard(), None, "{button}: {reason}");
+        }
+        tab(RecordingTab::Transcript);
+        hover_explains(&mut visual, "play-speech-turn-00", reason);
+    }
+
+    // Playable turns: aligned audio, and source-only timing without alignment.
+    fn source_only(detail: &mut crate::RecordingDetail) {
+        unalign(detail);
+        for segment in &mut detail.segments {
+            segment.evidence["timing_space"] = "track_local_only".into();
+        }
+    }
+    fn untouched(_: &mut crate::RecordingDetail) {}
+    for damage in [untouched as Damage, source_only] {
+        show(&damage);
+        tab(RecordingTab::Audio);
+        for (list, button, blocked, turn) in buttons {
+            choose(&mut visual, list);
+            assert!(!shows(&mut visual, blocked), "{button}");
+            choose(&mut visual, button);
+            assert_eq!(heard().as_deref(), Some(turn), "{button}");
+        }
+        tab(RecordingTab::Transcript);
+        assert!(!shows(&mut visual, "blocked:play-speech-turn-00"));
+    }
+
+    // Labels play their own source only. The reader can still play the
+    // conversation from the other one.
+    show(&|detail| {
+        detail.tracks.iter_mut().for_each(|t| {
+            t.available = t.id != "label-mic";
+        })
+    });
+    tab(RecordingTab::Audio);
+    for (list, button, _, _) in buttons {
+        choose(&mut visual, list);
+        hover_explains(&mut visual, button, "reason:AudioMissing");
+    }
+    tab(RecordingTab::Transcript);
+    assert!(!shows(&mut visual, "blocked:play-speech-turn-00"));
 }

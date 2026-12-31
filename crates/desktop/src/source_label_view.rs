@@ -575,9 +575,6 @@ impl Workbench {
             .zip(segment.end_ms)
             .map(|(start, end)| clock::range(start, end))
             .unwrap_or_else(|| "No time".into());
-        let playable = detail.tracks.iter().any(|track| {
-            track.id == form.track && track.available && track.meeting_offset_ms().is_some()
-        });
         let recording = form.recording.clone();
         let segment_id = segment.id.clone();
         let hear = format!("label-hear-{id}");
@@ -586,12 +583,7 @@ impl Workbench {
             quiet(hear, "Play").on_click(cx.listener(move |this, _, _, cx| {
                 this.hear_turn(recording.clone(), segment_id.clone(), cx)
             })),
-            (!playable).then_some(Blocker::AudioMissing).or_else(|| {
-                segment
-                    .start_ms
-                    .is_none()
-                    .then_some(Blocker::NoSpeechTiming)
-            }),
+            Self::source_turn_blocker(detail, index),
         ))
         .child(
             div()
@@ -887,9 +879,6 @@ impl Workbench {
             let mut voices = section("Voices");
             let by_id: BTreeMap<&str, &TranscriptSegment> =
                 turns.iter().map(|turn| (turn.id.as_str(), *turn)).collect();
-            let available = detail.tracks.iter().any(|track| {
-                track.id == form.track && track.available && track.meeting_offset_ms().is_some()
-            });
             if form.detected.len() > 1 && form.confirmed.is_empty() {
                 voices = voices.child(
                     supporting(
@@ -931,9 +920,13 @@ impl Workbench {
                         .and_then(|turn| turn.start_ms)
                         .map(clock::format);
                     let others = if sample.alone { "" } else { " with others" };
-                    let blocker = (!available)
-                        .then_some(Blocker::AudioMissing)
-                        .or_else(|| at.is_none().then_some(Blocker::NoSpeechTiming));
+                    let blocker = detail
+                        .segments
+                        .iter()
+                        .position(|turn| turn.id == sample.segment_id)
+                        .map_or(Some(Blocker::NoSpeechTiming), |index| {
+                            Self::source_turn_blocker(detail, index)
+                        });
                     // Two voices can share one sample turn.
                     let hear = format!("label-voice-hear-{number}-{}", sample.segment_id);
                     entry = entry.child(gated(
