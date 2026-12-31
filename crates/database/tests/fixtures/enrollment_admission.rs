@@ -703,6 +703,60 @@ async fn change_teaching_evidence(
     }
 }
 
+async fn edit_unrelated_turn(seed: &Seed, profile: &SpeakerProfile, speaker: &SpeakerService) {
+    let unrelated = format!("{}-1", seed.run);
+    for (action, profile_id, text) in [
+        ("text", None, Some("Unrelated edited words".into())),
+        ("assign", Some(profile.id.clone()), None),
+    ] {
+        speaker
+            .correct(CorrectSegmentInput {
+                segment_id: unrelated.clone(),
+                profile_id,
+                text,
+                action: action.into(),
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn unrelated_edits_do_not_invalidate_pending_teaching() {
+    for before_write in [false, true] {
+        let library = Library::new().await;
+        let (a, _, profile) = setup(&library).await;
+        let (input, _) = teaching(&library, &a, &profile).await;
+        let gate = Arc::new(Probe {
+            hold: !before_write,
+            ..Default::default()
+        });
+        let speaker = speakers(
+            &library,
+            library.store.clone(),
+            gate.clone(),
+            before_write.then(|| gate.clone()),
+        );
+        let writer = tokio::spawn({
+            let speaker = speaker.clone();
+            async move { speaker.teach_turn(input).await }
+        });
+        tokio::time::timeout(WAIT, gate.entered.notified())
+            .await
+            .unwrap();
+        edit_unrelated_turn(&a, &profile, &speaker).await;
+        gate.resume.notify_one();
+        let result = tokio::time::timeout(WAIT, writer).await.unwrap().unwrap();
+        let saved = match result {
+            Ok(saved) => saved,
+            Err(error) => panic!("unrelated edit before write {before_write}: {error:?}"),
+        };
+        assert_eq!((saved.start_ms, saved.end_ms), (0, 4000));
+        assert_eq!(speaker.examples(None).await.unwrap().len(), 1);
+        assert_eq!(gate.embeddings.load(Ordering::SeqCst), 1);
+    }
+}
+
 #[tokio::test]
 async fn teaching_rejects_review_changes_during_embedding_and_at_the_writer() {
     use TeachingChange::*;
