@@ -38,6 +38,17 @@ Examples verified by hand and examples saved before 0029 have no source and are 
 
 Replacing or deleting a transcript is not a change of attribution and retires nothing. Retired examples are deleted without a separate history. The reader does not yet say that evidence was retired.
 
+## Naming one turn and teaching from it
+
+Application only; no screen or command calls it yet. Ordinary corrections still only label.
+
+- `RecordingDetail::reviewed_turn(segment_id)` captures the turn, its source record and its edit history. Any Current turn has one, including a turn that can't teach.
+- `SpeakerService::assign_and_teach(AssignAndTeachInput { turn, profile_id, confirmed })` saves the name under the enrollment writer only if all of that is unchanged, then tries to teach. An error means nothing was saved. A result means the name was saved and carries its `correction_id`.
+- `TeachingOutcome` is `Saved`, `AlreadyPresent`, `Skipped(TeachingSkip)` or `Retryable { retry, reason }`.
+- `SpeakerService::retry_teaching(&retry)` never writes a correction. It applies only while the same decision stands and the turn and source are unchanged. A later text edit does not block it. A later speaker decision does, even one naming the same person.
+
+Nobody has to listen on this path, so it is stricter than teaching from a reviewed clip. It also skips a turn that other speech overlaps, and audio already verified for someone else. Both are checked again when the example is written. Without speaker detection, a turn can still teach, and speech that has no timing can't be checked. A retry is held in memory and is lost when the app closes.
+
 ## Verification
 
 The synthetic SQLite race fixture pauses the worker during embedding or before

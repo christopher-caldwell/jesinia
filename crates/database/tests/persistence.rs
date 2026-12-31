@@ -4249,5 +4249,7 @@ async fn example_counts_group_by_person_and_distinct_recording() {
     assert_eq!(store.example_counts().await.unwrap(), [counted("a", 2, 1)]);
 }
 
+#[path = "fixtures/assign_teach.rs"]
+mod assign_teach;
 #[path = "fixtures/example_sources.rs"]
 mod example_sources;

@@ -1612,3 +1612,7 @@ The integration run passed 22 recognition tests and three database tests. Synthe
 ## Taught evidence follows its speaker decision (December 31, 2026)
 
 Backend only; see [teaching integrity](teaching-integrity.md). Schema 29. Synthetic SQLite tests cover reopen, duplicates, hand verification, rebuild, reassign, unknown, reject, undo, source-label undo, comparison undo, unrelated and text edits, and stale and refused writes. The full workspace suite (770 passed, 9 ignored) and Clippy with warnings denied passed; CLI tests used a locally built native helper. No UI, native app, real model, real recording or upgrade of a real library was exercised.
+
+## Naming one turn and teaching from it (December 31, 2026)
+
+Application action only; see [teaching integrity](teaching-integrity.md#naming-one-turn-and-teaching-from-it). No schema or query change. Nine synthetic SQLite tests cover success and repeat, confirmation, short, long and sourceless turns, mixed, overlapping and other-person audio, a stale turn or source, extraction failure and retry, and reassignment or new speaker detection during extraction. The full workspace run had 805 passed, 1 failed and 9 ignored. The failure was a desktop restart-review test (`missing restart-cancel`); it passed three times alone and the whole desktop binary then passed (125, 2 ignored). Clippy with warnings denied passed. No UI, real model or real recording was exercised.
