@@ -88,7 +88,7 @@ impl LocalModels for Models {
             license: "fixture".into(),
             path: None,
             experimental_word_timestamps: false,
-            detail: json!({"provides_voice_embeddings":id=="embed" || id==REDIMNET2_B2}),
+            detail: json!({"provides_voice_embeddings":id=="embed" || id==REDIMNET2_B2 || id=="speakrs-community-1-cpu"}),
         })
     }
 }
@@ -3414,6 +3414,8 @@ async fn disabling_applies_to_the_latest_preferences() {
 struct Voices {
     vectors: Mutex<std::collections::BTreeMap<(String, i64), [f32; 3]>>,
     calls: AtomicUsize,
+    /// Model and revision to report instead, for the clip starting there.
+    mislabeled: Mutex<std::collections::BTreeMap<i64, (String, String)>>,
     stall: AtomicBool,
     started: tokio::sync::Notify,
     release: tokio::sync::Notify,
@@ -3434,14 +3436,23 @@ impl VoiceEmbeddings for Voices {
             .get(&(request.track.id.clone(), request.start_ms))
             .copied()
             .ok_or_else(|| CapabilityError::message("no synthetic voice for this clip"))?;
+        let (model, revision) = self
+            .mislabeled
+            .lock()
+            .unwrap()
+            .get(&request.start_ms)
+            .cloned()
+            .unwrap_or_else(|| ("wespeaker-voxceleb-resnet34".into(), VOICE_REVISION.into()));
         Ok(EmbeddingOutput {
-            model: "wespeaker-voxceleb-resnet34".into(),
-            revision: "1".into(),
+            model,
+            revision,
             vector: vector.into(),
             metrics: json!({}),
         })
     }
 }
+/// What the CPU build reports for the fixture's catalog revision "1".
+const VOICE_REVISION: &str = "1:speakrs-0.7.0:masked-window-v1:cpu";
 /// The named person, another voice and a near match of the named person.
 const PERSON: [f32; 3] = [1., 0., 0.];
 const STRANGER: [f32; 3] = [0.1, 0., 0.99];
@@ -3450,6 +3461,7 @@ const NEAR_PERSON: [f32; 3] = [0.8, 0.6, 0.];
 /// A meeting with timed turns, given as (id, track, source start, source end).
 async fn rematch_fixture(two: bool, turns: &[(&str, &str, i64, i64)]) -> Fixture {
     let mut f = Fixture::new(two, false).await;
+    *f.models.embedding.lock().unwrap() = Some("speakrs-community-1-cpu".into());
     for track in &mut f.bundle.tracks {
         track.duration_ms = Some(40_000);
     }
@@ -3524,7 +3536,7 @@ async fn verified(f: &Fixture, id: &str, recording: &str, track: &str, domain: &
             start_ms: 0,
             end_ms: 4000,
             model: "wespeaker-voxceleb-resnet34".into(),
-            revision: "1".into(),
+            revision: VOICE_REVISION.into(),
             capture_domain: domain.into(),
             vector: PERSON.into(),
             verified_at: now(),
@@ -3845,4 +3857,139 @@ async fn rematch_stops_when_cancelled_or_when_the_evidence_changes() {
         .unwrap();
     voices.release.notify_one();
     assert_eq!(running.await.unwrap().unwrap_err().kind(), "conflict");
+}
+
+#[tokio::test]
+async fn rematch_refuses_output_that_is_not_the_verified_model_from_the_first_result() {
+    let f = rematch_fixture(false, &[("turn", "system", 5000, 9000)]).await;
+    detected(&f, "system", &[(5000, 9000, "anonymous-0")]).await;
+    let space = "wespeaker-voxceleb-resnet34";
+    for (n, (model, revision)) in [
+        (space, "0:speakrs-0.7.0:masked-window-v1:cpu"),
+        (space, "1:speakrs-0.7.0:masked-window-v1:coreml"),
+        (space, "1:speakrs-0.7.0:cpu"),
+        (space, "1"),
+        (REDIMNET2_B2, VOICE_REVISION),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // A stored clip with the same label would otherwise score.
+        f.store
+            .enroll(&VoiceExample {
+                id: format!("mislabeled-{n}"),
+                profile_id: "fixture-person".into(),
+                recording_id: "r0".into(),
+                track_id: "r0-system".into(),
+                start_ms: 0,
+                end_ms: 4000,
+                model: model.into(),
+                revision: revision.into(),
+                capture_domain: "system".into(),
+                vector: PERSON.into(),
+                verified_at: now(),
+            })
+            .await
+            .unwrap();
+        let voices = Arc::new(Voices::default());
+        voices
+            .vectors
+            .lock()
+            .unwrap()
+            .insert(("system".into(), 5000), NEAR_PERSON);
+        voices
+            .mislabeled
+            .lock()
+            .unwrap()
+            .insert(5000, (model.into(), revision.into()));
+        let before = retained(&f).await;
+        let error = rematch_service(&f, voices.clone())
+            .rematch(rematch_input(&Default::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), "embedding_mismatch", "{model} {revision}");
+        assert_eq!(voices.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(retained(&f).await, before);
+    }
+}
+
+#[tokio::test]
+async fn rematch_refuses_a_later_output_from_another_revision() {
+    let f = rematch_fixture(
+        false,
+        &[
+            ("first", "system", 5000, 9000),
+            ("second", "system", 10_000, 14_000),
+        ],
+    )
+    .await;
+    detected(&f, "system", &[(0, 14_000, "anonymous-0")]).await;
+    let voices = Arc::new(Voices::default());
+    voices.vectors.lock().unwrap().extend([
+        (("system".to_string(), 5000), NEAR_PERSON),
+        (("system".to_string(), 10_000), STRANGER),
+    ]);
+    voices.mislabeled.lock().unwrap().insert(
+        10_000,
+        ("wespeaker-voxceleb-resnet34".into(), "stale".into()),
+    );
+    let error = rematch_service(&f, voices)
+        .rematch(rematch_input(&Default::default()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), "embedding_mismatch");
+}
+
+#[tokio::test]
+async fn rematch_does_not_treat_a_damaged_other_source_as_silent() {
+    let f = rematch_fixture(true, &[("remote", "system", 5000, 9000)]).await;
+    detected(&f, "system", &[(5000, 9000, "anonymous-0")]).await;
+    let mut damaged = ProcessingRun {
+        id: "speakers-mic".into(),
+        recording_id: "r".into(),
+        kind: "diarization".into(),
+        model: "diari".into(),
+        model_revision: "1".into(),
+        status: "running".into(),
+        started_at: now(),
+        completed_at: None,
+        configuration: json!({"track":{"id":"mic"},"request":{}}),
+        result: json!({}),
+        error: None,
+    };
+    f.store.start(&damaged).await.unwrap();
+    damaged.status = "completed".into();
+    damaged.result = json!({"intervals":"unreadable"});
+    f.store.finish(&damaged, &[]).await.unwrap();
+    let voices = Arc::new(Voices::default());
+    let report = rematch_service(&f, voices.clone())
+        .rematch(rematch_input(&Default::default()))
+        .await
+        .unwrap();
+    assert_eq!(
+        skipped(&report, "remote"),
+        RematchSkip::OtherSourceUnverifiable
+    );
+    assert_eq!(voices.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn rematch_accepts_only_the_identity_each_runtime_model_reports() {
+    use jesinia_domain::recognition::embedding_identity;
+    assert_eq!(
+        embedding_identity("speakrs-community-1-cpu", "1"),
+        Some(("wespeaker-voxceleb-resnet34", VOICE_REVISION.to_string()))
+    );
+    assert_eq!(
+        embedding_identity("speakrs-community-1-coreml", "1"),
+        Some((
+            "wespeaker-voxceleb-resnet34",
+            "1:speakrs-0.7.0:masked-window-v1:coreml".to_string()
+        ))
+    );
+    assert_eq!(
+        embedding_identity(REDIMNET2_B2, "1"),
+        Some((REDIMNET2_B2, "1:onnx-cpu:waveform16k-v1".to_string()))
+    );
+    assert_eq!(embedding_identity("embed", "1"), None);
 }

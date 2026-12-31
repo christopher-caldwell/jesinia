@@ -5,7 +5,9 @@
 use super::*;
 use crate::audio_locations::AudioFileIdentity;
 use crate::recording_work::{RecordingAdmissionError, RecordingWorkQueries, finish_recording_work};
-use jesinia_domain::recognition::{ReviewCandidate, ReviewComparison, compare_for_review};
+use jesinia_domain::recognition::{
+    ReviewCandidate, ReviewComparison, compare_for_review, embedding_identity,
+};
 use jesinia_domain::reconciliation::{SpeakerEvidence, reconcile};
 use jesinia_domain::{corrections, stable_id};
 use sha2::{Digest, Sha256};
@@ -41,6 +43,9 @@ pub enum RematchSkip {
     OverlappingVoices,
     /// Other transcribed or detected speech shares this time.
     CompetingSpeech,
+    /// Another source's speaker detection is damaged or can't be placed in
+    /// time, so it can't show that this speech is alone.
+    OtherSourceUnverifiable,
     /// The audio file is missing or no longer the one that was analyzed.
     SourceChanged,
     EmbeddingFailed,
@@ -96,7 +101,7 @@ pub struct RematchReport {
     /// be matched to Current speech.
     pub unplaced_human_decisions: Vec<String>,
 }
-operation_error!(RematchError,sources{Persistence:PersistenceError=>"persistence",Model:CapabilityError=>"model",Admission:RecordingAdmissionError=>"recording_admission",RecordingWork:RecordingWorkError=>"recording_work_ownership",Invalid:ValidationError=>"invalid_input"},values{NotFound=>"not_found",ModelUnavailable=>"model_unavailable",EmbeddingFailed=>"embedding_failed",Cancelled=>"cancelled",Conflict=>"conflict"});
+operation_error!(RematchError,sources{Persistence:PersistenceError=>"persistence",Model:CapabilityError=>"model",Admission:RecordingAdmissionError=>"recording_admission",RecordingWork:RecordingWorkError=>"recording_work_ownership",Invalid:ValidationError=>"invalid_input"},values{NotFound=>"not_found",ModelUnavailable=>"model_unavailable",EmbeddingFailed=>"embedding_failed",EmbeddingMismatch=>"embedding_mismatch",Cancelled=>"cancelled",Conflict=>"conflict"});
 
 #[derive(Clone)]
 pub struct RematchService {
@@ -132,6 +137,31 @@ impl Records {
             &self.suggestions,
         ))
     }
+}
+/// The selected speaker detection of one source, decoded and checked once.
+struct SourceSpeakers {
+    run_id: String,
+    /// False for a bounded run.
+    full: bool,
+    /// Absent when the run is damaged or its source can't be placed in time.
+    intervals: Option<Vec<SpeakerInterval>>,
+}
+fn source_speakers(detail: &RecordingDetail) -> BTreeMap<String, SourceSpeakers> {
+    crate::current_speaker_runs(detail, None)
+        .into_iter()
+        .filter_map(|(track_id, selected)| {
+            let track = detail
+                .tracks
+                .iter()
+                .find(|track| track.id == track_id && track.kind != TrackKind::Playback)?;
+            let speakers = SourceSpeakers {
+                run_id: selected.run.id.clone(),
+                full: selected.full,
+                intervals: selected.teaching_intervals(track).map(<[_]>::to_vec),
+            };
+            Some((track_id, speakers))
+        })
+        .collect()
 }
 /// One segment whose speech may be compared.
 struct Window {
@@ -189,10 +219,11 @@ impl RematchService {
         let before = records.fingerprint()?;
         let (replaced, unplaced_human_decisions) = self.replaced_decisions(&records.detail).await?;
 
+        let speakers = source_speakers(&records.detail);
         let mut rows = vec![];
         let mut windows = vec![];
         for segment in &records.detail.segments {
-            let skip = match window(&records, &replaced, segment) {
+            let skip = match window(&records, &replaced, &speakers, segment) {
                 Ok(mut window) => {
                     window.row = rows.len();
                     windows.push(window);
@@ -210,6 +241,19 @@ impl RematchService {
         if !windows.is_empty() {
             let model = self.models.selection().await?.embedding;
             let revision = self.ready_revision(&model).await?;
+            let (space, space_revision) =
+                embedding_identity(&model, &revision).ok_or_else(|| {
+                    RematchError::ModelUnavailable(format!(
+                        "The voice model {model} can't be used for review"
+                    ))
+                })?;
+            let mut references: Vec<_> = records
+                .examples
+                .iter()
+                .filter(|e| e.model == space && e.revision == space_revision)
+                .collect();
+            references.sort_by(|a, b| a.id.cmp(&b.id));
+            let reference_fingerprint = digest(&("rematch-references-v1", references))?;
             let offsets: BTreeMap<String, i64> = records
                 .detail
                 .tracks
@@ -217,7 +261,6 @@ impl RematchService {
                 .filter_map(|track| Some((track.id.clone(), track.meeting_offset_ms()?)))
                 .collect();
             let mut sources = BTreeMap::<String, Option<AudioFileIdentity>>::new();
-            let mut space: Option<(String, String, String)> = None;
             let mut compared = 0usize;
             let mut failure = None;
             for window in windows {
@@ -253,24 +296,11 @@ impl RematchService {
                         continue;
                     }
                 };
-                if space.is_none() {
-                    let mut references: Vec<_> = records
-                        .examples
-                        .iter()
-                        .filter(|e| e.model == output.model && e.revision == output.revision)
-                        .collect();
-                    references.sort_by(|a, b| a.id.cmp(&b.id));
-                    space = Some((
-                        output.model.clone(),
-                        output.revision.clone(),
-                        digest(&("rematch-references-v1", references))?,
-                    ));
-                }
-                let Some((space_model, space_revision, reference_fingerprint)) = &space else {
-                    return Err(changed());
-                };
-                if *space_model != output.model || *space_revision != output.revision {
-                    return Err(changed());
+                if output.model != space || output.revision != space_revision {
+                    return Err(RematchError::EmbeddingMismatch(format!(
+                        "The voice model {model} returned {} {}, not its verified revision",
+                        output.model, output.revision
+                    )));
                 }
                 let domain = capture_domain(&window.track);
                 let comparison = match compare_for_review(
@@ -427,6 +457,7 @@ impl RematchService {
 fn window(
     records: &Records,
     replaced: &[TranscriptSegment],
+    speakers: &BTreeMap<String, SourceSpeakers>,
     segment: &TranscriptSegment,
 ) -> Result<Window, RematchSkip> {
     let detail = &records.detail;
@@ -447,7 +478,10 @@ fn window(
         .tracks
         .iter()
         .find(|track| {
-            Some(&track.id) == segment.track_id.as_ref() && track.kind != TrackKind::Playback
+            Some(&track.id) == segment.track_id.as_ref()
+                && track.recording_id == segment.recording_id
+                && segment.recording_id == detail.recording.id
+                && track.kind != TrackKind::Playback
         })
         .ok_or(RematchSkip::NoAudioSource)?;
     if !track.available || track.intentional_removal_plan_id().is_some() {
@@ -477,13 +511,13 @@ fn window(
     if !(3_000..=30_000).contains(&(end_ms - start_ms)) {
         return Err(RematchSkip::OutsideClipLength);
     }
-    let mut runs = crate::current_speaker_runs(detail, None);
-    let selected = runs
-        .remove(&track.id)
+    let selected = speakers
+        .get(&track.id)
         .filter(|selected| selected.full)
         .ok_or(RematchSkip::SpeakersNotAnalyzed)?;
     let intervals = selected
-        .teaching_intervals(track)
+        .intervals
+        .as_deref()
         .ok_or(RematchSkip::SpeakerAnalysisDamaged)?;
     match reconcile(std::slice::from_ref(segment), intervals)
         .remove(0)
@@ -496,36 +530,32 @@ fn window(
         _ => return Err(RematchSkip::NoVoice),
     }
     let span = span.ok_or(RematchSkip::UnresolvedTiming)?;
-    // What remains in `runs` belongs to the other sources.
-    let other_voice = runs.iter().any(|(id, run)| {
-        detail
-            .tracks
-            .iter()
-            .find(|other| &other.id == id && other.kind != TrackKind::Playback)
-            .and_then(|other| run.teaching_intervals(other))
-            .is_some_and(|voices| {
-                voices
-                    .iter()
-                    .any(|voice| overlapping(span, (voice.start_ms, voice.end_ms)))
-            })
+    let mut unverifiable = false;
+    let mut competing = detail.segments.iter().any(|other| {
+        other.id != segment.id && meeting_span(other).is_some_and(|other| overlapping(span, other))
     });
-    let competing = other_voice
-        || detail.segments.iter().any(|other| {
-            other.id != segment.id
-                && meeting_span(other).is_some_and(|other| overlapping(span, other))
-        });
+    for (_, other) in speakers.iter().filter(|(id, _)| *id != &track.id) {
+        match &other.intervals {
+            Some(voices) => {
+                competing |= voices
+                    .iter()
+                    .any(|voice| overlapping(span, (voice.start_ms, voice.end_ms)));
+            }
+            None => unverifiable = true,
+        }
+    }
     if competing {
         return Err(RematchSkip::CompetingSpeech);
     }
-    detail
-        .reviewed_voice_clip(segment)
-        .map_err(|_| RematchSkip::UnresolvedTiming)?;
+    if unverifiable {
+        return Err(RematchSkip::OtherSourceUnverifiable);
+    }
     Ok(Window {
         row: 0,
         track: track.clone(),
         start_ms,
         end_ms,
         transcription_run_id: segment.run_id.clone(),
-        speaker_run_id: selected.run.id.clone(),
+        speaker_run_id: selected.run_id.clone(),
     })
 }
