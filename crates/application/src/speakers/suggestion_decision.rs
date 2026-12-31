@@ -193,7 +193,10 @@ fn decide(
                 ));
             }
             // Newest surviving edits first. Later edits that were undone no
-            // longer cover the suggestion's correction.
+            // longer cover the suggestion's correction. If the user already
+            // undid that correction, only the decision is left to undo.
+            let survives = jesinia_domain::corrections::surviving(segment_id, &detail.corrections)
+                .any(|c| &c.id == correction_id);
             let history_len = detail
                 .corrections
                 .iter()
@@ -201,24 +204,27 @@ fn decide(
                 .count();
             let mut active =
                 jesinia_domain::corrections::surviving(segment_id, &detail.corrections);
-            if active.next().map(|c| &c.id) != Some(correction_id) {
+            let newest = active.next().map(|c| &c.id);
+            if survives && newest != Some(correction_id) {
                 return Err(ResolveSuggestionError::Conflict(
                     "newer transcript corrections exist; inspect and undo those first".into(),
                 ));
             }
             let prior = active.next();
-            correction = Some((
-                Correction {
-                    id: new_id(),
-                    segment_id: segment_id.clone(),
-                    profile_id: prior.and_then(|c| c.profile_id.clone()),
-                    replacement_text: prior.and_then(|c| c.replacement_text.clone()),
-                    action: "undo".into(),
-                    created_at: now(),
-                    batch: None,
-                },
-                history_len,
-            ));
+            correction = survives.then(|| {
+                (
+                    Correction {
+                        id: new_id(),
+                        segment_id: segment_id.clone(),
+                        profile_id: prior.and_then(|c| c.profile_id.clone()),
+                        replacement_text: prior.and_then(|c| c.replacement_text.clone()),
+                        action: "undo".into(),
+                        created_at: now(),
+                        batch: None,
+                    },
+                    history_len,
+                )
+            });
         }
     }
     let resolution = SuggestionResolution {

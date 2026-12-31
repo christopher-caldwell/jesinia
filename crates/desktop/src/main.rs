@@ -169,6 +169,11 @@ enum Update {
     /// Nothing was started: the saved settings differ from those on screen.
     RecordingSettingsChanged(Box<AudioPreferences>),
     RecognitionStatus(Result<Box<jesinia_application::settings::MeetingRecognitionStatus>, String>),
+    Decision(
+        suggestion_summary::RequestToken,
+        String,
+        suggestion_summary::Decided,
+    ),
     SuggestionSummary(u64, Result<suggestion_summary::Summary, String>),
     RecognitionSaved(Result<AudioPreferences, (String, Option<AudioPreferences>)>),
     Captured(Result<SavedMeeting, String>, u64),
@@ -657,6 +662,11 @@ impl Workbench {
                                 this.load_meeting_plans(cx);
                                 this.status = format!("{} interrupted tasks recovered · {} active · {} need review",report.interrupted.len(),report.active.len(),report.unmanaged.len());
                                 cx.notify(); return;
+                            }
+                            Update::Decision(token, id, decided) => {
+                                let saved = matches!(decided, suggestion_summary::Decided::Saved(_));
+                                this.receive_decision(token, id, decided, cx);
+                                if !saved { return; }
                             }
                             Update::SuggestionSummary(request, result) => {
                                 this.receive_suggestion_summary(request, result);
@@ -2862,22 +2872,6 @@ impl Workbench {
             cx,
         );
     }
-    fn resolve_review(&mut self, input: ResolveSuggestionInput, cx: &mut Context<Self>) {
-        let service = self.speakers.clone();
-        let token = self.next_review_request();
-        self.task(
-            "Saving reversible identity decision; no enrollment",
-            async move {
-                service.resolve_suggestion(input.clone()).await?;
-                Ok(Update::SuggestionReview(
-                    token,
-                    true,
-                    Ok(Box::new(service.review_suggestion(&input.id).await?)),
-                ))
-            },
-            cx,
-        );
-    }
     fn suggestion_panel(&self, cx: &mut Context<Self>) -> Div {
         let mut panel=div().flex().flex_col().gap_3()
             .child(section_heading("Identity comparisons"))
@@ -2896,6 +2890,10 @@ impl Workbench {
                     )
                     .accessibility_label(format!("Replacement identity: {}", person.name))
                     .border_color(rgb(BORDER))
+                    .debug_selector({
+                        let id = person.id.clone();
+                        move || format!("comparison-person-{id}")
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.replacement_profile = Some(id.clone());
                         cx.notify();
@@ -2916,6 +2914,7 @@ impl Workbench {
             ));
         };
         let recording_id = detail.recording.id.clone();
+        panel = panel.children(self.unread_decision("review-unrefreshed", cx));
         if let Some(review) = &self.suggestion_review {
             panel = panel.child(self.comparison_review(review, cx));
         }
@@ -3061,6 +3060,12 @@ impl Workbench {
             "No clear match".to_owned()
         };
         panel = panel.child(section_heading(heading));
+        if let Some(note) = suggestion_summary::outcome_note(review, &self.profiles) {
+            panel = panel.child(supporting(note));
+        }
+        if self.deciding() {
+            panel = panel.child(caption("Saving your decision…"));
+        }
         if let Some(reason) = suggestion_summary::reason_for(suggestion) {
             panel = panel.child(supporting(reason));
         }
@@ -3145,25 +3150,40 @@ impl Workbench {
             review_revision: review.review_revision.clone(),
             action: action.into(),
             segment_id,
-            profile_id: self.selected_profile.clone(),
+            profile_id: self.replacement_profile.clone(),
         };
         if resolved {
+            use jesinia_application::speakers::SuggestionOutcome as Outcome;
+            match review.outcome {
+                Outcome::LineGone { .. } => return panel,
+                Outcome::Applied {
+                    can_undo: false, ..
+                }
+                | Outcome::Changed {
+                    can_undo: false, ..
+                } => {
+                    return panel.child(supporting(
+                        "To undo this decision, first undo the newer edit to that line.",
+                    ));
+                }
+                _ => {}
+            }
             let undo = resolution("undo", None);
             return panel.child(
                 button("undo-comparison", "Undo comparison decision")
+                    .debug_selector(|| "undo-comparison".into())
+                    .disabled(self.deciding())
                     .self_start()
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.resolve_review(undo.clone(), cx)),
-                    ),
+                    .on_click(cx.listener(move |this, _, _, cx| this.decide(undo.clone(), cx))),
             );
         }
         let reject = resolution("reject", None);
         panel = panel.child(
             button("reject-comparison", "Reject this comparison")
+                .debug_selector(|| "reject-comparison".into())
+                .disabled(self.deciding())
                 .self_start()
-                .on_click(
-                    cx.listener(move |this, _, _, cx| this.resolve_review(reject.clone(), cx)),
-                ),
+                .on_click(cx.listener(move |this, _, _, cx| this.decide(reject.clone(), cx))),
         );
         if review.eligible_segments.is_empty() {
             panel=panel.child("There are no covered Current segments without a speaker decision. You can edit assignments in the transcript.");
@@ -3190,10 +3210,9 @@ impl Workbench {
                         "I listened — confirm speaker",
                     )
                     .debug_selector(|| "accept-comparison".into())
+                    .disabled(self.deciding())
                     .self_start()
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.resolve_review(accept.clone(), cx)),
-                    ),
+                    .on_click(cx.listener(move |this, _, _, cx| this.decide(accept.clone(), cx))),
                 );
             }
             if self.replacement_profile.is_some() {
@@ -3209,10 +3228,10 @@ impl Workbench {
                                 .unwrap_or("selected person")
                         ),
                     )
+                    .debug_selector(|| "replace-comparison".into())
+                    .disabled(self.deciding())
                     .self_start()
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.resolve_review(replace.clone(), cx)),
-                    ),
+                    .on_click(cx.listener(move |this, _, _, cx| this.decide(replace.clone(), cx))),
                 );
             }
             panel = panel.child(row);

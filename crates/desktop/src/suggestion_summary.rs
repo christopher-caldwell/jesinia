@@ -1,7 +1,10 @@
 //! What opted-in voice matching found for the open meeting, on its transcript,
 //! with the way to review it. Reading it decides and changes nothing.
 use super::*;
-use jesinia_application::speakers::{SpeakerSuggestion, SpeakerSuggestionReview};
+use jesinia_application::speakers::{
+    ResolveSuggestionInput, SpeakerSuggestion, SpeakerSuggestionReview, SuggestionOutcome,
+};
+use jesinia_domain::corrections::SpeakerOverride;
 use jesinia_domain::recognition::IdentityDecision;
 use std::collections::BTreeMap;
 
@@ -17,7 +20,26 @@ pub(super) struct View {
     request: u64,
     review_request: u64,
     list_request: u64,
+    /// A decision is being saved, so no other can start.
+    deciding: bool,
+    /// Comparisons whose saved decision couldn't be reread, with their
+    /// recording and the reader revision that predates the decision.
+    unread: BTreeMap<String, (String, u64)>,
+    #[cfg(test)]
+    fail_next_reread: bool,
 }
+
+/// How saving a decision ended.
+pub(super) enum Decided {
+    /// Nothing was saved.
+    Refused(anyhow::Error),
+    /// Saved, but what it changed couldn't be read back.
+    Unread(anyhow::Error),
+    Saved(Box<(SpeakerSuggestionReview, reader::Document)>),
+}
+
+const UNREAD: &str =
+    "Your decision was saved, but Jesinia couldn’t read it back. Refresh before deciding again.";
 
 /// What an asynchronous reply was asked for.
 #[derive(Debug, PartialEq)]
@@ -30,6 +52,19 @@ pub(super) struct RequestToken {
 
 #[cfg(test)]
 impl View {
+    /// What the card says happened, for each result it shows.
+    pub(super) fn outcomes(&self) -> Vec<SuggestionOutcome> {
+        self.reviews
+            .iter()
+            .filter(|review| !self.unread.contains_key(&review.suggestion.id))
+            .map(|review| review.outcome.clone())
+            .collect()
+    }
+
+    pub(super) fn fail_next_reread(&mut self) {
+        self.fail_next_reread = true;
+    }
+
     /// The latest read's number, how many results it holds, and any error.
     pub(super) fn latest(&self) -> (u64, usize, Option<&str>) {
         (self.request, self.reviews.len(), self.error.as_deref())
@@ -116,6 +151,55 @@ fn in_meeting_order<'a>(
     ordered
 }
 
+/// What happened to a comparison, in words. `None` while it just awaits review.
+pub(super) fn outcome_note(
+    review: &SpeakerSuggestionReview,
+    people: &[SpeakerProfile],
+) -> Option<String> {
+    let name = |id: &str| person_name(people, id).to_owned();
+    Some(match &review.outcome {
+        SuggestionOutcome::Open => {
+            let undone = !review.suggestion.resolutions.is_empty();
+            match (undone, review.eligible_segments.is_empty()) {
+                (_, true) => {
+                    "No speech here is left to confirm. Speakers you already chose are kept.".into()
+                }
+                (true, false) => "Your earlier decision was undone.".into(),
+                (false, false) => return None,
+            }
+        }
+        SuggestionOutcome::Rejected => "You rejected this comparison.".into(),
+        SuggestionOutcome::Applied {
+            profile_id,
+            replaced: false,
+            ..
+        } => format!("Confirmed: {}.", name(profile_id)),
+        SuggestionOutcome::Applied { profile_id, .. } => {
+            format!("You assigned {} instead.", name(profile_id))
+        }
+        SuggestionOutcome::Changed {
+            profile_id,
+            speaker,
+            ..
+        } => {
+            let now = match speaker {
+                Some(SpeakerOverride::Profile(id)) => format!("it’s now {}", name(id)),
+                Some(SpeakerOverride::Unknown) => "it’s now marked Unknown".into(),
+                Some(SpeakerOverride::Group(group)) => format!("it’s now labelled {group}"),
+                None => "that choice was undone".into(),
+            };
+            format!(
+                "You assigned {}, then changed that line: {now}.",
+                name(profile_id)
+            )
+        }
+        SuggestionOutcome::LineGone { profile_id } => format!(
+            "You assigned {}. The transcript has changed since, so that line is no longer shown.",
+            name(profile_id)
+        ),
+    })
+}
+
 pub(super) fn reason_for(suggestion: &SpeakerSuggestion) -> Option<String> {
     let recognition = suggestion.recognition.as_ref()?;
     suggestion.decision.suggested_profile.is_none().then(|| {
@@ -168,6 +252,7 @@ impl Workbench {
         }
         view.recording = Some(recording);
         if ids.is_empty() {
+            self.settle_unread();
             return;
         }
         let request = view.request;
@@ -204,12 +289,186 @@ impl Workbench {
                 view.reviews = reviews;
                 view.people = people;
                 view.error = None;
+                self.settle_unread();
             }
             Err(error) => {
                 view.reviews.clear();
                 view.error = Some(error);
             }
         }
+    }
+
+    /// The transcript and comparisons were both read after those decisions.
+    fn settle_unread(&mut self) {
+        let revision = self.meeting_work.reader_revision;
+        let view = &mut self.suggestion_summary;
+        let read = view.recording.as_ref();
+        view.unread
+            .retain(|_, (recording, before)| Some(&*recording) != read || revision <= *before);
+    }
+
+    /// A decision is unread for the open recording.
+    fn open_recording_unread(&self) -> Option<&str> {
+        let open = self.requested_recording.as_ref()?;
+        self.suggestion_summary
+            .unread
+            .iter()
+            .find(|(_, (recording, _))| recording == open)
+            .map(|(id, _)| id.as_str())
+    }
+
+    pub(super) fn deciding(&self) -> bool {
+        self.suggestion_summary.deciding
+    }
+
+    pub(super) fn decide(&mut self, input: ResolveSuggestionInput, cx: &mut Context<Self>) {
+        if self.suggestion_summary.deciding {
+            return;
+        }
+        let Some(recording) = self.requested_recording.clone() else {
+            return;
+        };
+        self.suggestion_summary.deciding = true;
+        #[cfg(test)]
+        let fail_reread = std::mem::take(&mut self.suggestion_summary.fail_next_reread);
+        let token = self.next_review_request();
+        let speakers = self.speakers.clone();
+        let library = self.library.clone();
+        let id = input.id.clone();
+        self.task(
+            "Saving reversible identity decision; no enrollment",
+            async move {
+                let decided = match speakers.resolve_suggestion(input).await {
+                    Err(error) => Decided::Refused(error.into()),
+                    Ok(_) => {
+                        let reread = async {
+                            #[cfg(test)]
+                            anyhow::ensure!(!fail_reread, "synthetic reread failure");
+                            let review = speakers.review_suggestion(&id).await?;
+                            let detail = library.show(&recording).await?;
+                            anyhow::Ok((review, reader::Document::new(detail)))
+                        };
+                        match reread.await {
+                            Ok(read) => Decided::Saved(Box::new(read)),
+                            Err(error) => Decided::Unread(error),
+                        }
+                    }
+                };
+                Ok(Update::Decision(token, id, decided))
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn receive_decision(
+        &mut self,
+        token: RequestToken,
+        id: String,
+        decided: Decided,
+        cx: &mut Context<Self>,
+    ) {
+        self.suggestion_summary.deciding = false;
+        let wanted = self.still_wanted(&token, self.suggestion_summary.review_request);
+        // What is on screen for this comparison predates the decision.
+        let shown = self
+            .suggestion_review
+            .as_ref()
+            .is_some_and(|review| review.suggestion.id == id);
+        match decided {
+            Decided::Refused(error) => {
+                if wanted {
+                    // Show what is saved now rather than what was refused.
+                    self.read_review(id, cx);
+                }
+                self.show_task_error(&error);
+            }
+            Decided::Unread(error) => {
+                if shown {
+                    self.suggestion_review = None;
+                }
+                // Nothing still being read from before may bring it back.
+                self.suggestion_summary.review_request += 1;
+                self.suggestion_summary.request += 1;
+                self.suggestion_summary
+                    .reviews
+                    .retain(|review| review.suggestion.id != id);
+                if let Some(recording) = token.recording {
+                    let revision = self.meeting_work.reader_revision;
+                    self.suggestion_summary
+                        .unread
+                        .insert(id, (recording, revision));
+                }
+                self.status = UNREAD.into();
+                self.last_error = Some(format!("{UNREAD} {error:#}"));
+            }
+            Decided::Saved(read) => {
+                let (review, detail) = *read;
+                self.suggestion_summary.unread.remove(&id);
+                if token.recording != self.requested_recording {
+                    return;
+                }
+                let saved = &review.suggestion;
+                if let Some(row) = self.suggestions.iter_mut().find(|row| row.id == saved.id) {
+                    *row = saved.clone();
+                }
+                if wanted || shown {
+                    self.suggestion_review = Some(review);
+                }
+                self.receive_detail(detail);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Rereads the transcript and, from the review page, the comparison.
+    fn refresh_after_decision(&mut self, cx: &mut Context<Self>) {
+        let Some(recording) = self.requested_recording.clone() else {
+            return;
+        };
+        if self.area == Area::Speakers
+            && let Some(id) = self.open_recording_unread().map(str::to_owned)
+        {
+            self.read_comparisons(recording.clone(), cx);
+            self.read_review(id, cx);
+        }
+        let library = self.library.clone();
+        self.task(
+            "Reloading current transcript",
+            async move { Ok(Update::detail(library.show(&recording).await?)) },
+            cx,
+        );
+    }
+
+    /// Present while a saved decision hasn't been read back.
+    pub(super) fn unread_decision(
+        &self,
+        selector: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        self.open_recording_unread()?;
+        let back = (self.area == Area::Speakers).then(|| {
+            quiet("back-to-recording-unread", "‹ Back to recording")
+                .debug_selector(|| "back-to-recording-unread".into())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.navigate(Area::Library, cx);
+                    this.library_list_only = false;
+                }))
+        });
+        Some(
+            div()
+                .debug_selector(move || selector.into())
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(supporting(UNREAD).text_color(rgb(WARNING)))
+                .children(back)
+                .child(
+                    button("refresh-decision", "Refresh")
+                        .debug_selector(move || format!("{selector}-refresh"))
+                        .on_click(cx.listener(|this, _, _, cx| this.refresh_after_decision(cx))),
+                ),
+        )
     }
 
     /// The analysis the open recording currently shows.
@@ -381,7 +640,8 @@ impl Workbench {
             .flex()
             .flex_col()
             .gap_2()
-            .child(label("Speaker name suggestions"));
+            .child(label("Speaker name suggestions"))
+            .children(self.unread_decision("suggestions-unrefreshed", cx));
         let note = |selector: &'static str, text: String| {
             div()
                 .debug_selector(move || selector.into())
@@ -420,6 +680,7 @@ impl Workbench {
         };
         for (index, (review, time)) in in_meeting_order(reviews, &plan.suggestions, &detail.tracks)
             .into_iter()
+            .filter(|(review, _)| !view.unread.contains_key(&review.suggestion.id))
             .enumerate()
         {
             let suggestion = &review.suggestion;
@@ -433,21 +694,7 @@ impl Workbench {
                 Some(id) => format!("Possible match: {}", person_name(&view.people, id)),
                 None => "No name suggested".into(),
             };
-            let decided = suggestion
-                .resolutions
-                .last()
-                .filter(|resolution| resolution.action != "undo");
-            let state = if let Some(resolution) = decided {
-                Some(if resolution.action == "reject" {
-                    "You rejected this comparison."
-                } else {
-                    "You reviewed this comparison."
-                })
-            } else {
-                review.eligible_segments.is_empty().then_some(
-                    "No speech here is left to confirm. Speakers you already chose are kept.",
-                )
-            };
+            let state = outcome_note(review, &view.people);
             // The person suggested, or else the closest one.
             let evidence = proposed
                 .and_then(|id| {

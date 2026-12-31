@@ -2,6 +2,7 @@ use super::*;
 use crate::audio_locations::{AudioFileIdentity, AudioFileIdentityReader};
 use crate::processing::{EmbeddingRequest, VoiceEmbeddings};
 use crate::recording_work::{RecordingWorkAdmission, RecordingWorkError, RecordingWorkOwnership};
+use jesinia_domain::corrections::SpeakerOverride;
 mod enrollment;
 pub use enrollment::*;
 mod suggestion_decision;
@@ -621,6 +622,75 @@ pub struct SpeakerSuggestionReview {
     pub review_revision: String,
     pub suggestion: SpeakerSuggestion,
     pub eligible_segments: Vec<TranscriptSegment>,
+    #[serde(default)]
+    pub outcome: SuggestionOutcome,
+}
+/// What the latest decision on a comparison means for the transcript now.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SuggestionOutcome {
+    /// No decision, or the last one was undone.
+    #[default]
+    Open,
+    Rejected,
+    /// The line still shows the person this decision assigned.
+    Applied {
+        profile_id: String,
+        replaced: bool,
+        can_undo: bool,
+    },
+    /// The line's speaker was changed or cleared afterwards.
+    Changed {
+        profile_id: String,
+        speaker: Option<SpeakerOverride>,
+        can_undo: bool,
+    },
+    /// The line is no longer in the current transcript.
+    LineGone {
+        profile_id: String,
+    },
+}
+fn suggestion_outcome(
+    suggestion: &SpeakerSuggestion,
+    detail: &RecordingDetail,
+) -> SuggestionOutcome {
+    let Some(decision) = suggestion
+        .resolutions
+        .last()
+        .filter(|decision| decision.action != "undo")
+    else {
+        return SuggestionOutcome::Open;
+    };
+    let (Some(profile_id), Some(segment_id), Some(correction_id)) = (
+        decision.profile_id.clone(),
+        decision.segment_id.as_deref(),
+        decision.correction_id.as_deref(),
+    ) else {
+        return SuggestionOutcome::Rejected;
+    };
+    if !detail.segments.iter().any(|segment| {
+        segment.id == segment_id && covered_by_suggestion(segment, detail, suggestion)
+    }) {
+        return SuggestionOutcome::LineGone { profile_id };
+    }
+    // Undo must not reach past a newer edit. One already undone blocks nothing.
+    let can_undo = jesinia_domain::corrections::surviving(segment_id, &detail.corrections)
+        .position(|correction| correction.id == correction_id)
+        .is_none_or(|newer| newer == 0);
+    let speaker = jesinia_domain::corrections::resolve(segment_id, &detail.corrections).speaker;
+    if speaker == Some(SpeakerOverride::Profile(profile_id.clone())) {
+        SuggestionOutcome::Applied {
+            profile_id,
+            replaced: decision.action == "replace",
+            can_undo,
+        }
+    } else {
+        SuggestionOutcome::Changed {
+            profile_id,
+            speaker,
+            can_undo,
+        }
+    }
 }
 operation_error!(ReviewSuggestionError,sources{Persistence:PersistenceError=>"persistence"},values{NotFound=>"not_found"});
 fn suggestion_review_revision(
@@ -707,6 +777,7 @@ impl SpeakerService {
             .collect();
         Ok(SpeakerSuggestionReview {
             review_revision: suggestion_review_revision(&suggestion, &detail)?,
+            outcome: suggestion_outcome(&suggestion, &detail),
             suggestion,
             eligible_segments,
         })
@@ -725,5 +796,61 @@ impl SpeakerService {
             return Err(ValidationError("choose accept, reject, replace, or undo".into()).into());
         }
         self.suggestions.resolve_checked(input).await
+    }
+}
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_decision_reports_what_its_line_shows_now() {
+        let suggestion: SpeakerSuggestion = serde_json::from_value(json!({
+            "id":"s", "recording_id":"r", "track_id":"t", "start_ms":0, "end_ms":8000,
+            "model":"m", "revision":"1",
+            "policy":{"minimum_score":0.8,"minimum_margin":0.1,"minimum_examples":1},
+            "decision":{"suggested_profile":"p","candidates":[],"reason":"meets_explicit_policy"},
+            "created_at":"2026-01-01T00:00:00Z",
+            "resolutions":[{"id":"d","suggestion_id":"s","action":"accept","profile_id":"p",
+                "segment_id":"line","correction_id":"c","created_at":"2026-01-01T00:00:00Z"}]
+        }))
+        .unwrap();
+        let mut detail: RecordingDetail = serde_json::from_value(json!({
+            "recording":{"id":"r","source_key":"k","source_kind":"meeting","source_title":"t",
+                "title_override":null,"created_at":"2026-01-01T00:00:00Z","duration_ms":null,
+                "status":"completed","metadata":{},"original":{}},
+            "tracks":[], "segments":[], "runs":[], "corrections":[], "attributions":[],
+            "unmapped_corrected_segments":[]
+        }))
+        .unwrap();
+        // The line it named is gone from the current transcript.
+        assert_eq!(
+            suggestion_outcome(&suggestion, &detail),
+            SuggestionOutcome::LineGone {
+                profile_id: "p".into()
+            }
+        );
+        let mut undone = suggestion.clone();
+        let mut last = undone.resolutions[0].clone();
+        last.action = "undo".into();
+        undone.resolutions.push(last);
+        detail.corrections.clear();
+        assert_eq!(
+            suggestion_outcome(&undone, &detail),
+            SuggestionOutcome::Open
+        );
+        let mut rejected = suggestion;
+        rejected.resolutions[0] = SuggestionResolution {
+            action: "reject".into(),
+            profile_id: None,
+            segment_id: None,
+            correction_id: None,
+            ..rejected.resolutions[0].clone()
+        };
+        assert_eq!(
+            suggestion_outcome(&rejected, &detail),
+            SuggestionOutcome::Rejected
+        );
     }
 }

@@ -401,6 +401,14 @@ fn from_settings_to_suggestion(floor: &'static str, reference_source: &str, expe
             .await
             .unwrap();
         store
+            .create_profile(&SpeakerProfile {
+                id: "sam".into(),
+                name: "Sam Fixture".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .await
+            .unwrap();
+        store
             .enroll(&VoiceExample {
                 id: "reference".into(),
                 profile_id: "alex".into(),
@@ -557,6 +565,185 @@ fn from_settings_to_suggestion(floor: &'static str, reference_source: &str, expe
     assert_eq!(
         (last.action.as_str(), last.profile_id.as_deref()),
         ("assign", Some("alex"))
+    );
+    assert_eq!(runtime.block_on(store.examples(None)).unwrap().len(), 1);
+    decision_lifecycle(
+        &cx,
+        &view,
+        &mut visual,
+        &runtime,
+        &store,
+        &meeting,
+        &segment,
+    );
+}
+
+/// Every decision from an already confirmed result, through the card and the
+/// review page, with transcript edits in between. Nothing here enrolls a voice.
+#[allow(clippy::too_many_arguments)]
+fn decision_lifecycle(
+    cx: &TestAppContext,
+    view: &Entity<Workbench>,
+    visual: &mut VisualTestContext,
+    runtime: &tokio::runtime::Runtime,
+    store: &SqliteStore,
+    meeting: &str,
+    segment: &str,
+) {
+    use jesinia_application::speakers::{CorrectSegmentInput, SuggestionOutcome as Outcome};
+    use jesinia_domain::corrections::{SpeakerOverride, resolve};
+    let speakers = cx.update(|cx| view.read(cx).speakers.clone());
+    let speaker = || {
+        let detail = runtime.block_on(store.detail(meeting)).unwrap().unwrap();
+        resolve(segment, &detail.corrections).speaker
+    };
+    let decisions = || {
+        runtime
+            .block_on(store.suggestions(Some(meeting)))
+            .unwrap()
+            .remove(0)
+            .resolutions
+            .len()
+    };
+    // Opens the meeting afresh and returns what its card says.
+    let reopen = |visual: &mut VisualTestContext| {
+        go(cx, view, Area::Library);
+        visual.update(|window, cx| {
+            view.update(cx, |view, cx| view.open(meeting.into(), window, cx));
+        });
+        settled(cx, view);
+        cx.update(|cx| view.read(cx).suggestion_summary.outcomes())
+    };
+    let review = |visual: &mut VisualTestContext| {
+        click(visual, "review-suggestion-0");
+        settled(cx, view);
+    };
+    let press = |visual: &mut VisualTestContext, button: &'static str| {
+        click(visual, button);
+        settled(cx, view);
+    };
+    let shown_outcome = || {
+        cx.update(|cx| {
+            view.read(cx)
+                .suggestion_review
+                .as_ref()
+                .map(|review| review.outcome.clone())
+        })
+    };
+    let applied = |id: &str, replaced, can_undo| Outcome::Applied {
+        profile_id: id.into(),
+        replaced,
+        can_undo,
+    };
+    let is = |id: &str| Some(SpeakerOverride::Profile(id.into()));
+
+    // Confirmed, and still so after reopening.
+    assert_eq!(shown_outcome(), Some(applied("alex", false, true)));
+    assert_eq!(reopen(visual), [applied("alex", false, true)]);
+
+    // A newer manual edit wins and has to be undone before the decision.
+    runtime
+        .block_on(speakers.correct(CorrectSegmentInput {
+            segment_id: segment.into(),
+            profile_id: None,
+            text: None,
+            action: "unknown".into(),
+        }))
+        .unwrap();
+    assert_eq!(
+        reopen(visual),
+        [Outcome::Changed {
+            profile_id: "alex".into(),
+            speaker: Some(SpeakerOverride::Unknown),
+            can_undo: false,
+        }]
+    );
+    review(visual);
+    assert!(!shown(visual, "undo-comparison"));
+    assert_eq!(speaker(), Some(SpeakerOverride::Unknown));
+
+    // With the assignment itself undone in the transcript, the decision can
+    // still be undone, and doing so edits nothing.
+    runtime.block_on(speakers.undo(segment)).unwrap();
+    assert_eq!(reopen(visual), [applied("alex", false, true)]);
+    runtime.block_on(speakers.undo(segment)).unwrap();
+    assert_eq!(
+        reopen(visual),
+        [Outcome::Changed {
+            profile_id: "alex".into(),
+            speaker: None,
+            can_undo: true,
+        }]
+    );
+    review(visual);
+    let edits = || {
+        let detail = runtime.block_on(store.detail(meeting)).unwrap().unwrap();
+        detail.corrections.len()
+    };
+    let before = edits();
+    press(visual, "undo-comparison");
+    assert_eq!(shown_outcome(), Some(Outcome::Open));
+    assert_eq!(edits(), before);
+
+    // Assign someone else, reopen, undo.
+    press(visual, "comparison-person-sam");
+    press(visual, "replace-comparison");
+    assert_eq!(speaker(), is("sam"));
+    assert_eq!(reopen(visual), [applied("sam", true, true)]);
+    review(visual);
+    press(visual, "undo-comparison");
+    assert_eq!(speaker(), None);
+    assert_eq!(reopen(visual), [Outcome::Open]);
+
+    // Reject, reopen, undo. The transcript is never touched.
+    review(visual);
+    let before = edits();
+    press(visual, "reject-comparison");
+    assert_eq!(reopen(visual), [Outcome::Rejected]);
+    review(visual);
+    press(visual, "undo-comparison");
+    assert_eq!(edits(), before);
+
+    // A decision against evidence that moved on is refused and reread.
+    runtime
+        .block_on(speakers.correct(CorrectSegmentInput {
+            segment_id: segment.into(),
+            profile_id: Some("sam".into()),
+            text: None,
+            action: "assign".into(),
+        }))
+        .unwrap();
+    let saved = decisions();
+    press(visual, "accept-comparison");
+    assert_eq!(decisions(), saved);
+    assert_eq!(speaker(), is("sam"));
+    assert!(!shown(visual, "accept-comparison"));
+    cx.update(|cx| assert!(view.read(cx).last_error.is_some()));
+    runtime.block_on(speakers.undo(segment)).unwrap();
+    reopen(visual);
+    review(visual);
+
+    // Saved, but the reread fails: the old decision must not stay on screen.
+    let saved = decisions();
+    cx.update(|cx| view.update(cx, |view, _| view.suggestion_summary.fail_next_reread()));
+    press(visual, "accept-comparison");
+    assert_eq!(decisions(), saved + 1);
+    assert_eq!(speaker(), is("alex"));
+    assert_eq!(shown_outcome(), None);
+    assert!(shown(visual, "review-unrefreshed"));
+    assert!(!shown(visual, "accept-comparison"));
+    press(visual, "back-to-recording-unread");
+    assert!(shown(visual, "suggestions-unrefreshed"));
+    assert!(!shown(visual, "review-suggestion-0"));
+    // Leaving and returning is not a refresh of the transcript.
+    go(cx, view, Area::Jobs);
+    go(cx, view, Area::Library);
+    assert!(shown(visual, "suggestions-unrefreshed"));
+    press(visual, "suggestions-unrefreshed-refresh");
+    assert!(!shown(visual, "suggestions-unrefreshed"));
+    assert_eq!(
+        cx.update(|cx| view.read(cx).suggestion_summary.outcomes()),
+        [applied("alex", false, true)]
     );
     assert_eq!(runtime.block_on(store.examples(None)).unwrap().len(), 1);
 }
