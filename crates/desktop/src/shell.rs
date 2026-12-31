@@ -76,6 +76,7 @@ impl Workbench {
             }
             Area::Capture => {
                 self.refresh_recent_meetings(cx);
+                self.recognition_outdated(cx);
                 if self
                     .audio_preferences
                     .meeting_audio_sources
@@ -87,6 +88,7 @@ impl Workbench {
             Area::Settings(SettingsTab::Recording) => {
                 self.refresh_recording_inputs(cx);
                 self.refresh_models(cx);
+                self.recognition_outdated(cx);
             }
             Area::Speakers => {
                 self.refresh_profiles(cx);

@@ -25,6 +25,7 @@ mod native_popup;
 mod performance;
 mod processing_activity;
 mod reader;
+mod recognition_view;
 mod recording_audio;
 mod recording_menu;
 mod retained_edits;
@@ -158,6 +159,8 @@ enum Update {
     AudioPreferencesSaved(Result<AudioPreferences, (String, Option<AudioPreferences>)>),
     /// Nothing was started: the saved settings differ from those on screen.
     RecordingSettingsChanged(Box<AudioPreferences>),
+    RecognitionStatus(Result<Box<jesinia_application::settings::MeetingRecognitionStatus>, String>),
+    RecognitionSaved(Result<AudioPreferences, (String, Option<AudioPreferences>)>),
     Captured(Result<SavedMeeting, String>, u64),
     MeetingReminderChanged(String),
     MeetingFinalized(Result<reader::Document, String>, Option<String>),
@@ -222,6 +225,7 @@ struct Workbench {
     meeting_plans: Vec<(Recording, jesinia_application::meeting::MeetingFinalization)>,
     audio_inspection: Arc<AudioInspectionService>,
     audio_settings: Arc<AudioSettingsService>,
+    recognition: recognition_view::View,
     dictation_listener: Arc<DictationListener>,
     startup_root: PathBuf,
     listener_preferences: jesinia_application::settings::ListenerStartupPreferences,
@@ -705,9 +709,11 @@ impl Workbench {
                                             Some(format!("Couldn’t save recording settings. {error}"));
                                     }
                                 }
+                                this.recognition_outdated(cx);
                             }
                             Update::RecordingSettingsChanged(latest) => {
                                 this.audio_preferences = *latest;
+                                this.recognition_outdated(cx);
                             }
                             Update::Captured(result, navigation) => {
                                 match result {
@@ -797,11 +803,20 @@ impl Workbench {
                             Update::Profiles(generation, profiles) => {
                                 this.receive_profiles(generation, profiles, cx)
                             }
-                            Update::Models(m) => this.model_list = m,
+                            Update::Models(m) => {
+                                this.model_list = m;
+                                this.recognition_outdated(cx);
+                            }
+                            Update::RecognitionStatus(result) => {
+                                this.receive_recognition_status(result, cx);
+                                return;
+                            }
+                            Update::RecognitionSaved(result) => this.receive_recognition_saved(result, cx),
                             Update::Dictations(receipts) => this.dictations = receipts,
                             Update::Preferences(selection, models) => {
                                 this.model_selection = Some(selection);
                                 this.model_list = models;
+                                this.recognition_outdated(cx);
                             }
                             Update::LoginChanged(snapshot, result) => {
                                 this.login_snapshot = Some(snapshot);
@@ -2206,6 +2221,13 @@ fn prepare_desktop(
         .with_background_assistance(assistance.clone(), assistance_events),
     );
     let audio_settings = Arc::new(AudioSettingsService::new(store.clone(), store.clone()));
+    let recognition = Arc::new(
+        jesinia_application::settings::MeetingRecognitionSettingsService::new(
+            store.clone(),
+            store.clone(),
+            models.clone(),
+        ),
+    );
     let audio_preferences = runtime.block_on(audio_settings.get())?;
     let shortcuts = runtime.block_on(settings.shortcuts())?;
     let dictation_state = Arc::new(Mutex::new(serde_json::json!({"state":"idle"})));
@@ -2465,6 +2487,7 @@ fn prepare_desktop(
                             meeting_plans: vec![],
                             audio_inspection,
                             audio_settings,
+                            recognition: recognition_view::View::new(recognition, window, cx),
                             dictation_listener,
                             startup_root: root,
                             listener_preferences,
@@ -2625,11 +2648,17 @@ fn prepare_desktop(
                             this.subscribe_conversation(cx);
                             this.subscribe_content_fields(cx);
                             this.subscribe_assistance_model(cx);
+                            this.subscribe_recognition_fields(cx);
+                            this.recognition_outdated(cx);
                             // Read-only checks, so the status menu is right
                             // before the Dictation page has been opened.
                             this.refresh_dictation_requirements(cx);
                             // System Settings and device changes happen elsewhere.
                             cx.observe_window_activation(window, |this, window, cx| {
+                                if window.is_window_active() {
+                                    // Model files change outside this window.
+                                    this.recognition_outdated(cx);
+                                }
                                 if window.is_window_active()
                                     && (this.dictation_needs_setup()
                                         || matches!(

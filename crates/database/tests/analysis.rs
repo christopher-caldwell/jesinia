@@ -2996,8 +2996,18 @@ async fn restart_preserves_an_unfinished_job_and_its_analysis() {
 fn recognition_settings(f: &Fixture) -> MeetingRecognitionSettingsService {
     MeetingRecognitionSettingsService::new(f.store.clone(), f.store.clone(), f.models.clone())
 }
-fn chosen() -> EnableMeetingRecognitionInput {
+async fn enable_shown(
+    settings: &MeetingRecognitionSettingsService,
+) -> Result<AudioPreferences, EnableMeetingRecognitionError> {
+    let input = chosen(settings).await;
+    settings.enable(input).await
+}
+/// The explicit values, confirmed against what is shown right now.
+async fn chosen(settings: &MeetingRecognitionSettingsService) -> EnableMeetingRecognitionInput {
+    let shown = settings.status().await.unwrap();
     EnableMeetingRecognitionInput {
+        shown_revision: shown.preferences.revision,
+        shown_model: shown.selected.model,
         policy: recognition().policy,
         single_candidate_minimum_score: Some(0.9),
     }
@@ -3022,7 +3032,7 @@ async fn recognition_opt_in_round_trips_and_pins_the_selected_model() {
     let f = Fixture::new(false, false).await;
     let before = analyzing_preferences(&f).await;
     let settings = recognition_settings(&f);
-    let saved = settings.enable(chosen()).await.unwrap();
+    let saved = settings.enable(chosen(&settings).await).await.unwrap();
     assert_eq!(saved.meeting_recognition, Some(recognition()));
     let restored = f.store.audio_preferences().await.unwrap();
     assert_eq!(json!(restored), json!(saved));
@@ -3059,7 +3069,11 @@ async fn refused_recognition_setup_saves_nothing() {
     let settings = recognition_settings(&f);
     // Speaker analysis is off in a fresh library.
     assert_eq!(
-        settings.enable(chosen()).await.unwrap_err().kind(),
+        settings
+            .enable(chosen(&settings).await)
+            .await
+            .unwrap_err()
+            .kind(),
         "conflict"
     );
     let before = json!(analyzing_preferences(&f).await);
@@ -3073,7 +3087,7 @@ async fn refused_recognition_setup_saves_nothing() {
         |i| i.single_candidate_minimum_score = Some(f64::INFINITY),
     ];
     for change in changes {
-        let mut input = chosen();
+        let mut input = chosen(&settings).await;
         change(&mut input);
         assert_eq!(
             settings.enable(input).await.unwrap_err().kind(),
@@ -3082,29 +3096,81 @@ async fn refused_recognition_setup_saves_nothing() {
     }
     f.models.missing.store(true, Ordering::SeqCst);
     assert_eq!(
-        settings.enable(chosen()).await.unwrap_err().kind(),
+        settings
+            .enable(chosen(&settings).await)
+            .await
+            .unwrap_err()
+            .kind(),
         "conflict"
     );
     f.models.missing.store(false, Ordering::SeqCst);
     *f.models.embedding.lock().unwrap() = Some("diari".into());
     assert_eq!(
-        settings.enable(chosen()).await.unwrap_err().kind(),
+        settings
+            .enable(chosen(&settings).await)
+            .await
+            .unwrap_err()
+            .kind(),
         "conflict"
     );
     // The stronger model needs two recordings.
     *f.models.embedding.lock().unwrap() = Some(REDIMNET2_B2.into());
-    let mut one = chosen();
+    let mut one = chosen(&settings).await;
     one.policy.minimum_examples = 1;
     assert_eq!(
         settings.enable(one).await.unwrap_err().kind(),
         "invalid_input"
     );
     assert_eq!(json!(f.store.audio_preferences().await.unwrap()), before);
-    let stronger = settings.enable(chosen()).await.unwrap();
+    let stronger = settings.enable(chosen(&settings).await).await.unwrap();
     assert_eq!(
         stronger.meeting_recognition.unwrap().scoring,
         ReferenceScoring::StrongestIndependent
     );
+}
+
+#[tokio::test]
+async fn recognition_enables_only_the_model_and_preferences_that_were_shown() {
+    let f = Fixture::new(false, false).await;
+    analyzing_preferences(&f).await;
+    let settings = recognition_settings(&f);
+    let status = settings.status().await.unwrap();
+    assert!(status.selected.ready);
+    assert_eq!(status.saved_ready, None);
+
+    // Another model was selected, or its revision moved, since it was shown.
+    let changes: [fn(&Models); 2] = [
+        |m| *m.embedding.lock().unwrap() = Some(REDIMNET2_B2.into()),
+        |m| *m.revision.lock().unwrap() = "r2".into(),
+    ];
+    for change in changes {
+        let input = chosen(&settings).await;
+        let original = f.models.revision.lock().unwrap().clone();
+        change(&f.models);
+        let before = f.store.audio_preferences().await.unwrap();
+        assert_eq!(settings.enable(input).await.unwrap_err().kind(), "conflict");
+        assert_eq!(f.store.audio_preferences().await.unwrap(), before);
+        *f.models.embedding.lock().unwrap() = None;
+        *f.models.revision.lock().unwrap() = original;
+    }
+    // Preferences saved since they were shown.
+    let input = chosen(&settings).await;
+    let audio = AudioSettingsService::new(f.store.clone(), f.store.clone());
+    audio.save(&audio.get().await.unwrap()).await.unwrap();
+    assert_eq!(settings.enable(input).await.unwrap_err().kind(), "conflict");
+
+    enable_shown(&settings).await.unwrap();
+    // Saved readiness follows the pinned model, not the selected one.
+    *f.models.embedding.lock().unwrap() = Some(REDIMNET2_B2.into());
+    assert_eq!(settings.status().await.unwrap().saved_ready, Some(true));
+    *f.models.revision.lock().unwrap() = "r2".into();
+    assert_eq!(settings.status().await.unwrap().saved_ready, Some(false));
+    f.models.missing.store(true, Ordering::SeqCst);
+    let status = settings.status().await.unwrap();
+    assert_eq!(status.saved_ready, Some(false));
+    assert!(!status.selected.ready);
+    // Turning it off needs no model.
+    assert_eq!(settings.disable().await.unwrap().meeting_recognition, None);
 }
 
 #[tokio::test]
@@ -3121,7 +3187,7 @@ async fn recognition_never_returns_after_speaker_analysis_is_turned_off() {
     assert!(json!(earlier).get("meeting_recognition").is_none());
 
     analyzing_preferences(&f).await;
-    let enabled = recognition_settings(&f).enable(chosen()).await.unwrap();
+    let enabled = enable_shown(&recognition_settings(&f)).await.unwrap();
     let audio = AudioSettingsService::new(f.store.clone(), f.store.clone());
     // Turning analysis off without discarding the setup is refused.
     let mut inconsistent = enabled.clone();
@@ -3146,7 +3212,7 @@ async fn stale_microphone_edit_cannot_restore_disabled_recognition() {
     let f = Fixture::new(false, false).await;
     analyzing_preferences(&f).await;
     let settings = recognition_settings(&f);
-    let mut stale = settings.enable(chosen()).await.unwrap();
+    let mut stale = settings.enable(chosen(&settings).await).await.unwrap();
     settings.disable().await.unwrap();
     stale.microphone_uid = Some("another-fixture-mic".into());
     let audio = AudioSettingsService::new(f.store.clone(), f.store.clone());
@@ -3215,12 +3281,13 @@ async fn changes_during_the_model_check_are_never_overwritten() {
         let f = Arc::new(Fixture::new(false, false).await);
         analyzing_preferences(&f).await;
         if disable_meanwhile {
-            recognition_settings(&f).enable(chosen()).await.unwrap();
+            enable_shown(&recognition_settings(&f)).await.unwrap();
         }
+        let input = chosen(&recognition_settings(&f)).await;
         f.models.stall.store(true, Ordering::SeqCst);
         let enabling = tokio::spawn({
             let f = f.clone();
-            async move { recognition_settings(&f).enable(chosen()).await }
+            async move { recognition_settings(&f).enable(input).await }
         });
         f.models.started.notified().await;
         let latest = if disable_meanwhile {
@@ -3244,7 +3311,7 @@ async fn disabling_applies_to_the_latest_preferences() {
     analyzing_preferences(&f).await;
     let settings = recognition_settings(&f);
     let audio = AudioSettingsService::new(f.store.clone(), f.store.clone());
-    let mut edit = settings.enable(chosen()).await.unwrap();
+    let mut edit = settings.enable(chosen(&settings).await).await.unwrap();
     edit.microphone_uid = Some("another".into());
     let (saved, disabled) = tokio::join!(audio.save(&edit), settings.disable());
     disabled.unwrap();

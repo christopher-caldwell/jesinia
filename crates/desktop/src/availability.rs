@@ -101,6 +101,12 @@ pub(super) enum Blocker {
     NoLabelTurns,
     UnaddedExclusion,
     InvalidExclusion,
+    RecognitionNeedsSpeakers,
+    CheckingVoiceModel,
+    VoiceModelCheckFailed,
+    VoiceModelNotReady,
+    IncompleteThresholds,
+    SavedVoiceModelUnavailable,
 }
 
 impl Blocker {
@@ -133,6 +139,14 @@ impl Blocker {
             Self::UnaddedExclusion => "A time is typed but not left out yet.",
             Self::InvalidExclusion => "The time to leave out isn’t complete.",
             Self::Quitting => "Jesinia is quitting.",
+            Self::RecognitionNeedsSpeakers => "Speakers aren’t identified after recording.",
+            Self::CheckingVoiceModel => "The voice model is being checked.",
+            Self::VoiceModelCheckFailed => "Jesinia couldn’t check the voice model.",
+            Self::VoiceModelNotReady => "The selected voice model isn’t downloaded and checked.",
+            Self::IncompleteThresholds => "The matching thresholds are incomplete or invalid.",
+            Self::SavedVoiceModelUnavailable => {
+                "The voice model saved for speaker name suggestions isn’t available."
+            }
             Self::InstallingUpdate => "An update is being installed.",
             Self::RecordingMeeting => "A meeting is being recorded.",
             Self::SavingMeeting => "The meeting recording is being saved.",
@@ -240,6 +254,16 @@ impl Blocker {
             Self::RecordingFolderCheckFailed => "Close and reopen Actions to try again.",
             Self::FinderUnavailable => "Use Copy Path to copy the recording directory.",
             Self::Quitting => "Wait for it to close, or cancel the quit prompt.",
+            Self::RecognitionNeedsSpeakers => {
+                "Choose Transcribe and identify speakers under After recording."
+            }
+            Self::CheckingVoiceModel => "Wait for the check to finish.",
+            Self::VoiceModelCheckFailed => "Use Check again.",
+            Self::VoiceModelNotReady => "Download or verify it under Local models.",
+            Self::IncompleteThresholds => "Fix the value described above the button.",
+            Self::SavedVoiceModelUnavailable => {
+                "Restore it under Local models, or turn suggestions off in Recording settings."
+            }
             Self::InstallingUpdate => "Wait for the update to finish.",
             Self::RecordingMeeting => "Stop and save the meeting first.",
             Self::SavingMeeting | Self::DictationStopping => "Wait for it to finish.",
@@ -517,7 +541,9 @@ impl Workbench {
         {
             return Some(Blocker::CheckingMicrophones);
         }
-        (!self.meeting_input_available()).then(|| self.missing_microphone())
+        (!self.meeting_input_available())
+            .then(|| self.missing_microphone())
+            .or_else(|| self.saved_recognition_blocker())
     }
 
     fn missing_microphone(&self) -> Blocker {
@@ -934,6 +960,12 @@ mod tests {
             NoLabelTurns,
             UnaddedExclusion,
             InvalidExclusion,
+            RecognitionNeedsSpeakers,
+            CheckingVoiceModel,
+            VoiceModelCheckFailed,
+            VoiceModelNotReady,
+            IncompleteThresholds,
+            SavedVoiceModelUnavailable,
         ] {
             assert!(blocker.reason().ends_with('.'), "{blocker:?}");
             assert!(blocker.remedy().ends_with('.'), "{blocker:?}");

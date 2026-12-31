@@ -20,6 +20,8 @@ mod people_checks;
 mod reader_benchmark;
 #[path = "reader_checks.rs"]
 mod reader_checks;
+#[path = "recognition_checks.rs"]
+mod recognition_checks;
 #[path = "selection_checks.rs"]
 mod selection_checks;
 #[path = "source_label_checks.rs"]

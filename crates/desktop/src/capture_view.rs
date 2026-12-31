@@ -237,6 +237,20 @@ impl Workbench {
                             ),
                     ),
             )
+            .when_some(
+                self.saved_recognition_blocker().filter(|_| !active),
+                |view, blocker| {
+                    view.child(
+                        div()
+                            .debug_selector(|| "record-recognition-blocked".into())
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(status_tag(blocker.reason(), WARNING))
+                            .child(supporting(blocker.remedy())),
+                    )
+                },
+            )
             .when(active, |view| view.child(self.current_recording(&health)))
             .when_some(
                 self.capture_setup.recording_error.as_ref(),
@@ -417,6 +431,7 @@ impl Workbench {
                 ]),
             ))
             .child(self.after_recording_section(cx))
+            .child(self.recognition_settings(cx))
             .child(self.meeting_model_section(cx))
             .when(self.capture_setup.saving, |view| {
                 view.child(status_tag("Saving recording settings…", ACCENT))
