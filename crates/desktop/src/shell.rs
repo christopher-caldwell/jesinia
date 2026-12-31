@@ -743,13 +743,18 @@ impl Workbench {
         }
         let row = self.reader_list.logical_scroll_top().item_ix;
         let anchor = self.reader_anchor();
+        let paragraph_row = self.paragraph_list.logical_scroll_top().item_ix;
+        let paragraph_anchor = self.paragraph_anchor();
         self.reader_matches = d.matching(&self.transcript_query);
+        self.paragraph_matches = d.matching_paragraphs(&self.transcript_query);
         self.source_label.detail_changed(&d);
         self.voice_samples.detail_changed(&d);
         self.source_label_history.detail_changed(&d);
         self.detail = Some(d);
         self.reset_reader_rows(false);
         self.restore_reader_anchor(anchor, row);
+        self.reset_paragraph_rows(false);
+        self.restore_paragraph_anchor(paragraph_anchor, paragraph_row);
     }
     pub(super) fn subscribe_search(&mut self, cx: &mut Context<Self>) {
         cx.subscribe(&self.dictation_search, |this, _, event, cx| {

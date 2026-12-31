@@ -173,7 +173,12 @@ impl Workbench {
     }
 
     fn reveal_segment(&mut self, segment: String, cx: &mut Context<Self>) {
-        if self.reader_row(&segment).is_none() {
+        let row = if self.showing_reading() {
+            self.paragraph_row_for_segment(&segment)
+        } else {
+            self.reader_row(&segment)
+        };
+        if row.is_none() {
             // The search hides the line, so it goes.
             self.transcript_query.clear();
             let _ = cx.update_window(self.main_window, |_, window, cx| {
@@ -182,11 +187,23 @@ impl Workbench {
             });
             self.refresh_reader_matches();
         }
-        if let Some(row) = self.reader_row(&segment) {
-            self.reader_list.scroll_to(ListOffset {
-                item_ix: row,
-                offset_in_item: px(0.),
-            });
+        let row = if self.showing_reading() {
+            self.paragraph_row_for_segment(&segment)
+        } else {
+            self.reader_row(&segment)
+        };
+        if let Some(row) = row {
+            if self.showing_reading() {
+                self.paragraph_list.scroll_to(ListOffset {
+                    item_ix: row,
+                    offset_in_item: px(0.),
+                });
+            } else {
+                self.reader_list.scroll_to(ListOffset {
+                    item_ix: row,
+                    offset_in_item: px(0.),
+                });
+            }
             self.revealed_segment = Some(segment);
         }
         cx.notify();

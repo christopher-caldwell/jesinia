@@ -57,10 +57,12 @@ impl Workbench {
             cx.notify();
         })
         .detach();
-        let owner = cx.entity().downgrade();
-        self.reader_list.set_scroll_handler(move |_, _, cx| {
-            let _ = owner.update(cx, |this, cx| this.suspend_playback_follow(cx));
-        });
+        for list in [&self.reader_list, &self.paragraph_list] {
+            let owner = cx.entity().downgrade();
+            list.set_scroll_handler(move |_, _, cx| {
+                let _ = owner.update(cx, |this, cx| this.suspend_playback_follow(cx));
+            });
+        }
     }
 
     pub(super) fn suspend_playback_follow(&mut self, cx: &mut Context<Self>) {
@@ -178,7 +180,7 @@ impl Workbench {
         if !self.conversation.follow
             || !self.reader_visible()
             || self.recording_tab != library::RecordingTab::Transcript
-            || self.editing_segment.is_some()
+            || (!self.showing_reading() && self.editing_segment.is_some())
             || self.transcript_review.retained.is_open()
         {
             return;
@@ -186,6 +188,10 @@ impl Workbench {
         let Some(index) = self.conversation.active_row else {
             return;
         };
+        if self.showing_reading() {
+            self.reveal_playing_paragraph(index);
+            return;
+        }
         let Ok(found) = self.reader_matches.binary_search(&index) else {
             return;
         };
