@@ -308,6 +308,7 @@ impl Workbench {
                 attributions: vec![],
                 word_attributions: vec![],
                 unmapped_corrected_segments: vec![],
+                transcript_revision: 0,
             };
             self.editing_segment = None;
             self.assistance.change_recording();

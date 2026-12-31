@@ -1280,6 +1280,7 @@ async fn execute(
         models.clone(),
         store.clone(),
         recording_work.clone(),
+        Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
     ));
     let settings = Arc::new(SettingsService::new(
         store.clone(),

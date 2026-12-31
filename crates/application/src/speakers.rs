@@ -1,4 +1,5 @@
 use super::*;
+use crate::audio_locations::{AudioFileIdentity, AudioFileIdentityReader};
 use crate::processing::{EmbeddingRequest, VoiceEmbeddings};
 use crate::recording_work::{RecordingWorkAdmission, RecordingWorkError, RecordingWorkOwnership};
 mod enrollment;
@@ -114,19 +115,28 @@ pub struct SpeakerService {
     library: Arc<dyn LibraryQueries>,
     engine: Arc<dyn VoiceEmbeddings>,
     models: Arc<dyn LocalModels>,
-    enrollment: Arc<dyn RecordingEnrollmentStore>,
+    enrollment: Arc<dyn enrollment::EnrollmentWriter>,
+    source_files: Arc<dyn AudioFileIdentityReader>,
     admission: RecordingWorkAdmission,
 }
 impl SpeakerService {
-    pub fn new(
+    // Entry composes every port explicitly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new<E>(
         queries: Arc<dyn SpeakerQueries>,
         writes: Arc<dyn SpeakerWrites>,
         library: Arc<dyn LibraryQueries>,
         engine: Arc<dyn VoiceEmbeddings>,
         models: Arc<dyn LocalModels>,
-        enrollment: Arc<dyn RecordingEnrollmentStore>,
+        enrollment: Arc<E>,
         ownership: Arc<dyn RecordingWorkOwnership>,
-    ) -> Self {
+        source_files: Arc<dyn AudioFileIdentityReader>,
+    ) -> Self
+    where
+        E: enrollment::EnrollmentTransactions
+            + enrollment::RecordingEnrollmentStore<E::Unit>
+            + 'static,
+    {
         let admission = RecordingWorkAdmission::new(ownership, enrollment.clone());
         Self {
             queries,
@@ -135,6 +145,7 @@ impl SpeakerService {
             engine,
             models,
             enrollment,
+            source_files,
             admission,
         }
     }
@@ -422,7 +433,9 @@ impl SpeakerService {
             let Some(offset) = track.meeting_offset_ms() else {
                 continue;
             };
-            let intervals = &speaker_run.intervals;
+            let Some(intervals) = speaker_run.teaching_intervals(track) else {
+                continue;
+            };
             for (ordinal, i) in intervals.iter().enumerate() {
                 if i.end_ms - i.start_ms < 4000 {
                     continue;
@@ -432,9 +445,10 @@ impl SpeakerService {
                 }) {
                     continue;
                 }
+                // The interval was checked against the source timeline above.
                 let start = i.start_ms - offset + 500;
-                let end = (i.end_ms - offset - 500).min(start + 20_000);
-                if start < 0 || end - start < 3000 {
+                let end = (i.end_ms - offset - 500).min(start.saturating_add(20_000));
+                if end - start < 3000 {
                     continue;
                 }
                 let candidate = EnrollmentCandidate {

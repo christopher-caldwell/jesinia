@@ -1,0 +1,50 @@
+# Teaching from a transcript turn
+
+Teaching requires an explicit person assignment and confirmation that the person
+speaks alone. A source can be reviewed without speaker detection or with bounded
+detection. Known multi-voice evidence blocks teaching. Automatic enrollment
+candidates require full-source evidence. Invalid, unreadable or wrong-track
+speaker intervals block teaching and candidate generation for their source.
+The reader retains its fallback for unreadable run payloads.
+
+A review binds the Current transcript revision and segment, correction history,
+track and source interval, and the selected Current-compatible speaker run.
+Restoring an earlier selection or assignment still advances the transcript
+revision and requires a fresh review. A new qualifying speaker run also requires
+a fresh review, even when it reports the same voice.
+
+Before embedding, the service checks the source file against its retained
+fingerprint and metadata where available. The embedding runs outside the SQLite
+transaction. At save time, the application checks the same review on the
+connection holding `BEGIN IMMEDIATE`, compares the file's fingerprint again,
+and inserts the verified example before releasing the writer. Repeating a valid
+teach returns the already saved example when its identity matches.
+
+The SQLite transaction protects retained evidence. The recording work lease
+coordinates Jesinia operations. Filesystem fingerprinting detects missing files
+and differing bytes at the checks. An external editor can still change a file
+between reads. Without retained fingerprint metadata, there is no byte identity
+from the original review to compare against before embedding. The final streamed
+fingerprint holds the database writer and adds time proportional to source size.
+The fixtures do not measure that cost on long recordings.
+
+## Verification
+
+The synthetic SQLite race fixture pauses the worker during embedding or before
+writer acquisition. It changes and restores an assignment, changes and restores
+Current membership, publishes replacement speaker evidence or overlap, changes
+segment timing, replaces audio bytes, or removes the source file. It checks that
+each rejected teach leaves the example table empty, and that an unchanged review
+saves one verified example. The persistence tests also exercise fresh review
+after changed speaker evidence and reject malformed and wrong-track intervals.
+
+Run the race fixture from the worktree with the pinned toolchain.
+
+```sh
+scripts/cargo test --offline -p jesinia-database --test content_preview enrollment_admission -- --test-threads=2
+```
+
+The final synthetic run passed 5 enrollment admission tests, 117 focused
+application and database tests, 34 CLI tests with a simulated native bridge,
+and 58 desktop tests with 2 ignored. Offline SQLx metadata, scoped Clippy with
+warnings denied, formatting, and the staged diff check passed.

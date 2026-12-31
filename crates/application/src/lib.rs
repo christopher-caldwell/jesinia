@@ -97,6 +97,10 @@ pub struct RecordingDetail {
     #[serde(default)]
     pub word_attributions: Vec<jesinia_domain::word_timing::WordAttribution>,
     pub unmapped_corrected_segments: Vec<String>,
+    /// Advances whenever Current membership or a correction changes, including
+    /// a change that restores an earlier state.
+    #[serde(default, skip_serializing)]
+    pub transcript_revision: i64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Discovery {
@@ -287,7 +291,24 @@ pub(crate) struct SpeakerRun<'a> {
     pub run: &'a ProcessingRun,
     /// False for a bounded run, which may be shown but never counts as full.
     pub full: bool,
-    pub intervals: Vec<SpeakerInterval>,
+    intervals: Option<Vec<SpeakerInterval>>,
+}
+impl SpeakerRun<'_> {
+    /// Evidence used for teaching must describe this exact source timeline.
+    pub(crate) fn teaching_intervals(&self, track: &AudioTrack) -> Option<&[SpeakerInterval]> {
+        let intervals = self.intervals.as_deref()?;
+        let offset = track.meeting_offset_ms()?;
+        let within_source = intervals.iter().all(|interval| {
+            interval.validate().is_ok()
+                && interval.track_id.as_deref() == Some(track.id.as_str())
+                && interval.start_ms >= offset
+                && interval
+                    .end_ms
+                    .checked_sub(offset)
+                    .is_some_and(|end| track.duration_ms.is_none_or(|duration| end <= duration))
+        });
+        within_source.then_some(intervals)
+    }
 }
 /// The one run selection shared by displayed attribution and enrollment
 /// candidates, keyed by source. Completed runs are read in recorded order; a run
@@ -297,6 +318,14 @@ pub(crate) struct SpeakerRun<'a> {
 pub(crate) fn current_speaker_runs<'a>(
     d: &'a RecordingDetail,
     only: Option<&[String]>,
+) -> std::collections::BTreeMap<String, SpeakerRun<'a>> {
+    speaker_runs(d, only, false)
+}
+
+fn speaker_runs<'a>(
+    d: &'a RecordingDetail,
+    only: Option<&[String]>,
+    skip_unreadable: bool,
 ) -> std::collections::BTreeMap<String, SpeakerRun<'a>> {
     let mut latest = std::collections::BTreeMap::<String, SpeakerRun<'a>>::new();
     for run in d.runs.iter().filter(|r| {
@@ -324,7 +353,8 @@ pub(crate) fn current_speaker_runs<'a>(
         {
             continue;
         }
-        if let Ok(intervals) = serde_json::from_value(run.result["intervals"].clone()) {
+        let intervals = serde_json::from_value(run.result["intervals"].clone()).ok();
+        if !skip_unreadable || intervals.is_some() {
             latest.insert(
                 track,
                 SpeakerRun {
@@ -339,7 +369,8 @@ pub(crate) fn current_speaker_runs<'a>(
 }
 /// Choose intervals from completed runs, given in the order they were recorded.
 pub fn select_speaker_intervals(d: &RecordingDetail) -> SpeakerIntervalSelection {
-    let latest = current_speaker_runs(d, None);
+    // The reader keeps its existing fallback when a newer payload is unreadable.
+    let latest = speaker_runs(d, None, true);
     let analyzed_tracks = latest
         .iter()
         .filter(|(_, selected)| selected.full)
@@ -347,7 +378,8 @@ pub fn select_speaker_intervals(d: &RecordingDetail) -> SpeakerIntervalSelection
         .collect::<std::collections::BTreeSet<_>>();
     let intervals = latest
         .into_values()
-        .flat_map(|selected| selected.intervals)
+        .filter_map(|selected| selected.intervals)
+        .flatten()
         .collect::<Vec<_>>();
     SpeakerIntervalSelection {
         intervals,

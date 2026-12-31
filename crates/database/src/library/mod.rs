@@ -99,61 +99,75 @@ impl LibraryQueries for SqliteStore {
     }
     async fn detail(&self, id: &str) -> Result<Option<RecordingDetail>, PersistenceError> {
         let mut tx = self.pool.begin().await.map_err(PersistenceError::new)?;
-        let Some(recording) = sqlx::query_file_as!(RecordingRow, "src/library/get.sql", id)
+        let detail = retained_detail(&mut tx, id).await?;
+        tx.commit().await.map_err(PersistenceError::new)?;
+        Ok(detail)
+    }
+}
+
+/// Read one recording's retained records on the caller's transaction.
+pub(crate) async fn retained_detail(
+    tx: &mut SqliteConnection,
+    id: &str,
+) -> Result<Option<RecordingDetail>, PersistenceError> {
+    let Some(recording) = sqlx::query_file_as!(RecordingRow, "src/library/get.sql", id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(PersistenceError::new)?
+    else {
+        return Ok(None);
+    };
+    let tracks = sqlx::query_file!("src/library/tracks.sql", id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(PersistenceError::new)?
+        .iter()
+        .map(|r| decode(&r.data))
+        .collect::<Result<_, _>>()?;
+    let mut segments = selected_segments(&mut *tx, id, "current").await?;
+    // Keep untimed rows last without making SQLite sort full JSON payloads.
+    segments.sort_unstable_by(|a, b| {
+        (a.start_ms.is_none(), a.start_ms, a.ordinal, &a.id).cmp(&(
+            b.start_ms.is_none(),
+            b.start_ms,
+            b.ordinal,
+            &b.id,
+        ))
+    });
+    let runs = sqlx::query_file!("src/runs/list.sql", id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(PersistenceError::new)?
+        .iter()
+        .map(|r| decode(&r.data))
+        .collect::<Result<_, _>>()?;
+    let corrections = sqlx::query_file!("src/library/corrections.sql", id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(PersistenceError::new)?
+        .iter()
+        .map(|r| {
+            let mut c: Correction = decode(&r.data)?;
+            c.profile_id = r.profile_id.clone();
+            Ok(c)
+        })
+        .collect::<Result<_, PersistenceError>>()?;
+    let detail = RecordingDetail {
+        recording: recording.domain()?,
+        tracks,
+        segments,
+        runs,
+        corrections,
+        attributions: vec![],
+        word_attributions: vec![],
+        unmapped_corrected_segments: vec![],
+        transcript_revision: sqlx::query_file_scalar!("src/library/transcript_revision.sql", id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(PersistenceError::new)?
-        else {
-            return Ok(None);
-        };
-        let tracks = sqlx::query_file!("src/library/tracks.sql", id)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(PersistenceError::new)?
-            .iter()
-            .map(|r| decode(&r.data))
-            .collect::<Result<_, _>>()?;
-        let mut segments = selected_segments(&mut tx, id, "current").await?;
-        // Keep untimed rows last without making SQLite sort full JSON payloads.
-        segments.sort_unstable_by(|a, b| {
-            (a.start_ms.is_none(), a.start_ms, a.ordinal, &a.id).cmp(&(
-                b.start_ms.is_none(),
-                b.start_ms,
-                b.ordinal,
-                &b.id,
-            ))
-        });
-        let runs = sqlx::query_file!("src/runs/list.sql", id)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(PersistenceError::new)?
-            .iter()
-            .map(|r| decode(&r.data))
-            .collect::<Result<_, _>>()?;
-        let corrections = sqlx::query_file!("src/library/corrections.sql", id)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(PersistenceError::new)?
-            .iter()
-            .map(|r| {
-                let mut c: Correction = decode(&r.data)?;
-                c.profile_id = r.profile_id.clone();
-                Ok(c)
-            })
-            .collect::<Result<_, PersistenceError>>()?;
-        let detail = RecordingDetail {
-            recording: recording.domain()?,
-            tracks,
-            segments,
-            runs,
-            corrections,
-            attributions: vec![],
-            word_attributions: vec![],
-            unmapped_corrected_segments: vec![],
-        };
-        tx.commit().await.map_err(PersistenceError::new)?;
-        Ok(Some(detail))
-    }
+            .unwrap_or_default(),
+    };
+    Ok(Some(detail))
 }
 
 async fn selected_segments(

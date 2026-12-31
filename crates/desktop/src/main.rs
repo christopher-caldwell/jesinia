@@ -1921,6 +1921,7 @@ fn prepare_desktop(
         models.clone(),
         store.clone(),
         recording_work.clone(),
+        Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
     ));
     let ownership = Arc::new(
         jesinia_infrastructure::jobs::FileProcessingOwnership::for_database(

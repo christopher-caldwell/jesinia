@@ -295,6 +295,9 @@ async fn teaching_from_a_current_assigned_turn_requires_exact_reviewed_audio() {
     let (tmp, store) = database().await;
     let mut fixture = bundle();
     fixture.tracks[0].available = true;
+    let audio = tmp.path().join("synthetic.audio");
+    std::fs::write(&audio, b"synthetic owned audio").unwrap();
+    fixture.tracks[0].path = audio.to_string_lossy().into_owned();
     fixture.segments[0].track_id = Some("track".into());
     fixture.segments[0].start_ms = Some(4000);
     fixture.segments[0].end_ms = Some(8400);
@@ -312,6 +315,7 @@ async fn teaching_from_a_current_assigned_turn_requires_exact_reviewed_audio() {
                 &tmp.path().join("test.db"),
             ),
         ),
+        Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
     );
     let person = service.create("Public fixture").await.unwrap();
     let mut detail = store.detail("r").await.unwrap().unwrap();
@@ -321,10 +325,9 @@ async fn teaching_from_a_current_assigned_turn_requires_exact_reviewed_audio() {
         (clip.interval.start_ms, clip.interval.duration_ms),
         (1200, 4400)
     );
-    detail.attributions = reconciliation::reconcile(&detail.segments, &[]);
-    detail.attributions[0].overlapping_speech = true;
-    assert!(detail.reviewed_voice_clip(segment).is_err());
-    detail.attributions[0].overlapping_speech = false;
+    let mut inconsistent = segment.clone();
+    inconsistent.evidence["local_start_ms"] = json!(0);
+    assert!(detail.reviewed_voice_clip(&inconsistent).is_err());
     detail.tracks[0].duration_ms = Some(5500);
     assert!(detail.reviewed_voice_clip(segment).is_err());
     let mut input = TeachSpeakerTurnInput {
@@ -350,6 +353,12 @@ async fn teaching_from_a_current_assigned_turn_requires_exact_reviewed_audio() {
         .await
         .unwrap();
     assert!(service.examples(Some(&person.id)).await.unwrap().is_empty());
+    assert!(matches!(
+        service.teach_turn(input.clone()).await,
+        Err(TeachSpeakerTurnError::Conflict(_))
+    ));
+    let assigned = store.detail("r").await.unwrap().unwrap();
+    input.clip = assigned.reviewed_voice_clip(&assigned.segments[0]).unwrap();
     input.confirmed = false;
     assert!(matches!(
         service.teach_turn(input.clone()).await,
@@ -386,6 +395,9 @@ async fn teaching_and_candidates_judge_the_same_run_the_reader_shows() {
     let (tmp, store) = database().await;
     let mut fixture = bundle();
     fixture.tracks[0].available = true;
+    let audio = tmp.path().join("synthetic.audio");
+    std::fs::write(&audio, b"synthetic owned audio").unwrap();
+    fixture.tracks[0].path = audio.to_string_lossy().into_owned();
     fixture.segments[0].track_id = Some("track".into());
     fixture.segments[0].start_ms = Some(4000);
     fixture.segments[0].end_ms = Some(8400);
@@ -403,15 +415,20 @@ async fn teaching_and_candidates_judge_the_same_run_the_reader_shows() {
                 &tmp.path().join("test.db"),
             ),
         ),
+        Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
     );
     let library = LibraryService::new(store.clone(), store.clone(), Arc::new(NoRecordingSource));
-    let diarize = async |id: &str, request: serde_json::Value, speakers: &[&str]| {
-        let intervals = speakers
-            .iter()
-            .map(|speaker| {
-                json!({"start_ms":3000,"end_ms":10000,"speaker":speaker,"track_id":"track"})
-            })
-            .collect::<Vec<_>>();
+    let intervals_for = |speakers: &[&str]| {
+        json!(
+            speakers
+                .iter()
+                .map(|speaker| {
+                    json!({"start_ms":3000,"end_ms":10000,"speaker":speaker,"track_id":"track"})
+                })
+                .collect::<Vec<_>>()
+        )
+    };
+    let diarize = async |id: &str, request: serde_json::Value, intervals: serde_json::Value| {
         let mut run = ProcessingRun {
             id: id.into(),
             recording_id: "r".into(),
@@ -442,7 +459,12 @@ async fn teaching_and_candidates_judge_the_same_run_the_reader_shows() {
         .unwrap();
 
     // Bounded analysis is shown but offers no candidate to teach from.
-    diarize("bounded", json!({"start_ms":0,"duration_ms":10000}), &["a"]).await;
+    diarize(
+        "bounded",
+        json!({"start_ms":0,"duration_ms":10000}),
+        intervals_for(&["a"]),
+    )
+    .await;
     assert!(service.candidates("r").await.unwrap().is_empty());
     let shown = library.show("r").await.unwrap();
     assert_eq!(shown.attributions[0].anonymous_speakers, ["a"]);
@@ -454,7 +476,7 @@ async fn teaching_and_candidates_judge_the_same_run_the_reader_shows() {
     };
 
     // Overlap published after the clip was reviewed blocks teaching it.
-    diarize("overlap", json!({}), &["a", "b"]).await;
+    diarize("overlap", json!({}), intervals_for(&["a", "b"])).await;
     let shown = library.show("r").await.unwrap();
     assert!(shown.reviewed_voice_clip(&shown.segments[0]).is_err());
     assert!(matches!(
@@ -464,11 +486,53 @@ async fn teaching_and_candidates_judge_the_same_run_the_reader_shows() {
     assert!(service.examples(Some(&person.id)).await.unwrap().is_empty());
 
     // A newer bounded run cannot hide the full-source overlap.
-    diarize("narrow", json!({"start_ms":0,"duration_ms":10000}), &["a"]).await;
+    diarize(
+        "narrow",
+        json!({"start_ms":0,"duration_ms":10000}),
+        intervals_for(&["a"]),
+    )
+    .await;
     assert!(service.teach_turn(input.clone()).await.is_err());
 
-    diarize("full", json!({}), &["a"]).await;
+    diarize("full", json!({}), intervals_for(&["a"])).await;
     assert_eq!(service.candidates("r").await.unwrap()[0].run_id, "full");
+    // The evidence changed, so the review made before it is not reusable.
+    assert!(matches!(
+        service.teach_turn(input).await,
+        Err(TeachSpeakerTurnError::Conflict(_))
+    ));
+    assert!(service.examples(Some(&person.id)).await.unwrap().is_empty());
+    let shown = library.show("r").await.unwrap();
+    let input = TeachSpeakerTurnInput {
+        segment_id: "segment".into(),
+        profile_id: person.id.clone(),
+        clip: shown.reviewed_voice_clip(&shown.segments[0]).unwrap(),
+        confirmed: true,
+    };
+    for (id, invalid) in [
+        ("malformed", json!({"unexpected": true})),
+        (
+            "invalid-timing",
+            json!([{"start_ms":5000,"end_ms":4000,"speaker":"a","track_id":"track"}]),
+        ),
+        (
+            "wrong-track",
+            json!([{"start_ms":3000,"end_ms":10000,"speaker":"b","track_id":"other"}]),
+        ),
+    ] {
+        diarize(id, json!({}), invalid).await;
+        let shown = library.show("r").await.unwrap();
+        assert!(shown.reviewed_voice_clip(&shown.segments[0]).is_err());
+        assert!(service.candidates("r").await.unwrap().is_empty());
+        assert!(service.teach_turn(input.clone()).await.is_err());
+        assert!(service.examples(None).await.unwrap().is_empty());
+    }
+    diarize("repaired", json!({}), intervals_for(&["a"])).await;
+    let shown = library.show("r").await.unwrap();
+    let input = TeachSpeakerTurnInput {
+        clip: shown.reviewed_voice_clip(&shown.segments[0]).unwrap(),
+        ..input
+    };
     service.teach_turn(input).await.unwrap();
     assert_eq!(service.examples(Some(&person.id)).await.unwrap().len(), 1);
 }
@@ -597,6 +661,7 @@ async fn suggestion_resolution_is_durable_atomic_and_never_enrolls_predictions()
                 &tmp.path().join("test.db"),
             ),
         ),
+        Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
     );
     let s = service
         .suggest(SuggestSpeakerInput {
@@ -3142,6 +3207,7 @@ async fn regression_bounded_diarization_must_not_replace_full_attribution() {
                 &tmp.path().join("test.db"),
             ),
         ),
+        Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
     );
     let candidates = speakers.candidates("r").await.unwrap();
     assert!(!candidates.is_empty());

@@ -1,7 +1,8 @@
 use super::*;
 use async_trait::async_trait;
 use jesinia_application::speakers::{
-    SpeakerQueries, SpeakerSuggestion, SpeakerWrites, SuggestionResolution,
+    EnrollmentTransactions, EnrollmentUnit, RecordingEnrollmentStore, SpeakerQueries,
+    SpeakerSuggestion, SpeakerWrites, SuggestionResolution,
 };
 #[async_trait]
 impl SpeakerQueries for SqliteStore {
@@ -163,7 +164,7 @@ impl SpeakerWrites for SqliteStore {
     }
     async fn enroll(&self, e: &VoiceExample) -> Result<(), PersistenceError> {
         let mut db = self.pool.acquire().await.map_err(PersistenceError::new)?;
-        insert_example(&mut db, e).await
+        insert_example(&mut db, e).await.map(|_| ())
     }
     async fn remove_example(&self, id: &str) -> Result<bool, PersistenceError> {
         Ok(sqlx::query_file!("src/speakers/remove_example.sql", id)
@@ -214,8 +215,38 @@ impl SqliteStore {
     }
 }
 
+pub struct SqliteEnrollmentUnit {
+    transaction: sqlx::Transaction<'static, sqlx::Sqlite>,
+}
+
 #[async_trait]
-impl jesinia_application::speakers::RecordingEnrollmentStore for SqliteStore {
+impl EnrollmentUnit for SqliteEnrollmentUnit {
+    async fn commit(self) -> Result<(), PersistenceError> {
+        self.transaction
+            .commit()
+            .await
+            .map_err(PersistenceError::new)
+    }
+}
+
+#[async_trait]
+impl EnrollmentTransactions for SqliteStore {
+    type Unit = SqliteEnrollmentUnit;
+
+    async fn begin_enrollment(&self) -> Result<Self::Unit, PersistenceError> {
+        // Take the writer before the first read so nothing read here can change.
+        Ok(SqliteEnrollmentUnit {
+            transaction: self
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(PersistenceError::new)?,
+        })
+    }
+}
+
+#[async_trait]
+impl RecordingEnrollmentStore<SqliteEnrollmentUnit> for SqliteStore {
     async fn enrollment_track(
         &self,
         recording_id: &str,
@@ -225,32 +256,36 @@ impl jesinia_application::speakers::RecordingEnrollmentStore for SqliteStore {
         enrollment_track(&mut db, recording_id, track_id).await
     }
 
-    async fn save_recording_example(
+    async fn held_track(
         &self,
+        unit: &mut SqliteEnrollmentUnit,
+        recording_id: &str,
+        track_id: &str,
+    ) -> Result<Option<AudioTrack>, PersistenceError> {
+        enrollment_track(&mut unit.transaction, recording_id, track_id).await
+    }
+
+    async fn held_detail(
+        &self,
+        unit: &mut SqliteEnrollmentUnit,
+        recording_id: &str,
+    ) -> Result<Option<RecordingDetail>, PersistenceError> {
+        crate::library::retained_detail(&mut unit.transaction, recording_id).await
+    }
+
+    async fn insert_recording_example(
+        &self,
+        unit: &mut SqliteEnrollmentUnit,
         example: &VoiceExample,
-        expected_track: &AudioTrack,
-    ) -> Result<bool, PersistenceError> {
-        if expected_track.id != example.track_id
-            || expected_track.recording_id != example.recording_id
-        {
-            return Ok(false);
+    ) -> Result<VoiceExample, PersistenceError> {
+        if insert_example(&mut unit.transaction, example).await? {
+            return Ok(example.clone());
         }
-        // Hold the writer only for the exact locator comparison and insert.
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
+        let data = sqlx::query_file_scalar!("src/speakers/example_by_id.sql", example.id)
+            .fetch_one(&mut *unit.transaction)
             .await
             .map_err(PersistenceError::new)?;
-        if enrollment_track(&mut tx, &example.recording_id, &example.track_id)
-            .await?
-            .as_ref()
-            != Some(expected_track)
-        {
-            return Ok(false);
-        }
-        insert_example(&mut tx, example).await?;
-        tx.commit().await.map_err(PersistenceError::new)?;
-        Ok(true)
+        decode(&data)
     }
 }
 
@@ -270,9 +305,9 @@ async fn enrollment_track(
 async fn insert_example(
     db: &mut sqlx::SqliteConnection,
     example: &VoiceExample,
-) -> Result<(), PersistenceError> {
+) -> Result<bool, PersistenceError> {
     let data = encode(example)?;
-    sqlx::query_file!(
+    let result = sqlx::query_file!(
         "src/speakers/enroll.sql",
         example.id,
         example.profile_id,
@@ -281,5 +316,5 @@ async fn insert_example(
     .execute(db)
     .await
     .map_err(PersistenceError::new)?;
-    Ok(())
+    Ok(result.rows_affected() == 1)
 }
