@@ -1618,3 +1618,9 @@ Backend only; see [teaching integrity](teaching-integrity.md). Schema 29. Synthe
 Application only: a read-only pass with no screen, command or saved history. The rules are described under [comparing one recording again](speaker-recognition.md#comparing-one-recording-again).
 
 Eight integration tests with SQLite and synthetic vectors passed. They cover a first meeting with another voice mid-call, two sources with an offset, a second pass after a new verified clip, cancellation, evidence changing during a pass, mislabeled model output and a damaged second source. The adapter now takes its reported vector space and revision from the same Domain rule the pass checks against. Workspace Clippy and formatting passed. No real model or recording was used.
+
+## Rematch history, service slice (speaker review item 9, December 31, 2026)
+
+Backend only: migration 0031, the checked save and load, with no screen, command or decision writes. Migration 0030 stores the Me designation.
+
+Seventeen focused integration tests passed with both migrations present. Synthetic SQLite fixtures covered repeated passes, reopening, retries, stale and failed saves, profile removal, transcript and recording deletion, and upgrades. Workspace Clippy and formatting passed. No personal recording or real model was used.

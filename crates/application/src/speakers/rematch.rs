@@ -21,7 +21,8 @@ pub struct RematchInput {
     pub cancel: Arc<AtomicBool>,
 }
 /// Why a Current segment was not compared.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RematchSkip {
     /// A person, Unknown or a group was already chosen for this speech.
     HumanDecision,
@@ -50,8 +51,8 @@ pub enum RematchSkip {
     SourceChanged,
     EmbeddingFailed,
 }
-/// What was compared. A later save can keep this without the voice data.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What was compared. A save keeps this without the voice data.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RematchEvidence {
     /// The same audio and voice model give the same id on every pass.
     pub id: String,
@@ -92,6 +93,8 @@ pub struct RematchCounts {
 }
 #[derive(Debug, Clone)]
 pub struct RematchReport {
+    /// A new id for each pass, so saving one twice keeps one copy.
+    pub pass_id: String,
     pub recording_id: String,
     pub transcript_revision: i64,
     /// One row for each Current segment, in transcript order.
@@ -100,8 +103,21 @@ pub struct RematchReport {
     /// Replaced segments holding a human choice that has no timing, so it can't
     /// be matched to Current speech.
     pub unplaced_human_decisions: Vec<String>,
+    pub(super) sealed: SealedRematch,
 }
 operation_error!(RematchError,sources{Persistence:PersistenceError=>"persistence",Model:CapabilityError=>"model",Admission:RecordingAdmissionError=>"recording_admission",RecordingWork:RecordingWorkError=>"recording_work_ownership",Invalid:ValidationError=>"invalid_input"},values{NotFound=>"not_found",ModelUnavailable=>"model_unavailable",EmbeddingFailed=>"embedding_failed",EmbeddingMismatch=>"embedding_mismatch",Cancelled=>"cancelled",Conflict=>"conflict"});
+
+/// The ports a pass reads through. None of them can transcribe or write.
+pub struct RematchDependencies {
+    pub library: Arc<dyn LibraryQueries>,
+    pub speakers: Arc<dyn SpeakerQueries>,
+    pub embeddings: Arc<dyn VoiceEmbeddings>,
+    pub models: Arc<dyn LocalModels>,
+    pub ownership: Arc<dyn RecordingWorkOwnership>,
+    pub work: Arc<dyn RecordingWorkQueries>,
+    pub files: Arc<dyn AudioFileIdentityReader>,
+    pub history: Arc<dyn RematchHistoryQueries>,
+}
 
 #[derive(Clone)]
 pub struct RematchService {
@@ -111,16 +127,17 @@ pub struct RematchService {
     models: Arc<dyn LocalModels>,
     admission: RecordingWorkAdmission,
     files: Arc<dyn AudioFileIdentityReader>,
+    history: Arc<dyn RematchHistoryQueries>,
 }
 
 /// The retained records a pass reads, loaded together.
-struct Records {
-    detail: RecordingDetail,
-    examples: Vec<VoiceExample>,
-    suggestions: Vec<SpeakerSuggestion>,
+pub(super) struct Records {
+    pub detail: RecordingDetail,
+    pub examples: Vec<VoiceExample>,
+    pub suggestions: Vec<SpeakerSuggestion>,
 }
 impl Records {
-    fn fingerprint(&self) -> Result<String, ValidationError> {
+    pub(super) fn fingerprint(&self) -> Result<String, ValidationError> {
         let runs: Vec<_> = self
             .detail
             .runs
@@ -193,15 +210,17 @@ fn changed() -> RematchError {
 }
 
 impl RematchService {
-    pub fn new(
-        library: Arc<dyn LibraryQueries>,
-        speakers: Arc<dyn SpeakerQueries>,
-        embeddings: Arc<dyn VoiceEmbeddings>,
-        models: Arc<dyn LocalModels>,
-        ownership: Arc<dyn RecordingWorkOwnership>,
-        work: Arc<dyn RecordingWorkQueries>,
-        files: Arc<dyn AudioFileIdentityReader>,
-    ) -> Self {
+    pub fn new(dependencies: RematchDependencies) -> Self {
+        let RematchDependencies {
+            library,
+            speakers,
+            embeddings,
+            models,
+            ownership,
+            work,
+            files,
+            history,
+        } = dependencies;
         Self {
             library,
             speakers,
@@ -209,12 +228,20 @@ impl RematchService {
             models,
             admission: RecordingWorkAdmission::new(ownership, work),
             files,
+            history,
         }
     }
 
     pub async fn rematch(&self, input: RematchInput) -> Result<RematchReport, RematchError> {
         check_cancel(&input.cancel)?;
         let lease = self.admission.admit(&input.recording_id).await?;
+        let follows = self
+            .history
+            .latest_rematch_passes(&input.recording_id)
+            .await?
+            .into_iter()
+            .next()
+            .map(|pass| pass.pass_id);
         let records = self.records(&input.recording_id).await?;
         let before = records.fingerprint()?;
         let (replaced, unplaced_human_decisions) = self.replaced_decisions(&records.detail).await?;
@@ -238,6 +265,8 @@ impl RematchService {
             });
         }
 
+        let mut voice = None;
+        let mut used_sources = vec![];
         if !windows.is_empty() {
             let model = self.models.selection().await?.embedding;
             let revision = self.ready_revision(&model).await?;
@@ -371,6 +400,22 @@ impl RematchService {
             {
                 return Err(changed());
             }
+            used_sources = records
+                .detail
+                .tracks
+                .iter()
+                .filter_map(|track| {
+                    let identity = sources.get(&track.id)?.as_ref()?;
+                    Some((track.clone(), identity.sha256.clone()))
+                })
+                .collect();
+            voice = Some(RematchVoice {
+                model,
+                catalog_revision: revision,
+                space: space.into(),
+                space_revision,
+                reference_fingerprint,
+            });
         }
 
         check_cancel(&input.cancel)?;
@@ -388,12 +433,32 @@ impl RematchService {
                 RematchOutcome::Compared { .. } => counts.unresolved += 1,
             }
         }
+        let pass_id = new_id();
+        let sealed = SealedRematch {
+            pass: SavedRematchPass {
+                pass_id: pass_id.clone(),
+                recording_id: input.recording_id.clone(),
+                completed_at: now(),
+                transcript_revision: records.detail.transcript_revision,
+                voice,
+                unplaced_human_decisions: unplaced_human_decisions.clone(),
+                outcomes: rows
+                    .iter()
+                    .map(|row| saved_outcome(&records.detail, row))
+                    .collect(),
+            },
+            follows,
+            basis: before,
+            sources: used_sources,
+        };
         Ok(RematchReport {
+            pass_id,
             recording_id: input.recording_id,
             transcript_revision: records.detail.transcript_revision,
             rows,
             counts,
             unplaced_human_decisions,
+            sealed,
         })
     }
 
@@ -448,6 +513,61 @@ impl RematchService {
             )));
         }
         Ok(info.revision)
+    }
+}
+
+/// What a save keeps for one row. `newly` is settled against the previous saved
+/// pass when saving.
+fn saved_outcome(detail: &RecordingDetail, row: &RematchRow) -> SavedRematchOutcome {
+    let confirmed = match corrections::resolve(&row.segment_id, &detail.corrections).speaker {
+        Some(SpeakerOverride::Profile(id)) => Some(id),
+        _ => None,
+    };
+    let (profile_id, result) = match (confirmed, &row.outcome) {
+        (Some(id), _) => (Some(id), SavedRematchResult::Confirmed),
+        (None, RematchOutcome::Skipped(reason)) => {
+            (None, SavedRematchResult::Skipped { reason: *reason })
+        }
+        (
+            None,
+            RematchOutcome::Compared {
+                evidence,
+                comparison,
+            },
+        ) => {
+            let candidates = &comparison.decision.candidates;
+            let score = candidates.first().map(|best| best.score);
+            let margin = candidates
+                .get(1)
+                .zip(score)
+                .map(|(next, best)| best - next.score);
+            let evidence = (**evidence).clone();
+            match comparison.unresolved {
+                Some(reason) => (
+                    None,
+                    SavedRematchResult::Unresolved {
+                        reason,
+                        evidence,
+                        score,
+                        margin,
+                    },
+                ),
+                None => (
+                    comparison.decision.suggested_profile.clone(),
+                    SavedRematchResult::Suggested {
+                        newly: true,
+                        evidence,
+                        score,
+                        margin,
+                    },
+                ),
+            }
+        }
+    };
+    SavedRematchOutcome {
+        segment_id: row.segment_id.clone(),
+        profile_id,
+        result,
     }
 }
 

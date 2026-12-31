@@ -562,7 +562,7 @@ async fn populated_0023_upgrade_authorizes_long_review_and_preserves_durable_rec
     migrate(&library.database).await.unwrap();
     assert_eq!(
         jesinia_database::verify(&library.database).await.unwrap()["schema_version"],
-        30
+        31
     );
     let worker = service(
         &library,
