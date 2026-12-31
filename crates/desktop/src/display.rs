@@ -41,6 +41,23 @@ pub fn recorded_at(raw: &str) -> String {
         .unwrap_or_else(|_| day_time(raw).0)
 }
 
+/// Tells apart recordings that share a title and minute before deleting one:
+/// the start to the second, and the duration as the Library lists it.
+pub fn deletion_target(created_at: &str, duration_ms: Option<i64>) -> String {
+    let started = DateTime::parse_from_rfc3339(created_at)
+        .map(|date| {
+            date.with_timezone(&Local)
+                .format("%b %-d, %Y at %-I:%M:%S %p")
+                .to_string()
+        })
+        .unwrap_or_else(|_| day_time(created_at).0);
+    let duration = match duration_ms {
+        Some(ms) if ms >= 0 => crate::library::time_label(Some(ms)),
+        _ => "unknown".into(),
+    };
+    format!("{started} · Duration {duration}")
+}
+
 pub fn generated_title(title: &str) -> Option<String> {
     let (kind, stamp) = title.split_once(' ')?;
     if !matches!(kind, "Meeting" | "Dictation") {
@@ -170,6 +187,18 @@ pub fn problem(error: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deletion_targets_keep_what_is_known() {
+        assert_eq!(
+            deletion_target("2026-01-02", None),
+            "Jan 2, 2026 · Duration unknown"
+        );
+        assert_eq!(
+            deletion_target("unknown", Some(-1)),
+            "Date unavailable · Duration unknown"
+        );
+        assert!(deletion_target("unknown", Some(2_900)).ends_with("Duration 0:02"));
+    }
     #[test]
     fn friendly_dates_and_generated_titles() {
         let stamp = Local::now().to_rfc3339();

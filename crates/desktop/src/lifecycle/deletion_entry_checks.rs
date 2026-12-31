@@ -171,3 +171,87 @@ fn direct_deletion_entries_bind_their_recording_and_keep_the_review() {
     assert_eq!(selected(), None);
     assert!(!shown(&mut visual, row(&open.recording)));
 }
+
+#[test]
+fn deletion_review_tells_same_title_same_minute_recordings_apart() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let bridge = helper(&root);
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    fixture_library(&root, &runtime);
+    fs::write(root.join("capture.lock"), []).unwrap();
+    let database = root.join("jesinia.db");
+    let starts = ["2026-01-02T14:03:05Z", "2026-01-02T14:03:41Z"];
+    let ids = runtime.block_on(async {
+        let pool = open_existing(&database).await.unwrap();
+        let store = SqliteStore::new(pool.clone());
+        let mut ids = Vec::new();
+        for (start, duration) in starts.into_iter().zip([11_000_i64, 13_000]) {
+            let seeded = recording_audio_fixture::seed(&store, &root, "meeting", false, None).await;
+            sqlx::query("UPDATE recordings SET created_at = ?, duration_ms = ? WHERE id = ?")
+                .bind(start)
+                .bind(duration)
+                .bind(&seeded.recording)
+                .execute(&pool)
+                .await
+                .unwrap();
+            ids.push(seeded.recording);
+        }
+        ids
+    });
+    let expected: Vec<&'static str> = starts
+        .into_iter()
+        .zip(["0:11", "0:13"])
+        .map(|(start, duration)| {
+            let started = chrono::DateTime::parse_from_rfc3339(start)
+                .unwrap()
+                .with_timezone(&chrono::Local)
+                .format("%b %-d, %Y at %-I:%M:%S %p");
+            &*format!("deletion-target:{started} · Duration {duration}").leak()
+        })
+        .collect();
+
+    let reservation =
+        jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, &root)
+            .unwrap();
+    let (_events, launch) = prepare_desktop(
+        root.clone(),
+        runtime.clone(),
+        reservation,
+        #[cfg(feature = "performance")]
+        None,
+        #[cfg(not(feature = "performance"))]
+        (),
+        bridge.into(),
+        None,
+        false,
+    )
+    .unwrap();
+    let cx = context();
+    cx.update(|cx| launch(cx, false));
+    let (window, view) = cx.update(|cx| {
+        let desktop = cx.global::<Desktop>();
+        (desktop.window, desktop.view.clone())
+    });
+    let mut visual = VisualTestContext::from_window(window, &cx);
+    let wait = || until(&cx, |_| cx.update(|cx| !view.read(cx).busy()));
+    visual.simulate_resize(gpui::size(gpui::px(1240.), gpui::px(900.)));
+    wait();
+    cx.update(|cx| view.update(cx, |view, cx| view.open_recording(ids[0].clone(), cx)));
+    until(&cx, |_| {
+        cx.update(|cx| view.read(cx).detail.is_some() && !view.read(cx).busy())
+    });
+
+    // The unselected row first, then the open one.
+    for (index, other) in [(1, 0), (0, 1)] {
+        right_click(&mut visual, format!("recording-row:{}", ids[index]).leak());
+        click(&mut visual, "context-delete-recording");
+        wait();
+        assert!(shown(&mut visual, "confirm-transcript-deletion"));
+        assert!(shown(&mut visual, expected[index]));
+        assert!(!shown(&mut visual, expected[other]));
+        click(&mut visual, "cancel-transcript-deletion");
+        wait();
+        click(&mut visual, "close-transcript-deletion");
+    }
+}

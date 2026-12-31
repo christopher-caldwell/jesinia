@@ -43,8 +43,8 @@ pub(super) struct View {
 struct Panel {
     recording: String,
     title: String,
-    /// When it was recorded, so equal titles can't be confused.
-    recorded: Option<String>,
+    /// Start and duration, so equal titles can't be confused.
+    target: Option<String>,
     /// Opened by Delete recording…, which goes straight to the review.
     review_deletion: bool,
     snapshot: Option<RecordingAudioStatus>,
@@ -201,16 +201,16 @@ impl Workbench {
     ) {
         self.recording_menu = None;
         self.recording_audio.close();
-        let recorded = self
+        let target = self
             .records
             .iter()
             .chain(self.detail.as_ref().map(|detail| &detail.recording))
             .find(|known| known.id == recording)
-            .map(|known| display::recorded_at(&known.created_at));
+            .map(|known| display::deletion_target(&known.created_at, known.duration_ms));
         self.recording_audio.panel = Some(Panel {
             recording,
             title,
-            recorded,
+            target,
             review_deletion: false,
             snapshot: None,
             review: None,
@@ -981,7 +981,12 @@ impl Workbench {
         let mut details = div().flex().flex_col().gap_2()
             .child(section_heading(label_text))
             .child(label(panel.title.clone()).whitespace_normal())
-            .children(panel.recorded.clone().map(supporting))
+            .children(panel.target.clone().map(|target| {
+                let selector = format!("deletion-target:{target}");
+                div()
+                    .debug_selector(move || selector)
+                    .child(supporting(target))
+            }))
             .child(body(if whole {
                 "Permanently delete this recording, its owned audio, Original, Current, Preview, saved edits, notes, title and local receipts. Shared profiles, unrelated recordings and external originals stay."
             } else {
