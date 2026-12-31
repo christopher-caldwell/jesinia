@@ -138,6 +138,7 @@ fn explicit_library_folder_actions_publish_and_guard_platform_effects() {
             store
                 .correct(
                     &jesinia_domain::Correction {
+                        batch: None,
                         id: jesinia_application::new_id(),
                         segment_id: detail.segments[0].id.clone(),
                         profile_id: None,

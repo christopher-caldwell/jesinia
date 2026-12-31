@@ -31,6 +31,8 @@ mod retained_edits;
 mod selection;
 mod settings_view;
 mod shell;
+mod source_label_history;
+mod source_label_view;
 mod speaker_view;
 mod startup;
 mod storage;
@@ -143,6 +145,9 @@ enum Update {
     ),
     Suggestions(String, Vec<SpeakerSuggestion>),
     SuggestionReview(SpeakerSuggestionReview),
+    SourceLabel(Box<source_label_view::Change>),
+    SourceLabelSaved(Box<source_label_view::Outcome>),
+    SourceLabelHistory(Box<source_label_history::Change>),
     Settings(Vec<gestures::Shortcut>, Vec<PromptProfile>),
     Devices(Result<serde_json::Value, String>),
     DictationRequirements {
@@ -185,6 +190,8 @@ struct Workbench {
     recording_menu: Option<recording_menu::Menu>,
     selection: selection::Selection,
     bulk_deletion: bulk_deletion::View,
+    source_label: source_label_view::View,
+    source_label_history: source_label_history::View,
     cleanup: Arc<jesinia_application::cleanup::CleanupService<SqliteStore, SqliteStore>>,
     cleanup_reviews: Vec<jesinia_application::cleanup::CleanupReview>,
     cleanup_selected: Option<jesinia_application::cleanup::CleanupReview>,
@@ -576,6 +583,12 @@ impl Workbench {
                                 this.apply_bulk_deletion(*change, cx);
                                 return;
                             }
+                            Update::SourceLabel(change) => this.apply_source_label_preview(*change),
+                            Update::SourceLabelSaved(outcome) => {
+                                this.finish_source_label(*outcome, cx);
+                                cx.notify();
+                                return;
+                            }
                             Update::Clusters(review) => {
                                 if this.requested_recording.as_deref()==Some(review.recording_id.as_str()) && this.selected_track.as_deref()==Some(review.track_id.as_str()) {
                                     let id=review.recording_id.clone();this.cluster_review=Some(review);this.selected_clusters.clear();
@@ -740,14 +753,24 @@ impl Workbench {
                                     return;
                                 }
                             }
+                            Update::SourceLabelHistory(change) => {
+                                if this.apply_source_label_history(*change, cx) {
+                                    cx.notify();
+                                    return;
+                                }
+                            }
                             Update::Detail(d) => {
                                 this.receive_detail(d);
+                                this.refresh_source_label_history(cx);
                                 this.wake_automatic_retention();
                             },
                             Update::OpenDetail(navigation, result) => {
                                 if this.navigation_generation == navigation {
                                     match result {
-                                        Ok(detail) => this.receive_detail(detail),
+                                        Ok(detail) => {
+                                            this.receive_detail(detail);
+                                            this.refresh_source_label_history(cx);
+                                        }
                                         Err(error) => this.last_error = Some(error.to_string()),
                                     }
                                 }
@@ -883,6 +906,8 @@ impl Workbench {
             seek.update(cx, |seek, cx| seek.set_value(0., window, cx));
         });
         self.recording_audio.close();
+        self.source_label.close();
+        self.source_label_history.close();
         self.advance_navigation();
         if matches!(
             self.confirm_action,
@@ -1926,6 +1951,11 @@ fn prepare_desktop(
         }),
     ));
     let recording_audio = recording_audio::service(&store, &root, &database);
+    let source_labels = Arc::new(jesinia_application::source_labels::SourceLabelService::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+    ));
     let content_services = storage::ContentServices::new(
         &store,
         &root,
@@ -2008,6 +2038,7 @@ fn prepare_desktop(
         models.clone(),
         store.clone(),
         recording_work.clone(),
+        Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
     ));
     let ownership = Arc::new(
         jesinia_infrastructure::jobs::FileProcessingOwnership::for_database(
@@ -2353,6 +2384,10 @@ fn prepare_desktop(
                                 &database,
                                 cx,
                             ),
+                            source_label_history: source_label_history::View::new(
+                                source_labels.clone(),
+                            ),
+                            source_label: source_label_view::View::new(source_labels, window, cx),
                             recording_audio: recording_audio::View::new(
                                 recording_audio,
                                 store.clone(),
@@ -2548,6 +2583,7 @@ fn prepare_desktop(
                             this.start_performance_observer(window, cx);
                             this.subscribe_search(cx);
                             this.subscribe_voice_clip(cx);
+                            this.subscribe_source_label(cx);
                             this.subscribe_conversation(cx);
                             this.subscribe_content_fields(cx);
                             this.subscribe_assistance_model(cx);
@@ -2733,16 +2769,7 @@ impl Workbench {
             cx,
         );
     }
-    fn resolve_review(&mut self, action: &str, segment_id: Option<String>, cx: &mut Context<Self>) {
-        let Some(review) = &self.suggestion_review else {
-            return;
-        };
-        let input = ResolveSuggestionInput {
-            id: review.suggestion.id.clone(),
-            action: action.into(),
-            segment_id,
-            profile_id: self.replacement_profile.clone(),
-        };
+    fn resolve_review(&mut self, input: ResolveSuggestionInput, cx: &mut Context<Self>) {
         let service = self.speakers.clone();
         self.task(
             "Saving reversible identity decision; no enrollment",
@@ -3014,24 +3041,37 @@ impl Workbench {
                     );
                 })),
         );
+        let resolution = |action: &str, segment_id: Option<String>| ResolveSuggestionInput {
+            id: suggestion.id.clone(),
+            review_revision: review.review_revision.clone(),
+            action: action.into(),
+            segment_id,
+            profile_id: self.selected_profile.clone(),
+        };
         if resolved {
+            let undo = resolution("undo", None);
             return panel.child(
                 button("undo-comparison", "Undo comparison decision")
                     .self_start()
-                    .on_click(cx.listener(|this, _, _, cx| this.resolve_review("undo", None, cx))),
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.resolve_review(undo.clone(), cx)),
+                    ),
             );
         }
+        let reject = resolution("reject", None);
         panel = panel.child(
             button("reject-comparison", "Reject this comparison")
                 .self_start()
-                .on_click(cx.listener(|this, _, _, cx| this.resolve_review("reject", None, cx))),
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.resolve_review(reject.clone(), cx)),
+                ),
         );
         if review.eligible_segments.is_empty() {
-            panel=panel.child("This clip doesn’t cover a full transcript segment. Choose a longer clip or change the speaker in the transcript.");
+            panel=panel.child("There are no covered Current segments without a speaker decision. You can edit assignments in the transcript.");
         }
         for segment in &review.eligible_segments {
-            let accept = segment.id.clone();
-            let replace = segment.id.clone();
+            let accept = resolution("accept", Some(segment.id.clone()));
+            let replace = resolution("replace", Some(segment.id.clone()));
             let mut row = div()
                 .p_3()
                 .flex()
@@ -3051,9 +3091,9 @@ impl Workbench {
                         "I listened — confirm speaker",
                     )
                     .self_start()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.resolve_review("accept", Some(accept.clone()), cx)
-                    })),
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.resolve_review(accept.clone(), cx)),
+                    ),
                 );
             }
             if self.replacement_profile.is_some() {
@@ -3070,9 +3110,9 @@ impl Workbench {
                         ),
                     )
                     .self_start()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.resolve_review("replace", Some(replace.clone()), cx)
-                    })),
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.resolve_review(replace.clone(), cx)),
+                    ),
                 );
             }
             panel = panel.child(row);

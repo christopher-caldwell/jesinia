@@ -1,8 +1,11 @@
 use super::*;
+use crate::audio_locations::{AudioFileIdentity, AudioFileIdentityReader};
 use crate::processing::{EmbeddingRequest, VoiceEmbeddings};
 use crate::recording_work::{RecordingWorkAdmission, RecordingWorkError, RecordingWorkOwnership};
 mod enrollment;
 pub use enrollment::*;
+mod suggestion_decision;
+pub use suggestion_decision::{ReviewedCorrectionStore, SuggestionDecisionStore};
 
 use jesinia_domain::recognition::{
     IdentityDecision, MatchPolicy, ReferenceScoring, suggest_with_scoring,
@@ -57,13 +60,6 @@ pub trait SpeakerQueries: Send + Sync {
 pub trait SpeakerWrites: Send + Sync {
     async fn save_suggestion(&self, suggestion: &SpeakerSuggestion)
     -> Result<(), PersistenceError>;
-    async fn resolve_suggestion(
-        &self,
-        resolution: &SuggestionResolution,
-        expected_revision: usize,
-        correction: Option<&Correction>,
-        expected_correction_revision: usize,
-    ) -> Result<bool, PersistenceError>;
     async fn create_profile(&self, profile: &SpeakerProfile) -> Result<(), PersistenceError>;
     async fn rename_profile(&self, id: &str, name: &str) -> Result<bool, PersistenceError>;
     async fn delete_profile(&self, id: &str) -> Result<bool, PersistenceError>;
@@ -114,19 +110,30 @@ pub struct SpeakerService {
     library: Arc<dyn LibraryQueries>,
     engine: Arc<dyn VoiceEmbeddings>,
     models: Arc<dyn LocalModels>,
-    enrollment: Arc<dyn RecordingEnrollmentStore>,
+    enrollment: Arc<dyn enrollment::EnrollmentWriter>,
+    suggestions: Arc<dyn suggestion_decision::SuggestionWriter>,
+    source_files: Arc<dyn AudioFileIdentityReader>,
     admission: RecordingWorkAdmission,
 }
 impl SpeakerService {
-    pub fn new(
+    // Entry composes every port explicitly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new<E>(
         queries: Arc<dyn SpeakerQueries>,
         writes: Arc<dyn SpeakerWrites>,
         library: Arc<dyn LibraryQueries>,
         engine: Arc<dyn VoiceEmbeddings>,
         models: Arc<dyn LocalModels>,
-        enrollment: Arc<dyn RecordingEnrollmentStore>,
+        enrollment: Arc<E>,
         ownership: Arc<dyn RecordingWorkOwnership>,
-    ) -> Self {
+        source_files: Arc<dyn AudioFileIdentityReader>,
+    ) -> Self
+    where
+        E: enrollment::EnrollmentTransactions
+            + enrollment::RecordingEnrollmentStore<E::Unit>
+            + SuggestionDecisionStore<E::Unit>
+            + 'static,
+    {
         let admission = RecordingWorkAdmission::new(ownership, enrollment.clone());
         Self {
             queries,
@@ -134,7 +141,9 @@ impl SpeakerService {
             library,
             engine,
             models,
+            suggestions: enrollment.clone(),
             enrollment,
+            source_files,
             admission,
         }
     }
@@ -326,6 +335,7 @@ impl SpeakerService {
             },
             action: action.into(),
             created_at: now(),
+            batch: None,
         };
         if !self.writes.correct(&c, previous.len()).await? {
             return Err(CorrectSegmentError::Conflict(
@@ -363,6 +373,7 @@ impl SpeakerService {
             replacement_text: prior.and_then(|x| x.replacement_text.clone()),
             action: "undo".into(),
             created_at: now(),
+            batch: None,
         };
         if !self.writes.correct(&c, history.len()).await? {
             return Err(UndoCorrectionError::Conflict(
@@ -408,37 +419,23 @@ impl SpeakerService {
             .detail(recording_id)
             .await?
             .ok_or_else(|| EnrollmentCandidatesError::NotFound(recording_id.into()))?;
-        let mut latest = std::collections::BTreeMap::<String, (bool, &ProcessingRun)>::new();
-        for r in d.runs.iter().filter(|r| {
-            r.kind == "diarization"
-                && r.status == "completed"
-                && run_ids.is_none_or(|ids| ids.contains(&r.id))
-        }) {
-            if let Some(track) = r.configuration["track"]["id"].as_str() {
-                // Explicitly selected runs are honored; otherwise a bounded run
-                // never replaces a full-source run for the same track.
-                let full = run_ids.is_some() || crate::covers_full_source(r, &d.runs);
-                if latest
-                    .get(track)
-                    .is_some_and(|(current, _)| *current && !full)
-                {
-                    continue;
-                }
-                latest.insert(track.to_owned(), (full, r));
-            }
-        }
         let mut selected =
             std::collections::BTreeMap::<(String, String), EnrollmentCandidate>::new();
-        for (track_id, (_, run)) in latest {
+        // Candidates feed teaching, so only full-source analysis offers them.
+        for (track_id, speaker_run) in crate::current_speaker_runs(&d, run_ids) {
+            if !speaker_run.full {
+                continue;
+            }
+            let run = speaker_run.run;
             let Some(track) = d.tracks.iter().find(|t| t.id == track_id && t.available) else {
                 continue;
             };
             let Some(offset) = track.meeting_offset_ms() else {
                 continue;
             };
-            let intervals: Vec<SpeakerInterval> =
-                serde_json::from_value(run.result["intervals"].clone())
-                    .map_err(|e| EnrollmentCandidatesError::Embedding(CapabilityError::new(e)))?;
+            let Some(intervals) = speaker_run.teaching_intervals(track) else {
+                continue;
+            };
             for (ordinal, i) in intervals.iter().enumerate() {
                 if i.end_ms - i.start_ms < 4000 {
                     continue;
@@ -448,9 +445,10 @@ impl SpeakerService {
                 }) {
                     continue;
                 }
+                // The interval was checked against the source timeline above.
                 let start = i.start_ms - offset + 500;
-                let end = (i.end_ms - offset - 500).min(start + 20_000);
-                if start < 0 || end - start < 3000 {
+                let end = (i.end_ms - offset - 500).min(start.saturating_add(20_000));
+                if end - start < 3000 {
                     continue;
                 }
                 let candidate = EnrollmentCandidate {
@@ -509,16 +507,46 @@ pub struct SuggestionResolution {
 #[derive(Debug, Clone)]
 pub struct ResolveSuggestionInput {
     pub id: String,
+    pub review_revision: String,
     pub action: String,
     pub segment_id: Option<String>,
     pub profile_id: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpeakerSuggestionReview {
+    pub review_revision: String,
     pub suggestion: SpeakerSuggestion,
     pub eligible_segments: Vec<TranscriptSegment>,
 }
 operation_error!(ReviewSuggestionError,sources{Persistence:PersistenceError=>"persistence"},values{NotFound=>"not_found"});
+fn suggestion_review_revision(
+    suggestion: &SpeakerSuggestion,
+    detail: &RecordingDetail,
+) -> Result<String, PersistenceError> {
+    use sha2::{Digest, Sha256};
+
+    let source = detail
+        .tracks
+        .iter()
+        .find(|track| track.id == suggestion.track_id);
+    let segments: Vec<_> = detail
+        .segments
+        .iter()
+        .filter(|segment| segment.track_id.as_ref() == Some(&suggestion.track_id))
+        .collect();
+    let evidence = serde_json::to_vec(&(
+        "suggestion-review-v1",
+        suggestion,
+        detail.transcript_revision,
+        source,
+        segments,
+        &detail.runs,
+        &detail.corrections,
+    ))
+    .map_err(PersistenceError::new)?;
+    Ok(format!("{:x}", Sha256::digest(evidence)))
+}
+
 fn covered_by_suggestion(
     segment: &TranscriptSegment,
     detail: &RecordingDetail,
@@ -529,25 +557,25 @@ fn covered_by_suggestion(
     {
         return false;
     }
-    let offset = detail
-        .tracks
-        .iter()
-        .find(|t| t.id == suggestion.track_id)
-        .and_then(AudioTrack::meeting_offset_ms);
-    let start = segment.evidence["local_start_ms"].as_i64().or_else(|| {
-        segment
-            .start_ms
-            .zip(offset)
-            .and_then(|(t, o)| t.checked_sub(o))
-    });
-    let end = segment.evidence["local_end_ms"].as_i64().or_else(|| {
-        segment
-            .end_ms
-            .zip(offset)
-            .and_then(|(t, o)| t.checked_sub(o))
-    });
-    matches!((start,end),(Some(start),Some(end)) if start>=suggestion.start_ms && end<=suggestion.end_ms && end>start)
+    let Some(track) = detail.tracks.iter().find(|track| {
+        track.id == suggestion.track_id && track.recording_id == suggestion.recording_id
+    }) else {
+        return false;
+    };
+    crate::reliable_local_bounds(segment, track)
+        .is_some_and(|(start, end)| start >= suggestion.start_ms && end <= suggestion.end_ms)
 }
+fn suggestion_can_assign(
+    segment: &TranscriptSegment,
+    detail: &RecordingDetail,
+    suggestion: &SpeakerSuggestion,
+) -> bool {
+    covered_by_suggestion(segment, detail, suggestion)
+        && jesinia_domain::corrections::resolve(&segment.id, &detail.corrections)
+            .speaker
+            .is_none()
+}
+
 operation_error!(ListSuggestionsError,sources{Persistence:PersistenceError=>"persistence"},values{});
 operation_error!(ResolveSuggestionError,sources{Persistence:PersistenceError=>"persistence",Invalid:ValidationError=>"invalid_input"},values{NotFound=>"not_found",Conflict=>"conflict"});
 impl SpeakerService {
@@ -570,10 +598,11 @@ impl SpeakerService {
         let eligible_segments = detail
             .segments
             .iter()
-            .filter(|s| covered_by_suggestion(s, &detail, &suggestion))
+            .filter(|s| suggestion_can_assign(s, &detail, &suggestion))
             .cloned()
             .collect();
         Ok(SpeakerSuggestionReview {
+            review_revision: suggestion_review_revision(&suggestion, &detail)?,
             suggestion,
             eligible_segments,
         })
@@ -591,139 +620,6 @@ impl SpeakerService {
         if !["accept", "reject", "replace", "undo"].contains(&input.action.as_str()) {
             return Err(ValidationError("choose accept, reject, replace, or undo".into()).into());
         }
-        let suggestion = self
-            .queries
-            .suggestion(&input.id)
-            .await?
-            .ok_or_else(|| ResolveSuggestionError::NotFound(input.id.clone()))?;
-        let latest = suggestion.resolutions.last();
-        if input.action != "undo" && latest.is_some_and(|r| r.action != "undo") {
-            return Err(ResolveSuggestionError::Conflict(
-                "suggestion is resolved; undo that decision before replacing it".into(),
-            ));
-        }
-        if input.action == "undo" && latest.is_none_or(|r| r.action == "undo") {
-            return Err(ResolveSuggestionError::Conflict(
-                "no active suggestion decision to undo".into(),
-            ));
-        }
-        let profile = if input.action == "accept" {
-            Some(
-                suggestion
-                    .decision
-                    .suggested_profile
-                    .clone()
-                    .ok_or_else(|| {
-                        ValidationError("Unknown has no predicted identity to accept".into())
-                    })?,
-            )
-        } else if input.action == "replace" {
-            Some(input.profile_id.clone().ok_or_else(|| {
-                ValidationError("replacement needs an explicitly chosen profile".into())
-            })?)
-        } else {
-            None
-        };
-        if let Some(id) = &profile
-            && !self.queries.profiles().await?.iter().any(|p| p.id == *id)
-        {
-            return Err(ResolveSuggestionError::NotFound(id.clone()));
-        }
-        let mut expected_correction = 0;
-        let mut correction = None;
-        if let Some(profile_id) = &profile {
-            let segment_id = input.segment_id.as_ref().ok_or_else(|| {
-                ValidationError(
-                    "acceptance requires an explicitly chosen transcript segment".into(),
-                )
-            })?;
-            let segment = self
-                .queries
-                .segment(segment_id)
-                .await?
-                .ok_or_else(|| ResolveSuggestionError::NotFound(segment_id.clone()))?;
-            if segment.recording_id != suggestion.recording_id
-                || segment.track_id.as_ref() != Some(&suggestion.track_id)
-            {
-                return Err(ValidationError(
-                    "segment must belong to the suggested recording and source".into(),
-                )
-                .into());
-            }
-            let detail = self
-                .library
-                .detail(&suggestion.recording_id)
-                .await?
-                .ok_or_else(|| ResolveSuggestionError::NotFound(suggestion.recording_id.clone()))?;
-            if !covered_by_suggestion(&segment, &detail, &suggestion) {
-                return Err(ValidationError("suggestion evidence must cover the entire selected segment; listen and use a separate manual assignment for other intervals".into()).into());
-            }
-            let history = self.queries.corrections(segment_id).await?;
-            expected_correction = history.len();
-            correction = Some(Correction {
-                id: new_id(),
-                segment_id: segment_id.clone(),
-                profile_id: Some(profile_id.clone()),
-                replacement_text: history.last().and_then(|c| c.replacement_text.clone()),
-                action: "assign".into(),
-                created_at: now(),
-            });
-        }
-        if input.action == "undo" {
-            let latest = latest.expect("validated latest resolution");
-            if let (Some(correction_id), Some(segment_id)) =
-                (&latest.correction_id, &latest.segment_id)
-            {
-                let history = self.queries.corrections(segment_id).await?;
-                if history.last().map(|c| &c.id) != Some(correction_id) {
-                    return Err(ResolveSuggestionError::Conflict(
-                        "newer transcript corrections exist; inspect and undo those first".into(),
-                    ));
-                }
-                expected_correction = history.len();
-                let mut active = Vec::new();
-                for event in &history {
-                    if event.action == "undo" {
-                        active.pop();
-                    } else {
-                        active.push(event);
-                    }
-                }
-                active.pop();
-                let prior = active.last();
-                correction = Some(Correction {
-                    id: new_id(),
-                    segment_id: segment_id.clone(),
-                    profile_id: prior.and_then(|c| c.profile_id.clone()),
-                    replacement_text: prior.and_then(|c| c.replacement_text.clone()),
-                    action: "undo".into(),
-                    created_at: now(),
-                });
-            }
-        }
-        let resolution = SuggestionResolution {
-            id: new_id(),
-            suggestion_id: input.id,
-            action: input.action,
-            profile_id: profile,
-            segment_id: correction.as_ref().map(|c| c.segment_id.clone()),
-            correction_id: correction.as_ref().map(|c| c.id.clone()),
-            created_at: now(),
-        };
-        if !self
-            .writes
-            .resolve_suggestion(
-                &resolution,
-                suggestion.resolutions.len(),
-                correction.as_ref(),
-                expected_correction,
-            )
-            .await?
-        {
-            return Err(ResolveSuggestionError::Conflict(
-                "suggestion or correction changed; inspect before resolving again".into(),
-            ));
-        }
-        Ok(resolution)
+        self.suggestions.resolve_checked(input).await
     }
 }

@@ -70,6 +70,7 @@ async fn exact_settlement_reopens_and_preserves_content_and_payloads() {
                 profile_id: None,
                 action: "text".into(),
                 created_at: THEN.into(),
+                batch: None,
             },
             0,
         )

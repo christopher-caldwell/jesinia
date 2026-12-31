@@ -1,0 +1,92 @@
+# Voice review from labeled turns (issue 21)
+
+The goal is to review a few clean clips of a person from turns already labeled,
+listen to each, verify it explicitly, and be able to remove it. Nothing is ever
+enrolled automatically.
+
+## Sample selection (21a)
+
+`VoiceSampleService::select` takes an explicit person, recording, original
+source and saved source-label batch, and only reads. It is separate from the
+automatic enrollment candidates and recognition policy, which are unchanged.
+There is no screen yet.
+
+A turn is offered only when all of these hold:
+
+- It is in the Current transcript, the batch's label still survives on it and it
+  still names that person. Group labels, Unknown and predictions never qualify.
+- Its times agree with the source timeline and it lasts 3–30 seconds. Samples are
+  whole turns, so each can go through the existing guarded teaching; longer turns
+  are skipped, not cut.
+- Completed, readable speaker detection covers the whole source, and exactly one
+  voice covers at least 80% of the turn with no other voice anywhere in it.
+- No other transcribed turn, and no voice detected on another original source,
+  overlaps it.
+- No saved voice example, of anyone, already uses any of that audio.
+
+From those, at most five are chosen: the earliest, then repeatedly the one
+furthest from those already chosen (longer, then earlier, on a tie). Chosen
+clips are at least 30 seconds apart. Every other turn of the batch is returned
+with its reason.
+
+Each sample carries the `ReviewedVoiceClip` that guarded teaching rechecks, and
+the label correction ID. The result also has a revision over the records read.
+
+Limits reported with every result: one recording is one session, room and
+microphone position; a single voice is a detection model's prediction; loudness,
+silence and noise are not examined by selection alone (see 21b1). Several detected voices and turns
+without times are reported when present. Speech that was neither transcribed nor
+detected cannot be excluded.
+
+## Acoustic screening (21b1)
+
+`VoiceScreeningService::screen` takes the same request, measures every turn that
+21a allows and chooses again from those whose audio passes, so a rejected turn's
+place goes to another across time. Screening only removes turns. It reads; it
+plays, enrolls and writes nothing.
+
+`ClipScreener` is the application capability. `LocalClipScreener` decodes each
+exact source-local interval with the decoder audition uses (mono 16 kHz),
+forward once from the first clip to the last, keeping one level per 20 ms. Clips
+more than two hours apart are read in a later pass that seeks forward. At most
+600 turns are measured per request, spread over all of them; the rest are
+reported as not screened.
+
+Review heuristics, not measures of speech quality or recognizability. Levels are
+RMS relative to full scale with any constant offset removed:
+
+| Rejection | Rule |
+|---|---|
+| Unreadable | The source cannot be decoded. |
+| Invalid | A decoded sample is not a number. |
+| Truncated | The source ends more than 100 ms before the clip. |
+| Silent | Every window is below about -60 dBFS (0.001). |
+| Too quiet | No window reaches about -44 dBFS (0.006). |
+| Mostly quiet | Audible windows total under 1.5 s or 30% of the clip. |
+
+The downmix of a stereo source with equal channels reads about 3 dB louder.
+
+The request holds shared recording ownership until decoding ends, even if the
+caller goes away. The source must match the retained size, time and hash before
+decoding, and its identity (size, time, SHA-256) must be unchanged afterwards. If
+it or the records changed, the request fails. The result keeps that identity and
+the selection revision for 21b2 and 21c to compare again.
+
+Later: 21b2 auditions the exact clip; 21c adds explicit verification and removal.
+
+## Verification
+
+Synthetic records only. Domain tests cover spread over uneven clusters,
+overlapping and duplicate clips and each skip reason. Application tests cover
+source offsets, a short interruption, competing speech, changed labels, missing
+or partial detection, existing examples, revision changes and refused requests.
+A SQLite test checks that selection writes nothing and leaves automatic
+candidates the same. No audio, recording or running app was checked, and the
+thresholds have not been measured on real speech.
+
+Screening was checked with generated tones and silence at 8, 16, 44.1 (stereo)
+and 48 kHz: offsets, a brief burst (domain rules), quiet and normal levels, a
+short file, undecodable bytes, a source that changes or disappears, and
+ownership held after cancellation. The thresholds have not been tried on real
+speech, room noise or any capture device, and no memory or time measurement was
+taken on a long recording.

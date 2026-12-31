@@ -78,6 +78,8 @@ impl Workbench {
         if !self.selection.is_empty() {
             // A question about one recording can't stay up over several.
             self.dismiss_transcript_overlay();
+            self.source_label.dismiss_confirmation();
+            self.source_label_history.dismiss_review();
             self.confirm_action = None;
         }
         cx.notify();

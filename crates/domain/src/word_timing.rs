@@ -1,6 +1,6 @@
 use crate::{
     AudioTrack, SpeakerInterval, TranscriptSegment,
-    reconciliation::{SegmentAttribution, reconcile},
+    reconciliation::{SegmentAttribution, SpeakerEvidence, reconcile},
 };
 use serde::{Deserialize, Serialize};
 
@@ -100,6 +100,7 @@ pub fn reconcile_words(
             }
             if segment.evidence["uncertain_speech"] == true {
                 attribution.state = "unknown".into();
+                attribution.speaker_evidence = SpeakerEvidence::UncertainSpeech;
                 attribution.anonymous_speakers.clear();
             }
             result.push(WordAttribution {
@@ -234,7 +235,8 @@ mod tests {
         assert!(
             reconcile_words(&[uncertain], &intervals, &parents, &tracks)
                 .iter()
-                .all(|w| w.attribution.state == "unknown")
+                .all(|w| w.attribution.state == "unknown"
+                    && w.attribution.speaker_evidence == SpeakerEvidence::UncertainSpeech)
         );
     }
 }

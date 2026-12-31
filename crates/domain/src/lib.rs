@@ -7,7 +7,9 @@ pub mod evaluation;
 pub mod gestures;
 pub mod meeting_assistance;
 pub mod recognition;
+pub mod source_labels;
 pub mod speaker_wer;
+pub mod voice_samples;
 pub mod word_timing;
 
 pub fn stable_id(namespace: &str, key: &str) -> String {
@@ -223,6 +225,19 @@ pub struct VoiceExample {
     pub vector: Vec<f32>,
     pub verified_at: String,
 }
+/// Corrections saved together by one reviewed action, so they can be undone
+/// together. It lives inside each correction and is deleted with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorrectionBatch {
+    pub id: String,
+    /// How many corrections the action saved.
+    pub size: usize,
+    /// The label of a mixed source, on `group` corrections only. It names no
+    /// person and no detected voice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Correction {
     pub id: String,
@@ -231,6 +246,8 @@ pub struct Correction {
     pub replacement_text: Option<String>,
     pub action: String,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<CorrectionBatch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

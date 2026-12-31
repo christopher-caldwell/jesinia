@@ -15,6 +15,9 @@ struct Turn<'a> {
     end: String,
     source: &'static str,
     speaker: &'a str,
+    /// Present when `speaker` is a label that is not a person's name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speaker_kind: Option<&'static str>,
     text: &'a str,
 }
 
@@ -49,6 +52,11 @@ impl LibraryService {
                 output.push_str(key);
                 output.push_str("=\"");
                 append_xml(&mut output, value, true)?;
+                output.push('"');
+            }
+            if let Some(kind) = turn.speaker_kind {
+                output.push_str(" speaker_kind=\"");
+                output.push_str(kind);
                 output.push('"');
             }
             output.push('>');
@@ -119,7 +127,11 @@ fn for_each_turn<E>(
             Some(TrackKind::Playback) => "Playback mix",
             None => "Unresolved source",
         };
+        let mut group_name = None;
         let speaker = match correction.speaker.as_ref() {
+            Some(SpeakerOverride::Group(label)) => {
+                group_name.insert(format!("Group: {label}")).as_str()
+            }
             Some(SpeakerOverride::Profile(id)) => {
                 names.get(id.as_str()).copied().unwrap_or("Unknown")
             }
@@ -141,12 +153,15 @@ fn for_each_turn<E>(
                 }
             }
         };
+        let speaker_kind =
+            matches!(correction.speaker, Some(SpeakerOverride::Group(_))).then_some("group");
         visit(Turn {
             start: timestamp(segment.start_ms),
             end: timestamp(segment.end_ms),
             source,
             speaker,
             text: correction.text.as_deref().unwrap_or(&segment.text),
+            speaker_kind,
         })?;
     }
     Ok(())

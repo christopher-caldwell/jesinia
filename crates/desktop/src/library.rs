@@ -1492,6 +1492,8 @@ impl Workbench {
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.recording_tab = tab;
+                    this.source_label.dismiss_confirmation();
+                    this.source_label_history.dismiss_review();
                     this.dismiss_transcript_overlay();
                     if tab == RecordingTab::Preview
                         && let Some(id) = this.requested_recording.clone()
@@ -1833,6 +1835,7 @@ impl Workbench {
                 }
             }
             Some(SpeakerOverride::Unknown) => ("Unknown · reviewed".into(), false, WARNING),
+            Some(SpeakerOverride::Group(name)) => (format!("Group: {name}"), false, MUTED),
             None => match detail.speaker_provenance(index) {
                 jesinia_application::playback::ReaderSpeaker::ImportedUnverified { label } => {
                     (format!("{label} · unverified"), false, WARNING)
@@ -1843,7 +1846,9 @@ impl Workbench {
                         attribution
                             .anonymous_speakers
                             .iter()
-                            .map(|id| anonymous_label(id))
+                            .map(|id| {
+                                detail.anonymous_speaker_label(segment.track_id.as_deref(), id)
+                            })
                             .collect::<Vec<_>>()
                             .join(", "),
                         false,
@@ -1874,6 +1879,12 @@ impl Workbench {
         let editing = self.editing_segment.as_deref() == Some(segment.id.as_str());
         // Time and speaker get their own columns when the reader has room.
         let columns = self.group_width >= px(720.);
+        // An anonymous label already names its source.
+        let names_source = correction.speaker.is_none()
+            && matches!(
+                detail.speaker_provenance(index),
+                jesinia_application::playback::ReaderSpeaker::AnonymousModel
+            );
         let speaker = div()
             .flex()
             .flex_wrap()
@@ -1888,10 +1899,14 @@ impl Workbench {
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(color))
+                    // Source-qualified names wrap inside the speaker column.
+                    .min_w_0()
+                    .max_w_full()
+                    .debug_selector(move || format!("speaker-label-{index}"))
                     .child(label.clone()),
             )
             .when(confirmed, |row| row.child(status_tag("Confirmed", SUCCESS)))
-            .child(caption(source));
+            .when(!names_source, |row| row.child(caption(source)));
         let recorded = jesinia_application::playback::recording_interval(segment).is_some();
         let local = detail.timing_confidence(index) == "source_local_only";
         let can_play_speech = detail.tracks.iter().any(|track| {
@@ -1980,7 +1995,7 @@ impl Workbench {
         };
         if let Some(a) = attribution {
             let uncertain = segment.evidence["uncertain_speech"] == true;
-            let ambiguous = a.state == "ambiguous" && correction.speaker.is_none();
+            let explanation = detail.speaker_explanation(index);
             let timing_overlap = self.show_timing_details && a.overlapping_source_audio;
             let mut evidence = div().flex().flex_wrap().gap_2();
             if a.overlapping_speech {
@@ -1992,10 +2007,13 @@ impl Workbench {
             if uncertain {
                 evidence = evidence.child(pill("Uncertain speech", WARNING));
             }
-            if ambiguous && !a.overlapping_speech {
-                evidence = evidence.child(caption(
-                    "Multiple voices or a turn boundary · identity unresolved",
-                ));
+            let explained = explanation.is_some();
+            if let Some(explanation) = explanation {
+                evidence = evidence.child(
+                    caption(explanation)
+                        .min_w_0()
+                        .debug_selector(move || format!("speaker-explanation-{index}")),
+                );
             }
             if timing_overlap {
                 evidence = evidence.child(caption("Timing overlaps another audio source"));
@@ -2003,7 +2021,7 @@ impl Workbench {
             if a.overlapping_speech
                 || a.possible_cross_source_duplicate
                 || uncertain
-                || ambiguous
+                || explained
                 || timing_overlap
             {
                 body = body.child(evidence);
@@ -2025,7 +2043,9 @@ impl Workbench {
                             w.attribution
                                 .anonymous_speakers
                                 .iter()
-                                .map(|s| anonymous_label(s))
+                                .map(|s| {
+                                    detail.anonymous_speaker_label(segment.track_id.as_deref(), s)
+                                })
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         } else {
@@ -2279,6 +2299,8 @@ impl Workbench {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if this.selected_track.as_ref() != Some(&id) {
                         this.reset_playback_position(window, cx);
+                        this.source_label.close();
+                        this.source_label_history.close();
                     }
                     this.selected_track = Some(id.clone());
                     this.cluster_review = None;
@@ -2369,11 +2391,70 @@ impl Workbench {
                             this.inspect_clusters(cx);
                         }),
                     ));
+            if track.kind != TrackKind::Playback {
+                let labeling = self
+                    .source_label
+                    .is_open_for(&detail.recording.id, &track.id);
+                let source = track.id.clone();
+                let has_turns = detail
+                    .segments
+                    .iter()
+                    .any(|segment| segment.track_id.as_ref() == Some(&track.id));
+                actions = actions.child(
+                    gated(
+                        "label-source",
+                        button(
+                            "label-source",
+                            if labeling {
+                                "Close source label"
+                            } else {
+                                "Label this source…"
+                            },
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.toggle_source_label(source.clone(), window, cx)
+                            },
+                        )),
+                        (!has_turns).then_some(Blocker::NoTranscript),
+                    )
+                    .self_start(),
+                );
+                if detail.corrections.iter().any(|c| c.batch.is_some()) {
+                    let source = track.id.clone();
+                    let showing = self.source_label_history.open.is_some();
+                    actions = actions.child(
+                        div().flex().flex_wrap().child(
+                            div()
+                                .debug_selector(|| "label-history-toggle".into())
+                                .child(
+                                    button(
+                                        "label-history-toggle",
+                                        if showing {
+                                            "Hide saved source labels"
+                                        } else {
+                                            "Saved source labels · Undo…"
+                                        },
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.toggle_source_label_history(source.clone(), cx)
+                                        },
+                                    )),
+                                ),
+                        ),
+                    );
+                }
+            }
             view = view
                 .child(caption(format!("Selected source: {}", track_name(&track.kind))))
                 .when(track.available, |view| view.child(self.source_playback_bar(track, cx)))
                 .child(actions)
                 .child(caption("Processing creates a new result. Existing audio, title, and corrections are retained."));
+            if track.kind != TrackKind::Playback {
+                view = view.children(self.source_label_panel(detail, cx));
+                view = view.children(self.source_label_history_panel(detail, cx));
+            }
             if self.show_clip && track.available {
                 view = view.child(
                     div()

@@ -2186,6 +2186,7 @@ async fn conversation_playback_imports_read_only_and_sends_aligned_audio_offline
                     replacement_text: None,
                     action: "unknown".into(),
                     created_at: jesinia_application::now(),
+                    batch: None,
                 },
                 0
             )
@@ -3510,6 +3511,7 @@ async fn explicit_folder_access_snapshots_corrected_current() {
             .store
             .correct(
                 &jesinia_domain::Correction {
+                    batch: None,
                     id: jesinia_application::new_id(),
                     segment_id: detail.segments[0].id.clone(),
                     action: "unknown".into(),
@@ -3562,6 +3564,7 @@ async fn explicit_folder_access_snapshots_corrected_current() {
             .store
             .correct(
                 &jesinia_domain::Correction {
+                    batch: None,
                     id: jesinia_application::new_id(),
                     segment_id: detail.segments[0].id.clone(),
                     action: "text".into(),
@@ -3683,6 +3686,7 @@ async fn snapshot_access_holds_removal_out_and_rejects_stale_or_cancelled_work()
                         .store
                         .correct(
                             &jesinia_domain::Correction {
+                                batch: None,
                                 id: jesinia_application::new_id(),
                                 segment_id: detail.segments[0].id.clone(),
                                 action: "unknown".into(),

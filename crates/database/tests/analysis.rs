@@ -284,6 +284,7 @@ impl Fixture {
             models.clone(),
             store.clone(),
             Arc::new(jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(&db)),
+            Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
         ));
         let analysis = Arc::new(MeetingAnalysisService::new(
             store.clone(),
@@ -802,6 +803,7 @@ async fn new_analysis_archives_receipt_and_keeps_corrections_and_original_runs()
                 replacement_text: Some("Human words".into()),
                 action: "text".into(),
                 created_at: now(),
+                batch: None,
             },
             0,
         )
@@ -1421,6 +1423,7 @@ async fn staged_analysis_runs_embeddings_without_changing_current_attribution_or
                 replacement_text: Some("Manual Current text".into()),
                 action: "text".into(),
                 created_at: now(),
+                batch: None,
             },
             0,
         )
@@ -1521,6 +1524,7 @@ async fn analysis_reopens_missing_checkpoints_before_and_after_candidate_consump
                         &f.tmp.path().join("db"),
                     ),
                 ),
+                Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
             )),
             f.models.clone(),
             Arc::new(LocalAudioIdentity),
@@ -1588,6 +1592,7 @@ async fn analysis_reopens_missing_checkpoints_before_and_after_candidate_consump
                         &f.tmp.path().join("db"),
                     ),
                 ),
+                Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
             )),
             f.models.clone(),
             Arc::new(LocalAudioIdentity),
@@ -1641,6 +1646,7 @@ async fn analysis_recovers_accepted_sources_after_restore_and_refuses_discard_af
                         &f.tmp.path().join("db"),
                     ),
                 ),
+                Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
             )),
             f.models.clone(),
             Arc::new(LocalAudioIdentity),
@@ -1709,6 +1715,7 @@ async fn analysis_recovers_accepted_sources_after_restore_and_refuses_discard_af
                         &f.tmp.path().join("db"),
                     ),
                 ),
+                Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
             )),
             f.models.clone(),
             Arc::new(LocalAudioIdentity),
@@ -1839,6 +1846,7 @@ async fn notes_follow_effective_current_after_staging_decisions_attribution_and_
                     replacement_text: Some("Corrected original text".into()),
                     action: "assign".into(),
                     created_at: now(),
+                    batch: None,
                 },
                 0
             )
@@ -1903,6 +1911,7 @@ async fn notes_follow_effective_current_after_staging_decisions_attribution_and_
                     replacement_text: None,
                     action: "unknown".into(),
                     created_at: now(),
+                    batch: None,
                 },
                 0
             )

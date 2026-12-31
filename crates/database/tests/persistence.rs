@@ -116,6 +116,7 @@ async fn unmarked_completion_retains_evidence_without_replacing_import_or_correc
             replacement_text: Some("Human correction".into()),
             action: "assign".into(),
             created_at: "now".into(),
+            batch: None,
         },
         0,
     )
@@ -211,6 +212,7 @@ async fn concurrent_corrections_compare_and_append() {
         replacement_text: Some("one".into()),
         action: "text".into(),
         created_at: "now".into(),
+        batch: None,
     };
     let mut other = c.clone();
     other.id = "b".into();
@@ -295,6 +297,9 @@ async fn teaching_from_a_current_assigned_turn_requires_exact_reviewed_audio() {
     let (tmp, store) = database().await;
     let mut fixture = bundle();
     fixture.tracks[0].available = true;
+    let audio = tmp.path().join("synthetic.audio");
+    std::fs::write(&audio, b"synthetic owned audio").unwrap();
+    fixture.tracks[0].path = audio.to_string_lossy().into_owned();
     fixture.segments[0].track_id = Some("track".into());
     fixture.segments[0].start_ms = Some(4000);
     fixture.segments[0].end_ms = Some(8400);
@@ -312,6 +317,7 @@ async fn teaching_from_a_current_assigned_turn_requires_exact_reviewed_audio() {
                 &tmp.path().join("test.db"),
             ),
         ),
+        Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
     );
     let person = service.create("Public fixture").await.unwrap();
     let mut detail = store.detail("r").await.unwrap().unwrap();
@@ -321,10 +327,9 @@ async fn teaching_from_a_current_assigned_turn_requires_exact_reviewed_audio() {
         (clip.interval.start_ms, clip.interval.duration_ms),
         (1200, 4400)
     );
-    detail.attributions = reconciliation::reconcile(&detail.segments, &[]);
-    detail.attributions[0].overlapping_speech = true;
-    assert!(detail.reviewed_voice_clip(segment).is_err());
-    detail.attributions[0].overlapping_speech = false;
+    let mut inconsistent = segment.clone();
+    inconsistent.evidence["local_start_ms"] = json!(0);
+    assert!(detail.reviewed_voice_clip(&inconsistent).is_err());
     detail.tracks[0].duration_ms = Some(5500);
     assert!(detail.reviewed_voice_clip(segment).is_err());
     let mut input = TeachSpeakerTurnInput {
@@ -350,6 +355,12 @@ async fn teaching_from_a_current_assigned_turn_requires_exact_reviewed_audio() {
         .await
         .unwrap();
     assert!(service.examples(Some(&person.id)).await.unwrap().is_empty());
+    assert!(matches!(
+        service.teach_turn(input.clone()).await,
+        Err(TeachSpeakerTurnError::Conflict(_))
+    ));
+    let assigned = store.detail("r").await.unwrap().unwrap();
+    input.clip = assigned.reviewed_voice_clip(&assigned.segments[0]).unwrap();
     input.confirmed = false;
     assert!(matches!(
         service.teach_turn(input.clone()).await,
@@ -375,6 +386,156 @@ async fn teaching_from_a_current_assigned_turn_requires_exact_reviewed_audio() {
         service.teach_turn(input).await,
         Err(TeachSpeakerTurnError::Conflict(_))
     ));
+    assert_eq!(service.examples(Some(&person.id)).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn teaching_and_candidates_judge_the_same_run_the_reader_shows() {
+    use jesinia_application::{LibraryService, speakers::*};
+    use std::sync::Arc;
+
+    let (tmp, store) = database().await;
+    let mut fixture = bundle();
+    fixture.tracks[0].available = true;
+    let audio = tmp.path().join("synthetic.audio");
+    std::fs::write(&audio, b"synthetic owned audio").unwrap();
+    fixture.tracks[0].path = audio.to_string_lossy().into_owned();
+    fixture.segments[0].track_id = Some("track".into());
+    fixture.segments[0].start_ms = Some(4000);
+    fixture.segments[0].end_ms = Some(8400);
+    store.import(&fixture).await.unwrap();
+    let store = Arc::new(store);
+    let service = SpeakerService::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        Arc::new(FixtureEngine),
+        Arc::new(FixtureModels),
+        store.clone(),
+        Arc::new(
+            jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(
+                &tmp.path().join("test.db"),
+            ),
+        ),
+        Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
+    );
+    let library = LibraryService::new(store.clone(), store.clone(), Arc::new(NoRecordingSource));
+    let intervals_for = |speakers: &[&str]| {
+        json!(
+            speakers
+                .iter()
+                .map(|speaker| {
+                    json!({"start_ms":3000,"end_ms":10000,"speaker":speaker,"track_id":"track"})
+                })
+                .collect::<Vec<_>>()
+        )
+    };
+    let diarize = async |id: &str, request: serde_json::Value, intervals: serde_json::Value| {
+        let mut run = ProcessingRun {
+            id: id.into(),
+            recording_id: "r".into(),
+            kind: "diarization".into(),
+            model: "test".into(),
+            model_revision: "1".into(),
+            status: "running".into(),
+            started_at: "now".into(),
+            completed_at: None,
+            configuration: json!({"track":{"id":"track"},"request":request}),
+            result: json!({}),
+            error: None,
+        };
+        store.start(&run).await.unwrap();
+        run.status = "completed".into();
+        run.result = json!({"intervals":intervals});
+        store.finish(&run, &[]).await.unwrap();
+    };
+    let person = service.create("Public fixture").await.unwrap();
+    service
+        .correct(CorrectSegmentInput {
+            segment_id: "segment".into(),
+            profile_id: Some(person.id.clone()),
+            text: None,
+            action: "assign".into(),
+        })
+        .await
+        .unwrap();
+
+    // Bounded analysis is shown but offers no candidate to teach from.
+    diarize(
+        "bounded",
+        json!({"start_ms":0,"duration_ms":10000}),
+        intervals_for(&["a"]),
+    )
+    .await;
+    assert!(service.candidates("r").await.unwrap().is_empty());
+    let shown = library.show("r").await.unwrap();
+    assert_eq!(shown.attributions[0].anonymous_speakers, ["a"]);
+    let input = TeachSpeakerTurnInput {
+        segment_id: "segment".into(),
+        profile_id: person.id.clone(),
+        clip: shown.reviewed_voice_clip(&shown.segments[0]).unwrap(),
+        confirmed: true,
+    };
+
+    // Overlap published after the clip was reviewed blocks teaching it.
+    diarize("overlap", json!({}), intervals_for(&["a", "b"])).await;
+    let shown = library.show("r").await.unwrap();
+    assert!(shown.reviewed_voice_clip(&shown.segments[0]).is_err());
+    assert!(matches!(
+        service.teach_turn(input.clone()).await,
+        Err(TeachSpeakerTurnError::Invalid(_))
+    ));
+    assert!(service.examples(Some(&person.id)).await.unwrap().is_empty());
+
+    // A newer bounded run cannot hide the full-source overlap.
+    diarize(
+        "narrow",
+        json!({"start_ms":0,"duration_ms":10000}),
+        intervals_for(&["a"]),
+    )
+    .await;
+    assert!(service.teach_turn(input.clone()).await.is_err());
+
+    diarize("full", json!({}), intervals_for(&["a"])).await;
+    assert_eq!(service.candidates("r").await.unwrap()[0].run_id, "full");
+    // The evidence changed, so the review made before it is not reusable.
+    assert!(matches!(
+        service.teach_turn(input).await,
+        Err(TeachSpeakerTurnError::Conflict(_))
+    ));
+    assert!(service.examples(Some(&person.id)).await.unwrap().is_empty());
+    let shown = library.show("r").await.unwrap();
+    let input = TeachSpeakerTurnInput {
+        segment_id: "segment".into(),
+        profile_id: person.id.clone(),
+        clip: shown.reviewed_voice_clip(&shown.segments[0]).unwrap(),
+        confirmed: true,
+    };
+    for (id, invalid) in [
+        ("malformed", json!({"unexpected": true})),
+        (
+            "invalid-timing",
+            json!([{"start_ms":5000,"end_ms":4000,"speaker":"a","track_id":"track"}]),
+        ),
+        (
+            "wrong-track",
+            json!([{"start_ms":3000,"end_ms":10000,"speaker":"b","track_id":"other"}]),
+        ),
+    ] {
+        diarize(id, json!({}), invalid).await;
+        let shown = library.show("r").await.unwrap();
+        assert!(shown.reviewed_voice_clip(&shown.segments[0]).is_err());
+        assert!(service.candidates("r").await.unwrap().is_empty());
+        assert!(service.teach_turn(input.clone()).await.is_err());
+        assert!(service.examples(None).await.unwrap().is_empty());
+    }
+    diarize("repaired", json!({}), intervals_for(&["a"])).await;
+    let shown = library.show("r").await.unwrap();
+    let input = TeachSpeakerTurnInput {
+        clip: shown.reviewed_voice_clip(&shown.segments[0]).unwrap(),
+        ..input
+    };
+    service.teach_turn(input).await.unwrap();
     assert_eq!(service.examples(Some(&person.id)).await.unwrap().len(), 1);
 }
 
@@ -502,6 +663,7 @@ async fn suggestion_resolution_is_durable_atomic_and_never_enrolls_predictions()
                 &tmp.path().join("test.db"),
             ),
         ),
+        Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
     );
     let s = service
         .suggest(SuggestSpeakerInput {
@@ -527,6 +689,38 @@ async fn suggestion_resolution_is_durable_atomic_and_never_enrolls_predictions()
             .len(),
         1
     );
+    let original_review = service.review_suggestion(&s.id).await.unwrap();
+    service
+        .correct(CorrectSegmentInput {
+            segment_id: "segment".into(),
+            profile_id: None,
+            text: None,
+            action: "unknown".into(),
+        })
+        .await
+        .unwrap();
+    let unknown_review = service.review_suggestion(&s.id).await.unwrap();
+    assert!(unknown_review.eligible_segments.is_empty());
+    let accept = |review_revision| ResolveSuggestionInput {
+        id: s.id.clone(),
+        review_revision,
+        action: "accept".into(),
+        segment_id: Some("segment".into()),
+        profile_id: None,
+    };
+    assert!(
+        service
+            .resolve_suggestion(accept(unknown_review.review_revision))
+            .await
+            .is_err()
+    );
+    service.undo("segment").await.unwrap();
+    assert!(matches!(
+        service
+            .resolve_suggestion(accept(original_review.review_revision.clone()))
+            .await,
+        Err(ResolveSuggestionError::Conflict(_))
+    ));
     let mut narrow = s.clone();
     narrow.id = "narrow-comparison".into();
     narrow.start_ms = 300;
@@ -544,6 +738,11 @@ async fn suggestion_resolution_is_durable_atomic_and_never_enrolls_predictions()
     assert!(
         service
             .resolve_suggestion(ResolveSuggestionInput {
+                review_revision: service
+                    .review_suggestion(&narrow.id)
+                    .await
+                    .unwrap()
+                    .review_revision,
                 id: narrow.id,
                 action: "accept".into(),
                 segment_id: Some("segment".into()),
@@ -553,17 +752,51 @@ async fn suggestion_resolution_is_durable_atomic_and_never_enrolls_predictions()
             .is_err()
     );
     assert_eq!(service.suggestions(Some("r")).await.unwrap().len(), 2);
+    let before_run = service.review_suggestion(&s.id).await.unwrap();
+    let mut speaker_run = ProcessingRun {
+        id: "suggestion-speaker-run".into(),
+        recording_id: "r".into(),
+        kind: "diarization".into(),
+        model: "fixture".into(),
+        model_revision: "1".into(),
+        status: "running".into(),
+        started_at: "now".into(),
+        completed_at: None,
+        configuration: json!({"track":{"id":"track"},"request":{}}),
+        result: json!({}),
+        error: None,
+    };
+    store.start(&speaker_run).await.unwrap();
+    speaker_run.status = "completed".into();
+    speaker_run.result = json!({"intervals":[]});
+    store.finish(&speaker_run, &[]).await.unwrap();
+    assert!(matches!(
+        service
+            .resolve_suggestion(accept(before_run.review_revision))
+            .await,
+        Err(ResolveSuggestionError::Conflict(_))
+    ));
+    assert!(
+        store
+            .suggestion(&s.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .resolutions
+            .is_empty()
+    );
+    let fresh_review = service.review_suggestion(&s.id).await.unwrap();
     service
-        .resolve_suggestion(ResolveSuggestionInput {
-            id: s.id.clone(),
-            action: "accept".into(),
-            segment_id: Some("segment".into()),
-            profile_id: None,
-        })
+        .resolve_suggestion(accept(fresh_review.review_revision.clone()))
         .await
         .unwrap();
     assert_eq!(
-        store.corrections("segment").await.unwrap()[0]
+        store
+            .corrections("segment")
+            .await
+            .unwrap()
+            .last()
+            .unwrap()
             .profile_id
             .as_deref(),
         Some("person")
@@ -572,6 +805,11 @@ async fn suggestion_resolution_is_durable_atomic_and_never_enrolls_predictions()
     service
         .resolve_suggestion(ResolveSuggestionInput {
             id: s.id.clone(),
+            review_revision: service
+                .review_suggestion(&s.id)
+                .await
+                .unwrap()
+                .review_revision,
             action: "undo".into(),
             segment_id: None,
             profile_id: None,
@@ -607,7 +845,9 @@ async fn suggestion_resolution_is_durable_atomic_and_never_enrolls_predictions()
         correction_id: None,
         created_at: "now".into(),
     };
-    assert!(!store.resolve_suggestion(&stale, 0, None, 0).await.unwrap());
+    let mut unit = store.begin_enrollment().await.unwrap();
+    assert!(!store.insert_resolution(&mut unit, &stale, 0).await.unwrap());
+    drop(unit);
     assert_eq!(
         store
             .suggestion(&s.id)
@@ -618,8 +858,19 @@ async fn suggestion_resolution_is_durable_atomic_and_never_enrolls_predictions()
             .len(),
         2
     );
+    assert!(matches!(
+        service
+            .resolve_suggestion(accept(fresh_review.review_revision))
+            .await,
+        Err(ResolveSuggestionError::Conflict(_))
+    ));
     service
         .resolve_suggestion(ResolveSuggestionInput {
+            review_revision: service
+                .review_suggestion(&s.id)
+                .await
+                .unwrap()
+                .review_revision,
             id: s.id,
             action: "reject".into(),
             segment_id: None,
@@ -2684,6 +2935,7 @@ async fn storage_preview_only_admits_old_owned_completed_scratch_without_losing_
                         replacement_text: Some("Human correction".into()),
                         action: "text".into(),
                         created_at: "fixture".into(),
+                        batch: None,
                     },
                     0,
                 )
@@ -3047,6 +3299,7 @@ async fn regression_bounded_diarization_must_not_replace_full_attribution() {
                 &tmp.path().join("test.db"),
             ),
         ),
+        Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
     );
     let candidates = speakers.candidates("r").await.unwrap();
     assert!(!candidates.is_empty());
@@ -3255,6 +3508,7 @@ async fn regression_library_search_must_find_corrected_current_text() {
             replacement_text: Some("zebra-corrected-token".into()),
             action: "text".into(),
             created_at: "now".into(),
+            batch: None,
         },
         0,
     )
@@ -3673,6 +3927,7 @@ async fn coordinated_transcription_publishes_all_sources_together_and_search_ign
             replacement_text: Some("changed unique text".into()),
             action: "text".into(),
             created_at: "now".into(),
+            batch: None,
         },
         0,
     )
@@ -3687,6 +3942,7 @@ async fn coordinated_transcription_publishes_all_sources_together_and_search_ign
             replacement_text: None,
             action: "undo".into(),
             created_at: "now".into(),
+            batch: None,
         },
         1,
     )
