@@ -192,8 +192,15 @@ async fn assert_not_joined(scene: &Scene, case: &str) {
 }
 
 async fn total_named(scene: &Scene) -> usize {
-    scene.store.corrections(TURN).await.unwrap().len()
-        + scene.store.corrections("next").await.unwrap().len()
+    named_count(scene, &[TURN, "next"]).await
+}
+
+async fn named_count(scene: &Scene, ids: &[&str]) -> usize {
+    let mut total = 0;
+    for id in ids {
+        total += scene.store.corrections(id).await.unwrap().len();
+    }
+    total
 }
 
 #[tokio::test]
@@ -473,6 +480,84 @@ async fn text_edits_and_unrelated_decisions_keep_a_joined_retry() {
     assert_eq!(scene.examples().await, 1);
     assert_eq!(links(&scene).await, ["next", TURN].map(String::from));
     assert_eq!(scene.store.examples(None).await.unwrap()[0].id, example);
+}
+
+#[tokio::test]
+async fn join_read_failures_keep_names_and_retry_only_adjacent_groups() {
+    for failure in ["detail", "examples"] {
+        let scene = detected(&[PAIR[0], PAIR[1], ("far", 20_000, 22_000)]).await;
+        match failure {
+            "detail" => scene.faults.fail_detail_at(4),
+            _ => scene.faults.fail_examples_at(1),
+        }
+        let result = run(&scene, &["far", TURN, "next"]).await;
+        let ids = [TURN, "next", "far"];
+        assert_eq!(named_count(&scene, &ids).await, 3, "{failure}");
+        assert_eq!(scene.examples().await, 0, "{failure}");
+        assert_eq!(*scene.engine.calls.lock().unwrap(), 0, "{failure}");
+        assert!(result.joined.is_empty(), "{failure}");
+        for segment in ids {
+            match teaching(&result, segment) {
+                TeachingOutcome::Retryable { reason, .. } => {
+                    assert!(reason.contains("Retry teaching"), "{failure}: {reason}");
+                }
+                other => panic!("{failure}: {segment}: {other:?}"),
+            }
+        }
+
+        let example = saved_id(
+            scene
+                .service
+                .retry_teaching(&retry_for(&result, TURN))
+                .await,
+        );
+        assert_eq!(named_count(&scene, &ids).await, 3, "{failure}");
+        assert_eq!(scene.examples().await, 1, "{failure}");
+        assert_eq!(
+            links(&scene).await,
+            ["next", TURN].map(String::from),
+            "{failure}"
+        );
+        assert!(matches!(
+            scene
+                .service
+                .retry_teaching(&retry_for(&result, "next"))
+                .await,
+            TeachingOutcome::AlreadyPresent(found) if found.id == example
+        ));
+        assert!(matches!(
+            scene
+                .service
+                .retry_teaching(&retry_for(&result, "far"))
+                .await,
+            TeachingOutcome::Skipped(TeachingSkip::TooShort)
+        ));
+        assert_eq!(named_count(&scene, &ids).await, 3, "{failure}");
+        assert_eq!(scene.examples().await, 1, "{failure}");
+    }
+
+    // A retry after the read failure still checks the saved decisions.
+    let scene = detected(&PAIR).await;
+    scene.faults.fail_detail_at(3);
+    let result = run(&scene, &[TURN, "next"]).await;
+    scene
+        .service
+        .correct(CorrectSegmentInput {
+            segment_id: "next".into(),
+            profile_id: Some(scene.other.clone()),
+            text: None,
+            action: "assign".into(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        scene
+            .service
+            .retry_teaching(&retry_for(&result, TURN))
+            .await,
+        TeachingOutcome::Skipped(TeachingSkip::AssignmentChanged)
+    ));
+    assert_eq!(scene.examples().await, 0);
 }
 
 #[tokio::test]

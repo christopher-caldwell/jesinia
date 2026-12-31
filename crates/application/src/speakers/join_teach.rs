@@ -196,6 +196,86 @@ pub(super) fn joined_interval(
     Ok((start_ms, end_ms))
 }
 
+/// Candidate groups from transcript metadata alone, for retry when the full
+/// transcript or examples can't be read. Retrying rechecks the full detail.
+fn adjacent_groups(short: &[Member]) -> Vec<Vec<Member>> {
+    let mut ordered = short.to_vec();
+    ordered.sort_by(|a, b| {
+        let a = a.turn.segment();
+        let b = b.turn.segment();
+        (a.start_ms.is_none(), a.start_ms, a.ordinal, a.id.as_str()).cmp(&(
+            b.start_ms.is_none(),
+            b.start_ms,
+            b.ordinal,
+            b.id.as_str(),
+        ))
+    });
+    let adjacent = |previous: &Member, next: &Member| {
+        let previous = previous.turn.segment();
+        let next = next.turn.segment();
+        let (Some(previous_end), Some(next_start)) = (previous.end_ms, next.start_ms) else {
+            return false;
+        };
+        previous.recording_id == next.recording_id
+            && previous.track_id.is_some()
+            && previous.track_id == next.track_id
+            && previous.ordinal + 1 == next.ordinal
+            && next_start >= previous_end
+            && next_start - previous_end <= JOIN_MAX_GAP_MS
+    };
+    let mut groups: Vec<Vec<Member>> = vec![];
+    for member in ordered {
+        let joins = groups.last().is_some_and(|group| {
+            let within_limit = group.first().is_some_and(|first| {
+                first
+                    .turn
+                    .segment()
+                    .start_ms
+                    .zip(member.turn.segment().end_ms)
+                    .is_some_and(|(start, end)| end - start <= 30_000)
+            });
+            within_limit
+                && group
+                    .last()
+                    .is_some_and(|previous| adjacent(previous, &member))
+        });
+        if joins && let Some(group) = groups.last_mut() {
+            group.push(member);
+        } else {
+            groups.push(vec![member]);
+        }
+    }
+    groups
+}
+
+/// Put one outcome on every named row of the group.
+fn put_group_outcome(
+    rows: &mut [BatchTurn],
+    group: &[Member],
+    mut outcome: impl FnMut(&Member) -> TeachingOutcome,
+) {
+    for row in rows.iter_mut() {
+        if let BatchTurnOutcome::Named(result) = &mut row.outcome
+            && let Some(member) = group
+                .iter()
+                .find(|member| member.turn.segment_id() == row.segment_id)
+        {
+            result.teaching = outcome(member);
+        }
+    }
+}
+
+/// Keep saved names and make every short row retryable when grouping couldn't
+/// read what it needs.
+fn retry_groups(rows: &mut [BatchTurn], short: &[Member], profile_id: &str, reason: &str) {
+    for group in adjacent_groups(short) {
+        put_group_outcome(rows, &group, |member| TeachingOutcome::Retryable {
+            retry: Box::new(TeachingRetry::joined(member, profile_id, &group)),
+            reason: reason.to_owned(),
+        });
+    }
+}
+
 /// Split short turns into the longest usable stretches, in transcript order.
 fn joinable_groups(
     detail: &RecordingDetail,
@@ -234,7 +314,7 @@ fn joinable_groups(
 impl SpeakerService {
     /// Teach whichever of these newly named short turns belong together, and
     /// put the result on each of their rows. Rows that join nothing keep
-    /// `TooShort`.
+    /// `TooShort`. A failed read leaves saved names and retryable rows.
     pub(super) async fn join_short_turns(
         &self,
         rows: &mut [BatchTurn],
@@ -246,12 +326,42 @@ impl SpeakerService {
             return vec![];
         }
         let recording = short[0].turn.recording_id().to_owned();
-        // Without these records no group is known, so every row stays as it is.
-        let Ok(Some(detail)) = self.library.detail(&recording).await else {
-            return vec![];
+        let detail = match self.library.detail(&recording).await {
+            Ok(Some(detail)) => detail,
+            Ok(None) => {
+                retry_groups(
+                    rows,
+                    &short,
+                    profile_id,
+                    "The transcript could not be read to check nearby short turns. Retry teaching.",
+                );
+                return vec![];
+            }
+            Err(error) => {
+                retry_groups(
+                    rows,
+                    &short,
+                    profile_id,
+                    &format!(
+                        "The transcript could not be read to check nearby short turns: {error}. Retry teaching."
+                    ),
+                );
+                return vec![];
+            }
         };
-        let Ok(examples) = self.queries.examples(None).await else {
-            return vec![];
+        let examples = match self.queries.examples(None).await {
+            Ok(examples) => examples,
+            Err(error) => {
+                retry_groups(
+                    rows,
+                    &short,
+                    profile_id,
+                    &format!(
+                        "Saved voice examples could not be read to check nearby short turns: {error}. Retry teaching."
+                    ),
+                );
+                return vec![];
+            }
         };
         let mut joined = vec![];
         for group in joinable_groups(&detail, short, profile_id, &examples) {
@@ -263,15 +373,7 @@ impl SpeakerService {
             let attempt = self
                 .teach_joined(&group, &group[0], profile_id, cancel.clone())
                 .await;
-            for row in rows.iter_mut() {
-                if let BatchTurnOutcome::Named(result) = &mut row.outcome
-                    && let Some(member) = group
-                        .iter()
-                        .find(|member| member.turn.segment_id() == row.segment_id)
-                {
-                    result.teaching = attempt.outcome.for_member(member);
-                }
-            }
+            put_group_outcome(rows, &group, |member| attempt.outcome.for_member(member));
             joined.push(JoinedTurns {
                 segment_ids,
                 stopped: attempt.stopped,
