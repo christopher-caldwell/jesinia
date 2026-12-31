@@ -50,6 +50,15 @@ impl Workbench {
         }
     }
 
+    /// The segment being heard on its own, if one is. Conversation and other
+    /// playback don't count.
+    pub(super) fn playing_segment(&self) -> Option<&str> {
+        self.segment_playback
+            .as_ref()
+            .filter(|state| !state.completed() && self.playback_abort.is_some())
+            .map(|state| state.segment.as_str())
+    }
+
     /// One inline Play / Replay / Stop action for a segment's original source.
     /// Callers choose the element id so editing and later review can keep
     /// distinct testable controls while sharing exact availability and state.
