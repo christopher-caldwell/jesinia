@@ -15,6 +15,7 @@ mod job_control;
 mod library;
 mod lifecycle;
 mod local_models;
+mod me_view;
 mod meeting_assistance;
 mod meeting_processing;
 #[cfg(target_os = "macos")]
@@ -116,6 +117,8 @@ enum Update {
     ExamplesChanged(String),
     VoiceTaught,
     ExampleCounts(u64, Result<Vec<VoiceExampleCount>, String>),
+    Me(u64, Result<Option<String>, String>),
+    MeChanged,
     ExampleTranscript(
         Box<example_jump::JumpRequest>,
         Result<reader::Document, ShowRecordingError>,
@@ -352,6 +355,9 @@ struct Workbench {
     /// Example counts per person, absent until loaded. No entry means none.
     voice_counts: Option<std::collections::HashMap<String, VoiceExampleCount>>,
     counts_generation: u64,
+    /// The person marked as Me. `None` until it has been read.
+    me: Option<Option<String>>,
+    me_generation: u64,
     /// Recording groups the user opened or closed for the selected person.
     example_groups: std::collections::HashMap<String, bool>,
     show_example_details: bool,
@@ -906,6 +912,12 @@ impl Workbench {
                                     }
                                 }
                             }
+                            Update::Me(generation, me) => {
+                                this.receive_me(generation, me);
+                                cx.notify();
+                                return;
+                            }
+                            Update::MeChanged => this.load_me(cx),
                             Update::PeopleChanged(added, profiles) => {
                                 this.people_changed(added, profiles, cx)
                             }
@@ -2778,6 +2790,8 @@ fn prepare_desktop(
                             example_recordings: Default::default(),
                             voice_counts: None,
                             counts_generation: 0,
+                            me: None,
+                            me_generation: 0,
                             example_groups: Default::default(),
                             show_example_details: false,
                             person_filter,

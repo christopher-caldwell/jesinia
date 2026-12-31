@@ -826,7 +826,7 @@ async fn populated_0022_upgrade_and_long_review_keep_existing_content_and_audio_
     migrate(&library.database).await.unwrap();
     assert_eq!(
         jesinia_database::verify(&library.database).await.unwrap()["schema_version"],
-        29
+        30
     );
     gate(&library).await;
     assert_eq!(

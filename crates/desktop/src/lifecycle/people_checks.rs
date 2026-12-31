@@ -1476,3 +1476,46 @@ fn totals_follow_removal_and_a_late_count_cannot_replace_them() {
     app.update(|view, _| view.receive_example_counts(old, Ok(vec![])));
     assert_eq!(counts(&app, "b"), Some("1 example · 1 recording".into()));
 }
+
+#[test]
+fn me_is_chosen_explicitly_switched_cleared_and_dropped_with_its_person() {
+    let mut app = open(&["a", "b"]);
+    app.go(Area::Speakers);
+    let me = |app: &Fixture| app.cx.update(|cx| app.view.read(cx).me.clone());
+    let wait = |app: &Fixture, expected: Option<&str>| {
+        let expected = Some(expected.map(str::to_owned));
+        until(&app.cx, |_| {
+            me(app) == expected && !app.cx.update(|cx| app.view.read(cx).busy())
+        });
+    };
+    wait(&app, None);
+
+    click(&mut app.visual, "this-is-me");
+    wait(&app, Some("person-a"));
+    assert!(app.visual.debug_bounds("person-me").is_some());
+    assert!(app.visual.debug_bounds("person-row-me-0").is_some());
+    assert!(app.visual.debug_bounds("person-row-me-1").is_none());
+
+    // Looking at someone else changes nothing until the button is used.
+    click(&mut app.visual, "person-row-1");
+    app.settle();
+    assert_eq!(me(&app), Some(Some("person-a".into())));
+    assert!(app.visual.debug_bounds("person-me").is_none());
+    click(&mut app.visual, "this-is-me");
+    wait(&app, Some("person-b"));
+    assert!(app.visual.debug_bounds("person-row-me-0").is_none());
+    assert!(app.visual.debug_bounds("person-row-me-1").is_some());
+
+    click(&mut app.visual, "clear-me");
+    wait(&app, None);
+    assert!(app.visual.debug_bounds("person-row-me-1").is_none());
+
+    click(&mut app.visual, "this-is-me");
+    wait(&app, Some("person-b"));
+    app.delete_selected();
+    wait(&app, None);
+    assert_eq!(app.shown(), showing("a"));
+    assert!(app.visual.debug_bounds("person-me").is_none());
+    // Designating someone never touched the saved examples.
+    assert_eq!(app.stored_examples(), 1);
+}

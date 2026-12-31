@@ -83,6 +83,7 @@ impl Workbench {
         self.profiles_generation += 1;
         let generation = self.profiles_generation;
         self.load_example_counts(cx);
+        self.load_me(cx);
         let service = self.speakers.clone();
         self.task(
             "Loading speaker profiles",
@@ -512,9 +513,15 @@ impl Workbench {
                             count.map_or(0, |c| c.recordings),
                         )
                     });
+                    let me = self.is_me(&p.id);
+                    let named = if me {
+                        format!("{}, marked as Me", p.name)
+                    } else {
+                        p.name.clone()
+                    };
                     let spoken = match &brief {
-                        Some(brief) => format!("{}, {brief}", p.name),
-                        None => p.name.clone(),
+                        Some(brief) => format!("{named}, {brief}"),
+                        None => named,
                     };
                     let row = choice(id.clone(), "", self.selected_profile.as_ref() == Some(&id))
                         .accessibility_label(spoken)
@@ -526,7 +533,24 @@ impl Workbench {
                                 .flex_col()
                                 .items_start()
                                 .min_w_0()
-                                .child(div().max_w_full().truncate().child(p.name.clone()))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .max_w_full()
+                                        .child(div().min_w_0().truncate().child(p.name.clone()))
+                                        .when(me, |line| {
+                                            line.child(
+                                                div()
+                                                    .debug_selector(move || {
+                                                        format!("person-row-me-{index}")
+                                                    })
+                                                    .flex_shrink_0()
+                                                    .child(pill("Me", MUTED)),
+                                            )
+                                        }),
+                                )
                                 .when_some(brief, |column, brief| {
                                     column.child(caption(brief).max_w_full().truncate())
                                 }),
@@ -580,6 +604,7 @@ impl Workbench {
         }
         let evidence = VoiceEvidence::of(&self.examples);
         profile = profile
+            .child(self.me_panel(person, cx))
             .child(supporting(evidence.summary()).debug_selector(|| "evidence-summary".into()))
             .children(
                 evidence
