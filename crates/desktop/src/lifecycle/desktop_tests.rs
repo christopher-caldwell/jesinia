@@ -16,6 +16,8 @@ mod header_checks;
 mod model_assistance_checks;
 #[path = "people_checks.rs"]
 mod people_checks;
+#[path = "processing_page_checks.rs"]
+mod processing_page_checks;
 #[path = "reader_benchmark.rs"]
 mod reader_benchmark;
 #[path = "reader_checks.rs"]

@@ -62,6 +62,7 @@ impl Workbench {
             .chain(self.meeting_work.active.as_deref())
             .chain(self.meeting_work.queued.as_deref())
             .chain(self.meeting_work.waiting.iter().map(String::as_str))
+            .chain(self.meeting_work.saved.iter().map(String::as_str))
             .collect()
     }
 
@@ -83,6 +84,7 @@ impl Workbench {
             "Preparing transcription".into()
         } else if self.meeting_work.queued.as_deref() == Some(recording_id)
             || self.meeting_work.waiting.contains(recording_id)
+            || self.meeting_work.saved.contains(recording_id)
         {
             WAITING.into()
         } else {

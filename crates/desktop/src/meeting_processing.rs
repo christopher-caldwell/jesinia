@@ -15,6 +15,8 @@ pub(super) struct MeetingWork {
     pub(super) queued: Option<String>,
     /// Saved automatic work the busy worker says it will still reach.
     pub(super) waiting: BTreeSet<String>,
+    /// Saved meetings owing work whose plan hasn't been read back yet.
+    pub(super) saved: BTreeSet<String>,
     pub(super) reader_dirty: bool,
     pub(super) reader_revision: u64,
     reading_detail: bool,
@@ -35,6 +37,7 @@ impl MeetingWork {
             active: None,
             queued: None,
             waiting: BTreeSet::new(),
+            saved: BTreeSet::new(),
             reader_dirty: false,
             reader_revision: 0,
             reading_detail: false,
@@ -48,6 +51,7 @@ impl MeetingWork {
     pub(super) fn close_admission(&mut self) {
         self.worker.take();
         self.waiting.clear();
+        self.saved.clear();
     }
 
     #[cfg(target_os = "macos")]
@@ -83,6 +87,7 @@ impl Workbench {
                 this.meeting_work.active = None;
                 this.meeting_work.queued = None;
                 this.meeting_work.waiting.clear();
+                this.meeting_work.saved.clear();
                 #[cfg(target_os = "macos")]
                 if let Some(done) = this.meeting_work.restart_waiter.take() {
                     let _ = done.send(());
@@ -133,6 +138,7 @@ impl Workbench {
             }
             MeetingProcessingEvent::Dispatching { recording_id } => {
                 self.meeting_work.waiting.remove(&recording_id);
+                self.meeting_work.saved.remove(&recording_id);
                 if self.meeting_work.queued.as_ref() == Some(&recording_id) {
                     self.meeting_work.queued = None;
                 }
@@ -147,6 +153,7 @@ impl Workbench {
                     self.meeting_work.active = None;
                 }
                 self.meeting_work.waiting.remove(&recording_id);
+                self.meeting_work.saved.remove(&recording_id);
                 if self.meeting_work.queued.as_ref() == Some(&recording_id) {
                     self.meeting_work.queued = None;
                 }
@@ -183,6 +190,9 @@ impl Workbench {
         }
         if self.quit.draining() {
             return;
+        }
+        if saved.pending_work {
+            self.meeting_work.saved.insert(saved.recording_id.clone());
         }
         self.capture_setup.saved_warning =
             jesinia_presentation::capture_health::saved_warning(&saved)
@@ -285,7 +295,10 @@ impl Workbench {
                 } else {
                     match result {
                         Ok(Ok(entry)) => this.apply_meeting_row(&id, entry),
-                        _ => this.last_error = Some("Couldn’t refresh the saved meeting.".into()),
+                        _ => {
+                            this.meeting_work.saved.remove(&id);
+                            this.last_error = Some("Couldn’t refresh the saved meeting.".into());
+                        }
                     }
                 }
                 this.read_meeting_rows(cx);
@@ -296,6 +309,7 @@ impl Workbench {
     }
 
     fn apply_meeting_row(&mut self, id: &str, entry: Option<RecordingListEntry>) {
+        self.meeting_work.saved.remove(id);
         self.records.retain(|row| row.id != id);
         self.meeting_plans
             .retain(|(recording, _)| recording.id != id);
