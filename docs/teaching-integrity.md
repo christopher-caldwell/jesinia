@@ -49,6 +49,12 @@ Application only; no screen or command calls it yet. Ordinary corrections still 
 
 Nobody has to listen on this path, so it is stricter than teaching from a reviewed clip. It also skips a turn that other speech overlaps, a turn that can't be shown to be alone because another source's speaker detection is damaged or can't be placed in time, and audio already verified for someone else. All three are checked again when the example is written. Without speaker detection, a turn can still teach, and speech that has no timing can't be checked. A retry is held in memory and is lost when the app closes.
 
+## Naming several picked turns
+
+`SpeakerService::assign_and_teach_batch(AssignAndTeachBatchInput { turns, profile_id, confirmed, cancel })` runs the single-turn action over the `ReviewedTurn` values given, in order and one at a time. It never adds turns. An empty list, a repeated turn, turns from two recordings, an unknown profile or a missing confirmation reject the whole request before any write.
+
+Each row is `Named` with its own teaching result, `NotSaved` with its error, or `NotAttempted`. A failed or stale row does not stop or reverse the others. Setting `cancel` lets the current turn finish and starts no more. Each name is its own correction, so undo and retry work one turn at a time. Short turns keep their names and report `TooShort`; they are not combined.
+
 ## Verification
 
 The synthetic SQLite race fixture pauses the worker during embedding or before

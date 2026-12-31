@@ -1643,3 +1643,7 @@ Database tests with synthetic vectors are written for rejection across a reopen 
 Application only: an explicit accept or different-person answer for one candidate, using the existing single-turn assignment and teaching. No batch, screen, schema or settings.
 
 Database tests with synthetic vectors are written for accepting, choosing someone else, repeats, a newer pass, changed audio, rejection and undo, and a teaching retry. All 28 focused tests and workspace Clippy passed.
+
+## Naming several picked turns (December 31, 2026)
+
+Application action only; see [teaching integrity](teaching-integrity.md#naming-several-picked-turns). No schema or query change. Three synthetic SQLite tests cover rejected picks, saved, short, stale and failed rows together, retry, undo of one turn and cancellation. Focused run: 17 assignment and teaching tests passed, and workspace Clippy with warnings denied passed. The full workspace and desktop suites were not run.
