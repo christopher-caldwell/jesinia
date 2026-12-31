@@ -119,6 +119,7 @@ impl Workbench {
     pub(super) fn advance_navigation(&mut self) {
         self.clear_folder_error();
         self.folder_actions.reset();
+        self.recording_menu = None;
         if self.status == PREPARING {
             self.status = "Ready".into();
         }

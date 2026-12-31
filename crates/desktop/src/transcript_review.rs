@@ -423,6 +423,8 @@ impl Workbench {
         }
         let state = &mut self.transcript_review;
         state.writing = true;
+        // More must not return over the tabs once the question is answered.
+        state.overflow_open = false;
         state.retained.close();
         state.feedback = None;
         state.generation += 1;
@@ -759,6 +761,21 @@ impl Workbench {
             if let Some(review) = self.retained_review_button(scope, control, cx) {
                 actions.push((160., review.into_any_element()));
             }
+        }
+        // Last, so it sits apart from the everyday actions.
+        if let Some(detail) = &self.detail {
+            let recording = detail.recording.id.clone();
+            let title = display::title(&detail.recording);
+            let delete = quiet("delete-recording", "Delete recording…")
+                .text_color(rgb(WARNING))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.transcript_review.overflow_open = false;
+                    this.open_recording_deletion(recording.clone(), title.clone(), window, cx);
+                }));
+            actions.push((
+                140.,
+                gated("delete-recording", delete, self.deletion_entry_blocker()).into_any_element(),
+            ));
         }
         actions
     }

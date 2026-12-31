@@ -1050,16 +1050,22 @@ impl Workbench {
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.open(id.clone(), window, cx)),
                 );
-            rows = if collapsed {
-                rows.child(
-                    div()
-                        .id(("recording-hint", index))
-                        .tooltip(text_tooltip(title))
-                        .child(item),
+            let target = recording.id.clone();
+            let selector = format!("recording-row:{target}");
+            let row = div()
+                .id(("recording-row", index))
+                .debug_selector(move || selector)
+                .flex_shrink_0()
+                .when(collapsed, |row| row.tooltip(text_tooltip(title)))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        this.open_recording_menu(target.clone(), event.position, window, cx);
+                        cx.stop_propagation();
+                    }),
                 )
-            } else {
-                rows.child(item)
-            };
+                .child(item);
+            rows = rows.child(row);
         }
         if !collapsed && visible.is_empty() {
             rows = rows.child(

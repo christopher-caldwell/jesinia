@@ -25,6 +25,7 @@ mod performance;
 mod processing_activity;
 mod reader;
 mod recording_audio;
+mod recording_menu;
 mod retained_edits;
 mod settings_view;
 mod shell;
@@ -177,6 +178,7 @@ struct Workbench {
     storage: Arc<jesinia_application::storage::StorageService>,
     content_storage: storage::ContentStorage,
     recording_audio: recording_audio::View,
+    recording_menu: Option<recording_menu::Menu>,
     cleanup: Arc<jesinia_application::cleanup::CleanupService<SqliteStore, SqliteStore>>,
     cleanup_reviews: Vec<jesinia_application::cleanup::CleanupReview>,
     cleanup_selected: Option<jesinia_application::cleanup::CleanupReview>,
@@ -1167,6 +1169,9 @@ impl Render for Workbench {
                 cx.listener(|this, _: &ShowSpeakers, _, cx| this.navigate(Area::Speakers, cx)),
             )
             .on_action(cx.listener(|this, _: &DismissPanels, window, cx| {
+                if this.close_recording_menu(window, cx) {
+                    return;
+                }
                 if this.close_recording_audio(window, cx)
                     || this.close_retained_review(window, cx)
                     || this.cancel_transcript_confirmation(window, cx)
@@ -1253,6 +1258,7 @@ impl Render for Workbench {
             .text_size(px(13.))
             .flex()
             .child(gpui_base::TextSelectionLayer)
+            .children(self.recording_context_menu(cx))
             .child(sidebar)
             .child(
                 div()
@@ -2295,6 +2301,7 @@ fn prepare_desktop(
                             ),
                             storage,
                             content_storage,
+                            recording_menu: None,
                             recording_audio: recording_audio::View::new(
                                 recording_audio,
                                 store.clone(),
