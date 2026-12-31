@@ -253,20 +253,7 @@ impl Workbench {
                 nav.child(item)
             };
         }
-        if !full {
-            return nav;
-        }
-        nav.child(
-            div()
-                .mt_auto()
-                .pt_5()
-                .px_2()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(div().size(px(6.)).rounded_full().bg(rgb(SUCCESS)))
-                .child(caption("Local audio processing")),
-        )
+        nav
     }
     pub(super) fn status_bar(&self, cx: &mut Context<Self>) -> Div {
         let activity = self.activity();
@@ -280,6 +267,8 @@ impl Workbench {
                 DANGER
             } else if working {
                 ACCENT
+            } else if activity.dictation_setup_incomplete() {
+                WARNING
             } else {
                 SUCCESS
             };
@@ -428,6 +417,9 @@ impl Workbench {
                     ),
             );
         if self.show_status_details {
+            let error = self.last_error.as_deref();
+            let recovery = error.and_then(|error| display::recovery(&self.status, error));
+            let diagnostic = error.and_then(display::detail);
             status = status.child(
                 div()
                     .id("activity-detail-body")
@@ -467,7 +459,17 @@ impl Workbench {
                                 })
                         },
                     )
-                    .child(self.last_error.clone().unwrap_or(detail_status)),
+                    .when_some(recovery, |body, text| {
+                        body.child(supporting(text).debug_selector(|| "error-recovery".into()))
+                    })
+                    .when_some(diagnostic, |body, text| {
+                        body.child(
+                            supporting(text)
+                                .whitespace_normal()
+                                .debug_selector(|| "error-diagnostic".into()),
+                        )
+                    })
+                    .when(error.is_none(), |body| body.child(detail_status)),
             );
         }
         status
@@ -475,6 +477,8 @@ impl Workbench {
     pub(super) fn error_banner(&self, cx: &mut Context<Self>) -> Div {
         let error = self.last_error.as_deref().unwrap_or_default();
         let summary = display::problem(error);
+        let has_details =
+            display::detail(error).is_some() || display::recovery(&self.status, error).is_some();
         let short = self.short_window;
         div()
             .flex_shrink_0()
@@ -511,12 +515,14 @@ impl Workbench {
                     )
                     .child(supporting(summary).text_color(rgb(TEXT))),
             )
-            .child(
-                quiet("error-details", "Details").on_click(cx.listener(|this, _, _, cx| {
-                    this.show_status_details = true;
-                    cx.notify();
-                })),
-            )
+            .when(has_details, |banner| {
+                banner.child(quiet("error-details", "Details").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.show_status_details = true;
+                        cx.notify();
+                    },
+                )))
+            })
             .child(
                 quiet("dismiss-error", "Dismiss").on_click(cx.listener(|this, _, _, cx| {
                     this.last_error = None;

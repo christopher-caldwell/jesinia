@@ -444,14 +444,14 @@ fn describe<C: Gate>(control: C, blocker: Option<Blocker>) -> C {
 struct Explanation(Blocker);
 
 impl Render for Explanation {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let blocker = self.0;
         content_surface()
             .debug_selector(move || format!("reason:{blocker:?}"))
             .shadow_md()
             .px_2()
             .py_1()
-            .max_w(px(300.))
+            .max_w(tooltip_max_width(window))
             .whitespace_normal()
             .text_color(rgb(TEXT))
             .text_size(px(12.))

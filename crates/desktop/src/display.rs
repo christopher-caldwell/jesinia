@@ -143,13 +143,17 @@ pub fn capability_detail(message: &str) -> &str {
         .trim()
 }
 
-/// The original diagnostic remains available under Details.
-pub fn problem(error: &str) -> String {
-    let message = capability_detail(
+fn unwrapped(error: &str) -> &str {
+    capability_detail(
         error
             .trim_start_matches("Failed: ")
             .trim_start_matches("Dictation stopped. "),
-    );
+    )
+}
+
+/// The original diagnostic remains available under Details.
+pub fn problem(error: &str) -> String {
+    let message = unwrapped(error);
     let lower = message.to_lowercase();
     if lower.contains("privacy & security") {
         return message.to_owned();
@@ -184,6 +188,30 @@ pub fn problem(error: &str) -> String {
     message.to_owned()
 }
 
+/// The private detail worth expanding, without the transport prefix. None when
+/// Details would only repeat the banner summary.
+pub fn detail(error: &str) -> Option<String> {
+    let message = unwrapped(error);
+    (message != problem(error)).then(|| message.to_owned())
+}
+
+/// A saved status or recovery line when it adds something beyond the banner.
+/// Generic idle and transport-failure statuses are not recovery guidance.
+pub fn recovery(status: &str, error: &str) -> Option<String> {
+    let status = status.trim();
+    if status.is_empty() || status == "Ready" || status == error.trim() {
+        return None;
+    }
+    let line = problem(status);
+    if line.is_empty()
+        || line == problem(error)
+        || line == "Open Details for more information about what went wrong."
+    {
+        return None;
+    }
+    Some(line)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,5 +241,44 @@ mod tests {
         assert!(generated_title("Meeting with Sarah").is_none());
         assert!(generated_title("Notes 2026-12-27T16:47:02Z").is_none());
         assert_eq!(label("loading_model"), "Loading the model");
+    }
+    #[test]
+    fn details_hide_repeated_prefixes_and_keep_distinct_diagnostics_and_recovery() {
+        let repeated = "Failed: Choose a microphone in Settings → Recording";
+        assert_eq!(
+            problem(repeated),
+            "Choose a microphone in Settings → Recording"
+        );
+        assert_eq!(detail(repeated), None);
+        assert_eq!(recovery(repeated, repeated), None);
+        assert_eq!(recovery("Ready", repeated), None);
+
+        let private = "Failed: SQLITE_BUSY: /private/library/meeting.db is locked";
+        assert_eq!(
+            problem(private),
+            "Open Details for more information about what went wrong."
+        );
+        assert_eq!(
+            detail(private).as_deref(),
+            Some("SQLITE_BUSY: /private/library/meeting.db is locked")
+        );
+        assert_eq!(
+            recovery("Storage inspection failed; no files changed", private).as_deref(),
+            Some("Storage inspection failed; no files changed")
+        );
+        assert_eq!(
+            recovery(
+                "Failed: SQLITE_BUSY: /private/library/meeting.db is locked",
+                private
+            ),
+            None
+        );
+
+        let dictation = "Dictation stopped. Check your microphone and local model, then try again.";
+        assert_eq!(
+            problem(dictation),
+            "Check your microphone and local model, then try again."
+        );
+        assert_eq!(detail(dictation), None);
     }
 }

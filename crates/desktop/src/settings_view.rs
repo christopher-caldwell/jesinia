@@ -457,9 +457,7 @@ impl Workbench {
 
     pub(super) fn dictation_header(&self, cx: &mut Context<Self>) -> Div {
         let action = self.dictation_action(cx);
-        use crate::activity::DictationStatus;
         let activity = self.activity();
-        let status = activity.dictation;
         div().flex().flex_col().gap_2()
             .child(page_header("Dictation", action))
             .when_some(self.last_error.as_deref().filter(|e| e.contains("Privacy & Security")), |view, error| {
@@ -487,7 +485,7 @@ impl Workbench {
                             .items_center()
                             .gap_2()
                             .min_w_0()
-                            .child(status_tag(activity.dictation_label(), if matches!(status, DictationStatus::Listening | DictationStatus::Recording | DictationStatus::Saving) { SUCCESS } else { MUTED }))
+                            .child(status_tag(activity.dictation_label(), activity.dictation_status_color()))
                             .child(supporting(self.shortcut_hint())),
                     )
                     .child(

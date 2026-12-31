@@ -323,7 +323,7 @@ impl Workbench {
                     this.access_recording_folder(action, cx);
                 }));
             let blocker = self.recording_folder_blocker(action);
-            let notice = "Refreshes a point-in-time snapshot of Current in the recording folder. Anyone with access to the folder can read it. Future folder actions can replace it, and deletion or retention can remove it.";
+            let notice = "Saves a snapshot of Current in the recording folder. Anyone with folder access can read it. Later actions, deletion or retention can replace or remove it.";
             let control = gated(id, button.aria_description(notice), blocker).w_full();
             let control = div().id((id, 0u32)).w_full().when(blocker.is_none(), |hint| {
                 hint.tooltip(text_tooltip(notice))
