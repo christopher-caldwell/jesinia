@@ -1829,3 +1829,224 @@ fn a_replaced_suggestion_cannot_be_confirmed() {
     assert!(app.shown("naming-note-0"));
     assert!(app.shown("review-confirm-row-0"));
 }
+
+#[test]
+fn a_batch_names_only_the_picks_and_keeps_what_was_not_saved_for_retry() {
+    use jesinia_application::speakers::CorrectSegmentInput;
+    use jesinia_domain::corrections::SpeakerOverride;
+    let mut app = open_with_people(
+        tempfile::tempdir().unwrap(),
+        transcript(ID, 4),
+        &[("alex", "Alex"), ("sam", "Sam")],
+        None,
+    );
+    let (library, speakers, runtime) = app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        (
+            view.library.clone(),
+            view.speakers.clone(),
+            view.runtime.clone(),
+        )
+    });
+    let speaker_of = |row: usize| {
+        let detail = runtime.block_on(library.show(ID)).unwrap();
+        jesinia_domain::corrections::resolve(&format!("row-{row}"), &detail.corrections).speaker
+    };
+    let decisions = |row: usize| {
+        let detail = runtime.block_on(library.show(ID)).unwrap();
+        let id = format!("row-{row}");
+        detail
+            .corrections
+            .iter()
+            .filter(|correction| correction.segment_id == id)
+            .count()
+    };
+    let named = |id: &str| Some(SpeakerOverride::Profile(id.into()));
+    let selected = |app: &Opened| {
+        app.cx.update(|cx| {
+            let mut ids: Vec<String> = app
+                .view
+                .read(cx)
+                .selected_segments()
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
+            ids.sort();
+            ids
+        })
+    };
+    let held = |app: &Opened, row: usize| {
+        app.cx
+            .update(|cx| app.view.read(cx).naming.held(ID, &format!("row-{row}")))
+    };
+    let armed = |app: &Opened| {
+        app.cx
+            .update(|cx| app.view.read(cx).batch_naming.armed_choice())
+    };
+    let commit = |app: &Opened| leak(format!("batch-commit-{}", armed(app).unwrap()));
+    let drafting = |app: &Opened| {
+        app.cx.update(|cx| {
+            let view = app.view.read(cx);
+            assert_eq!(view.editing_segment.as_deref(), Some("row-1"));
+            assert_eq!(view.edit_text.read(cx).value().to_string(), "Unsaved draft");
+        })
+    };
+
+    app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
+    app.click("speaker-review-view");
+    for row in [0, 2, 3] {
+        app.click(leak(format!("review-select-row-{row}")));
+    }
+    assert!(app.shown("review-short-0"));
+    app.click("review-identify-row-1");
+    app.visual.update(|window, cx| {
+        app.view.update(cx, |view, cx| {
+            view.edit_text
+                .update(cx, |input, cx| input.set_value("Unsaved draft", window, cx))
+        })
+    });
+    // The picks are hidden by this filter and still reviewed together.
+    app.click("review-filter-confirmed");
+    assert_eq!(app.queue(), [1]);
+    app.click("review-selection");
+    assert_eq!(app.queue(), [0, 1, 2, 3]);
+    assert!(app.shown("batch-disclosure"));
+    assert_eq!(armed(&app), None);
+
+    // Changing the picks drops the chosen person.
+    app.click("batch-person-alex");
+    let first = commit(&app);
+    assert!(app.shown(first));
+    app.click("review-select-row-3");
+    assert_eq!(armed(&app), None);
+    assert!(!app.shown(first));
+    app.click("batch-person-alex");
+
+    // One pick changes behind the reader, so only the other is saved.
+    runtime
+        .block_on(speakers.correct(CorrectSegmentInput {
+            segment_id: "row-2".into(),
+            profile_id: Some("sam".into()),
+            text: None,
+            action: "assign".into(),
+        }))
+        .unwrap();
+    app.click(commit(&app));
+    app.settle();
+    assert_eq!(speaker_of(0), named("alex"));
+    assert_eq!(speaker_of(1), None);
+    assert_eq!(speaker_of(2), named("sam"));
+    assert_eq!(speaker_of(3), None);
+    assert_eq!(selected(&app), ["row-2"]);
+    assert!(held(&app, 0).unwrap().contains("Voice not taught"));
+    assert_eq!(held(&app, 2).as_deref(), Some("not saved"));
+    assert_eq!(held(&app, 3), None);
+    assert!(app.shown("batch-summary"));
+    assert!(app.shown("naming-note-0"));
+    assert!(app.shown("naming-note-2"));
+    assert_eq!(app.queue(), [0, 1, 2]);
+    drafting(&app);
+
+    // Stopping before the row starts saves nothing and keeps the pick.
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    app.cx.update(|cx| {
+        app.view
+            .update(cx, |view, _| view.batch_naming.hold = Some(hold.clone()))
+    });
+    app.click("batch-person-alex");
+    app.click(commit(&app));
+    app.click("batch-cancel");
+    hold.add_permits(1);
+    app.settle();
+    assert_eq!(speaker_of(2), named("sam"));
+    assert_eq!(selected(&app), ["row-2"]);
+    assert_eq!(held(&app, 2).as_deref(), Some("not saved"));
+
+    app.cx
+        .update(|cx| app.view.update(cx, |view, _| view.batch_naming.hold = None));
+    app.click("batch-person-alex");
+    app.click(commit(&app));
+    app.settle();
+    assert_eq!(speaker_of(2), named("alex"));
+    assert!(selected(&app).is_empty());
+    assert_eq!((decisions(0), decisions(2), decisions(3)), (1, 2, 0));
+    assert!(app.shown("batch-summary"));
+    drafting(&app);
+    app.click("review-back-to-queue");
+    assert!(!app.shown("batch-summary"));
+}
+
+#[test]
+fn a_stale_batch_button_names_neither_another_person_nor_another_selection() {
+    let mut app = open_with_people(
+        tempfile::tempdir().unwrap(),
+        transcript(ID, 3),
+        &[("alex", "Alex"), ("sam", "Sam")],
+        Some("sam"),
+    );
+    let (library, runtime) = app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        (view.library.clone(), view.runtime.clone())
+    });
+    let saved = || {
+        runtime
+            .block_on(library.show(ID))
+            .unwrap()
+            .corrections
+            .len()
+    };
+    let armed = |app: &Opened| {
+        app.cx
+            .update(|cx| app.view.read(cx).batch_naming.armed_choice())
+    };
+    // What a button drawn for `choice` does when its click arrives late.
+    let late = |app: &mut Opened, choice: u64| {
+        app.cx.update(|cx| {
+            app.view
+                .update(cx, |view, cx| view.commit_batch(choice, cx))
+        });
+        app.visual.run_until_parked();
+        app.settle();
+    };
+    app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
+    until(&app.cx, |_| {
+        app.cx
+            .update(|cx| app.view.read(cx).me == Some(Some("sam".to_owned())))
+    });
+    app.click("speaker-review-view");
+    app.click("review-select-row-0");
+    app.click("review-select-row-1");
+    app.click("review-selection");
+    assert!(app.shown("batch-me-sam"));
+    assert!(!app.shown("batch-me-alex"));
+
+    // Another person is chosen with the same count.
+    app.click("batch-person-alex");
+    let alex = armed(&app).unwrap();
+    app.click("batch-person-sam");
+    let sam = armed(&app).unwrap();
+    assert_ne!(alex, sam);
+    late(&mut app, alex);
+    assert_eq!(saved(), 0);
+    assert_eq!(armed(&app), Some(sam));
+
+    // A different pair of picks, again two of them.
+    app.click("review-back-to-queue");
+    app.click("review-select-row-0");
+    app.click("review-select-row-2");
+    app.click("review-selection");
+    late(&mut app, sam);
+    assert_eq!(saved(), 0);
+    app.click("batch-person-sam");
+    let replaced = armed(&app).unwrap();
+    late(&mut app, sam);
+    assert_eq!(saved(), 0);
+    assert_eq!(armed(&app), Some(replaced));
+
+    // The current button, after the selection view was left without a reset.
+    app.click("segments-view");
+    late(&mut app, replaced);
+    assert_eq!(saved(), 0);
+    assert_eq!(armed(&app), None);
+}

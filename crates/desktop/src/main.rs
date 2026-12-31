@@ -1,6 +1,7 @@
 mod activity;
 mod analysis;
 mod availability;
+mod batch_naming;
 mod bulk_deletion;
 mod capture_recovery;
 mod capture_view;
@@ -118,6 +119,7 @@ enum Update {
     Examples(u64, String, voice_examples::VoiceExamples),
     ExamplesChanged(String),
     TurnNamed(Box<naming::NamedTurn>),
+    BatchNamed(Box<batch_naming::FinishedBatch>),
     /// Recording, segment, the saved decision and what teaching came to.
     TeachingRetried(String, String, String, TeachingOutcome),
     ExampleCounts(u64, Result<Vec<VoiceExampleCount>, String>),
@@ -347,6 +349,7 @@ struct Workbench {
     /// The one segment whose speaker evidence is disclosed.
     speaker_details: Option<String>,
     naming: naming::Naming,
+    batch_naming: batch_naming::BatchNaming,
     records: Vec<Recording>,
     detail: Option<reader::Document>,
     profiles: Vec<SpeakerProfile>,
@@ -715,6 +718,7 @@ impl Workbench {
                                 }
                             }
                             Update::TurnNamed(named) => this.receive_named_turn(*named, cx),
+                            Update::BatchNamed(finished) => this.receive_batch(*finished, cx),
                             Update::TeachingRetried(recording, segment, decision, teaching) => {
                                 this.receive_teaching_retry(recording, segment, decision, teaching, cx)
                             }
@@ -1094,6 +1098,7 @@ impl Workbench {
         self.segment_playback = None;
         self.speaker_details = None;
         self.naming.forget_refusals();
+        self.batch_naming.disarm();
         self.edit_blocked = None;
         self.conversation.reset_selection();
         self.selection = Default::default();
@@ -2812,6 +2817,7 @@ fn prepare_desktop(
                             show_timing_details: false,
                             speaker_details: None,
                             naming: Default::default(),
+                            batch_naming: Default::default(),
                             records,
                             detail: None,
                             profiles,

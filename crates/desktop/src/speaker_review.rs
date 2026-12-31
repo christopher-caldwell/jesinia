@@ -181,6 +181,15 @@ impl Workbench {
             .is_some_and(|selected| selected.contains(segment_id))
     }
 
+    /// Takes saved segments out of a recording's selection.
+    pub(super) fn deselect_segments(&mut self, recording: &str, segments: &[String]) {
+        if let Some(selected) = self.speaker_review.selections.get_mut(recording) {
+            for segment in segments {
+                selected.remove(segment);
+            }
+        }
+    }
+
     /// Forgets selected segments the transcript no longer has. Nothing else
     /// takes their place.
     fn prune_review_selection(&mut self) {
@@ -218,6 +227,7 @@ impl Workbench {
         if !selected.remove(segment_id) {
             selected.insert(segment_id.to_owned());
         }
+        self.batch_naming.disarm();
         self.speaker_review.selected_dropped = 0;
         self.refresh_review_rows(anchor);
         self.stop_hidden_row_playback(cx);
@@ -226,6 +236,7 @@ impl Workbench {
 
     fn review_selection(&mut self, cx: &mut Context<Self>) {
         self.speaker_review.queue_place = self.review_anchor();
+        self.batch_naming.reset();
         self.speaker_review.selected_only = true;
         self.speaker_review.current = None;
         self.refresh_review_rows(None);
@@ -235,6 +246,7 @@ impl Workbench {
     }
 
     fn leave_selection(&mut self, cx: &mut Context<Self>) {
+        self.batch_naming.reset();
         self.speaker_review.selected_only = false;
         self.speaker_review.current = None;
         let anchor = self.speaker_review.queue_place.take();
@@ -248,6 +260,7 @@ impl Workbench {
         if let Some(detail) = &self.detail {
             self.speaker_review.selections.remove(&detail.recording.id);
         }
+        self.batch_naming.reset();
         self.speaker_review.selected_dropped = 0;
         self.refresh_review_rows(anchor);
         self.stop_hidden_row_playback(cx);
@@ -306,8 +319,19 @@ impl Workbench {
     pub(super) fn refresh_review_rows(&mut self, mut anchor: Option<ReviewAnchor>) {
         self.prune_review_selection();
         let selected = self.selected_segments().cloned().unwrap_or_default();
-        // With nothing left selected, the queue returns to where it was.
-        if self.speaker_review.selected_only && selected.is_empty() && self.detail.is_some() {
+        // A finished batch keeps its rows, with their results, in the selection.
+        let sent = self
+            .detail
+            .as_ref()
+            .and_then(|detail| self.batch_naming.rows(&detail.recording.id))
+            .cloned()
+            .unwrap_or_default();
+        // With nothing left to show, the queue returns to where it was.
+        if self.speaker_review.selected_only
+            && selected.is_empty()
+            && sent.is_empty()
+            && self.detail.is_some()
+        {
             self.speaker_review.selected_only = false;
             anchor = self.speaker_review.queue_place.take();
         }
@@ -350,6 +374,7 @@ impl Workbench {
                     .enumerate()
                     .filter(|(_, segment)| {
                         selected.contains(&segment.id)
+                            || sent.contains(&segment.id)
                             || self.editing_segment.as_ref() == Some(&segment.id)
                     })
                     .map(|(index, _)| index)
@@ -529,7 +554,7 @@ impl Workbench {
             });
         let selected_only = review.selected_only;
         let count = self.selected_segments().map_or(0, HashSet::len);
-        let selection = (count > 0 || review.selected_dropped > 0).then(|| {
+        let selection = (count > 0 || review.selected_dropped > 0 || selected_only).then(|| {
             let mut summary = format!("{count} selected");
             if review.selected_hidden > 0 {
                 summary.push_str(&format!(" · {} not shown here", review.selected_hidden));
@@ -624,6 +649,7 @@ impl Workbench {
                     .children(source_filters)
             })
             .children(selection)
+            .child(self.batch_panel(&detail.recording.id, cx))
             .child(body)
     }
 
@@ -793,6 +819,11 @@ impl Workbench {
                     ),
             )
             .children(reason.map(caption))
+            .children(
+                (selected || selected_only)
+                    .then(|| self.short_turn_label(segment, index))
+                    .flatten(),
+            )
             .children(self.rematch_row(detail, index, cx))
             .children(suggestion.map(|suggestion| {
                 let covered = match suggestion.segments {

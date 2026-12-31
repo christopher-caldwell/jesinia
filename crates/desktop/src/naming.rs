@@ -44,6 +44,27 @@ impl Naming {
         })
     }
 
+    /// How these rows' teaching stands: saved, skipped and still to retry.
+    pub(super) fn teaching_counts<'a>(
+        &self,
+        recording: &str,
+        segments: impl Iterator<Item = &'a String>,
+    ) -> (usize, usize, usize) {
+        let mut counts = (0, 0, 0);
+        for segment in segments {
+            let key = (recording.to_owned(), segment.clone());
+            let Some(Note::Named { result, .. }) = self.notes.get(&key) else {
+                continue;
+            };
+            match result.teaching {
+                TeachingOutcome::Saved(_) | TeachingOutcome::AlreadyPresent(_) => counts.0 += 1,
+                TeachingOutcome::Skipped(_) => counts.1 += 1,
+                TeachingOutcome::Retryable { .. } => counts.2 += 1,
+            }
+        }
+        counts
+    }
+
     /// Refusals are about one look at the turn; leaving the recording ends them.
     pub(super) fn forget_refusals(&mut self) {
         self.notes

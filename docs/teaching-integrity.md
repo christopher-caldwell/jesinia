@@ -55,6 +55,8 @@ Nobody has to listen on this path, so it is stricter than teaching from a review
 
 Each row is `Named` with its own teaching result, `NotSaved` with its error, or `NotAttempted`. A failed or stale row does not stop or reverse the others. Setting `cancel` lets the current turn finish and starts no more. Each name is its own correction, so undo and retry work one turn at a time. Short turns keep their names and report `TooShort`; they are not combined.
 
+The desktop offers this only on the selection in Speaker review. The person picks one name, sees the count and the teaching effect, and commits. The turns are those shown when the name was picked; changing the picks, or a reload that changes one, drops the choice. Named turns leave the selection. Turns not saved or not attempted stay picked. Stop ends the run before the next turn, and unfinished teaching is retried from its row without naming it again.
+
 ## Verification
 
 The synthetic SQLite race fixture pauses the worker during embedding or before
