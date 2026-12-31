@@ -16,6 +16,12 @@ use rustix::fs::{AtFlags, statat};
 const DIRECTORY_LOOKAHEAD: usize = 65;
 const SIDECAR_BYTES: u64 = 1024 * 1024;
 const SOURCE_HASH_BYTES: u64 = 32 * 1024 * 1024;
+mod folder;
+pub use folder::LocalRecordingFolders;
+
+/// The imported playback derivative a capture folder can hold.
+const PLAYBACK: &str = "meeting-playback.m4a";
+
 const KNOWN: [(&str, CaptureArtifactKind); 12] = {
     use CaptureArtifactKind::*;
     [

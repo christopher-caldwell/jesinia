@@ -1458,3 +1458,11 @@ The Library header now shows the recording’s local date and time, where it sho
 Synthetic GPUI tests compare the bounds of the toggle, the row, playback and the first tab before and after opening, at 1600×900, 1240×900, 850×900, 560×900, 1240×420 and 560×420, with a Preview waiting and after a restore. They check that inline actions don’t overlap or leave the row, the `More…` list stays inside the window, Escape closes it in steps, the keyboard reopens from the toggle, a blocked restore asks nothing and the dated header survives a rename. The new row costs reading height in a 420-point window, so short windows now use less spacing around the header and tabs.
 
 Not exercised: the running app, a physical pointer or keyboard, VoiceOver, real fonts or a real library. Action widths are fixed estimates, so label fit needs a look in the app. Clicking elsewhere does not close the `More…` list.
+
+### Recording folder resolver, issue 10a, December 30, 2026
+
+A read-only resolver for a recording's own capture folder, with [its rules and limits](recording-folder.md). No UI, CLI command or file writing was added.
+
+Seven tests in `crates/database/tests/recording_folder.rs` use real folder import into disposable SQLite libraries with synthetic capture directories and silent CAF audio. They cover two and one native sources, unchanged library contents, a stale or deleted selection, a replaced directory, a locator changed during the check, a removal fence (simulated query), imported, outside, YouTube, mixed and relinked sources, removed and missing audio, a missing folder, unexpected names, symbolic and hard links, conflicting and absent identity, and an unrecognized `.DS_Store`. A compiled-CLI test shows that such a file currently blocks recording and transcript deletion review.
+
+Not exercised: Finder, a real capture, a real library, another user's files, another volume, a case-insensitive spelling change or a moved library.

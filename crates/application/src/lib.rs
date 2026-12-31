@@ -21,6 +21,7 @@ pub mod meeting;
 pub mod meeting_assistance;
 pub mod processing;
 pub mod processing_control;
+pub mod recording_folder;
 pub mod recording_work;
 pub mod reservation;
 pub mod settings;

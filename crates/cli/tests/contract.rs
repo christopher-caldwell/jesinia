@@ -2483,6 +2483,53 @@ async fn delete_transcript_cli_keeps_playable_native_audio_and_replays_receipt()
     assert!(dictation.files[0].exists());
 }
 
+/// Records a current limit that Show in Finder has to deal with: Finder writes
+/// `.DS_Store`, and any unrecognized name keeps removal from covering a capture.
+#[tokio::test]
+async fn an_unrecognized_capture_entry_blocks_deletion_review() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    assert_eq!(run(&root, &["db", "create"]).0, 0);
+    assert_eq!(run(&root, &["db", "migrate"]).0, 0);
+    let database = root.join("jesinia.db");
+    let store = jesinia_database::SqliteStore::new(
+        jesinia_database::open_existing(&database).await.unwrap(),
+    );
+    std::fs::write(root.join("capture.lock"), []).unwrap();
+    let meeting = recording_audio_fixture::seed(&store, &root, "meeting", false, None).await;
+    let entry = meeting.files[0].parent().unwrap().join(".DS_Store");
+    std::fs::write(&entry, b"view settings").unwrap();
+    for kind in ["delete-recording", "delete-transcript"] {
+        let (code, envelope) = run(&root, &["storage", kind, "review", &meeting.recording]);
+        assert_eq!(code, 0, "{envelope}");
+        assert_eq!(envelope["data"]["status"], "blocked", "{envelope}");
+    }
+    // Without the entry the same reviews go through, so it was the reason.
+    std::fs::remove_file(&entry).unwrap();
+    for kind in ["delete-recording", "delete-transcript"] {
+        let (code, envelope) = run(&root, &["storage", kind, "review", &meeting.recording]);
+        assert_eq!(code, 0, "{envelope}");
+        assert_eq!(envelope["data"]["status"], "reviewed", "{envelope}");
+        let review = &envelope["data"];
+        let (code, envelope) = run(
+            &root,
+            &[
+                "storage",
+                kind,
+                "cancel",
+                &meeting.recording,
+                "--review-id",
+                review["review"]["id"].as_str().unwrap(),
+                "--operation-id",
+                review["operation_id"].as_str().unwrap(),
+                "--expected-revision",
+                "0",
+            ],
+        );
+        assert_eq!(code, 0, "{envelope}");
+    }
+}
+
 #[tokio::test]
 async fn delete_recording_cli_retires_both_orders_of_individual_removal() {
     use jesinia_application::LibraryQueries;
