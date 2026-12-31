@@ -316,6 +316,8 @@ struct Workbench {
     show_import_path: bool,
     show_status_details: bool,
     last_error: Option<String>,
+    /// Recovery text and the one error it belongs to. See `report_failure`.
+    failure_recovery: Option<(String, String)>,
     confirm_action: Option<shell::ConfirmAction>,
     show_location_tools: bool,
     show_run_history: bool,
@@ -665,9 +667,9 @@ impl Workbench {
                                 this.receive_example_transcript(*request, result, cx)
                             }
                             Update::Candidates(recording,c) => {if this.requested_recording.as_deref()==Some(recording.as_str()){this.candidates = c;}},
-                            Update::StoragePreview(result) => {this.storage_busy=false;match result {Ok((preview,reviews))=>{this.storage_policy=Some(preview.saved_policy.clone());this.storage_preview=Some(preview);if let Some(selected)=&this.cleanup_selected {this.cleanup_selected=reviews.iter().find(|r|r.id==selected.id).cloned();}this.cleanup_reviews=reviews;},Err(error)=>{this.last_error=Some(error);this.status="Storage inspection failed; no files changed".into();cx.notify();return;}}},
-                            Update::CleanupReviews(result) => {this.storage_busy=false; match result {Ok((reviews,selected))=> {this.cleanup_reviews=reviews;this.cleanup_selected=selected;if let Some(r)=&this.cleanup_selected {this.status=format!("{} · {} files · no space reclaimed",storage::cleanup_state_label(r.state),r.files.len());if !r.errors.is_empty() {this.last_error=Some(r.errors.join("; "));}}else{this.status="No files qualified for this bounded review; no files moved".into();}},Err(error)=>{this.last_error=Some(error);this.status="Cleanup request failed; inspect saved reviews before retrying".into();}}cx.notify();return;},
-                            Update::StoragePolicySaved(result) => {this.storage_busy=false;match result {Ok(policy)=>{this.storage_policy=Some(policy);this.storage_preview=None;this.status="Preview policy saved. No files were removed; refresh to inspect it.".into();},Err(error)=>{this.last_error=Some(error);this.status="Preview policy could not be saved; refresh before retrying".into();}}cx.notify();return;},
+                            Update::StoragePreview(result) => {this.storage_busy=false;match result {Ok((preview,reviews))=>{this.storage_policy=Some(preview.saved_policy.clone());this.storage_preview=Some(preview);if let Some(selected)=&this.cleanup_selected {this.cleanup_selected=reviews.iter().find(|r|r.id==selected.id).cloned();}this.cleanup_reviews=reviews;},Err(error)=>{this.report_failure(error,"Storage inspection failed; no files changed");cx.notify();return;}}},
+                            Update::CleanupReviews(result) => {this.storage_busy=false; match result {Ok((reviews,selected))=> {this.cleanup_reviews=reviews;this.cleanup_selected=selected;if let Some(r)=&this.cleanup_selected {this.status=format!("{} · {} files · no space reclaimed",storage::cleanup_state_label(r.state),r.files.len());if !r.errors.is_empty() {let errors=r.errors.join("; ");this.report_failure(errors,this.status.clone());}}else{this.status="No files qualified for this bounded review; no files moved".into();}},Err(error)=>this.report_failure(error,"Cleanup request failed; inspect saved reviews before retrying"),}cx.notify();return;},
+                            Update::StoragePolicySaved(result) => {this.storage_busy=false;match result {Ok(policy)=>{this.storage_policy=Some(policy);this.storage_preview=None;this.status="Preview policy saved. No files were removed; refresh to inspect it.".into();},Err(error)=>this.report_failure(error,"Preview policy could not be saved; refresh before retrying"),}cx.notify();return;},
                             Update::Jobs(jobs) => {this.pending_jobs = jobs;this.load_meeting_plans(cx);},
                             Update::MeetingFinalized(result, warning) => {
                                 match result {
@@ -919,6 +921,24 @@ impl Workbench {
         })
         .detach();
     }
+    /// A failure with its own account of what was kept and how to recover.
+    /// Other status text is never presented as an error's recovery.
+    fn report_failure(&mut self, error: String, recovery: impl Into<String>) {
+        let recovery = recovery.into();
+        self.status = recovery.clone();
+        self.failure_recovery = Some((error.clone(), recovery));
+        self.last_error = Some(error);
+    }
+
+    /// The recovery line for the error on screen, when it adds to the banner.
+    fn error_recovery(&self) -> Option<String> {
+        let error = self.last_error.as_deref()?;
+        let (failed, recovery) = self.failure_recovery.as_ref()?;
+        (failed == error)
+            .then(|| display::recovery(recovery, error))
+            .flatten()
+    }
+
     fn show_task_error(&mut self, error: &anyhow::Error) {
         if error.chain().any(|cause| {
             matches!(
@@ -1141,6 +1161,9 @@ impl Workbench {
 }
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A replaced or dismissed error takes its recovery text with it.
+        self.failure_recovery
+            .take_if(|(error, _)| self.last_error.as_ref() != Some(&*error));
         if self.update_installing {
             return div()
                 .id("installing-update")
@@ -2671,6 +2694,7 @@ fn prepare_desktop(
                             show_import_path: false,
                             show_status_details: false,
                             last_error: None,
+                            failure_recovery: None,
                             confirm_action: None,
                             show_location_tools: false,
                             show_run_history: false,

@@ -169,6 +169,64 @@ fn set_error(
     visual.update(|window, cx| window.draw(cx).clear(cx));
 }
 
+fn report_failure(
+    cx: &TestAppContext,
+    view: &Entity<Workbench>,
+    visual: &mut VisualTestContext,
+    error: &str,
+    recovery: &str,
+) {
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.report_failure(error.into(), recovery);
+            view.show_status_details = false;
+            cx.notify();
+        });
+    });
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+}
+
+#[test]
+fn only_a_failures_own_recovery_is_shown_with_it() {
+    let (cx, view, mut visual, _root, _release) = launch_status_fixture();
+    let plain = "No shortcut received in 10 seconds. Choose a key directly.";
+    let unrelated = "Transcript copied";
+
+    // Earlier success text is neither recovery nor a reason to offer Details.
+    set_error(&cx, &view, &mut visual, Some(plain), unrelated, true);
+    assert!(visual.debug_bounds("error-text").is_some());
+    assert!(visual.debug_bounds("error-details").is_none());
+    assert!(visual.debug_bounds("activity-details").is_none());
+    assert!(visual.debug_bounds("error-recovery").is_none());
+
+    // A real diagnostic stays available, without the unrelated text.
+    let private = "Failed: SQLITE_BUSY: /private/library/meeting.db is locked";
+    set_error(&cx, &view, &mut visual, Some(private), unrelated, true);
+    assert!(visual.debug_bounds("error-diagnostic").is_some());
+    assert!(visual.debug_bounds("error-recovery").is_none());
+
+    let recovery = "Storage inspection failed; no files changed";
+    report_failure(&cx, &view, &mut visual, plain, recovery);
+    click(&mut visual, "error-details");
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(visual.debug_bounds("error-recovery").is_some());
+
+    // Replacing the error drops it, even if the first error later returns.
+    set_error(&cx, &view, &mut visual, Some(private), recovery, true);
+    assert!(visual.debug_bounds("error-recovery").is_none());
+    set_error(&cx, &view, &mut visual, Some(plain), recovery, true);
+    assert!(visual.debug_bounds("error-recovery").is_none());
+    assert!(visual.debug_bounds("error-details").is_none());
+
+    // So does dismissing it.
+    report_failure(&cx, &view, &mut visual, plain, recovery);
+    click(&mut visual, "dismiss-error");
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    set_error(&cx, &view, &mut visual, Some(plain), recovery, true);
+    assert!(visual.debug_bounds("error-recovery").is_none());
+    assert!(visual.debug_bounds("error-details").is_none());
+}
+
 #[test]
 fn duplicate_error_details_are_hidden_but_distinct_recovery_stays_private_and_available() {
     let (cx, view, mut visual, _root, _release) = launch_status_fixture();
@@ -193,7 +251,7 @@ fn duplicate_error_details_are_hidden_but_distinct_recovery_stays_private_and_av
 
     let private = "Failed: SQLITE_BUSY: /private/library/meeting.db is locked";
     let recovery = "Storage inspection failed; no files changed";
-    set_error(&cx, &view, &mut visual, Some(private), recovery, false);
+    report_failure(&cx, &view, &mut visual, private, recovery);
     assert!(visual.debug_bounds("error-details").is_some());
     assert!(
         visual.debug_bounds("activity-details").is_none(),

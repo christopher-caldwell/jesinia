@@ -195,8 +195,8 @@ pub fn detail(error: &str) -> Option<String> {
     (message != problem(error)).then(|| message.to_owned())
 }
 
-/// A saved status or recovery line when it adds something beyond the banner.
-/// Generic idle and transport-failure statuses are not recovery guidance.
+/// A failure's own recovery line, when it adds something beyond the banner.
+/// Generic idle and transport-failure text is not recovery guidance.
 pub fn recovery(status: &str, error: &str) -> Option<String> {
     let status = status.trim();
     if status.is_empty() || status == "Ready" || status == error.trim() {

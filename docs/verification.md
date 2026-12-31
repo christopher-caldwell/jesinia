@@ -1579,4 +1579,4 @@ The static local-processing footer is gone. Shared text and blocker tooltips wra
 
 Automated GPUI on synthetic fixtures, plus unit checks: tooltip width, wrapping and viewport bounds at 560 and 180 px wide, blocker tooltip bounds, repeated versus distinct diagnostics, dismissal, metrics-only Details, status-line hover and the dictation status colour. Desktop crate: 108 passed, 2 ignored, plus 3 startup tests. Workspace Clippy with `-D warnings` passed.
 
-Not exercised: a running signed app, native rendering by eye, VoiceOver, keyboard-only access to the full status line, or a person's review. The recovery line repeats whatever distinct status is current, which may not relate to the error.
+Not exercised: a running signed app, native rendering by eye, VoiceOver, keyboard-only access to the full status line, or a person's review. A recovery line appears only for the storage inspection, cleanup and preview-policy failures, which record their own; other errors show their diagnostic alone. The counts above predate that change, whose regression test has not been compiled or run by its author.

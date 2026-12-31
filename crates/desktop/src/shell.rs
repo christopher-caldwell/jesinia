@@ -307,7 +307,7 @@ impl Workbench {
             && detail_status.trim() != message.trim())
         .then_some(detail_status);
         let error = self.last_error.as_deref();
-        let recovery = error.and_then(|error| display::recovery(&self.status, error));
+        let recovery = self.error_recovery();
         let diagnostic = error.and_then(display::detail);
         let processing_rows: Vec<_> = self
             .processing_recordings()
@@ -505,8 +505,7 @@ impl Workbench {
     pub(super) fn error_banner(&self, cx: &mut Context<Self>) -> Div {
         let error = self.last_error.as_deref().unwrap_or_default();
         let summary = display::problem(error);
-        let has_details =
-            display::detail(error).is_some() || display::recovery(&self.status, error).is_some();
+        let has_details = display::detail(error).is_some() || self.error_recovery().is_some();
         let short = self.short_window;
         div()
             .flex_shrink_0()
