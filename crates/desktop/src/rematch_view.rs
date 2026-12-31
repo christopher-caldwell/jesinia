@@ -22,6 +22,8 @@ pub(super) struct Rematch {
     /// The open recording's suggestions that still stand, by segment. Read
     /// once per change and kept apart from the saved snapshots.
     pub(super) live: Option<(String, Rc<HashMap<String, RematchCandidate>>)>,
+    /// The suggestion, by segment and pass, whose other people are listed.
+    choosing: Option<(String, String)>,
     live_generation: u64,
     /// The transcript state the suggestions were last read for.
     live_basis: Option<(String, i64, usize)>,
@@ -313,6 +315,7 @@ impl Workbench {
             return;
         }
         let segment = candidate.segment_id.clone();
+        self.naming.forget(&recording, &segment);
         let service = self.rematch_review_service.clone();
         let library = self.library.clone();
         let navigation = self.navigation_generation;
@@ -334,6 +337,8 @@ impl Workbench {
     }
 
     fn undo_rematch_rejection(&mut self, rejection: RematchRejection, cx: &mut Context<Self>) {
+        self.naming
+            .forget(&rejection.recording_id, &rejection.segment_id);
         let service = self.rematch_review_service.clone();
         let library = self.library.clone();
         let navigation = self.navigation_generation;
@@ -356,6 +361,152 @@ impl Workbench {
             },
             cx,
         );
+    }
+
+    /// Names the turn from exactly the suggestion that was shown, as the
+    /// suggested person or the one picked instead, then teaches as naming by
+    /// hand does.
+    pub(super) fn confirm_rematch(
+        &mut self,
+        candidate: RematchCandidate,
+        profile_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let recording = candidate.recording_id.clone();
+        if self.busy_blocker().is_some() || self.requested_recording.as_ref() != Some(&recording) {
+            return;
+        }
+        let segment = candidate.segment_id.clone();
+        self.naming.forget(&recording, &segment);
+        self.rematch.choosing = None;
+        // The row stays, with what came of it and any retry.
+        self.speaker_review.kept = Some(segment.clone());
+        let navigation = self.navigation_generation;
+        let service = self.rematch_confirm_service.clone();
+        let library = self.library.clone();
+        self.task(
+            "Naming the speaker",
+            async move {
+                let result = service
+                    .confirm(ConfirmRematchInput {
+                        candidate,
+                        profile_id: profile_id.clone(),
+                        confirmed: true,
+                    })
+                    .await
+                    .map_err(|error| error.to_string());
+                let detail = library
+                    .show(&recording)
+                    .await
+                    .map(reader::Document::new)
+                    .map_err(|error| error.to_string());
+                Ok(Update::TurnNamed(Box::new(naming::NamedTurn {
+                    navigation,
+                    recording,
+                    segment,
+                    profile_id,
+                    result,
+                    detail,
+                })))
+            },
+            cx,
+        );
+    }
+
+    /// Confirm, someone else and Reject for one displayed suggestion.
+    fn rematch_actions(
+        &self,
+        candidate: &RematchCandidate,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let segment = candidate.segment_id.clone();
+        // A different suggestion has different buttons, so a click begun on one
+        // never lands on its replacement.
+        let shown_as = format!("{}-{}", candidate.pass_id, candidate.profile_id);
+        let choosing = self
+            .rematch
+            .choosing
+            .as_ref()
+            .is_some_and(|(of, pass)| *of == segment && *pass == candidate.pass_id);
+
+        let selector = format!("review-confirm-{segment}");
+        let confirmed = candidate.clone();
+        let confirm = gated(
+            selector.clone(),
+            primary(format!("{selector}-{shown_as}"), format!("Confirm {name}"))
+                .accessibility_label(format!(
+                    "Confirm {name} and teach their voice if the audio is clear enough"
+                ))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let person = confirmed.profile_id.clone();
+                    this.confirm_rematch(confirmed.clone(), person, cx)
+                })),
+            self.busy_blocker(),
+        );
+        let selector = format!("review-other-{segment}");
+        let toggled = (segment.clone(), candidate.pass_id.clone());
+        let other = gated(
+            selector.clone(),
+            button(format!("{selector}-{shown_as}"), "Someone else…").on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.rematch.choosing = (!choosing).then(|| toggled.clone());
+                    this.reset_review_list(false);
+                    cx.notify();
+                },
+            )),
+            self.busy_blocker(),
+        );
+        let selector = format!("review-reject-{segment}");
+        let rejected = candidate.clone();
+        let reject = gated(
+            selector.clone(),
+            button(format!("{selector}-{shown_as}"), "Reject suggestion").on_click(
+                cx.listener(move |this, _, _, cx| this.reject_rematch(rejected.clone(), cx)),
+            ),
+            self.busy_blocker(),
+        );
+        let mut actions = div().flex().flex_col().gap_1().child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(confirm)
+                .child(other)
+                .child(reject),
+        );
+        if choosing {
+            let mut people = div().flex().flex_wrap().items_center().gap_2();
+            let mut offered = false;
+            for person in &self.profiles {
+                if person.id == candidate.profile_id {
+                    continue;
+                }
+                offered = true;
+                let selector = format!("review-person-{segment}-{}", person.id);
+                let picked = candidate.clone();
+                let id = person.id.clone();
+                let me = self.marks_me(&person.id, &person.name);
+                people = people.child(gated(
+                    selector.clone(),
+                    button(format!("{selector}-{shown_as}"), person.name.clone())
+                        .accessibility_label(me_view::spoken_name(&person.name, me))
+                        .gap_1()
+                        .children(me.then(|| me_view::me_mark(format!("{selector}-me"))))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.confirm_rematch(picked.clone(), id.clone(), cx)
+                        })),
+                    self.busy_blocker(),
+                ));
+            }
+            actions = actions.child(if offered {
+                people
+            } else {
+                people.child(caption("Add another person in Speakers > People first."))
+            });
+        }
+        actions
     }
 
     pub(super) fn receive_rematch_decision(
@@ -402,22 +553,15 @@ impl Workbench {
                 .find(|person| person.id == *profile)
                 .map_or(&candidate.profile_name, |person| &person.name);
             let newly = candidate.newly;
+            let shown_name = self.named_with_me(profile, name);
             let age = if newly {
                 "New suggestion"
             } else {
                 "Also in the previous comparison"
             };
-            let selector = format!("review-reject-{segment}");
-            // A different suggestion is a different button, so a click begun on
-            // one never lands on its replacement.
-            let id = format!("{selector}-{}-{profile}", candidate.pass_id);
-            let shown = candidate.clone();
             return Some(
                 card.debug_selector(move || format!("review-live-{index}"))
-                    .child(caption(format!(
-                        "Suggested: {}",
-                        self.named_with_me(profile, name)
-                    )))
+                    .child(caption(format!("Suggested: {shown_name}")))
                     .child(
                         div()
                             .debug_selector(move || {
@@ -425,19 +569,14 @@ impl Workbench {
                             })
                             .child(caption(age)),
                     )
+                    .child(caption(naming::DISCLOSURE).whitespace_normal())
                     .child(
                         caption(
                             "Rejecting marks this speaker Unknown until you undo it or name someone. No voice is trained.",
                         )
                         .whitespace_normal(),
                     )
-                    .child(gated(
-                        selector,
-                        button(id, "Reject suggestion").on_click(cx.listener(
-                            move |this, _, _, cx| this.reject_rematch(shown.clone(), cx),
-                        )),
-                        self.busy_blocker(),
-                    )),
+                    .child(self.rematch_actions(candidate, name, cx)),
             );
         }
         let newest = detail

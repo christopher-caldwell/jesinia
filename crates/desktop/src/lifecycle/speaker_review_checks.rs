@@ -1067,7 +1067,11 @@ fn comparison_counts_are_given_against_what_they_were_counted_from() {
 }
 
 /// Deterministic voice ports for Re-identify. No model or device is used.
-struct FakeVoices;
+#[derive(Default)]
+struct FakeVoices {
+    /// Embedding fails while set.
+    unavailable: Arc<std::sync::atomic::AtomicBool>,
+}
 
 #[async_trait::async_trait]
 impl jesinia_application::processing::VoiceEmbeddings for FakeVoices {
@@ -1075,6 +1079,9 @@ impl jesinia_application::processing::VoiceEmbeddings for FakeVoices {
         &self,
         request: &jesinia_application::processing::EmbeddingRequest,
     ) -> Result<jesinia_application::processing::EmbeddingOutput, CapabilityError> {
+        if self.unavailable.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(CapabilityError::message("synthetic model failure"));
+        }
         let (model, revision) =
             jesinia_domain::recognition::embedding_identity(&request.model, "1")
                 .expect("a supported model");
@@ -1168,6 +1175,14 @@ impl jesinia_application::voice_review::ClipScreener for FakeVoices {
 /// Two four-second turns of one disposable source, in Speaker review, with a
 /// saved person. Speaker detection and that person's verified clip are optional.
 fn open_voices(detected: bool, verified: bool) -> Opened {
+    open_voices_with(detected, verified, Default::default())
+}
+
+fn open_voices_with(
+    detected: bool,
+    verified: bool,
+    unavailable: Arc<std::sync::atomic::AtomicBool>,
+) -> Opened {
     use jesinia_application::{processing::RunWrites, speakers::SpeakerWrites};
     use jesinia_domain::{
         AudioTrack, ProcessingRun, SpeakerInterval, SpeakerProfile, TrackKind, TranscriptSegment,
@@ -1203,7 +1218,7 @@ fn open_voices(detected: bool, verified: bool) -> Opened {
             ..segment
         })
         .collect();
-    let voices = Arc::new(FakeVoices);
+    let voices = Arc::new(FakeVoices { unavailable });
     crate::TEST_VOICE.set(Some(crate::TestVoice {
         player: voices.clone(),
         screener: voices.clone(),
@@ -1646,4 +1661,171 @@ fn one_click_names_the_displayed_turn_and_reports_teaching_on_that_turn_alone() 
         });
     }
     assert_eq!(speaker_of(0), None);
+}
+
+/// A first pass with row-0 suggested, and a second person to choose instead.
+fn suggested(app: &mut Opened) {
+    use jesinia_application::speakers::SpeakerWrites;
+    let runtime = app.cx.update(|cx| app.view.read(cx).runtime.clone());
+    runtime.block_on(async {
+        let path = app.fixture.path().join("jesinia.db");
+        let store = SqliteStore::new(open_existing(&path).await.unwrap());
+        store
+            .create_profile(&jesinia_domain::SpeakerProfile {
+                id: "other".into(),
+                name: "Other Person".into(),
+                created_at: "2026-01-01".into(),
+            })
+            .await
+            .unwrap();
+    });
+    app.cx
+        .update(|cx| app.view.update(cx, |view, cx| view.refresh_profiles(cx)));
+    app.settle();
+    reidentify(app);
+    wait_live(app, &[("row-0", true)]);
+}
+
+fn wait_live(app: &mut Opened, expected: &[(&str, bool)]) {
+    app.settle();
+    until(&app.cx, |_| {
+        app.visual.update(|window, cx| window.draw(cx).clear(cx));
+        live(&app.cx, &app.view) == expected
+    });
+}
+
+/// Who each turn is named as, and everyone's saved examples from this recording.
+fn named_and_taught(app: &Opened) -> (Vec<Option<String>>, Vec<String>) {
+    use jesinia_application::{LibraryQueries, speakers::SpeakerQueries};
+    let runtime = app.cx.update(|cx| app.view.read(cx).runtime.clone());
+    runtime.block_on(async {
+        let path = app.fixture.path().join("jesinia.db");
+        let store = SqliteStore::new(open_existing(&path).await.unwrap());
+        let detail = store.detail(ID).await.unwrap().unwrap();
+        let named = ["row-0", "row-1"]
+            .map(|id| {
+                jesinia_domain::corrections::speaker_decision(id, &detail.corrections)
+                    .and_then(|correction| correction.profile_id.clone())
+            })
+            .to_vec();
+        let mut taught: Vec<_> = store
+            .examples(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|example| example.recording_id == ID)
+            .map(|example| example.profile_id)
+            .collect();
+        taught.sort();
+        (named, taught)
+    })
+}
+
+#[test]
+fn confirming_names_and_teaches_and_undo_brings_the_suggestion_back() {
+    let mut app = open_voices(true, true);
+    suggested(&mut app);
+    app.click("review-filter-suggested");
+
+    app.click("review-confirm-row-0");
+    wait_live(&mut app, &[]);
+    assert_eq!(
+        named_and_taught(&app),
+        (vec![Some("person".into()), None], vec!["person".into()])
+    );
+    // The row stays with its result, and leaves the Suggested count.
+    assert_eq!(app.queue(), [0]);
+    assert!(app.shown("review-state-0-Confirmed"));
+    assert!(app.shown("naming-note-0"));
+    app.cx
+        .update(|cx| assert_eq!(app.view.read(cx).speaker_review.counts[1], 0));
+
+    // A second pass counts the turn as confirmed and suggests nothing for it.
+    app.click("rematch-start");
+    until(&app.cx, |_| {
+        app.cx.update(|cx| {
+            let history = &app.view.read(cx).rematch.history;
+            history
+                .as_ref()
+                .is_some_and(|(_, history)| history.previous.is_some())
+        })
+    });
+    app.cx.update(|cx| {
+        let history = &app.view.read(cx).rematch.history;
+        let latest = history.as_ref().unwrap().1.latest.as_ref().unwrap();
+        assert_eq!(latest.counts().confirmed, 1);
+    });
+    wait_live(&mut app, &[]);
+
+    // Undoing the name withdraws the example, and a later pass suggests again.
+    let (runtime, speakers) = app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        (view.runtime.clone(), view.speakers.clone())
+    });
+    runtime.block_on(speakers.undo("row-0")).unwrap();
+    assert_eq!(named_and_taught(&app), (vec![None, None], vec![]));
+    app.click("rematch-start");
+    app.settle();
+    until(&app.cx, |_| {
+        app.visual.update(|window, cx| window.draw(cx).clear(cx));
+        !live(&app.cx, &app.view).is_empty()
+    });
+}
+
+#[test]
+fn choosing_someone_else_names_them_and_a_failed_teaching_can_be_retried() {
+    let unavailable = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut app = open_voices_with(true, true, unavailable.clone());
+    suggested(&mut app);
+    app.click("review-other-row-0");
+    assert!(app.shown("review-person-row-0-other"));
+    assert!(!app.shown("review-person-row-0-person"));
+
+    unavailable.store(true, std::sync::atomic::Ordering::SeqCst);
+    app.click("review-person-row-0-other");
+    wait_live(&mut app, &[]);
+    assert_eq!(
+        named_and_taught(&app),
+        (vec![Some("other".into()), None], vec![])
+    );
+    assert!(app.shown("naming-note-0"));
+    assert!(app.shown("retry-teaching-row-0"));
+
+    unavailable.store(false, std::sync::atomic::Ordering::SeqCst);
+    app.click("retry-teaching-row-0");
+    app.settle();
+    assert_eq!(named_and_taught(&app).1, ["other"]);
+    assert!(!app.shown("retry-teaching-row-0"));
+}
+
+#[test]
+fn a_replaced_suggestion_cannot_be_confirmed() {
+    use jesinia_application::speakers::RematchInput;
+    let mut app = open_voices(true, true);
+    suggested(&mut app);
+    let (runtime, rematch, history) = app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        (
+            view.runtime.clone(),
+            view.rematch_service.clone(),
+            view.rematch_history_service.clone(),
+        )
+    });
+    // A newer pass is saved while the earlier one is still on screen.
+    runtime.block_on(async {
+        let report = rematch
+            .rematch(RematchInput {
+                recording_id: ID.into(),
+                cancel: Default::default(),
+            })
+            .await
+            .unwrap();
+        history.save(&report).await.unwrap();
+    });
+    app.click("review-confirm-row-0");
+    // The refusal reads the current suggestion again.
+    wait_live(&mut app, &[("row-0", false)]);
+    assert_eq!(named_and_taught(&app), (vec![None, None], vec![]));
+    assert!(app.shown("naming-note-0"));
+    assert!(app.shown("review-confirm-row-0"));
 }

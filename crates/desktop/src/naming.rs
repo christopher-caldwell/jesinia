@@ -183,6 +183,9 @@ impl Workbench {
         }
         if saved {
             self.speaker_evidence_changed(cx);
+        } else {
+            // A refused suggestion is read again.
+            self.rematch_candidates_stale();
         }
     }
 
@@ -304,10 +307,10 @@ impl Workbench {
 
 /// One finished naming, with the recording as read afterwards.
 pub(super) struct NamedTurn {
-    navigation: u64,
-    recording: String,
-    segment: String,
-    profile_id: String,
-    result: Result<AssignAndTeachResult, String>,
-    detail: Result<reader::Document, String>,
+    pub(super) navigation: u64,
+    pub(super) recording: String,
+    pub(super) segment: String,
+    pub(super) profile_id: String,
+    pub(super) result: Result<AssignAndTeachResult, String>,
+    pub(super) detail: Result<reader::Document, String>,
 }
