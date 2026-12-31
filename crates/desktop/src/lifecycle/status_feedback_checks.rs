@@ -16,6 +16,51 @@ impl Render for TooltipHarness {
     }
 }
 
+struct BlockerHarness;
+
+impl Render for BlockerHarness {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("blocker-parent")
+            .size_full()
+            .flex()
+            .items_end()
+            .justify_end()
+            .p_2()
+            .child(crate::availability::gated(
+                "blocked-tooltip",
+                crate::ui::button("blocked-tooltip", "Record"),
+                Some(crate::availability::Blocker::MissingRecordingFolder),
+            ))
+    }
+}
+
+fn assert_tooltip_geometry(
+    visual: &mut VisualTestContext,
+    selector: &'static str,
+    viewport: gpui::Size<gpui::Pixels>,
+) {
+    let tooltip = visual
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} tooltip should appear"));
+    let limit = (viewport.width - px(8.)).min(px(crate::ui::TOOLTIP_WIDTH));
+    assert!(
+        tooltip.size.width <= limit + px(1.),
+        "{selector}: {tooltip:?} exceeded {limit:?} in {viewport:?}"
+    );
+    assert!(
+        tooltip.left() >= px(0.)
+            && tooltip.top() >= px(0.)
+            && tooltip.right() <= viewport.width + px(1.)
+            && tooltip.bottom() <= viewport.height + px(1.),
+        "{selector}: tooltip {tooltip:?} escaped viewport {viewport:?}"
+    );
+    assert!(
+        tooltip.size.height > px(20.),
+        "{selector}: long text should wrap onto more than one line: {tooltip:?}"
+    );
+}
+
 #[gpui::test]
 fn long_shared_tooltips_wrap_and_stay_within_the_viewport(cx: &mut TestAppContext) {
     let long = "Saves a snapshot of Current in the recording folder. Anyone with folder access can read it. Later actions, deletion or retention can replace or remove it.";
@@ -32,26 +77,26 @@ fn long_shared_tooltips_wrap_and_stay_within_the_viewport(cx: &mut TestAppContex
             visual.run_until_parked();
         }
         visual.update(|window, cx| window.draw(cx).clear(cx));
-        let tooltip = visual
-            .debug_bounds("text-tooltip")
-            .expect("long tooltip should appear");
-        let limit = (viewport.width - px(8.)).min(px(crate::ui::TOOLTIP_WIDTH));
-        assert!(
-            tooltip.size.width <= limit + px(1.),
-            "{tooltip:?} exceeded {limit:?} in {viewport:?}"
-        );
-        assert!(
-            tooltip.left() >= px(0.)
-                && tooltip.top() >= px(0.)
-                && tooltip.right() <= viewport.width + px(1.)
-                && tooltip.bottom() <= viewport.height + px(1.),
-            "tooltip {tooltip:?} escaped viewport {viewport:?}"
-        );
-        assert!(
-            tooltip.size.height > px(20.),
-            "long text should wrap onto more than one line: {tooltip:?}"
-        );
+        assert_tooltip_geometry(&mut visual, "text-tooltip", viewport);
     }
+}
+
+#[gpui::test]
+fn blocker_tooltips_wrap_and_stay_within_the_viewport(cx: &mut TestAppContext) {
+    let (_, mut visual) = cx.add_window_view(|_, _| BlockerHarness);
+    let viewport = size(px(560.), px(420.));
+    visual.simulate_resize(viewport);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let target = visual
+        .debug_bounds("blocked-tooltip")
+        .expect("blocked control");
+    for _ in 0..2 {
+        visual.simulate_mouse_move(target.center(), None, Modifiers::none());
+        visual.executor().advance_clock(Duration::from_secs(1));
+        visual.run_until_parked();
+    }
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert_tooltip_geometry(&mut visual, "reason:MissingRecordingFolder", viewport);
 }
 
 fn launch_status_fixture() -> (
@@ -125,9 +170,15 @@ fn duplicate_error_details_are_hidden_but_distinct_recovery_stays_private_and_av
         visual.debug_bounds("error-details").is_none(),
         "Details would only repeat the banner"
     );
-    click(&mut visual, "activity-details");
-    visual.update(|window, cx| window.draw(cx).clear(cx));
-    assert!(visual.debug_bounds("activity-detail-body").is_some());
+    assert!(
+        visual.debug_bounds("activity-details").is_none(),
+        "empty status details must not open a blank panel"
+    );
+    set_error(&cx, &view, &mut visual, Some(repeated), repeated, true);
+    assert!(
+        visual.debug_bounds("activity-detail-body").is_none(),
+        "an already-expanded empty body stays hidden"
+    );
     assert!(visual.debug_bounds("error-diagnostic").is_none());
     assert!(visual.debug_bounds("error-recovery").is_none());
 
@@ -135,8 +186,10 @@ fn duplicate_error_details_are_hidden_but_distinct_recovery_stays_private_and_av
     let recovery = "Storage inspection failed; no files changed";
     set_error(&cx, &view, &mut visual, Some(private), recovery, false);
     assert!(visual.debug_bounds("error-details").is_some());
+    assert!(visual.debug_bounds("activity-details").is_some());
     click(&mut visual, "error-details");
     visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(visual.debug_bounds("activity-detail-body").is_some());
     assert!(visual.debug_bounds("error-recovery").is_some());
     assert!(visual.debug_bounds("error-diagnostic").is_some());
 
@@ -144,4 +197,19 @@ fn duplicate_error_details_are_hidden_but_distinct_recovery_stays_private_and_av
     visual.update(|window, cx| window.draw(cx).clear(cx));
     assert!(visual.debug_bounds("error-text").is_none());
     assert!(visual.debug_bounds("error-details").is_none());
+
+    // Metrics are genuine extra content even when the status text repeats.
+    set_error(&cx, &view, &mut visual, None, "Ready", false);
+    assert!(visual.debug_bounds("activity-details").is_none());
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.metrics_path = Some(_root.path().join("metrics.json"));
+            cx.notify();
+        });
+    });
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(visual.debug_bounds("activity-details").is_some());
+    click(&mut visual, "activity-details");
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(visual.debug_bounds("activity-detail-body").is_some());
 }

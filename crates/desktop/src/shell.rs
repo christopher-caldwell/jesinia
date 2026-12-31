@@ -267,8 +267,6 @@ impl Workbench {
                 DANGER
             } else if working {
                 ACCENT
-            } else if activity.dictation_setup_incomplete() {
-                WARNING
             } else {
                 SUCCESS
             };
@@ -304,6 +302,29 @@ impl Workbench {
         } else {
             self.status.clone()
         };
+        let status_line = (self.last_error.is_none()
+            && !detail_status.trim().is_empty()
+            && detail_status.trim() != message.trim())
+        .then_some(detail_status);
+        let error = self.last_error.as_deref();
+        let recovery = error.and_then(|error| display::recovery(&self.status, error));
+        let diagnostic = error.and_then(display::detail);
+        let processing_rows: Vec<_> = self
+            .processing_recordings()
+            .into_iter()
+            .filter_map(|id| {
+                let stage = self.recording_work(id)?.stage;
+                Some((self.recording_title(id), stage))
+            })
+            .collect();
+        let warnings = jesinia_presentation::capture_health::live_warnings(&self.meeting_health());
+        let has_details = self.metrics_path.is_some()
+            || !processing_rows.is_empty()
+            || !warnings.is_empty()
+            || self.capture_setup.saved_warning.is_some()
+            || recovery.is_some()
+            || diagnostic.is_some()
+            || status_line.is_some();
         // A short window has one status row, so playback's stop action joins it.
         let short = self.short_window;
         let playing = self.playback_abort.is_some();
@@ -399,27 +420,26 @@ impl Workbench {
                                 .child(pill(format!("{jobs} active"), ACCENT)),
                         )
                     })
-                    .child(
-                        quiet(
-                            "activity-details",
-                            if self.show_status_details {
-                                "Hide details"
-                            } else if activity.capture_attention {
-                                "Recording details"
-                            } else {
-                                "Details"
-                            },
+                    .when(has_details, |row| {
+                        row.child(
+                            quiet(
+                                "activity-details",
+                                if self.show_status_details {
+                                    "Hide details"
+                                } else if activity.capture_attention {
+                                    "Recording details"
+                                } else {
+                                    "Details"
+                                },
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_status_details = !this.show_status_details;
+                                cx.notify();
+                            })),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_status_details = !this.show_status_details;
-                            cx.notify();
-                        })),
-                    ),
+                    }),
             );
-        if self.show_status_details {
-            let error = self.last_error.as_deref();
-            let recovery = error.and_then(|error| display::recovery(&self.status, error));
-            let diagnostic = error.and_then(display::detail);
+        if self.show_status_details && has_details {
             status = status.child(
                 div()
                     .id("activity-detail-body")
@@ -441,15 +461,12 @@ impl Workbench {
                             self.render_peak_ms, self.heartbeat_max_ms
                         )))
                     })
-                    .children(self.processing_recordings().into_iter().filter_map(|id| {
-                        let stage = self.recording_work(id)?.stage;
-                        Some(caption(format!("{} · {stage}", self.recording_title(id))))
-                    }))
                     .children(
-                        jesinia_presentation::capture_health::live_warnings(&self.meeting_health())
+                        processing_rows
                             .into_iter()
-                            .map(supporting),
+                            .map(|(title, stage)| caption(format!("{title} · {stage}"))),
                     )
+                    .children(warnings.into_iter().map(supporting))
                     .when_some(
                         self.capture_setup.saved_warning.as_ref(),
                         |body, (id, warning)| {
@@ -469,7 +486,7 @@ impl Workbench {
                                 .debug_selector(|| "error-diagnostic".into()),
                         )
                     })
-                    .when(error.is_none(), |body| body.child(detail_status)),
+                    .when_some(status_line, |body, text| body.child(text)),
             );
         }
         status
