@@ -343,3 +343,53 @@ async fn a_folder_changed_after_approval_is_refused() {
     );
     assert!(second.path.is_file());
 }
+
+#[tokio::test]
+async fn cancelling_a_second_set_on_the_same_ids_keeps_the_approval_usable() {
+    let library = Library::new().await;
+    let first = native(&library, 1).await;
+    let second = native(&library, 2).await;
+    let bulk = bulk(&library, |_, _| true).await;
+    let approval = approve(&library, &bulk, &[&first, &second]).await;
+    let same: Vec<_> = approval
+        .items()
+        .iter()
+        .map(|item| item.request().clone())
+        .collect();
+
+    for cancelled_first in [false, true] {
+        let other = bulk
+            .review(
+                same.clone(),
+                scope(&library).await,
+                NOW,
+                &AtomicBool::new(cancelled_first),
+            )
+            .await
+            .unwrap();
+        assert!(!other.fully_reviewed());
+        for item in other.items() {
+            assert_eq!(
+                item.state(),
+                &BulkDeletionState::Blocked(if cancelled_first {
+                    BulkDeletionBlocker::NotReviewed
+                } else {
+                    BulkDeletionBlocker::ReviewReused
+                })
+            );
+        }
+        assert_eq!(
+            bulk.cancel(&other, NOW + 1).await,
+            [
+                BulkDeletionRetirement::NothingSaved,
+                BulkDeletionRetirement::NothingSaved
+            ]
+        );
+    }
+
+    for seed in [&first, &second] {
+        let selection = carry(&bulk, &approval, seed).await.unwrap();
+        delete(&library, selection).await;
+        assert!(!seed.path.exists());
+    }
+}

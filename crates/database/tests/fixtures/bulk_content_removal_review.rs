@@ -1,6 +1,8 @@
 use super::{
-    capture_source_inventory::captured_sidecars, durable_content_removal_review::service,
-    exact_owned_files::adapter, *,
+    capture_source_inventory::captured_sidecars,
+    durable_content_removal_review::{PauseAt, PausedStore, service},
+    exact_owned_files::adapter,
+    *,
 };
 use jesinia_application::{
     LibraryQueries, PersistenceError, RecordingDetail,
@@ -484,4 +486,107 @@ async fn deleting_one_recording_makes_the_other_reviews_stale() {
         Ok(DeleteTranscriptOutcome::Deleted(_))
     ));
     assert!(!second.path.exists());
+}
+
+async fn bulk_over(
+    library: &Library,
+    store: Arc<PausedStore>,
+) -> BulkDeletionReviewService<PausedStore> {
+    BulkDeletionReviewService::new(library.store.clone(), service(library, store).await)
+}
+
+async fn live(library: &Library, review: Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT count(*) = 1 FROM content_removal_reviews
+        WHERE id = ? AND cancelled_at_ms IS NULL",
+    )
+    .bind(review.to_string())
+    .fetch_one(&library.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_batch_that_loses_a_same_id_save_race_can_neither_carry_nor_cancel() {
+    let library = Library::new().await;
+    let seed = native(&library, 1).await;
+    let requests = vec![request(&library, &seed.id).await];
+    let library_scope = scope(&library).await;
+
+    // The loser finds nothing under the ID, then waits while the winner saves.
+    let (store, entered, resume) = PausedStore::new(&library, PauseAt::AfterLookup);
+    let loser = Arc::new(bulk_over(&library, store).await);
+    let (worker, set, at) = (loser.clone(), requests.clone(), library_scope.clone());
+    let pending = tokio::spawn(async move {
+        worker
+            .review(set, at, NOW, &AtomicBool::new(false))
+            .await
+            .unwrap()
+    });
+    entered.await.unwrap();
+    let winner = bulk(&library, |_, _| true).await;
+    let won = winner
+        .review(
+            requests.clone(),
+            library_scope,
+            NOW,
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+    assert!(won.fully_reviewed());
+    resume.send(()).unwrap();
+    let lost = pending.await.unwrap();
+
+    assert_eq!(blocker(&lost, 0), &BulkDeletionBlocker::ReviewReused);
+    assert!(matches!(
+        loser
+            .carry_approval(&lost, &seed.id, Uuid::new_v4(), NOW + 1)
+            .await,
+        Err(CarryRefusal::NotApproved)
+    ));
+    assert_eq!(
+        loser.cancel(&lost, NOW + 1).await,
+        [BulkDeletionRetirement::NothingSaved]
+    );
+    assert!(live(&library, requests[0].review_id).await);
+    assert!(
+        winner
+            .carry_approval(&won, &seed.id, Uuid::new_v4(), NOW + 1)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn a_save_with_an_unknown_outcome_is_never_cancelled() {
+    let library = Library::new().await;
+    let seed = native(&library, 1).await;
+    let requests = vec![request(&library, &seed.id).await];
+    let (store, _entered, _resume) = PausedStore::new(&library, PauseAt::AfterInsert);
+    // Only the commit is faulted.
+    store.disarm();
+    store.lose_commit.store(true, Ordering::SeqCst);
+    let service = bulk_over(&library, store).await;
+    let review = service
+        .review(
+            requests.clone(),
+            scope(&library).await,
+            NOW,
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        blocker(&review, 0),
+        BulkDeletionBlocker::Failed(_)
+    ));
+    assert!(matches!(
+        service.cancel(&review, NOW + 1).await[..],
+        [BulkDeletionRetirement::Left(_)]
+    ));
+    // It did commit. It stays, inert, with nothing confirmed or erased.
+    assert_eq!(counts(&library).await, (1, 0, 0, 0));
+    assert!(live(&library, requests[0].review_id).await);
+    assert!(seed.path.is_file());
 }

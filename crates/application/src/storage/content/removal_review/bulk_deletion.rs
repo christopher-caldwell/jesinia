@@ -57,6 +57,16 @@ pub struct BulkDeletionItem {
     state: BulkDeletionState,
     /// Present exactly when the item is ready.
     proof: Option<ReviewProof>,
+    saved: Saved,
+}
+
+/// Whether this review is the one that saved the receipt under its review ID.
+/// Only then may it cancel it.
+#[derive(Clone, Copy)]
+enum Saved {
+    ByThisReview,
+    NotByThisReview,
+    Unknown,
 }
 
 impl BulkDeletionItem {
@@ -117,10 +127,10 @@ impl BulkDeletionReview {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BulkDeletionRetirement {
     Cancelled,
-    /// No receipt was ever saved under this ID.
+    /// This review saved no receipt, so whatever is under the ID is left alone.
     NothingSaved,
-    /// The receipt is still there, for example because another request has
-    /// since reserved it.
+    /// A receipt is or may be there, for example because another request has
+    /// since reserved it or the save could not be confirmed.
     Left(String),
 }
 
@@ -158,11 +168,13 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
         self.removal.verify_library(&library).await?;
         let mut items = Vec::with_capacity(requests.len());
         for request in requests {
+            let trace = TraceSink::default();
             let result = if cancel.load(Ordering::SeqCst) {
                 Err(BulkDeletionBlocker::NotReviewed)
             } else {
-                self.review_one(&request, &library, at_ms).await
+                self.review_one(&request, &library, at_ms, &trace).await
             };
+            let saved = saved(&trace);
             let (state, proof) = match result {
                 Ok((receipt, mut proof)) => {
                     // Each proof lists the whole library's references. Keep one
@@ -183,6 +195,7 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
                 request,
                 state,
                 proof,
+                saved,
             });
         }
         let mut review = BulkDeletionReview {
@@ -197,7 +210,7 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
         Ok(review)
     }
 
-    /// Cancels every receipt this review may have saved. Safe to repeat.
+    /// Cancels the receipts this review saved, and no others. Safe to repeat.
     pub async fn cancel(
         &self,
         review: &BulkDeletionReview,
@@ -205,7 +218,13 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
     ) -> Vec<BulkDeletionRetirement> {
         let mut outcomes = Vec::with_capacity(review.items.len());
         for item in &review.items {
-            outcomes.push(self.retire(&item.request, &review.library, at_ms).await);
+            outcomes.push(match item.saved {
+                Saved::ByThisReview => self.retire(&item.request, &review.library, at_ms).await,
+                Saved::NotByThisReview => BulkDeletionRetirement::NothingSaved,
+                Saved::Unknown => BulkDeletionRetirement::Left(
+                    "the save could not be confirmed, so nothing was cancelled".into(),
+                ),
+            });
         }
         outcomes
     }
@@ -239,19 +258,19 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
         request: &BulkDeletionRequest,
         library: &OwnedAudioScope,
         at_ms: i64,
+        trace: &TraceSink,
     ) -> Result<(ContentRemovalReviewReceipt, ReviewProof), BulkDeletionBlocker> {
         use BulkDeletionBlocker::*;
         self.available(&request.selected, library).await?;
-        let proof = ProofSink::default();
         let receipt = match self
             .removal
-            .save_with_proof(
+            .save_traced(
                 SaveContentRemovalReviewInput {
                     selection: selection(request, library),
                     markers: ReviewMarkerProvision::ProvisionStorageMarker,
                     at_ms,
                 },
-                proof.clone(),
+                trace.clone(),
             )
             .await
         {
@@ -260,16 +279,19 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
                 return Err(Review(report.blockers));
             }
             Err(error) => {
-                // The receipt may have committed before the failure.
-                self.retire(request, library, at_ms).await;
+                // A failure after the commit still leaves this review's receipt.
+                if matches!(saved(trace), Saved::ByThisReview) {
+                    self.retire(request, library, at_ms).await;
+                }
                 return Err(failed(error));
             }
         };
         if receipt.cancelled_at_ms.is_some() {
             return Err(ReviewCancelled);
         }
-        let Some(proof) = proof.lock().ok().and_then(|mut proof| proof.take()) else {
-            return Err(ReviewReused);
+        let proof = match trace.lock().as_deref() {
+            Ok(SaveTrace::Inserted(proof)) => proof.clone(),
+            _ => return Err(ReviewReused),
         };
         if let Err(blocker) = self.unchanged(&request.selected).await {
             self.retire(request, library, at_ms).await;
@@ -335,6 +357,14 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
             return Err(BulkDeletionBlocker::Changed);
         }
         Ok(())
+    }
+}
+
+fn saved(trace: &TraceSink) -> Saved {
+    match trace.lock().as_deref() {
+        Ok(SaveTrace::Nothing) => Saved::NotByThisReview,
+        Ok(SaveTrace::Inserted(_)) => Saved::ByThisReview,
+        Ok(SaveTrace::Committing) | Err(_) => Saved::Unknown,
     }
 }
 

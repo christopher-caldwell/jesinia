@@ -1536,3 +1536,9 @@ Automated, real SQLite, ownership and files on synthetic recordings: two recordi
 It refuses, and the recording must be reviewed and shown again, after any other library file change: a recording added or deleted outside the set, or another recording's files changing. References retired outside a deleted capture folder and its reviewed names are also refused. The proofs live only in memory, so restarting ends the approval.
 
 Automated, real SQLite and files on synthetic recordings: three deletions in turn; a byte-identical replacement file, changed bytes of the same size, same-count transcript, correction and notes edits, protection, a new hard link, a pending deletion, a rename, a Finder metadata file added to the folder, additions and deletions outside the set, a cancelled approval, a reused review ID and a cancelled carried receipt. Removing the recording-digest comparison made the folder test fail. No execution loop, desktop or CLI caller exists yet. Libraries with scratch or recovery records retired by deletion were not exercised.
+
+## Bulk review ownership (12b2a review fix, December 30, 2026)
+
+A save now reports whether that call inserted and committed the receipt. A request that loses a same-ID race, or reuses an ID, gets no proof and cannot carry it. Bulk cancel and failure cleanup touch only receipts the batch saved itself. Where the commit outcome is unknown, nothing is cancelled and the item is reported as left; such a receipt is unconfirmed and authorizes nothing. Single-recording replay is unchanged.
+
+Automated on synthetic recordings: a paused initial lookup while another batch saves the same ID (restoring the old proof publication made this test fail), a commit that succeeds but reports failure, and a second reused and pre-cancelled set on an approval's IDs, after which the approval still carried and deleted both recordings.
