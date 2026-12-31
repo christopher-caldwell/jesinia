@@ -10,6 +10,8 @@ use std::{
 
 /// A person chosen for the picks, not yet committed.
 struct Armed {
+    /// New for every choice, so a button drawn for an earlier one does nothing.
+    choice: u64,
     recording: String,
     profile_id: String,
     turns: Vec<ReviewedTurn>,
@@ -36,6 +38,8 @@ struct Done {
 #[derive(Default)]
 pub(super) struct BatchNaming {
     armed: Option<Armed>,
+    /// Counts every choice made, never reused.
+    choices: u64,
     running: Option<Running>,
     done: Option<Done>,
     /// Why the chosen person was dropped.
@@ -56,6 +60,12 @@ pub(super) struct FinishedBatch {
 }
 
 impl BatchNaming {
+    /// The choice its commit button was drawn for.
+    #[cfg(test)]
+    pub(super) fn armed_choice(&self) -> Option<u64> {
+        self.armed.as_ref().map(|armed| armed.choice)
+    }
+
     /// The rows the last batch sent from this recording.
     pub(super) fn rows(&self, recording: &str) -> Option<&HashSet<String>> {
         self.done
@@ -113,7 +123,9 @@ impl Workbench {
             .filter(|segment| selected.contains(&segment.id))
             .filter_map(|segment| detail.reviewed_turn(&segment.id))
             .collect();
+        self.batch_naming.choices += 1;
         self.batch_naming.armed = Some(Armed {
+            choice: self.batch_naming.choices,
             recording: detail.recording.id.clone(),
             profile_id,
             turns,
@@ -122,14 +134,50 @@ impl Workbench {
         cx.notify();
     }
 
-    fn commit_batch(&mut self, cx: &mut Context<Self>) {
+    /// Whether the choice still covers what the selection view shows.
+    fn covers_selection(&self, armed: &Armed) -> bool {
+        let shown = self.speaker_review.selected_only
+            && self.showing_review()
+            && self.requested_recording.as_ref() == Some(&armed.recording)
+            && self
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail.recording.id == armed.recording);
+        shown
+            && self.profiles.iter().any(|p| p.id == armed.profile_id)
+            && self.selected_segments().is_some_and(|selected| {
+                selected.len() == armed.turns.len()
+                    && armed
+                        .turns
+                        .iter()
+                        .all(|turn| selected.contains(turn.segment_id()))
+            })
+    }
+
+    /// Names the picks for exactly the choice whose button was clicked.
+    pub(super) fn commit_batch(&mut self, choice: u64, cx: &mut Context<Self>) {
         if self.busy_blocker().is_some() || self.batch_naming.running.is_some() {
+            return;
+        }
+        // A button from an earlier choice leaves the newer one alone.
+        let Some(armed) = self
+            .batch_naming
+            .armed
+            .as_ref()
+            .filter(|armed| armed.choice == choice)
+        else {
+            return;
+        };
+        if !self.covers_selection(armed) {
+            self.batch_naming.disarm();
+            cx.notify();
             return;
         }
         let Some(Armed {
             recording,
             profile_id,
             turns,
+            ..
         }) = self.batch_naming.armed.take()
         else {
             return;
@@ -375,11 +423,17 @@ impl Workbench {
                     let id = format!("batch-person-{}", profile.id);
                     let profile_id = profile.id.clone();
                     let chosen = armed.is_some_and(|armed| armed.profile_id == profile.id);
+                    let me = self.marks_me(&profile.id, &profile.name);
+                    let mark = me.then(|| me_view::me_mark(format!("batch-me-{}", profile.id)));
                     gated(
                         id.clone(),
-                        choice(id, profile.name.clone(), chosen).on_click(cx.listener(
-                            move |this, _, _, cx| this.arm_batch(seen, profile_id.clone(), cx),
-                        )),
+                        choice(id, profile.name.clone(), chosen)
+                            .accessibility_label(me_view::spoken_name(&profile.name, me))
+                            .gap_1()
+                            .children(mark)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.arm_batch(seen, profile_id.clone(), cx)
+                            })),
                         self.busy_blocker(),
                     )
                 })),
@@ -390,14 +444,14 @@ impl Workbench {
         }) else {
             return panel;
         };
+        let id = format!("batch-commit-{}", armed.choice);
+        let shown = armed.choice;
+        let name = self.named_with_me(&person.id, &person.name);
         panel.child(
             div().flex().child(gated(
-                "batch-commit",
-                primary(
-                    "batch-commit",
-                    format!("Name {} {noun} as {}", armed.turns.len(), person.name),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.commit_batch(cx))),
+                id.clone(),
+                primary(id, format!("Name {} {noun} as {name}", armed.turns.len()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.commit_batch(shown, cx))),
                 self.busy_blocker(),
             )),
         )

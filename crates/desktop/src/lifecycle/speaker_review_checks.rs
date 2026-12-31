@@ -1698,6 +1698,11 @@ fn a_batch_names_only_the_picks_and_keeps_what_was_not_saved_for_retry() {
         app.cx
             .update(|cx| app.view.read(cx).naming.held(ID, &format!("row-{row}")))
     };
+    let armed = |app: &Opened| {
+        app.cx
+            .update(|cx| app.view.read(cx).batch_naming.armed_choice())
+    };
+    let commit = |app: &Opened| leak(format!("batch-commit-{}", armed(app).unwrap()));
     let drafting = |app: &Opened| {
         app.cx.update(|cx| {
             let view = app.view.read(cx);
@@ -1725,13 +1730,15 @@ fn a_batch_names_only_the_picks_and_keeps_what_was_not_saved_for_retry() {
     app.click("review-selection");
     assert_eq!(app.queue(), [0, 1, 2, 3]);
     assert!(app.shown("batch-disclosure"));
-    assert!(!app.shown("batch-commit"));
+    assert_eq!(armed(&app), None);
 
     // Changing the picks drops the chosen person.
     app.click("batch-person-alex");
-    assert!(app.shown("batch-commit"));
+    let first = commit(&app);
+    assert!(app.shown(first));
     app.click("review-select-row-3");
-    assert!(!app.shown("batch-commit"));
+    assert_eq!(armed(&app), None);
+    assert!(!app.shown(first));
     app.click("batch-person-alex");
 
     // One pick changes behind the reader, so only the other is saved.
@@ -1743,7 +1750,7 @@ fn a_batch_names_only_the_picks_and_keeps_what_was_not_saved_for_retry() {
             action: "assign".into(),
         }))
         .unwrap();
-    app.click("batch-commit");
+    app.click(commit(&app));
     app.settle();
     assert_eq!(speaker_of(0), named("alex"));
     assert_eq!(speaker_of(1), None);
@@ -1766,7 +1773,7 @@ fn a_batch_names_only_the_picks_and_keeps_what_was_not_saved_for_retry() {
             .update(cx, |view, _| view.batch_naming.hold = Some(hold.clone()))
     });
     app.click("batch-person-alex");
-    app.click("batch-commit");
+    app.click(commit(&app));
     app.click("batch-cancel");
     hold.add_permits(1);
     app.settle();
@@ -1777,7 +1784,7 @@ fn a_batch_names_only_the_picks_and_keeps_what_was_not_saved_for_retry() {
     app.cx
         .update(|cx| app.view.update(cx, |view, _| view.batch_naming.hold = None));
     app.click("batch-person-alex");
-    app.click("batch-commit");
+    app.click(commit(&app));
     app.settle();
     assert_eq!(speaker_of(2), named("alex"));
     assert!(selected(&app).is_empty());
@@ -1786,4 +1793,78 @@ fn a_batch_names_only_the_picks_and_keeps_what_was_not_saved_for_retry() {
     drafting(&app);
     app.click("review-back-to-queue");
     assert!(!app.shown("batch-summary"));
+}
+
+#[test]
+fn a_stale_batch_button_names_neither_another_person_nor_another_selection() {
+    let mut app = open_with_people(
+        tempfile::tempdir().unwrap(),
+        transcript(ID, 3),
+        &[("alex", "Alex"), ("sam", "Sam")],
+        Some("sam"),
+    );
+    let (library, runtime) = app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        (view.library.clone(), view.runtime.clone())
+    });
+    let saved = || {
+        runtime
+            .block_on(library.show(ID))
+            .unwrap()
+            .corrections
+            .len()
+    };
+    let armed = |app: &Opened| {
+        app.cx
+            .update(|cx| app.view.read(cx).batch_naming.armed_choice())
+    };
+    // What a button drawn for `choice` does when its click arrives late.
+    let late = |app: &mut Opened, choice: u64| {
+        app.cx.update(|cx| {
+            app.view
+                .update(cx, |view, cx| view.commit_batch(choice, cx))
+        });
+        app.visual.run_until_parked();
+        app.settle();
+    };
+    app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
+    until(&app.cx, |_| {
+        app.cx
+            .update(|cx| app.view.read(cx).me == Some(Some("sam".to_owned())))
+    });
+    app.click("speaker-review-view");
+    app.click("review-select-row-0");
+    app.click("review-select-row-1");
+    app.click("review-selection");
+    assert!(app.shown("batch-me-sam"));
+    assert!(!app.shown("batch-me-alex"));
+
+    // Another person is chosen with the same count.
+    app.click("batch-person-alex");
+    let alex = armed(&app).unwrap();
+    app.click("batch-person-sam");
+    let sam = armed(&app).unwrap();
+    assert_ne!(alex, sam);
+    late(&mut app, alex);
+    assert_eq!(saved(), 0);
+    assert_eq!(armed(&app), Some(sam));
+
+    // A different pair of picks, again two of them.
+    app.click("review-back-to-queue");
+    app.click("review-select-row-0");
+    app.click("review-select-row-2");
+    app.click("review-selection");
+    late(&mut app, sam);
+    assert_eq!(saved(), 0);
+    app.click("batch-person-sam");
+    let replaced = armed(&app).unwrap();
+    late(&mut app, sam);
+    assert_eq!(saved(), 0);
+    assert_eq!(armed(&app), Some(replaced));
+
+    // The current button, after the selection view was left without a reset.
+    app.click("segments-view");
+    late(&mut app, replaced);
+    assert_eq!(saved(), 0);
+    assert_eq!(armed(&app), None);
 }
