@@ -28,7 +28,7 @@ pub struct RecognitionConfig {
     pub embedding: AnalysisModel,
     pub scoring: ReferenceScoring,
     pub policy: MatchPolicy,
-    /// Explicit floor for suggesting the only eligible person; absent abstains.
+    /// Explicit floor, waived only when two people meet the evidence minimum.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub single_candidate_minimum_score: Option<f64>,
 }

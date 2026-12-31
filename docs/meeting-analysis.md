@@ -51,17 +51,18 @@ The configuration is saved as `speaker_analysis.recognition` in the finalization
 
 Version 1 compares only verified references of the same capture domain and embedding space, excludes the recording under analysis and counts each contributing recording once toward `minimum_examples`. For `mean`, every compatible clip is scored, except one overlapping a longer admitted clip on the same track. Scores are averaged within each person's recording, then those recording means are weighted equally. Clip length does not change a clip's weight. Manual comparisons and analyses without recognition keep their clip-weighted mean. The reference set is not snapshotted: comparison uses the references verified at that time, and saved suggestions are reused unchanged.
 
-For both models, the number of people with compatible references decides the rule:
+For both models, a person is supported when their independent evidence meets the minimum, whatever their score. The first matching row applies:
 
-| People | Suggestion | Saved reason |
+| Situation | Suggestion | Saved reason |
 | --- | --- | --- |
-| None | Unknown | `unknown_no_compatible_references` |
-| One, no floor | Unknown | `unknown_single_candidate_without_floor` |
-| One, with floor | Needs the floor and the evidence minimum. No margin applies. | `meets_single_candidate_floor` or `unknown_single_candidate_below_floor_or_evidence` |
-| Several, two best scores exactly equal | Unknown, even with `minimum_margin` 0 | `unknown_tied_candidates` |
-| Several otherwise | Needs `minimum_score`, the evidence minimum and `minimum_margin`. The floor does not apply. | `meets_explicit_policy` or `unknown_insufficient_or_ambiguous_evidence` |
+| Nobody has compatible references | Unknown | `unknown_no_compatible_references` |
+| Two best scores exactly equal | Unknown, even with `minimum_margin` 0 | `unknown_tied_candidates` |
+| Leader unsupported, or within `minimum_margin` of the next person | Unknown | `unknown_insufficient_or_ambiguous_evidence` |
+| Fewer than two supported people, no floor | Unknown | `unknown_single_candidate_without_floor` |
+| Fewer than two supported people, with floor | Leader must reach the floor | `meets_single_candidate_floor` or `unknown_single_candidate_below_floor_or_evidence` |
+| Two or more supported people | Leader must reach `minimum_score`; the floor does not apply | `meets_explicit_policy` or `unknown_insufficient_or_ambiguous_evidence` |
 
-A person with compatible references counts as a competitor even below the evidence minimum. Each pinned suggestion saves its configuration, and retry reuses it only when that configuration matches. Manual comparisons and analyses without recognition still measure a lone candidate's margin against −1.
+Unsupported people cannot be suggested and do not waive the floor, but they still compete for the lead, ties and margin. Margin is measured only against a real person, so a lone person has none. Each pinned suggestion saves its configuration, and retry reuses it only when that configuration matches. Manual comparisons and analyses without recognition still measure a lone candidate's margin against −1.
 
 Without recognition, saved plans have the same shape as before. A build that predates this field ignores it: it would finalize such a plan without comparisons, or resume an existing analysis receipt under the older reference rules.
 

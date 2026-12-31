@@ -108,8 +108,8 @@ pub fn suggest_with_scoring(
 pub struct PinnedRules<'a> {
     pub policy: &'a MatchPolicy,
     pub scoring: ReferenceScoring,
-    /// Score required when only one person has compatible references. Without
-    /// it, a lone candidate is never suggested.
+    /// Score required unless two people meet the evidence minimum. Without it,
+    /// the only supported person is never suggested.
     pub single_candidate_minimum_score: Option<f64>,
 }
 impl PinnedRules<'_> {
@@ -128,7 +128,9 @@ impl PinnedRules<'_> {
 }
 /// Compares under pinned rules. With mean scoring each recording is one unit of
 /// evidence: clips are averaged within a person's recording, then those means
-/// are weighted equally. A lone candidate has no margin, and ties are Unknown.
+/// are weighted equally. Unless two people meet the evidence minimum, the leader
+/// must also reach the single-candidate floor. Margin is measured only against
+/// real competitors, and ties are Unknown.
 pub fn suggest_pinned(
     vector: &[f32],
     model: &str,
@@ -276,38 +278,59 @@ fn score(
         candidate.score >= floor && candidate.examples >= minimum_examples
     };
     // Only manual comparison measures a lone candidate against -1.
-    let separated = |best: &IdentityCandidate| {
-        best.score - candidates.get(1).map_or(-1., |c| c.score) >= policy.minimum_margin
+    let separated = |best: &IdentityCandidate, absent: Option<f64>| {
+        candidates
+            .get(1)
+            .map(|c| c.score)
+            .or(absent)
+            .is_none_or(|runner_up| best.score - runner_up >= policy.minimum_margin)
     };
-    let (accepted, reason) = match (gate, candidates.as_slice()) {
-        (Gate::Pinned { .. }, []) => (None, "unknown_no_compatible_references"),
-        (
-            Gate::Pinned {
-                single_candidate_minimum_score: None,
-            },
-            [_],
-        ) => (None, "unknown_single_candidate_without_floor"),
-        (
-            Gate::Pinned {
-                single_candidate_minimum_score: Some(floor),
-            },
-            [only],
-        ) => {
-            if qualifies(only, floor) {
-                (Some(only), "meets_single_candidate_floor")
-            } else {
-                (None, "unknown_single_candidate_below_floor_or_evidence")
-            }
-        }
-        (Gate::Pinned { .. }, [best, second, ..]) if best.score == second.score => {
-            (None, "unknown_tied_candidates")
-        }
-        _ => match candidates.first() {
-            Some(best) if qualifies(best, policy.minimum_score) && separated(best) => {
+    let (accepted, reason) = match gate {
+        Gate::Manual => match candidates.first() {
+            Some(best) if qualifies(best, policy.minimum_score) && separated(best, Some(-1.)) => {
                 (Some(best), "meets_explicit_policy")
             }
             _ => (None, "unknown_insufficient_or_ambiguous_evidence"),
         },
+        Gate::Pinned {
+            single_candidate_minimum_score,
+        } => {
+            // Only people with enough independent evidence can waive the floor.
+            // Everyone else still competes for the lead and the margin.
+            let supported = candidates
+                .iter()
+                .filter(|c| c.examples >= minimum_examples)
+                .count();
+            match candidates.as_slice() {
+                [] => (None, "unknown_no_compatible_references"),
+                [best, second, ..] if best.score == second.score => {
+                    (None, "unknown_tied_candidates")
+                }
+                [best, ..] => {
+                    let (floor, met, unmet) = if supported >= 2 {
+                        (
+                            Some(policy.minimum_score),
+                            "meets_explicit_policy",
+                            "unknown_insufficient_or_ambiguous_evidence",
+                        )
+                    } else {
+                        (
+                            single_candidate_minimum_score,
+                            "meets_single_candidate_floor",
+                            "unknown_single_candidate_below_floor_or_evidence",
+                        )
+                    };
+                    match floor {
+                        _ if best.examples < minimum_examples || !separated(best, None) => {
+                            (None, "unknown_insufficient_or_ambiguous_evidence")
+                        }
+                        None => (None, "unknown_single_candidate_without_floor"),
+                        Some(floor) if qualifies(best, floor) => (Some(best), met),
+                        Some(_) => (None, unmet),
+                    }
+                }
+            }
+        }
     };
     let suggested_profile = accepted.map(|candidate| candidate.profile_id.clone());
     Ok(IdentityDecision {
@@ -581,34 +604,79 @@ mod tests {
             assert!(decision.suggested_profile.is_none());
             assert_eq!(decision.reason, "unknown_tied_candidates");
         }
-
-        // The runner-up counts even below the evidence minimum, and the
-        // single-candidate floor plays no part.
-        let examples = [
-            reference("a", "first", [0.6, 0.8]),
-            reference("a", "second", [0.6, 0.8]),
-            reference("b", "first", [0.28, 0.96]),
-        ];
-        let mut policy = MatchPolicy {
+    }
+    #[test]
+    fn only_two_supported_people_waive_the_single_candidate_floor() {
+        let policy = MatchPolicy {
+            minimum_score: 0.5,
+            minimum_margin: 0.1,
             minimum_examples: 2,
-            ..LOOSE
         };
-        let decision = pinned(&examples, &policy, ReferenceScoring::Mean, Some(1.));
-        assert_eq!(decision.suggested_profile.as_deref(), Some("a"));
-        assert_eq!(decision.reason, "meets_explicit_policy");
-        let margin = decision.candidates[0].score - decision.candidates[1].score;
-        policy.minimum_margin = margin;
-        assert!(
-            pinned(&examples, &policy, ReferenceScoring::Mean, None)
-                .suggested_profile
-                .is_some()
-        );
-        policy.minimum_margin = margin.next_up();
-        assert!(
-            pinned(&examples, &policy, ReferenceScoring::Mean, None)
-                .suggested_profile
-                .is_none()
-        );
+        for scoring in [
+            ReferenceScoring::Mean,
+            ReferenceScoring::StrongestIndependent,
+        ] {
+            let leader = [
+                reference("a", "first", [0.6, 0.8]),
+                reference("a", "second", [0.6, 0.8]),
+            ];
+            let with = |others: &[VoiceExample]| [&leader[..], others].concat();
+            let under = reference("b", "first", [0.28, 0.96]);
+            let one_supported = with(std::slice::from_ref(&under));
+            let score = pinned(&leader, &policy, scoring, None).candidates[0].score;
+
+            // An under-supported person changes nothing about the floor.
+            for examples in [&leader[..], &one_supported] {
+                for floor in [None, Some(1.)] {
+                    let decision = pinned(examples, &policy, scoring, floor);
+                    assert!(decision.suggested_profile.is_none(), "{floor:?}");
+                }
+                let decision = pinned(examples, &policy, scoring, Some(score));
+                assert_eq!(decision.suggested_profile.as_deref(), Some("a"));
+                assert_eq!(decision.reason, "meets_single_candidate_floor");
+            }
+
+            // The second person reaches the evidence minimum, below the score
+            // cutoff, and the floor no longer applies.
+            let both = with(&[under.clone(), reference("b", "second", [0.28, 0.96])]);
+            for floor in [None, Some(1.)] {
+                let decision = pinned(&both, &policy, scoring, floor);
+                assert_eq!(decision.suggested_profile.as_deref(), Some("a"));
+                assert_eq!(decision.reason, "meets_explicit_policy");
+            }
+
+            // An under-supported person still vetoes: close, tied or leading.
+            for (vector, margin, reason) in [
+                (
+                    [0.28, 0.96],
+                    0.4,
+                    "unknown_insufficient_or_ambiguous_evidence",
+                ),
+                ([0.6, 0.8], 0., "unknown_tied_candidates"),
+                ([1., 0.], 0., "unknown_insufficient_or_ambiguous_evidence"),
+            ] {
+                let policy = MatchPolicy {
+                    minimum_margin: margin,
+                    ..policy.clone()
+                };
+                let examples = with(&[reference("b", "first", vector)]);
+                let decision = pinned(&examples, &policy, scoring, Some(0.5));
+                assert!(decision.suggested_profile.is_none(), "{vector:?}");
+                assert_eq!(decision.reason, reason);
+            }
+
+            // Margin applies between supported people, inclusive at the boundary.
+            let gap = pinned(&both, &policy, scoring, None);
+            let gap = gap.candidates[0].score - gap.candidates[1].score;
+            for (margin, suggested) in [(gap, true), (gap.next_up(), false)] {
+                let policy = MatchPolicy {
+                    minimum_margin: margin,
+                    ..policy.clone()
+                };
+                let decision = pinned(&both, &policy, scoring, None);
+                assert_eq!(decision.suggested_profile.is_some(), suggested);
+            }
+        }
     }
     #[test]
     fn single_candidate_floor_must_be_a_cosine_no_weaker_than_the_minimum() {
