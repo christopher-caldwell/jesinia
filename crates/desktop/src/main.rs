@@ -3,6 +3,7 @@ mod analysis;
 mod availability;
 mod capture_recovery;
 mod capture_view;
+mod clock;
 mod conversation;
 mod dictation_setup;
 mod dictation_view;
@@ -282,7 +283,9 @@ struct Workbench {
     /// The line an example led to, marked until the reader moves on.
     revealed_segment: Option<String>,
     #[cfg(test)]
-    example_plays: Vec<PlayAudioInput>,
+    test_plays: Vec<PlayAudioInput>,
+    #[cfg(test)]
+    test_cluster_edits: Vec<jesinia_application::cluster_edits::ClusterEdit>,
     /// Narrow Speakers shows the list or one person. Selection survives both.
     speaker_list_only: bool,
     sidebar_collapsed: bool,
@@ -881,10 +884,10 @@ impl Workbench {
         self.refresh_transcript_review(&id, cx);
     }
     fn range(&self, cx: &App) -> Result<(i64, i64), String> {
-        let a = speaker_view::parse_seconds(&self.start.read(cx).value())
-            .ok_or("Enter a start time in seconds.")?;
-        let b = speaker_view::parse_seconds(&self.end.read(cx).value())
-            .ok_or("Enter an end time in seconds.")?;
+        let a = clock::parse_or_seconds(&self.start.read(cx).value())
+            .ok_or("Enter a start time as m:ss, h:mm:ss or seconds.")?;
+        let b = clock::parse_or_seconds(&self.end.read(cx).value())
+            .ok_or("Enter an end time as m:ss, h:mm:ss or seconds.")?;
         if a < 0 || b <= a || b - a > 30_000 {
             return Err("Choose an end after the start, up to 30 seconds later.".into());
         }
@@ -910,23 +913,29 @@ impl Workbench {
                 return;
             }
         };
-        let id = d.recording.id.clone();
+        let input = PlayAudioInput {
+            recording_id: d.recording.id.clone(),
+            track_id: track.id.clone(),
+            start_ms: a,
+            duration_ms: b - a,
+        };
+        // Tests record the request so none of them can reach the audio device.
+        #[cfg(test)]
+        {
+            let _ = track;
+            self.test_plays.push(input);
+            cx.notify();
+        }
+        #[cfg(not(test))]
         let playback = self.playback.clone();
+        #[cfg(not(test))]
         let speakers = self.speakers.clone();
+        #[cfg(not(test))]
         self.playback_task(
             "Playing source interval",
             async move {
                 speakers
-                    .audition_enrollment_clip(
-                        PlayAudioInput {
-                            recording_id: id,
-                            track_id: track.id.clone(),
-                            start_ms: a,
-                            duration_ms: b - a,
-                        },
-                        track,
-                        &playback,
-                    )
+                    .audition_enrollment_clip(input, track, &playback)
                     .await?;
                 Ok(Update::Message("Playback completed".into()))
             },
@@ -2186,8 +2195,8 @@ fn prepare_desktop(
                         let title = input(window, cx, "", "Recording title");
                         show_title_selection(&title, cx);
                         let person_name = input(window, cx, "", "Person's name");
-                        let start = input(window, cx, "0", "Start in seconds");
-                        let end = input(window, cx, "10", "End in seconds");
+                        let start = input(window, cx, "0:00", "m:ss or seconds");
+                        let end = input(window, cx, "0:10", "m:ss or seconds");
                         let edit_text = cx.new(|cx| {
                             let mut state = TextareaState::new(window, cx).auto_grow(2, 6);
                             state.set_placeholder("Correct this transcript segment", window, cx);
@@ -2209,7 +2218,7 @@ fn prepare_desktop(
                         let profile_executable = input(window, cx, "", "/absolute/path/to/cli");
                         let profile_arguments = input(window, cx, "[]", "Arguments");
                         let relink_path = input(window, cx, "", "Replacement audio file path");
-                        let split_at = input(window, cx, "", "Meeting-time split in ms");
+                        let split_at = input(window, cx, "", "Meeting time, m:ss");
                         let match_score = input(window, cx, "", "Minimum similarity (-1 to 1)");
                         let match_margin = input(window, cx, "", "Minimum separation");
                         let match_examples = input(window, cx, "", "Verified reference count");
@@ -2370,7 +2379,9 @@ fn prepare_desktop(
                             example_jump_note: None,
                             revealed_segment: None,
                             #[cfg(test)]
-                            example_plays: vec![],
+                            test_plays: vec![],
+                            #[cfg(test)]
+                            test_cluster_edits: vec![],
                             speaker_list_only,
                             sidebar_collapsed: native_status && shell::saved_sidebar_state(),
                             group_width: px(0.),
@@ -2701,7 +2712,7 @@ impl Workbench {
                     .unwrap_or_else(|| "none".into())
             ))
             .child(supporting(
-                "Start and end in seconds from the beginning of this source",
+                "From the start of this source: m:ss or h:mm:ss, such as 1:05.25. Plain numbers are seconds.",
             ))
             .child(
                 div()
@@ -2713,7 +2724,7 @@ impl Workbench {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(label("Start (s)"))
+                            .child(label("Start"))
                             .child(field(&self.start)),
                     )
                     .child(
@@ -2721,7 +2732,7 @@ impl Workbench {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(label("End (s)"))
+                            .child(label("End"))
                             .child(field(&self.end)),
                     ),
             )
@@ -2795,9 +2806,8 @@ impl Workbench {
                 button(
                     format!("review-{}", suggestion.id),
                     format!(
-                        "Review {name} · {:.1}–{:.1}s · {}",
-                        suggestion.start_ms as f64 / 1000.,
-                        suggestion.end_ms as f64 / 1000.,
+                        "Review {name} · {} in source · {}",
+                        clock::range(suggestion.start_ms, suggestion.end_ms),
                         display::when(&suggestion.created_at)
                     ),
                 )
@@ -3025,6 +3035,8 @@ impl Workbench {
             run_id: review.run_id.clone(),
             edit,
         };
+        #[cfg(test)]
+        self.test_cluster_edits.push(input.edit.clone());
         let service = self.clusters.clone();
         let track = review.track_id.clone();
         self.task(
@@ -3085,7 +3097,7 @@ impl Workbench {
                 button(
                     format!("choose-cluster-{}", cluster.id),
                     format!(
-                        "{}{} · {} intervals · {:.1}s speech · {:.1}–{:.1}s meeting time",
+                        "{}{} · {} intervals · {} speech · {} meeting time",
                         if self.selected_clusters.contains(&cluster.id) {
                             "✓ "
                         } else {
@@ -3093,9 +3105,8 @@ impl Workbench {
                         },
                         anonymous_label(&cluster.id),
                         cluster.interval_count,
-                        cluster.speech_ms as f64 / 1000.,
-                        cluster.start_ms as f64 / 1000.,
-                        cluster.end_ms as f64 / 1000.
+                        clock::format(cluster.speech_ms),
+                        clock::range(cluster.start_ms, cluster.end_ms)
                     ),
                 )
                 .self_start()
@@ -3137,10 +3148,11 @@ impl Workbench {
             panel = panel.child(row);
         }
         panel=panel.child("Select one cluster to split at an explicit meeting time; select two or more to merge.")
+            .child(supporting("Split at a meeting time: m:ss or h:mm:ss, such as 1:05.25. Milliseconds are no longer accepted as a plain number."))
             .child(field(&self.split_at))
             .child(gated("split-cluster",button("split-cluster","Split selected anonymous cluster").on_click(cx.listener(|this,_,_,cx|{
                 let Some(speaker)=this.selected_clusters.first().filter(|_|this.selected_clusters.len()==1).cloned() else{this.status="Select exactly one cluster".into();cx.notify();return};
-                let Ok(at_ms)=this.split_at.read(cx).value().parse::<i64>() else{this.status="Enter a meeting-time split in milliseconds".into();cx.notify();return};
+                let Some(at_ms)=clock::parse(&this.split_at.read(cx).value()) else{this.status="Enter the meeting time as m:ss or h:mm:ss. A number without a colon isn’t read as milliseconds or seconds.".into();cx.notify();return};
                 this.edit_clusters(ClusterEdit::Split{speaker,at_ms},cx);
             })),self.busy_blocker().or_else(||(self.selected_clusters.len()!=1).then_some(Blocker::SelectOneCluster))).self_start())
             .child(gated("merge-clusters",button("merge-clusters","Merge selected anonymous clusters").on_click(cx.listener(|this,_,_,cx|{this.edit_clusters(ClusterEdit::Merge{speakers:this.selected_clusters.clone()},cx)})),

@@ -537,8 +537,8 @@ impl Workbench {
                     .map(|person| person.name.as_str())
                     .unwrap_or("the assigned speaker");
                 format!(
-                    "Listen to this {:.1}-second clip. Save it only if you hear {name} speaking alone.",
-                    input.clip.interval.duration_ms as f64 / 1000.
+                    "Listen to this {} clip. Save it only if you hear {name} speaking alone.",
+                    clock::format(input.clip.interval.duration_ms)
                 )
             }
             None => String::new(),

@@ -66,3 +66,24 @@ Synthetic GPUI checks cover a 640 px window, a ten-second source offset, a later
 - Reasons appear after a click, since People does not load transcripts ahead of time.
 - The mark stays until you open another recording or change pages.
 - Editable times and wider timestamp changes (14c) are not included.
+
+## Human time inputs and labels (issue 14c)
+
+### Behavior
+
+- People, suggested clips, voice comparisons, cluster reviews, the Library's **Play a clip** fields and the teaching confirmation share one formatter: m:ss or h:mm:ss, with a fraction only when the milliseconds have one. Parsing and formatting use whole milliseconds with checked arithmetic.
+- The People and Compare voices start and end fields accept clock times and still read a plain number as seconds. The Library clip fields still require a colon, and now also accept hours and a fraction.
+- The cluster split field takes a meeting time as m:ss or h:mm:ss. It used to take milliseconds; a plain number is now refused with that explanation, never read in another unit.
+- Hints say whether a time counts from the start of one audio source or is meeting time. Stored timing, offsets, exports, CLI and diagnostics are unchanged.
+
+### Evidence
+
+Unit checks cover round trips up to `i64::MAX` milliseconds, hour boundaries, invalid fields, overflow and which fields accept plain seconds. Synthetic GPUI clicks in a 640 px window cover a suggested clip filling the fields and the resulting play request, subsecond typed times, refused and oversized clips, the Library clip request and the cluster split request. Test builds record play and split requests instead of running audio or a diarization.
+
+`scripts/cargo test --offline -p jesinia-desktop -- --test-threads=2` (after `ulimit -Sn 1024`): 73 unit/GPUI tests passed, 2 ignored, 3 startup tests passed. Scoped clippy with `-D warnings` passed. In one earlier full run, the unchanged hover check for `stop-recording` failed once; it passed in the following full runs and three times alone.
+
+### Limitations
+
+- No audio playback, live window or visual check.
+- The Compare voices request itself needs a voice model and was not run; it reads the same fields through the same range check as the tested People playback.
+- Transcript reading timestamps, processing progress and recovery diagnostics keep their earlier formats.

@@ -550,7 +550,7 @@ fn grouped_clips_keep_their_own_recording_source_and_times_in_a_narrow_window() 
         let plays: Vec<_> = app
             .view
             .read(cx)
-            .example_plays
+            .test_plays
             .iter()
             .map(|p| (p.track_id.clone(), p.start_ms, p.duration_ms))
             .collect();
@@ -615,7 +615,7 @@ fn a_clip_without_its_recording_cannot_play() {
     });
     click(&mut app.visual, "example-play-0");
     app.cx
-        .update(|cx| assert!(app.view.read(cx).example_plays.is_empty()));
+        .update(|cx| assert!(app.view.read(cx).test_plays.is_empty()));
     app.show("example-show-0");
     assert_eq!(app.note(), None, "the button is off");
 }
@@ -735,7 +735,7 @@ fn an_example_reveals_its_own_source_line_after_the_source_offset() {
     app.cx.update(|cx| {
         let view = app.view.read(cx);
         assert!(view.playing_source.is_none(), "nothing plays");
-        assert!(view.example_plays.is_empty());
+        assert!(view.test_plays.is_empty());
         assert!(view.confirm_action.is_none());
     });
     assert_eq!(app.stored_examples(), 2);
@@ -884,5 +884,151 @@ fn a_transcript_refreshed_while_one_is_loading_is_not_replaced_by_the_older_one(
         let view = app.view.read(cx);
         assert!(view.area == Area::Speakers);
         assert!(view.detail.as_ref().unwrap().segments.is_empty());
+    });
+}
+
+fn set_field(
+    app: &mut Fixture,
+    field: fn(&Workbench) -> &Entity<gpui_base::input::InputState>,
+    value: &'static str,
+) {
+    let view = app.view.clone();
+    app.visual.update(|window, cx| {
+        let input = field(view.read(cx)).clone();
+        input.update(cx, |input, cx| input.set_value(value, window, cx));
+    });
+}
+
+impl Fixture {
+    fn played(&self) -> Vec<(String, i64, i64)> {
+        self.cx.update(|cx| {
+            let plays = self.view.read(cx).test_plays.iter();
+            plays
+                .map(|p| (p.track_id.clone(), p.start_ms, p.duration_ms))
+                .collect()
+        })
+    }
+
+    fn status(&self) -> String {
+        self.cx.update(|cx| self.view.read(cx).status.clone())
+    }
+}
+
+#[test]
+fn suggested_and_typed_clock_times_reach_playback_to_the_millisecond() {
+    let mut app = open(&["a"]);
+    app.visual.simulate_resize(size(px(640.), px(1400.)));
+    app.update(|view, cx| view.open_recording(RECORDING.into(), cx));
+    app.settle();
+    app.go(Area::Speakers);
+    app.update(|view, cx| {
+        view.selected_track = Some(TRACK.into());
+        view.candidates = vec![EnrollmentCandidate {
+            id: "candidate".into(),
+            recording_id: RECORDING.into(),
+            run_id: "run".into(),
+            track_id: TRACK.into(),
+            anonymous_speaker: "SPEAKER_00".into(),
+            local_start_ms: 3_599_999,
+            local_end_ms: 3_603_250,
+            note: String::new(),
+        }];
+        cx.notify();
+    });
+    click(&mut app.visual, "candidate-0");
+    let clip = app.clip();
+    assert_eq!(
+        (clip.1.as_str(), clip.2.as_str()),
+        ("59:59.999", "1:00:03.25")
+    );
+    click(&mut app.visual, "play-enrollment");
+    assert_eq!(app.played(), [(TRACK.into(), 3_599_999, 3_251)]);
+    let width = app.visual.update(|window, _| window.viewport_size().width);
+    for selector in ["candidate-0", "play-enrollment"] {
+        let rect = bounds(&mut app.visual, selector);
+        assert!(rect.right() <= width, "{selector}: {rect:?}");
+    }
+
+    // A plain number still means seconds in these fields.
+    set_field(&mut app, |view| &view.start, "90.25");
+    set_field(&mut app, |view| &view.end, "1:31");
+    click(&mut app.visual, "play-enrollment");
+    assert_eq!(app.played()[1], (TRACK.into(), 90_250, 750));
+    for (start, end) in [("1:60", "2:00"), ("0:10", "0:10"), ("0:00", "0:30.001")] {
+        set_field(&mut app, |view| &view.start, start);
+        set_field(&mut app, |view| &view.end, end);
+        click(&mut app.visual, "play-enrollment");
+    }
+    assert_eq!(
+        app.played().len(),
+        2,
+        "invalid and oversized clips do not play"
+    );
+
+    // The Library's clip fields share the format and stay colon-only.
+    app.go(Area::Library);
+    app.update(|view, cx| {
+        view.library_list_only = false;
+        view.recording_tab = RecordingTab::Audio;
+        view.selected_track = Some(TRACK.into());
+        view.show_clip = true;
+        cx.notify();
+    });
+    set_field(&mut app, |view| &view.clip_start, "0:00.25");
+    set_field(&mut app, |view| &view.clip_end, "0:00.9");
+    click(&mut app.visual, "play-interval");
+    assert_eq!(app.played()[2], (TRACK.into(), 250, 650));
+    set_field(&mut app, |view| &view.clip_start, "0");
+    click(&mut app.visual, "play-interval");
+    assert_eq!(app.played().len(), 3);
+    assert!(app.status().contains("m:ss"), "{}", app.status());
+}
+
+#[test]
+fn a_cluster_split_takes_clock_time_and_never_reads_bare_milliseconds() {
+    use jesinia_application::cluster_edits::{ClusterEdit, ClusterReview, ClusterSummary};
+    let mut app = open(&["a"]);
+    app.visual.simulate_resize(size(px(640.), px(1400.)));
+    app.update(|view, cx| view.open_recording(RECORDING.into(), cx));
+    app.settle();
+    app.go(Area::Speakers);
+    app.update(|view, cx| {
+        view.speaker_mode = crate::SpeakerMode::Clusters;
+        view.selected_track = Some(TRACK.into());
+        view.cluster_review = Some(ClusterReview {
+            recording_id: RECORDING.into(),
+            track_id: TRACK.into(),
+            run_id: "missing-run".into(),
+            model: "synthetic".into(),
+            clusters: vec![ClusterSummary {
+                id: "SPEAKER_00".into(),
+                interval_count: 1,
+                speech_ms: 1_500,
+                start_ms: 0,
+                end_ms: 3_700_000,
+                preview: None,
+            }],
+            can_undo: false,
+        });
+        view.selected_clusters = vec!["SPEAKER_00".into()];
+        cx.notify();
+    });
+    for refused in ["90000", "90.5", "1:60"] {
+        set_field(&mut app, |view| &view.split_at, refused);
+        click(&mut app.visual, "split-cluster");
+        app.settle();
+        assert!(app.status().contains("m:ss"), "{}", app.status());
+    }
+    app.cx
+        .update(|cx| assert!(app.view.read(cx).test_cluster_edits.is_empty()));
+
+    set_field(&mut app, |view| &view.split_at, "1:01:30.007");
+    click(&mut app.visual, "split-cluster");
+    app.settle();
+    app.cx.update(|cx| {
+        assert!(matches!(
+            &app.view.read(cx).test_cluster_edits[..],
+            [ClusterEdit::Split { speaker, at_ms: 3_690_007 }] if speaker == "SPEAKER_00"
+        ));
     });
 }

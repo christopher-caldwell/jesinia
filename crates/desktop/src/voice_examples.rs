@@ -8,23 +8,6 @@ pub(super) struct VoiceExamples {
     pub recordings: HashMap<String, Recording>,
 }
 
-/// Minutes and seconds, with hours when needed and only the fraction the value has.
-fn clip_clock(ms: i64) -> String {
-    let ms = ms.max(0);
-    let (total, fraction) = (ms / 1000, ms % 1000);
-    let (hours, minutes, seconds) = (total / 3600, total / 60 % 60, total % 60);
-    let mut text = if hours > 0 {
-        format!("{hours}:{minutes:02}:{seconds:02}")
-    } else {
-        format!("{minutes}:{seconds:02}")
-    };
-    if fraction > 0 {
-        text.push('.');
-        text.push_str(format!("{fraction:03}").trim_end_matches('0'));
-    }
-    text
-}
-
 fn source_name(capture_domain: &str) -> String {
     match capture_domain {
         "playback" => "Playback mix".into(),
@@ -67,7 +50,7 @@ impl Workbench {
         // Tests record the request so none of them can reach the audio device.
         #[cfg(test)]
         {
-            self.example_plays.push(input);
+            self.test_plays.push(input);
             cx.notify();
         }
         #[cfg(not(test))]
@@ -167,14 +150,10 @@ impl Workbench {
                     .flex_col()
                     .flex_1()
                     .min_w(px(180.))
-                    .child(label(format!(
-                        "{} – {}",
-                        clip_clock(example.start_ms),
-                        clip_clock(example.end_ms)
-                    )))
+                    .child(label(clock::range(example.start_ms, example.end_ms)))
                     .child(supporting(format!(
                         "{} long · {}",
-                        clip_clock(example.end_ms - example.start_ms),
+                        clock::format(example.end_ms - example.start_ms),
                         source_name(&example.capture_domain)
                     )))
                     .child(caption(model_name(&example.model)))
@@ -250,23 +229,10 @@ impl Workbench {
 
 #[cfg(test)]
 mod tests {
-    use super::{VoiceExampleSummary, clip_clock, grouped, source_name};
+    use super::{VoiceExampleSummary, grouped, source_name};
 
     #[::core::prelude::v1::test]
-    fn clip_times_keep_only_the_precision_they_have() {
-        for (ms, text) in [
-            (0, "0:00"),
-            (1, "0:00.001"),
-            (250, "0:00.25"),
-            (1_500, "0:01.5"),
-            (59_999, "0:59.999"),
-            (60_000, "1:00"),
-            (3_599_000, "59:59"),
-            (3_600_000, "1:00:00"),
-            (3_723_040, "1:02:03.04"),
-        ] {
-            assert_eq!(clip_clock(ms), text);
-        }
+    fn sources_are_named_like_tracks() {
         assert_eq!(source_name("system"), "System audio");
         assert_eq!(source_name("microphone"), "Microphone");
         assert_eq!(source_name("playback"), "Playback mix");

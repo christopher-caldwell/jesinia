@@ -91,39 +91,6 @@ fn voice_color(id: &str) -> u32 {
         % 6]
 }
 
-fn clip_time(value: &str) -> Option<i64> {
-    let (minutes, seconds) = value.trim().split_once(':')?;
-    if minutes.is_empty()
-        || seconds.len() != 2
-        || !value
-            .trim()
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b == b':')
-    {
-        return None;
-    }
-    let seconds: i64 = seconds.parse().ok()?;
-    if seconds >= 60 {
-        return None;
-    }
-    minutes
-        .parse::<i64>()
-        .ok()?
-        .checked_mul(60)?
-        .checked_add(seconds)?
-        .checked_mul(1000)
-}
-
-#[cfg(test)]
-#[::core::prelude::v1::test]
-fn clip_time_checks_both_fields_and_overflow() {
-    assert_eq!(clip_time(" 1:05 "), Some(65_000));
-    assert_eq!(clip_time("0:00"), Some(0));
-    for invalid in ["", "5", "1:5", "1:60", "-1:00", "9223372036854775807:00"] {
-        assert_eq!(clip_time(invalid), None, "{invalid}");
-    }
-}
-
 impl Workbench {
     fn set_library_drawer_collapsed(&mut self, collapsed: bool) {
         if self.library_drawer_collapsed == collapsed {
@@ -326,17 +293,17 @@ impl Workbench {
         let start = if from.trim().is_empty() {
             Some(0)
         } else {
-            clip_time(&from)
+            clock::parse(&from)
         };
         let end = if to.trim().is_empty() {
             start
                 .and_then(|start| start.checked_add(30_000))
                 .map(|max| track.duration_ms.map_or(max, |duration| duration.min(max)))
         } else {
-            clip_time(&to)
+            clock::parse(&to)
         };
         let (Some(start), Some(end)) = (start, end) else {
-            self.status = "Enter clip times as minutes:seconds, for example 1:05".into();
+            self.status = "Enter clip times as m:ss or h:mm:ss, for example 1:05.25".into();
             cx.notify();
             return;
         };
@@ -354,7 +321,14 @@ impl Workbench {
             start_ms: start,
             duration_ms: end - start,
         };
+        #[cfg(test)]
+        {
+            self.test_plays.push(input);
+            cx.notify();
+        }
+        #[cfg(not(test))]
         let player = self.playback.clone();
+        #[cfg(not(test))]
         self.playback_task(
             "Playing clip",
             async move {
@@ -2338,7 +2312,7 @@ impl Workbench {
                         .gap_2()
                         .child(div().font_weight(FontWeight::SEMIBOLD).child("Play a clip"))
                         .child(caption(
-                            "Use minutes:seconds. Leave the end blank to play up to 30 seconds.",
+                            "From the start of this source: m:ss or h:mm:ss, such as 1:05.25. Leave the end blank to play up to 30 seconds.",
                         ))
                         .child(
                             div()
@@ -2351,8 +2325,11 @@ impl Workbench {
                                 .child(caption("End"))
                                 .child(field(&self.clip_end).w(px(110.)))
                                 .child(
-                                    button("play-interval", "Play clip")
-                                        .on_click(cx.listener(|this, _, _, cx| this.play_clip(cx))),
+                                    div().debug_selector(|| "play-interval".into()).child(
+                                        button("play-interval", "Play clip").on_click(
+                                            cx.listener(|this, _, _, cx| this.play_clip(cx)),
+                                        ),
+                                    ),
                                 ),
                         ),
                 );

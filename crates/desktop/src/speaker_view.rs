@@ -9,32 +9,6 @@ pub(super) enum PersonForm {
     Rename(String),
 }
 
-pub(super) fn parse_seconds(value: &str) -> Option<i64> {
-    let value = value.trim();
-    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
-    if whole.is_empty()
-        || fraction.len() > 3
-        || !whole
-            .bytes()
-            .chain(fraction.bytes())
-            .all(|c| c.is_ascii_digit())
-    {
-        return None;
-    }
-    whole
-        .parse::<i64>()
-        .ok()?
-        .checked_mul(1000)?
-        .checked_add(format!("{fraction:0<3}").parse().ok()?)
-}
-
-fn seconds(ms: i64) -> String {
-    format!("{}.{:03}", ms / 1000, ms % 1000)
-        .trim_end_matches('0')
-        .trim_end_matches('.')
-        .into()
-}
-
 impl Workbench {
     /// Changes who is shown. The previous person's examples go at once, and any
     /// examples still loading for them no longer apply.
@@ -517,10 +491,9 @@ impl Workbench {
                         let choose = button(
                             ("candidate", index),
                             format!(
-                                "{} · {}–{} s",
+                                "{} · {}",
                                 anonymous_label(&c.anonymous_speaker),
-                                seconds(c.local_start_ms),
-                                seconds(c.local_end_ms)
+                                clock::range(c.local_start_ms, c.local_end_ms)
                             ),
                         )
                         .on_click(cx.listener(
@@ -528,10 +501,10 @@ impl Workbench {
                                 this.voice_clip_stale = false;
                                 this.selected_track = Some(c.track_id.clone());
                                 this.start.update(cx, |s, cx| {
-                                    s.set_value(seconds(c.local_start_ms), window, cx)
+                                    s.set_value(clock::format(c.local_start_ms), window, cx)
                                 });
                                 this.end.update(cx, |s, cx| {
-                                    s.set_value(seconds(c.local_end_ms), window, cx)
+                                    s.set_value(clock::format(c.local_end_ms), window, cx)
                                 });
                                 cx.notify();
                             },
@@ -542,19 +515,24 @@ impl Workbench {
                     }),
                 ));
         }
-        card.child(
+        card.child(caption(
+            "From the start of this source: m:ss or h:mm:ss, such as 1:05.25. Plain numbers are seconds.",
+        ))
+        .child(
             div()
                 .flex()
                 .items_center()
                 .flex_wrap()
                 .gap_2()
-                .child(caption("Start (s)"))
+                .child(caption("Start"))
                 .child(field(&self.start).w(px(105.)))
-                .child(caption("End (s)"))
+                .child(caption("End"))
                 .child(field(&self.end).w(px(105.)))
                 .child(
-                    button("play-enrollment", "Play clip")
-                        .on_click(cx.listener(|this, _, _, cx| this.play(cx))),
+                    div().debug_selector(|| "play-enrollment".into()).child(
+                        button("play-enrollment", "Play clip")
+                            .on_click(cx.listener(|this, _, _, cx| this.play(cx))),
+                    ),
                 ),
         )
         .child(supporting(if self.voice_clip_stale {
@@ -573,19 +551,5 @@ impl Workbench {
             )
             .self_start(),
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[::core::prelude::v1::test]
-    fn seconds_preserve_exact_clip_bounds() {
-        for ms in [0, 1, 10, 100, 1250, 10000, 3600123, i64::MAX] {
-            assert_eq!(parse_seconds(&seconds(ms)), Some(ms));
-        }
-        for invalid in ["", "-1", "0.1234", "1.0.0", "NaN", "9223372036854776"] {
-            assert_eq!(parse_seconds(invalid), None);
-        }
     }
 }
