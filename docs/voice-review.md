@@ -90,16 +90,39 @@ The lease lasts through playback, and dropping the request stops it.
 
 Everything is checked again after playback. Failed, cancelled or stale playback
 returns nothing. A finished audition records what played, but it confirms
-nothing and saves nothing. `confirmed_turn` needs an explicit confirmation,
-rechecks once more and returns teaching input tied to the SHA-256 of the file
-that was heard; teaching and teaching's own audition refuse any other content.
+nothing and saves nothing.
 
-Each audition and confirmation selects the whole recording again and hashes the
-whole source twice (audition) or once (confirmation). Saving on the writer
-rechecks the assignment, clip and file, but not overlap with other examples, so
-21c must confirm and teach as one action.
+Each audition selects the whole recording again and hashes the whole source
+twice.
 
-Later: 21c adds explicit verification and removal.
+## Confirmed teaching (21c1)
+
+`SpeakerService::teach_audition` takes one finished audition and an explicit
+confirmation, and teaches that sample to the person it was screened for. No
+other input names the person, turn or interval. The audition can't be copied, so
+it is used up by the attempt, refused or not; listening again makes another.
+An audition can't be turned into ordinary teaching input.
+
+It uses the existing enrollment path and writer. Before extraction, after it,
+and inside the SQLite writer that saves, the records must still give the same
+review revision and still allow the turn: the saved person, the Current
+transcript, the label batch and assignment, speaker detection, competing speech
+and existing examples. The source must still be the measured file, byte for
+byte. Any difference, including an example saved in the meantime by another
+request, saves nothing and reports a conflict. It never returns an existing
+example as if it were new. The two checks outside the save also briefly take the
+writer, so they read one consistent state.
+
+So one saved example ends the other auditions of that recording: screen again
+before teaching the next sample. Removing the example with the existing removal
+operation restores the earlier records, and a new listen can teach the turn. An
+audition that was never used and was made before that example was saved matches
+those records again too; it still needs its own explicit confirmation.
+
+Ordinary manual teaching is unchanged. It still accepts a turn the user picks in
+the transcript, without screening or the overlap rules above.
+
+Later: 21c2 adds the verification and removal screens.
 
 ## Verification
 
@@ -124,3 +147,10 @@ and another person, a silent turn that records alone would offer, failed and can
 changed during and after playback, a new voice example and a changed assignment.
 Compile-fail examples cover building or changing a screened
 review. Nothing was played aloud.
+
+Confirmed teaching was checked with a synthetic embedding model, a real store
+and file hashing: refused confirmation, changes before and during extraction, an
+example saved after the last check outside the writer, two auditions racing to
+save, two saves released together at the writer, a label, timing, speaker run or
+Current change made after the last earlier check, and removal followed by
+teaching again. No real model or speech was used.

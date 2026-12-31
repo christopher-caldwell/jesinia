@@ -92,14 +92,22 @@ impl jesinia_application::source_labels::LabeledSegmentQueries for SqliteStore {
         &self,
         recording_id: &str,
     ) -> Result<Vec<TranscriptSegment>, PersistenceError> {
-        sqlx::query_file!("src/library/batch_labeled_segments.sql", recording_id)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(PersistenceError::new)?
-            .iter()
-            .map(|row| decode(&row.data))
-            .collect()
+        let mut db = self.pool.acquire().await.map_err(PersistenceError::new)?;
+        labeled_segments(&mut db, recording_id).await
     }
+}
+
+pub(crate) async fn labeled_segments(
+    db: &mut SqliteConnection,
+    recording_id: &str,
+) -> Result<Vec<TranscriptSegment>, PersistenceError> {
+    sqlx::query_file!("src/library/batch_labeled_segments.sql", recording_id)
+        .fetch_all(db)
+        .await
+        .map_err(PersistenceError::new)?
+        .iter()
+        .map(|row| decode(&row.data))
+        .collect()
 }
 
 #[async_trait]

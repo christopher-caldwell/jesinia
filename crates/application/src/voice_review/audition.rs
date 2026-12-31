@@ -1,6 +1,6 @@
 //! Playing one screened sample exactly as it was reviewed. A finished audition
-//! is the only way from a sample to teaching input, and it is not a
-//! confirmation: the listener still has to give one. Nothing here writes.
+//! is not a confirmation: the listener still has to give one to the guarded
+//! teaching operation that accepts it. Nothing here writes.
 use super::screening::{eligible_ids, retained_identity};
 use super::*;
 use crate::audio_locations::{AudioFileIdentity, AudioFileIdentityReader};
@@ -13,8 +13,9 @@ use crate::{AudioPlayback, CapabilityError, PlayAudioInput, now};
 use jesinia_domain::AudioTrack;
 
 /// Proof that one exact clip of one unchanged file played to the end. It is
-/// held in memory only and can't be made any other way.
-#[derive(Debug, Clone, PartialEq)]
+/// held in memory only, can't be made any other way and can't be copied, so it
+/// is taught at most once.
+#[derive(Debug, PartialEq)]
 pub struct VoiceSampleAudition {
     heard: Bound,
     played_at: String,
@@ -39,6 +40,39 @@ impl VoiceSampleAudition {
     }
     pub fn played_at(&self) -> &str {
         &self.played_at
+    }
+
+    /// Only for the guarded teaching operation, after its own confirmation.
+    pub(crate) fn teaching_input(&self) -> TeachSpeakerTurnInput {
+        TeachSpeakerTurnInput {
+            profile_id: self.heard.request.profile_id.clone(),
+            segment_id: self.heard.segment_id.clone(),
+            clip: self.heard.clip.clone(),
+            confirmed: true,
+        }
+    }
+
+    /// Whether these records are the ones screened and still allow the turn.
+    /// A removed person, label or source counts as not.
+    pub(crate) fn still_eligible(
+        &self,
+        detail: &RecordingDetail,
+        labeled: &[TranscriptSegment],
+        profiles: &[SpeakerProfile],
+        examples: &[VoiceExample],
+    ) -> bool {
+        select_records(
+            detail,
+            labeled,
+            profiles,
+            examples,
+            self.heard.request.clone(),
+            &no_screening,
+        )
+        .is_ok_and(|review| {
+            review.review_revision == self.heard.review_revision
+                && eligible_ids(&review).any(|id| id == self.heard.segment_id)
+        })
     }
 }
 
@@ -115,31 +149,6 @@ impl VoiceAuditionService {
         Ok(VoiceSampleAudition {
             heard,
             played_at: now(),
-        })
-    }
-
-    /// Teaching input for a turn that was auditioned and is now explicitly
-    /// confirmed, after checking again that nothing has changed. The caller
-    /// still has to teach it; guarded teaching rechecks on its writer.
-    pub async fn confirmed_turn(
-        &self,
-        audition: &VoiceSampleAudition,
-        confirmed: bool,
-    ) -> Result<TeachSpeakerTurnInput, AuditionVoiceSampleError> {
-        if !confirmed {
-            return Err(AuditionVoiceSampleError::ConfirmationRequired(
-                "Confirm that this person is speaking alone in the clip you heard".into(),
-            ));
-        }
-        let heard = &audition.heard;
-        let lease = self.admit(heard).await?;
-        self.current(heard).await?;
-        verify(&lease).await?;
-        Ok(TeachSpeakerTurnInput {
-            profile_id: heard.request.profile_id.clone(),
-            segment_id: heard.segment_id.clone(),
-            clip: heard.clip.clone().heard(heard.source.sha256.clone()),
-            confirmed,
         })
     }
 

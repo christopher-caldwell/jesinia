@@ -35,13 +35,8 @@ impl SpeakerQueries for SqliteStore {
         profile_records(&mut db).await
     }
     async fn examples(&self, profile: Option<&str>) -> Result<Vec<VoiceExample>, PersistenceError> {
-        sqlx::query_file!("src/speakers/examples.sql", profile)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(PersistenceError::new)?
-            .iter()
-            .map(|r| decode(&r.data))
-            .collect()
+        let mut db = self.pool.acquire().await.map_err(PersistenceError::new)?;
+        example_records(&mut db, profile).await
     }
     async fn segment(&self, id: &str) -> Result<Option<TranscriptSegment>, PersistenceError> {
         sqlx::query_file!("src/speakers/segment.sql", id)
@@ -170,6 +165,19 @@ async fn suggestion_resolutions(
         .collect()
 }
 
+async fn example_records(
+    db: &mut sqlx::SqliteConnection,
+    profile: Option<&str>,
+) -> Result<Vec<VoiceExample>, PersistenceError> {
+    sqlx::query_file!("src/speakers/examples.sql", profile)
+        .fetch_all(db)
+        .await
+        .map_err(PersistenceError::new)?
+        .iter()
+        .map(|r| decode(&r.data))
+        .collect()
+}
+
 async fn profile_records(
     db: &mut sqlx::SqliteConnection,
 ) -> Result<Vec<SpeakerProfile>, PersistenceError> {
@@ -242,6 +250,21 @@ impl RecordingEnrollmentStore<SqliteEnrollmentUnit> for SqliteStore {
         recording_id: &str,
     ) -> Result<Option<RecordingDetail>, PersistenceError> {
         crate::library::retained_detail(&mut unit.transaction, recording_id).await
+    }
+
+    async fn held_labeled_segments(
+        &self,
+        unit: &mut SqliteEnrollmentUnit,
+        recording_id: &str,
+    ) -> Result<Vec<TranscriptSegment>, PersistenceError> {
+        crate::library::labeled_segments(&mut unit.transaction, recording_id).await
+    }
+
+    async fn held_examples(
+        &self,
+        unit: &mut SqliteEnrollmentUnit,
+    ) -> Result<Vec<VoiceExample>, PersistenceError> {
+        example_records(&mut unit.transaction, None).await
     }
 
     async fn insert_recording_example(

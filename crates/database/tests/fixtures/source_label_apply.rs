@@ -1127,49 +1127,207 @@ impl jesinia_application::AudioPlayback for PlaybackSpy {
     }
 }
 
+/// A label on a synthetic source with two audible turns, ready to be screened.
+struct Listening {
+    scene: Scene,
+    request: jesinia_application::voice_review::SelectVoiceSamplesInput,
+    ownership: Arc<LocalRecordingWorkOwnership>,
+    spy: Arc<PlaybackSpy>,
+    store: Arc<SqliteStore>,
+    screening: jesinia_application::voice_review::VoiceScreeningService,
+    auditions: jesinia_application::voice_review::VoiceAuditionService,
+}
+
+impl Listening {
+    async fn new() -> Self {
+        use jesinia_application::voice_review::*;
+
+        // The meeting clock runs seven seconds ahead of the source.
+        let scene = voiced_scene_at(7_000).await;
+        sqlx::query(
+            "UPDATE tracks SET data=json_remove(data,'$.size_bytes','$.modified_unix_ms',
+             '$.provenance.content_sha256') WHERE id=?1",
+        )
+        .bind(&scene.seed.track)
+        .execute(&scene.library.pool)
+        .await
+        .unwrap();
+        write_audio(&scene.seed.path, &[0..4, 180..184]);
+        let batch = scene.apply().await;
+        let request = SelectVoiceSamplesInput {
+            profile_id: scene.person.id.clone(),
+            recording_id: scene.seed.id.clone(),
+            track_id: scene.seed.track.clone(),
+            batch_id: batch.batch_id.clone(),
+        };
+        let ownership = Arc::new(LocalRecordingWorkOwnership::new(&scene.library.database));
+        let spy = Arc::new(PlaybackSpy::default());
+        let store = scene.library.store.clone();
+        let samples = VoiceSampleService::new(store.clone(), store.clone(), store.clone());
+        let files = Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity);
+        let screening = VoiceScreeningService::new(
+            samples.clone(),
+            ownership.clone(),
+            store.clone(),
+            Arc::new(StagedScreener::default()),
+            files.clone(),
+        );
+        let auditions = VoiceAuditionService::new(
+            samples,
+            ownership.clone(),
+            store.clone(),
+            spy.clone(),
+            files,
+        );
+        Self {
+            scene,
+            request,
+            ownership,
+            spy,
+            store,
+            screening,
+            auditions,
+        }
+    }
+
+    /// Screen as things are now and listen to turn 3.
+    async fn listen(&self) -> jesinia_application::voice_review::VoiceSampleAudition {
+        let screened = self.screening.screen(self.request.clone()).await.unwrap();
+        self.auditions
+            .audition(&screened, &self.scene.id(3))
+            .await
+            .unwrap()
+    }
+
+    /// Another person's example over part of turn 3.
+    async fn compete(&self) {
+        self.scene
+            .library
+            .store
+            .enroll(&jesinia_domain::VoiceExample {
+                id: "competing-example".into(),
+                profile_id: self.scene.other.id.clone(),
+                recording_id: self.scene.seed.id.clone(),
+                track_id: self.scene.seed.track.clone(),
+                start_ms: 181_000,
+                end_ms: 185_000,
+                model: "synthetic".into(),
+                revision: "1".into(),
+                capture_domain: "microphone".into(),
+                vector: vec![1.],
+                verified_at: "2026-01-02".into(),
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn examples(&self) -> Vec<jesinia_domain::VoiceExample> {
+        self.store.examples(None).await.unwrap()
+    }
+
+    /// Guarded teaching with a synthetic model. `writer` pauses before every
+    /// writer transaction.
+    fn teaching(&self, model: Arc<StagedEmbeddings>, writer: Option<Arc<Probe>>) -> SpeakerService {
+        let store = self.store.clone();
+        SpeakerService::new(
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            model.clone(),
+            model,
+            Arc::new(EnrollmentWrites {
+                store,
+                hold: writer,
+                hold_checked: None,
+                hold_correction: None,
+            }),
+            self.ownership.clone(),
+            Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
+        )
+    }
+}
+
+/// An embedding model that can wait while "extracting".
+#[derive(Default)]
+struct StagedEmbeddings {
+    calls: std::sync::atomic::AtomicUsize,
+    hold: Option<Arc<Probe>>,
+}
+
+#[async_trait::async_trait]
+impl jesinia_application::processing::VoiceEmbeddings for StagedEmbeddings {
+    async fn embed(
+        &self,
+        input: &jesinia_application::processing::EmbeddingRequest,
+    ) -> Result<
+        jesinia_application::processing::EmbeddingOutput,
+        jesinia_application::CapabilityError,
+    > {
+        assert_eq!((input.start_ms, input.end_ms), (180_000, 184_000));
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(probe) = &self.hold {
+            probe.entered.notify_one();
+            probe.resume.notified().await;
+        }
+        Ok(jesinia_application::processing::EmbeddingOutput {
+            model: "synthetic".into(),
+            revision: "1".into(),
+            vector: vec![1., 0.],
+            metrics: serde_json::json!({}),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl jesinia_application::LocalModels for StagedEmbeddings {
+    async fn selection(
+        &self,
+    ) -> Result<jesinia_application::ModelSelection, jesinia_application::CapabilityError> {
+        Ok(Default::default())
+    }
+    async fn list(
+        &self,
+    ) -> Result<Vec<jesinia_application::ModelInfo>, jesinia_application::CapabilityError> {
+        unreachable!()
+    }
+    async fn select(&self, _: &str) -> Result<(), jesinia_application::CapabilityError> {
+        unreachable!()
+    }
+    async fn select_embedding(&self, _: &str) -> Result<(), jesinia_application::CapabilityError> {
+        unreachable!()
+    }
+    async fn install(
+        &self,
+        _: &str,
+    ) -> Result<jesinia_application::ModelInfo, jesinia_application::CapabilityError> {
+        unreachable!()
+    }
+    async fn verify(
+        &self,
+        _: &str,
+    ) -> Result<jesinia_application::ModelInfo, jesinia_application::CapabilityError> {
+        unreachable!()
+    }
+    async fn remove(&self, _: &str) -> Result<(), jesinia_application::CapabilityError> {
+        unreachable!()
+    }
+}
+
 #[tokio::test]
 async fn audition_plays_only_the_exact_screened_clip_while_it_is_still_true() {
     use jesinia_application::recording_work::{RecordingWorkAccess, RecordingWorkOwnership};
     use jesinia_application::voice_review::*;
     use std::sync::atomic::Ordering;
 
-    // The meeting clock runs seven seconds ahead of the source.
-    let scene = voiced_scene_at(7_000).await;
-    sqlx::query(
-        "UPDATE tracks SET data=json_remove(data,'$.size_bytes','$.modified_unix_ms',
-         '$.provenance.content_sha256') WHERE id=?1",
-    )
-    .bind(&scene.seed.track)
-    .execute(&scene.library.pool)
-    .await
-    .unwrap();
-    write_audio(&scene.seed.path, &[0..4, 180..184]);
-    let batch = scene.apply().await;
-    let request = SelectVoiceSamplesInput {
-        profile_id: scene.person.id.clone(),
-        recording_id: scene.seed.id.clone(),
-        track_id: scene.seed.track.clone(),
-        batch_id: batch.batch_id.clone(),
-    };
-    let ownership = Arc::new(LocalRecordingWorkOwnership::new(&scene.library.database));
-    let spy = Arc::new(PlaybackSpy::default());
-    let store = scene.library.store.clone();
-    let samples = VoiceSampleService::new(store.clone(), store.clone(), store.clone());
-    let files = Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity);
-    let screening = VoiceScreeningService::new(
-        samples.clone(),
-        ownership.clone(),
-        store.clone(),
-        Arc::new(StagedScreener::default()),
-        files.clone(),
-    );
-    let auditions = VoiceAuditionService::new(
-        samples,
-        ownership.clone(),
-        store.clone(),
-        spy.clone(),
-        files,
-    );
+    let Listening {
+        scene,
+        request,
+        ownership,
+        spy,
+        store,
+        screening,
+        auditions,
+    } = Listening::new().await;
     let screened = screening.screen(request.clone()).await.unwrap();
     let played = || std::mem::take(&mut *spy.played.lock().unwrap());
     let before = scene.saved().await;
@@ -1185,40 +1343,6 @@ async fn audition_plays_only_the_exact_screened_clip_while_it_is_still_true() {
     assert_eq!(heard.request(), &request);
     assert_eq!(heard.source(), screened.source());
     assert_eq!(heard.review_revision(), screened.review().review_revision);
-
-    // Hearing is not confirming; confirmed input is what guarded teaching accepts.
-    assert!(matches!(
-        auditions.confirmed_turn(&heard, false).await,
-        Err(AuditionVoiceSampleError::ConfirmationRequired(_))
-    ));
-    let input = auditions.confirmed_turn(&heard, true).await.unwrap();
-    assert_eq!(input.segment_id, turn);
-    assert!(input.confirmed);
-    // Teaching is held to the file that was heard, even where the library
-    // retained nothing about it.
-    let playback = jesinia_application::PlaybackService::new(store.clone(), spy.clone());
-    let teaching = speaker(&scene.library);
-    teaching
-        .audition_teach_turn(input.clone(), &playback)
-        .await
-        .unwrap();
-    assert_eq!(played(), [(scene.seed.track.clone(), 180_000, 4_000)]);
-    let original = std::fs::read(&scene.seed.path).unwrap();
-    write_audio(&scene.seed.path, &[0..4, 181..184]);
-    assert!(matches!(
-        teaching.audition_teach_turn(input.clone(), &playback).await,
-        Err(jesinia_application::speakers::TeachSpeakerTurnError::Conflict(_))
-    ));
-    assert!(matches!(
-        teaching.teach_turn(input).await,
-        Err(jesinia_application::speakers::TeachSpeakerTurnError::Conflict(_))
-    ));
-    assert!(played().is_empty());
-    std::fs::write(&scene.seed.path, &original).unwrap();
-    // A restored file has a new modification time, so it is measured again.
-    let screened = screening.screen(request.clone()).await.unwrap();
-    let heard = auditions.audition(&screened, &turn).await.unwrap();
-    played();
 
     // Another turn, source, person or interval plays nothing.
     for wrong in [scene.id(1), scene.id(4), "no-such-turn".into()] {
@@ -1265,7 +1389,6 @@ async fn audition_plays_only_the_exact_screened_clip_while_it_is_still_true() {
         Err(AuditionVoiceSampleError::Conflict(_))
     ));
     assert_eq!(played().len(), 2);
-    assert!(auditions.confirmed_turn(&heard, true).await.is_err());
     std::fs::write(&scene.seed.path, &audio).unwrap();
     // The same bytes, rewritten, are no longer the measured file.
     let screened = screening.screen(request.clone()).await.unwrap();
@@ -1290,7 +1413,7 @@ async fn audition_plays_only_the_exact_screened_clip_while_it_is_still_true() {
     assert!(exclusive().await.is_some());
     *spy.hold.lock().unwrap() = None;
     played();
-    let heard = auditions.audition(&screened, &turn).await.unwrap();
+    auditions.audition(&screened, &turn).await.unwrap();
 
     // A saved example over the same audio makes the sample stale.
     scene
@@ -1314,10 +1437,6 @@ async fn audition_plays_only_the_exact_screened_clip_while_it_is_still_true() {
     played();
     assert!(matches!(
         auditions.audition(&screened, &turn).await,
-        Err(AuditionVoiceSampleError::Conflict(_))
-    ));
-    assert!(matches!(
-        auditions.confirmed_turn(&heard, true).await,
         Err(AuditionVoiceSampleError::Conflict(_))
     ));
     // So does another voice detected over it, or a changed assignment.
@@ -1346,4 +1465,283 @@ async fn audition_plays_only_the_exact_screened_clip_while_it_is_still_true() {
         before.0.len() + 1,
         "only the edit made above"
     );
+}
+
+/// Waits that fail instead of hanging when a pause is never reached or left.
+async fn entered(probe: &Probe) {
+    tokio::time::timeout(PAUSE, probe.entered.notified())
+        .await
+        .expect("teaching never reached the pause");
+}
+
+async fn finished<T>(task: tokio::task::JoinHandle<T>) -> T {
+    tokio::time::timeout(PAUSE, task)
+        .await
+        .expect("teaching never finished")
+        .unwrap()
+}
+
+const PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[tokio::test]
+async fn an_auditioned_sample_is_taught_once_and_only_while_it_still_holds() {
+    use jesinia_application::speakers::{TeachAuditionedSampleInput, TeachSpeakerTurnError};
+    use std::sync::atomic::Ordering;
+
+    let listening = Listening::new().await;
+    let scene = &listening.scene;
+    let confirmed = |audition| TeachAuditionedSampleInput {
+        audition,
+        confirmed: true,
+    };
+    let stale = |result: Result<_, TeachSpeakerTurnError>| {
+        assert!(
+            matches!(result, Err(TeachSpeakerTurnError::Conflict(_))),
+            "{result:?}"
+        );
+    };
+    let idle = Arc::new(StagedEmbeddings::default());
+    let teaching = listening.teaching(idle.clone(), None);
+
+    let refused = teaching
+        .teach_audition(TeachAuditionedSampleInput {
+            audition: listening.listen().await,
+            confirmed: false,
+        })
+        .await;
+    assert!(matches!(
+        refused,
+        Err(TeachSpeakerTurnError::ConfirmationRequired(_))
+    ));
+
+    // Changed before teaching: nothing is even extracted.
+    let heard = listening.listen().await;
+    scene.edit(0, "text", None, Some("changed")).await;
+    stale(teaching.teach_audition(confirmed(heard)).await);
+    assert_eq!(idle.calls.load(Ordering::SeqCst), 0);
+    assert!(listening.examples().await.is_empty());
+
+    // Changed while extracting. `true` rewrites the source, `false` edits
+    // another turn, which only the review revision can notice.
+    for rewrite in [true, false] {
+        let heard = listening.listen().await;
+        let probe = Arc::new(Probe::default());
+        let model = Arc::new(StagedEmbeddings {
+            hold: Some(probe.clone()),
+            ..Default::default()
+        });
+        let teaching = listening.teaching(model, None);
+        let original = std::fs::read(&scene.seed.path).unwrap();
+        let waiter = tokio::spawn(async move { teaching.teach_audition(confirmed(heard)).await });
+        entered(&probe).await;
+        if rewrite {
+            write_audio(&scene.seed.path, &[0..4, 181..184]);
+        } else {
+            scene.edit(0, "text", None, Some("changed again")).await;
+        }
+        probe.resume.notify_one();
+        stale(finished(waiter).await);
+        std::fs::write(&scene.seed.path, original).unwrap();
+        assert!(listening.examples().await.is_empty());
+    }
+
+    // A competing save after the last check outside the writer. The writer is
+    // taken three times: before extraction, after it, and to save.
+    let heard = listening.listen().await;
+    let probe = Arc::new(Probe::default());
+    let model = Arc::new(StagedEmbeddings::default());
+    let held = listening.teaching(model.clone(), Some(probe.clone()));
+    let waiter = tokio::spawn(async move { held.teach_audition(confirmed(heard)).await });
+    for _ in 0..2 {
+        entered(&probe).await;
+        probe.resume.notify_one();
+    }
+    entered(&probe).await;
+    assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+    listening.compete().await;
+    probe.resume.notify_one();
+    stale(finished(waiter).await);
+    assert_eq!(listening.examples().await.len(), 1);
+    teaching.remove_example("competing-example").await.unwrap();
+
+    // Two auditions of one turn racing to save leave one example.
+    let first = listening.listen().await;
+    let second = listening.listen().await;
+    let spare = listening.listen().await;
+    let unused = listening.listen().await;
+    let probe = Arc::new(Probe::default());
+    let model = Arc::new(StagedEmbeddings {
+        hold: Some(probe.clone()),
+        ..Default::default()
+    });
+    let racing = listening.teaching(model, None);
+    let spawn = |audition| {
+        let (racing, input) = (racing.clone(), confirmed(audition));
+        tokio::spawn(async move { racing.teach_audition(input).await })
+    };
+    let one = spawn(first);
+    entered(&probe).await;
+    let two = spawn(second);
+    entered(&probe).await;
+    probe.resume.notify_waiters();
+    let results = [finished(one).await, finished(two).await];
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    let saved = listening.examples().await;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].profile_id, scene.person.id);
+    assert_eq!(saved[0].track_id, scene.seed.track);
+    assert_eq!((saved[0].start_ms, saved[0].end_ms), (180_000, 184_000));
+    for result in results.into_iter().filter(|result| result.is_err()) {
+        stale(result);
+    }
+    // An earlier audition can't add to it, and the taught turn is not offered.
+    stale(teaching.teach_audition(confirmed(spare)).await);
+    let screened = listening
+        .screening
+        .screen(listening.request.clone())
+        .await
+        .unwrap();
+    assert!(
+        listening
+            .auditions
+            .audition(&screened, &scene.id(3))
+            .await
+            .is_err()
+    );
+
+    // Removing the example makes the turn teachable after another listen.
+    teaching.remove_example(&saved[0].id).await.unwrap();
+    assert!(listening.examples().await.is_empty());
+    // An audition never used matches the restored records too, and removal
+    // itself enrolls nothing.
+    let taught = teaching.teach_audition(confirmed(unused)).await.unwrap();
+    teaching.remove_example(&taught.id).await.unwrap();
+    let taught = teaching
+        .teach_audition(confirmed(listening.listen().await))
+        .await
+        .unwrap();
+    assert_eq!(taught.profile_id, scene.person.id);
+    teaching.remove_example(&taught.id).await.unwrap();
+
+    // A reassigned turn refuses an audition made before the change.
+    let heard = listening.listen().await;
+    scene.edit(3, "unknown", None, None).await;
+    stale(teaching.teach_audition(confirmed(heard)).await);
+    assert!(listening.examples().await.is_empty());
+}
+
+/// Teaches up to the writer that would save, and leaves it paused there.
+async fn paused_at_save(
+    listening: &Listening,
+) -> (
+    Arc<Probe>,
+    tokio::task::JoinHandle<
+        Result<
+            jesinia_application::speakers::VoiceExampleSummary,
+            jesinia_application::speakers::TeachSpeakerTurnError,
+        >,
+    >,
+) {
+    let audition = listening.listen().await;
+    let probe = Arc::new(Probe::default());
+    let teaching = listening.teaching(Default::default(), Some(probe.clone()));
+    let waiter = tokio::spawn(async move {
+        teaching
+            .teach_audition(jesinia_application::speakers::TeachAuditionedSampleInput {
+                audition,
+                confirmed: true,
+            })
+            .await
+    });
+    // The checks before and after extraction take the writer first.
+    for _ in 0..2 {
+        entered(&probe).await;
+        probe.resume.notify_one();
+    }
+    entered(&probe).await;
+    (probe, waiter)
+}
+
+#[tokio::test]
+async fn the_saving_writer_refuses_records_changed_after_every_earlier_check() {
+    use jesinia_application::processing::RunWrites;
+    use jesinia_application::speakers::TeachSpeakerTurnError;
+
+    for change in ["label", "timing", "speaker run", "current"] {
+        let listening = Listening::new().await;
+        let scene = &listening.scene;
+        let (probe, waiter) = paused_at_save(&listening).await;
+        match change {
+            "label" => scene.edit(3, "unknown", None, None).await,
+            "timing" => {
+                sqlx::query(
+                    "UPDATE segments SET data=json_set(data,'$.end_ms',
+                     json_extract(data,'$.end_ms')-500) WHERE id=?1",
+                )
+                .bind(scene.id(3))
+                .execute(&scene.library.pool)
+                .await
+                .unwrap();
+            }
+            "speaker run" => {
+                let mut run = jesinia_domain::ProcessingRun {
+                    id: "later-voices".into(),
+                    recording_id: scene.seed.id.clone(),
+                    kind: "diarization".into(),
+                    model: "synthetic".into(),
+                    model_revision: "1".into(),
+                    started_at: "2026-02-01".into(),
+                    completed_at: None,
+                    status: "running".into(),
+                    result: serde_json::json!({}),
+                    error: None,
+                    configuration: serde_json::json!(
+                        {"track":{"id":scene.seed.track},"request":{}}
+                    ),
+                };
+                scene.library.store.start(&run).await.unwrap();
+                run.status = "completed".into();
+                run.completed_at = Some("2026-02-01".into());
+                run.result = serde_json::json!({"intervals":[
+                    {"start_ms":7_000,"end_ms":307_000,"speaker":"A","track_id":scene.seed.track},
+                    {"start_ms":188_000,"end_ms":190_000,"speaker":"B","track_id":scene.seed.track}
+                ]});
+                scene.library.store.finish(&run, &[]).await.unwrap();
+            }
+            _ => {
+                // Current lists a generated transcript by its run.
+                let removed = sqlx::query(
+                    "DELETE FROM transcript_members WHERE slot='current' AND source_id=?1",
+                )
+                .bind(&scene.seed.run)
+                .execute(&scene.library.pool)
+                .await
+                .unwrap();
+                assert_eq!(removed.rows_affected(), 1);
+            }
+        }
+        probe.resume.notify_one();
+        let result = finished(waiter).await;
+        assert!(
+            matches!(result, Err(TeachSpeakerTurnError::Conflict(_))),
+            "{change}: {result:?}"
+        );
+        assert!(listening.examples().await.is_empty(), "{change}");
+    }
+
+    // Two saves that both passed every earlier check leave one example.
+    let listening = Listening::new().await;
+    let (first, one) = paused_at_save(&listening).await;
+    let (second, two) = paused_at_save(&listening).await;
+    first.resume.notify_one();
+    second.resume.notify_one();
+    let results = [finished(one).await, finished(two).await];
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    assert!(
+        results
+            .iter()
+            .any(|result| matches!(result, Err(TeachSpeakerTurnError::Conflict(_)))),
+        "{results:?}"
+    );
+    assert_eq!(listening.examples().await.len(), 1);
 }
