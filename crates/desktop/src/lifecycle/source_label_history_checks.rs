@@ -43,6 +43,7 @@ fn saved_source_labels_are_undone_only_whole_and_on_confirmation() {
     )
     .unwrap();
     let cx = context();
+    let _release = release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, view) = cx.update(|cx| {
         let desktop = cx.global::<Desktop>();

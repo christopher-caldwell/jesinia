@@ -120,6 +120,7 @@ fn source_label_form_previews_without_saving() {
     )
     .unwrap();
     let cx = context();
+    let _release = release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, view) = cx.update(|cx| {
         let desktop = cx.global::<Desktop>();
@@ -419,6 +420,7 @@ fn source_label_is_saved_only_when_confirmed() {
     )
     .unwrap();
     let cx = context();
+    let _release = release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, view) = cx.update(|cx| {
         let desktop = cx.global::<Desktop>();

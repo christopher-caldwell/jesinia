@@ -167,6 +167,7 @@ fn a_saved_person_label_is_taught_one_heard_clip_at_a_time() {
     )
     .unwrap();
     let cx = context();
+    let _release = release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, view) = cx.update(|cx| {
         let desktop = cx.global::<Desktop>();

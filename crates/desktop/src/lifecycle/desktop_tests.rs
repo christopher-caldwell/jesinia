@@ -181,6 +181,37 @@ esac
     helper
 }
 
+/// Releases a launched test app's workbench when its fixture ends. Otherwise the
+/// global and the window hold it, and with it that fixture's runtime and database
+/// connections, for as long as the test process runs. This doesn't quit the app:
+/// `TestAppContext::quit` blocks on the test scheduler and can deadlock.
+pub(super) struct ReleaseOnDrop(TestAppContext);
+
+pub(super) fn release_on_drop(cx: &TestAppContext) -> ReleaseOnDrop {
+    ReleaseOnDrop(cx.clone())
+}
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        // A failing test may still hold the app, and the process is ending.
+        if std::thread::panicking() {
+            return;
+        }
+        self.0.update(|cx| {
+            let window = cx.global::<Desktop>().window;
+            cx.remove_global::<Desktop>();
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        });
+        // Timer loops, such as the job monitor, hold the runtime until they
+        // next wake and find the workbench gone.
+        for _ in 0..2 {
+            self.0.run_until_parked();
+            self.0.executor().advance_clock(Duration::from_secs(1));
+        }
+        self.0.run_until_parked();
+    }
+}
+
 fn read(cx: &TestAppContext) -> Activity {
     cx.update(|cx| cx.global::<Desktop>().view.read(cx).activity())
 }
