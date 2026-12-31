@@ -1,0 +1,309 @@
+//! Naming the voice on one turn, and what teaching from it came to. A result
+//! belongs to one recording's turn and one saved decision, so it is never shown
+//! on another turn or after the speaker changes again.
+use super::*;
+use jesinia_domain::corrections::speaker_decision;
+use std::collections::HashMap;
+
+/// Said before the person picks a name.
+pub(super) const DISCLOSURE: &str = "Choosing a name saves it on this turn and, when the audio \
+                                     is clear enough, teaches their voice from this turn. \
+                                     Unknown teaches nothing.";
+
+enum Note {
+    Named {
+        profile_id: String,
+        result: AssignAndTeachResult,
+    },
+    NotSaved(String),
+}
+
+/// Results by recording and segment.
+#[derive(Default)]
+pub(super) struct Naming {
+    notes: HashMap<(String, String), Note>,
+}
+
+impl Naming {
+    fn record(&mut self, recording: &str, segment: &str, note: Note) {
+        self.notes.insert((recording.into(), segment.into()), note);
+    }
+
+    /// A turn changed again here, so its earlier result no longer holds, even
+    /// if a later undo restores the same decision.
+    pub(super) fn forget(&mut self, recording: &str, segment: &str) {
+        self.notes.remove(&(recording.into(), segment.into()));
+    }
+
+    /// What is held for one turn.
+    #[cfg(test)]
+    pub(super) fn held(&self, recording: &str, segment: &str) -> Option<String> {
+        Some(match self.notes.get(&(recording.into(), segment.into()))? {
+            Note::NotSaved(_) => "not saved".into(),
+            Note::Named { profile_id, result } => outcome_text(profile_id, &result.teaching).0,
+        })
+    }
+
+    /// Refusals are about one look at the turn; leaving the recording ends them.
+    pub(super) fn forget_refusals(&mut self) {
+        self.notes
+            .retain(|_, note| matches!(note, Note::Named { .. }));
+    }
+
+    /// Examples were removed, so "saved" may no longer be true.
+    pub(super) fn forget_examples_of(&mut self, profile: &str) {
+        self.notes.retain(|_, note| {
+            !matches!(note, Note::Named { profile_id, result }
+            if profile_id == profile
+                && matches!(
+                    result.teaching,
+                    TeachingOutcome::Saved(_) | TeachingOutcome::AlreadyPresent(_)
+                ))
+        });
+    }
+}
+
+/// The words for a saved name and what teaching from it came to.
+fn outcome_text(name: &str, teaching: &TeachingOutcome) -> (String, u32) {
+    match teaching {
+        TeachingOutcome::Saved(_) => (
+            format!("Named {name}. Voice example saved from this turn."),
+            SUCCESS,
+        ),
+        TeachingOutcome::AlreadyPresent(_) => (
+            format!("Named {name}. This audio was already one of their voice examples."),
+            SUCCESS,
+        ),
+        TeachingOutcome::Skipped(skip) => (
+            format!("Named {name}. Voice not taught: {}", skip.explanation()),
+            WARNING,
+        ),
+        TeachingOutcome::Retryable { reason, .. } => (
+            format!("Named {name}. Teaching didn't finish: {reason}"),
+            WARNING,
+        ),
+    }
+}
+
+impl Workbench {
+    /// One click names the turn exactly as the reader drew it.
+    pub(super) fn name_turn(
+        &mut self,
+        turn: ReviewedTurn,
+        profile_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy_blocker().is_some() {
+            return;
+        }
+        let recording = turn.recording_id().to_owned();
+        let segment = turn.segment_id().to_owned();
+        self.naming.forget(&recording, &segment);
+        let navigation = self.navigation_generation;
+        let speakers = self.speakers.clone();
+        let library = self.library.clone();
+        self.task(
+            "Naming the speaker",
+            async move {
+                let result = speakers
+                    .assign_and_teach(AssignAndTeachInput {
+                        turn,
+                        profile_id: profile_id.clone(),
+                        confirmed: true,
+                    })
+                    .await
+                    .map_err(|error| error.to_string());
+                // Read again even after a refusal, so the reader shows what
+                // the turn is now. A failed read must not lose the result.
+                let detail = library
+                    .show(&recording)
+                    .await
+                    .map(reader::Document::new)
+                    .map_err(|error| error.to_string());
+                Ok(Update::TurnNamed(Box::new(NamedTurn {
+                    navigation,
+                    recording,
+                    segment,
+                    profile_id,
+                    result,
+                    detail,
+                })))
+            },
+            cx,
+        );
+    }
+
+    /// The single entry for any route that names a turn and teaches from it.
+    pub(super) fn receive_naming(
+        &mut self,
+        recording: &str,
+        segment: &str,
+        profile_id: String,
+        result: Result<AssignAndTeachResult, String>,
+    ) {
+        let note = match result {
+            Ok(result) => Note::Named { profile_id, result },
+            Err(error) => Note::NotSaved(error),
+        };
+        self.naming.record(recording, segment, note);
+    }
+
+    pub(super) fn receive_named_turn(&mut self, named: NamedTurn, cx: &mut Context<Self>) {
+        let NamedTurn {
+            navigation,
+            recording,
+            segment,
+            profile_id,
+            result,
+            detail,
+        } = named;
+        let saved = result.is_ok();
+        self.receive_naming(&recording, &segment, profile_id, result);
+        match detail {
+            Ok(detail) if self.navigation_generation == navigation => {
+                self.receive_detail(detail);
+                self.refresh_transcript_review(&recording, cx);
+            }
+            // The person left and may have reopened it before the save.
+            Ok(_) if self.requested_recording.as_ref() == Some(&recording) => {
+                self.meeting_recording_changed(recording, cx);
+            }
+            Ok(_) => {}
+            Err(error) => self.report_failure(
+                error,
+                if saved {
+                    "The name was saved. Reopen the recording to see it."
+                } else {
+                    "Nothing was saved. Reopen the recording and try again."
+                },
+            ),
+        }
+        if saved {
+            self.speaker_evidence_changed(cx);
+        }
+    }
+
+    /// Counts and examples follow any change to who is on a turn.
+    pub(super) fn speaker_evidence_changed(&mut self, cx: &mut Context<Self>) {
+        self.voice_examples_changed(cx);
+        self.load_example_counts(cx);
+        if self.area == Area::Speakers {
+            self.load_examples(cx);
+        }
+    }
+
+    fn retry_naming_teaching(
+        &mut self,
+        recording: String,
+        segment: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy_blocker().is_some() {
+            return;
+        }
+        let Some(Note::Named { result, .. }) =
+            self.naming.notes.get(&(recording.clone(), segment.clone()))
+        else {
+            return;
+        };
+        let TeachingOutcome::Retryable { retry, .. } = result.teaching.clone() else {
+            return;
+        };
+        let decision = result.correction_id.clone();
+        let speakers = self.speakers.clone();
+        self.task(
+            "Retrying voice teaching",
+            async move {
+                let teaching = speakers.retry_teaching(&retry).await;
+                Ok(Update::TeachingRetried(
+                    recording, segment, decision, teaching,
+                ))
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn receive_teaching_retry(
+        &mut self,
+        recording: String,
+        segment: String,
+        decision: String,
+        teaching: TeachingOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Note::Named { result, .. }) = self.naming.notes.get_mut(&(recording, segment))
+            && result.correction_id == decision
+        {
+            result.teaching = teaching;
+        }
+        self.reset_reader_rows(false);
+        self.speaker_evidence_changed(cx);
+    }
+
+    /// The inline result for one turn of the recording on screen.
+    pub(super) fn naming_note(
+        &self,
+        detail: &reader::Document,
+        segment: &str,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let recording = detail.recording.id.clone();
+        let note = self
+            .naming
+            .notes
+            .get(&(recording.clone(), segment.to_owned()))?;
+        let (text, color, retry) = match note {
+            Note::NotSaved(error) => (format!("Name not saved: {error}"), WARNING, false),
+            Note::Named { profile_id, result } => {
+                // A later undo or reassignment makes this result history.
+                if speaker_decision(segment, &detail.corrections).map(|c| &c.id)
+                    != Some(&result.correction_id)
+                {
+                    return None;
+                }
+                let name = &self.profiles.iter().find(|p| &p.id == profile_id)?.name;
+                let (text, color) = outcome_text(name, &result.teaching);
+                let retry = matches!(result.teaching, TeachingOutcome::Retryable { .. });
+                (text, color, retry)
+            }
+        };
+        let segment = segment.to_owned();
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .debug_selector(move || format!("naming-note-{index}"))
+                .child(
+                    caption(text)
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_color(rgb(color)),
+                )
+                .when(retry, |row| {
+                    let id = format!("retry-teaching-{segment}");
+                    row.child(gated(
+                        id.clone(),
+                        button(id, "Retry teaching").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.retry_naming_teaching(recording.clone(), segment.clone(), cx)
+                            },
+                        )),
+                        self.busy_blocker(),
+                    ))
+                }),
+        )
+    }
+}
+
+/// One finished naming, with the recording as read afterwards.
+pub(super) struct NamedTurn {
+    navigation: u64,
+    recording: String,
+    segment: String,
+    profile_id: String,
+    result: Result<AssignAndTeachResult, String>,
+    detail: Result<reader::Document, String>,
+}

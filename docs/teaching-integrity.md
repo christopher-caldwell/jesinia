@@ -40,7 +40,7 @@ Replacing or deleting a transcript is not a change of attribution and retires no
 
 ## Naming one turn and teaching from it
 
-Application only; no screen or command calls it yet. Ordinary corrections still only label.
+The name buttons in the desktop transcript editor call this, in Segments and Speaker review. The editor says beforehand that choosing a name also teaches from the turn, and passes the turn as the reader drew it. The result stays beside that turn, with a retry when teaching didn't finish, until the turn is changed again, the person's examples are removed or the app closes. Marking Unknown, undo and other ordinary corrections only label.
 
 - `RecordingDetail::reviewed_turn(segment_id)` captures the turn, its source record and its edit history. Any Current turn has one, including a turn that can't teach.
 - `SpeakerService::assign_and_teach(AssignAndTeachInput { turn, profile_id, confirmed })` saves the name under the enrollment writer only if all of that is unchanged, then tries to teach. An error means nothing was saved. A result means the name was saved and carries its `correction_id`.

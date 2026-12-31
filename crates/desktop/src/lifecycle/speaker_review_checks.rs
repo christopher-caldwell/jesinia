@@ -892,3 +892,91 @@ fn the_reader_marks_me_from_startup_and_follows_switch_rename_and_deletion() {
     assert!(!app.shown("review-me-1"));
     assert!(!app.shown("review-me-0"));
 }
+
+#[test]
+fn one_click_names_the_displayed_turn_and_reports_teaching_on_that_turn_alone() {
+    use jesinia_application::speakers::CorrectSegmentInput;
+    use jesinia_domain::corrections::SpeakerOverride;
+    let mut app = open_with_people(
+        tempfile::tempdir().unwrap(),
+        transcript(ID, 3),
+        &[("alex", "Alex"), ("sam", "Sam")],
+        None,
+    );
+    let (library, speakers, runtime) = app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        (
+            view.library.clone(),
+            view.speakers.clone(),
+            view.runtime.clone(),
+        )
+    });
+    let speaker_of = |row: usize| {
+        let detail = runtime.block_on(library.show(ID)).unwrap();
+        jesinia_domain::corrections::resolve(&format!("row-{row}"), &detail.corrections).speaker
+    };
+    let held = |app: &Opened, row: usize| {
+        app.cx
+            .update(|cx| app.view.read(cx).naming.held(ID, &format!("row-{row}")))
+    };
+    app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
+    app.click("segments-view");
+    app.click("edit-segment-row-1");
+    assert!(app.shown("naming-disclosure"));
+    assert!(!app.shown("teach-voice-row-1"));
+
+    // The turn changes behind the reader. The click names what was shown, so it
+    // is refused, and the reader then shows the current speaker.
+    runtime
+        .block_on(speakers.correct(CorrectSegmentInput {
+            segment_id: "row-1".into(),
+            profile_id: Some("sam".into()),
+            text: None,
+            action: "assign".into(),
+        }))
+        .unwrap();
+    app.click("assign-row-1-alex");
+    app.settle();
+    assert_eq!(speaker_of(1), Some(SpeakerOverride::Profile("sam".into())));
+    assert_eq!(held(&app, 1).as_deref(), Some("not saved"));
+    assert!(app.shown("naming-note-1"));
+
+    // One more click, on the turn as now shown, saves. This turn has no audio,
+    // so teaching is skipped and the name stays.
+    app.click("assign-row-1-alex");
+    app.settle();
+    assert_eq!(speaker_of(1), Some(SpeakerOverride::Profile("alex".into())));
+    assert!(held(&app, 1).unwrap().contains("Voice not taught"));
+    assert!(app.shown("naming-note-1"));
+    assert!(!app.shown("naming-note-0"));
+    app.cx
+        .update(|cx| assert!(app.view.read(cx).confirm_action.is_none()));
+
+    app.click("unknown-row-1");
+    app.settle();
+    assert_eq!(held(&app, 1), None);
+    assert!(!app.shown("naming-note-1"));
+    app.click("undo-row-1");
+    app.settle();
+    assert_eq!(speaker_of(1), Some(SpeakerOverride::Profile("alex".into())));
+    assert!(!app.shown("naming-note-1"));
+
+    // Unsaved words survive naming and undoing.
+    app.click("edit-segment-row-0");
+    app.visual.update(|window, cx| {
+        app.view.update(cx, |view, cx| {
+            view.edit_text
+                .update(cx, |input, cx| input.set_value("Unsaved draft", window, cx))
+        })
+    });
+    for control in ["assign-row-0-alex", "undo-row-0"] {
+        app.click(control);
+        app.settle();
+        app.cx.update(|cx| {
+            let view = app.view.read(cx);
+            assert_eq!(view.editing_segment.as_deref(), Some("row-0"));
+            assert_eq!(view.edit_text.read(cx).value().to_string(), "Unsaved draft");
+        });
+    }
+    assert_eq!(speaker_of(0), None);
+}
