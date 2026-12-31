@@ -35,6 +35,8 @@ pub(super) struct FolderActions {
     availability: Option<Result<RecordingFolder, Blocker>>,
     pending: Option<AbortHandle>,
     preparing: bool,
+    /// Advances on reset, so an abandoned check or preparation has no effect.
+    generation: u64,
     error: Option<String>,
     #[cfg(test)]
     pub(super) spy: Option<PlatformSpy>,
@@ -51,6 +53,7 @@ impl FolderActions {
             availability: None,
             pending: None,
             preparing: false,
+            generation: 0,
             error: None,
             #[cfg(test)]
             spy: None,
@@ -63,6 +66,7 @@ impl FolderActions {
         }
         self.availability = None;
         self.preparing = false;
+        self.generation += 1;
     }
 
     pub(super) fn blocker(&self, action: FolderAction) -> Option<Blocker> {
@@ -142,13 +146,29 @@ impl Workbench {
 
     fn folder_selection_is_current(&self, navigation: u64, id: &str) -> bool {
         self.navigation_generation == navigation
-            && self.area == Area::Library
-            && !self.library_list_only
+            && self.reader_visible()
             && self.requested_recording.as_deref() == Some(id)
             && self
                 .detail
                 .as_ref()
                 .is_some_and(|detail| detail.recording.id == id)
+    }
+
+    /// Follows what is on screen. A hidden reader abandons folder work, and open
+    /// Actions that lost their answer to navigation check again.
+    pub(super) fn sync_recording_folder(&mut self, cx: &mut Context<Self>) {
+        let folder = &self.folder_actions;
+        let unchecked = folder.availability.is_none() && folder.pending.is_none();
+        if !self.reader_visible() {
+            if !unchecked {
+                self.folder_actions.reset();
+                if self.status == PREPARING {
+                    self.status = "Ready".into();
+                }
+            }
+        } else if unchecked && self.transcript_review.actions_open {
+            self.check_recording_folder(cx);
+        }
     }
 
     pub(super) fn check_recording_folder(&mut self, cx: &mut Context<Self>) {
@@ -162,6 +182,7 @@ impl Workbench {
             return;
         }
         self.folder_actions.availability = None;
+        let generation = self.folder_actions.generation;
         let folders = self.folder_actions.folders.clone();
         let checked_id = id.clone();
         let task = self
@@ -171,7 +192,9 @@ impl Workbench {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                if !this.folder_selection_is_current(navigation, &id) {
+                if this.folder_actions.generation != generation
+                    || !this.folder_selection_is_current(navigation, &id)
+                {
                     return;
                 }
                 this.folder_actions.pending = None;
@@ -206,6 +229,7 @@ impl Workbench {
         self.clear_folder_error();
         self.folder_actions.preparing = true;
         self.status = PREPARING.into();
+        let generation = self.folder_actions.generation;
         cx.notify();
         let task = self.runtime.spawn(async move {
             let checked = folders.revalidate(&expected).await?;
@@ -231,7 +255,10 @@ impl Workbench {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.pending = this.pending.saturating_sub(1);
-                if !this.folder_selection_is_current(navigation, &id) || this.update_installing {
+                if this.folder_actions.generation != generation
+                    || !this.folder_selection_is_current(navigation, &id)
+                    || this.update_installing
+                {
                     cx.notify();
                     return;
                 }

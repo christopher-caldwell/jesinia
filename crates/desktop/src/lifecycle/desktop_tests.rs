@@ -2854,6 +2854,33 @@ fn desktop_imports_and_follows_conversation_until_manual_scroll_and_stop() {
                 .is_some_and(|row| row > 40 && shows(view, row))
     });
 
+    // Follow reaches the reader beside the list after wide Library navigation,
+    // and leaves a narrow window's hidden reader alone.
+    for (width, navigation, follows) in [(1240., 196., true), (560., 76., false)] {
+        compact(&mut visual, &view, width, false, navigation);
+        cx.update(|cx| view.update(cx, |view, cx| view.navigate(Area::Library, cx)));
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.show_reader_row(0);
+                view.reveal_playing_row();
+                cx.notify();
+            })
+        });
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            cx.update(|cx| view.read(cx).reader_list.logical_scroll_top().item_ix > 0),
+            follows,
+            "{width}"
+        );
+    }
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.library_list_only = false;
+            cx.notify();
+        })
+    });
+
     grant(4096);
     let slider = bounds(&mut visual, "conversation-seek");
     visual.simulate_click(

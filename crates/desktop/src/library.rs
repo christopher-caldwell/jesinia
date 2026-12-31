@@ -772,6 +772,17 @@ impl Workbench {
             cx,
         );
     }
+    /// The open recording's reader is on screen. A narrow window can show the
+    /// list instead, while a wide one keeps the reader beside it.
+    pub(super) fn reader_visible(&self) -> bool {
+        self.area == Area::Library
+            && self.requested_recording.is_some()
+            && !(self.single_pane && self.library_list_only)
+            && self.selection.is_empty()
+            && !self.recording_audio.is_open()
+            && !self.bulk_deletion.is_open()
+    }
+
     pub(super) fn library_view(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let single = single_library_pane(window.viewport_size().width, self.sidebar_collapsed);
         let short = self.short_window;

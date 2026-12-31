@@ -312,6 +312,8 @@ struct Workbench {
     group_width: Pixels,
     short_window: bool,
     library_list_only: bool,
+    /// Whether the window last drew too narrow for the list and reader together.
+    single_pane: bool,
     library_drawer_collapsed: bool,
     search: Entity<InputState>,
     title: Entity<InputState>,
@@ -1090,10 +1092,12 @@ impl Render for Workbench {
             Area::Speakers => Some(SPEAKERS_WIDTH),
             Area::Jobs | Area::Library => None,
         };
+        self.single_pane = single_library_pane(width, self.sidebar_collapsed);
+        self.sync_recording_folder(cx);
         self.group_width = if self.area == Area::Library {
             // The reader's pane: what the recording list leaves it.
             let pane = width - sidebar_width(width, self.sidebar_collapsed);
-            if single_library_pane(width, self.sidebar_collapsed) {
+            if self.single_pane {
                 pane
             } else {
                 pane - library_drawer_width(self.library_drawer_collapsed)
@@ -2514,6 +2518,7 @@ fn prepare_desktop(
                             group_width: px(0.),
                             short_window: false,
                             library_list_only: true,
+                            single_pane: false,
                             library_drawer_collapsed: native_status
                                 && library::saved_drawer_state(),
                             search,

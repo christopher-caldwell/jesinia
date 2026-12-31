@@ -117,6 +117,8 @@ fn explicit_library_folder_actions_publish_and_guard_platform_effects() {
     };
 
     select(&meeting.recording);
+    // Wide Library navigation keeps the selected recording visible.
+    cx.update(|cx| view.update(cx, |view, cx| view.navigate(crate::Area::Library, cx)));
     assert!(!snapshot.exists());
     assert!(!shown(&mut visual, "copy-transcript"));
     assert!(shown(&mut visual, "export-transcript"));
@@ -159,6 +161,79 @@ fn explicit_library_folder_actions_publish_and_guard_platform_effects() {
     assert!(cx.update(|cx| view.read(cx).status.contains("has no readable text")));
     assert_eq!(fs::read_to_string(&snapshot).unwrap().lines().count(), 2);
 
+    // Searching and navigating with Actions open check again, without writing a
+    // snapshot or reaching the platform.
+    let act = |visual: &mut VisualTestContext, control, action| {
+        let done = effects.borrow().len();
+        click(visual, control);
+        until(&cx, |_| effects.borrow().len() == done + 1);
+        assert_eq!(effects.borrow()[done], (action, folder.clone()));
+    };
+    let update = |change: &dyn Fn(
+        &mut crate::Workbench,
+        &mut gpui::Window,
+        &mut gpui::Context<crate::Workbench>,
+    )| {
+        cx.update(|cx| {
+            cx.update_window(window, |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    change(view, window, cx);
+                    cx.notify();
+                })
+            })
+            .unwrap();
+        })
+    };
+    for search in [true, false] {
+        let before = effects.borrow().len();
+        let published = fs::read(&snapshot).unwrap();
+        update(&|view, window, cx| {
+            if search {
+                view.focus_library_search(window, cx);
+            } else {
+                view.navigate(crate::Area::Library, cx);
+            }
+        });
+        ready(&mut visual);
+        assert!(!shown(&mut visual, "blocked:show-recording-folder"));
+        assert_eq!(effects.borrow().len(), before);
+        assert_eq!(fs::read(&snapshot).unwrap(), published);
+        act(&mut visual, "copy-recording-path", FolderAction::CopyPath);
+        act(&mut visual, "show-recording-folder", FolderAction::Reveal);
+    }
+
+    // A narrow window showing the list hides the reader, so nothing is checked
+    // until it shows again.
+    let unchecked = || {
+        cx.update(|cx| {
+            view.read(cx).folder_actions.blocker(FolderAction::CopyPath)
+                == Some(Blocker::CheckingRecordingFolder)
+        })
+    };
+    let done = effects.borrow().len();
+    visual.simulate_resize(gpui::size(gpui::px(560.), gpui::px(900.)));
+    update(&|view, _, cx| view.navigate(crate::Area::Library, cx));
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    until(&cx, |_| cx.update(|cx| !view.read(cx).busy()));
+    assert!(!shown(&mut visual, "recording-actions"));
+    assert!(unchecked());
+    // Widening brings the reader and its still open Actions back.
+    visual.simulate_resize(gpui::size(gpui::px(1240.), gpui::px(900.)));
+    ready(&mut visual);
+    assert_eq!(effects.borrow().len(), done);
+    act(&mut visual, "copy-recording-path", FolderAction::CopyPath);
+    // A narrow window showing the reader works too.
+    update(&|view, window, cx| view.open(view.requested_recording.clone().unwrap(), window, cx));
+    until(&cx, |_| {
+        cx.update(|cx| view.read(cx).detail.is_some() && !view.read(cx).busy())
+    });
+    visual.simulate_resize(gpui::size(gpui::px(560.), gpui::px(900.)));
+    open_actions(&mut visual, "copy-recording-path");
+    ready(&mut visual);
+    act(&mut visual, "copy-recording-path", FolderAction::CopyPath);
+    visual.simulate_resize(gpui::size(gpui::px(1240.), gpui::px(900.)));
+    ready(&mut visual);
+
     // An unexpected entry appearing after the read-only check blocks the
     // explicit action. Neither platform effect sees a path.
     let foreign = folder.join("notes.txt");
@@ -179,7 +254,7 @@ fn explicit_library_folder_actions_publish_and_guard_platform_effects() {
         "reason:UnrecognizedRecordingFolder",
     );
     click(&mut visual, "copy-recording-path");
-    assert_eq!(effects.borrow().len(), 2);
+    assert_eq!(effects.borrow().len(), done + 2);
     assert_eq!(
         fs::read_to_string(&foreign).unwrap(),
         "Synthetic unrelated file"
@@ -209,10 +284,23 @@ fn explicit_library_folder_actions_publish_and_guard_platform_effects() {
     });
     click(&mut visual, "copy-recording-path");
     until(&cx, |_| temporary.exists());
+    // Hiding the reader mid-preparation abandons it, even if it shows again.
+    visual.simulate_resize(gpui::size(gpui::px(560.), gpui::px(900.)));
+    update(&|view, _, _| view.library_list_only = true);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    visual.simulate_resize(gpui::size(gpui::px(1240.), gpui::px(900.)));
+    gate.release.notify_one();
+    until(&cx, |_| !temporary.exists());
+    ready(&mut visual);
+    assert_eq!(effects.borrow().len(), done + 2);
+    assert_eq!(fs::read(&snapshot).unwrap(), previous);
+    assert!(cx.update(|cx| view.read(cx).last_error.is_none()));
+    click(&mut visual, "copy-recording-path");
+    until(&cx, |_| temporary.exists());
     select(&imported.recording);
     gate.release.notify_one();
     until(&cx, |_| !temporary.exists());
-    assert_eq!(effects.borrow().len(), 2);
+    assert_eq!(effects.borrow().len(), done + 2);
     assert_eq!(fs::read(&snapshot).unwrap(), previous);
     open_actions(&mut visual, "copy-recording-path");
     until(&cx, |_| {
@@ -225,7 +313,7 @@ fn explicit_library_folder_actions_publish_and_guard_platform_effects() {
         "reason:ImportedRecordingFolder",
     );
     click(&mut visual, "copy-recording-path");
-    assert_eq!(effects.borrow().len(), 2);
+    assert_eq!(effects.borrow().len(), done + 2);
 
     fs::remove_file(&meeting.files[0]).unwrap();
     select(&meeting.recording);
@@ -236,5 +324,5 @@ fn explicit_library_folder_actions_publish_and_guard_platform_effects() {
         "copy-recording-path",
         "reason:MissingRecordingFolder",
     );
-    assert_eq!(effects.borrow().len(), 2);
+    assert_eq!(effects.borrow().len(), done + 2);
 }

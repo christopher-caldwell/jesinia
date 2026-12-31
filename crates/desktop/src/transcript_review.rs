@@ -10,7 +10,7 @@ pub(super) struct TranscriptReview {
     offset: u32,
     pub(super) loading: bool,
     pub(super) writing: bool,
-    actions_open: bool,
+    pub(super) actions_open: bool,
     /// The actions that don't fit the row, shown over the reader.
     pub(super) overflow_open: bool,
     actions_focus: FocusHandle,
