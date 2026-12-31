@@ -379,7 +379,7 @@ impl<S: TranscriptDeletionStore + 'static> ContentRemovalReviewService<S> {
                 .exact_file_inputs(&manifest.stamp)
                 .await?
                 .ok_or(Stale)?;
-            let (aliases, _) = targets
+            let (aliases, ..) = targets
                 .scan(
                     snapshot.as_mut(),
                     access.as_ref(),
@@ -493,7 +493,7 @@ fn match_receipt(
     Ok(())
 }
 
-fn library_identity(scope: &OwnedAudioScope) -> String {
+pub(super) fn library_identity(scope: &OwnedAudioScope) -> String {
     format!(
         "{}:{}:{}:{}",
         scope.root_identity.device,

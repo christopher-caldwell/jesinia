@@ -1,4 +1,5 @@
 //! Durable review receipts. This service confers no removal authority.
+use super::manifest::ReviewProof;
 use super::*;
 use crate::storage::content::{
     exact_review::{ContentReviewFreshness, ExactContentReviewStore},
@@ -148,6 +149,8 @@ pub enum ContentRemovalReviewPersistenceError {
     Worker(#[source] tokio::task::JoinError),
 }
 
+pub(super) type ProofSink = Arc<std::sync::Mutex<Option<ReviewProof>>>;
+
 pub struct ContentRemovalReviewService<S> {
     pub(super) store: Arc<S>,
     pub(super) planner: ContentRemovalReviewPlanner,
@@ -171,6 +174,15 @@ impl<S: ContentRemovalReviewStore + 'static> ContentRemovalReviewService<S> {
         &self,
         input: SaveContentRemovalReviewInput,
     ) -> Result<SaveContentRemovalReviewOutcome, ContentRemovalReviewPersistenceError> {
+        self.save_with_proof(input, ProofSink::default()).await
+    }
+
+    /// Also hands back what was proved, only when this call saved the review.
+    pub(super) async fn save_with_proof(
+        &self,
+        input: SaveContentRemovalReviewInput,
+        proof: ProofSink,
+    ) -> Result<SaveContentRemovalReviewOutcome, ContentRemovalReviewPersistenceError> {
         validate_selection(&input.selection)?;
         validate_time(input.at_ms)?;
         let worker = Self::new(
@@ -178,7 +190,7 @@ impl<S: ContentRemovalReviewStore + 'static> ContentRemovalReviewService<S> {
             self.planner.clone(),
             self.ownership.clone(),
         );
-        tokio::spawn(async move { worker.save_inner(input).await })
+        tokio::spawn(async move { worker.save_inner(input, proof).await })
             .await
             .map_err(ContentRemovalReviewPersistenceError::Worker)?
     }
@@ -186,6 +198,7 @@ impl<S: ContentRemovalReviewStore + 'static> ContentRemovalReviewService<S> {
     async fn save_inner(
         &self,
         input: SaveContentRemovalReviewInput,
+        proof: ProofSink,
     ) -> Result<SaveContentRemovalReviewOutcome, ContentRemovalReviewPersistenceError> {
         use SaveContentRemovalReviewOutcome::*;
         self.verify_library(&input.selection.library).await?;
@@ -197,7 +210,7 @@ impl<S: ContentRemovalReviewStore + 'static> ContentRemovalReviewService<S> {
             return Ok(Saved(match_request(saved, &input.selection)?));
         }
 
-        let mut attempted = self.plan_and_save(&input).await?;
+        let mut attempted = self.plan_and_save(&input, &proof).await?;
         if input.markers == ReviewMarkerProvision::ProvisionStorageMarker
             && matches!(&attempted, Blocked(report) if report.blockers == [ContentRemovalReviewBlocker::OwnershipUncertain])
         {
@@ -205,7 +218,7 @@ impl<S: ContentRemovalReviewStore + 'static> ContentRemovalReviewService<S> {
                 .provision_storage_marker(&input.selection.library)
                 .await
                 .map_err(map_ownership)?;
-            attempted = self.plan_and_save(&input).await?;
+            attempted = self.plan_and_save(&input, &proof).await?;
         }
         // Another request can commit while this one is discovering a busy guard.
         if matches!(attempted, Blocked(_))
@@ -223,6 +236,7 @@ impl<S: ContentRemovalReviewStore + 'static> ContentRemovalReviewService<S> {
     async fn plan_and_save(
         &self,
         input: &SaveContentRemovalReviewInput,
+        proof: &ProofSink,
     ) -> Result<SaveContentRemovalReviewOutcome, ContentRemovalReviewPersistenceError> {
         use SaveContentRemovalReviewOutcome::*;
         let selection = input.selection.clone();
@@ -237,10 +251,18 @@ impl<S: ContentRemovalReviewStore + 'static> ContentRemovalReviewService<S> {
             self.ownership.clone(),
         );
         let at_ms = input.at_ms;
+        let proof = proof.clone();
         let outcome = self
             .planner
             .with_review(planning, move |held| {
-                Box::pin(async move { worker.save_held(held, &selection, at_ms).await })
+                Box::pin(async move {
+                    let proved = held.manifest().proof();
+                    let receipt = worker.save_held(held, &selection, at_ms).await?;
+                    if let Ok(mut sink) = proof.lock() {
+                        *sink = Some(proved);
+                    }
+                    Ok::<_, ContentRemovalReviewPersistenceError>(receipt)
+                })
             })
             .await
             .map_err(|error| match error {

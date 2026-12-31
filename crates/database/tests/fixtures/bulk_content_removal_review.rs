@@ -16,7 +16,7 @@ use std::sync::{Mutex, atomic::AtomicBool};
 use uuid::Uuid;
 
 /// Recordings numbered for synthetic sessions.
-fn session(index: usize) -> String {
+pub(super) fn session(index: usize) -> String {
     format!("8f174101-6819-4a71-848f-b763460462{index:02}")
 }
 
@@ -42,7 +42,7 @@ impl LibraryQueries for Records {
     }
 }
 
-async fn bulk(
+pub(super) async fn bulk(
     library: &Library,
     hook: impl FnMut(&str, &mut Option<RecordingDetail>) -> bool + Send + 'static,
 ) -> BulkDeletionReviewService<SqliteStore> {
@@ -55,14 +55,14 @@ async fn bulk(
     )
 }
 
-async fn native(library: &Library, index: usize) -> Seed {
+pub(super) async fn native(library: &Library, index: usize) -> Seed {
     let session = session(index);
     let seed = library.seed(&session, None, &TEXT).await;
     captured_sidecars(library, &seed, &session);
     seed
 }
 
-async fn request(library: &Library, id: &str) -> BulkDeletionRequest {
+pub(super) async fn request(library: &Library, id: &str) -> BulkDeletionRequest {
     BulkDeletionRequest {
         selected: library.store.detail(id).await.unwrap().unwrap().recording,
         review_id: Uuid::new_v4(),
@@ -70,7 +70,7 @@ async fn request(library: &Library, id: &str) -> BulkDeletionRequest {
     }
 }
 
-async fn scope(
+pub(super) async fn scope(
     library: &Library,
 ) -> jesinia_application::storage::content::removal::OwnedAudioScope {
     LocalStorageInspection {
@@ -83,7 +83,7 @@ async fn scope(
 }
 
 /// (reviews, cancelled reviews, intents, deletions)
-async fn counts(library: &Library) -> (i64, i64, i64, i64) {
+pub(super) async fn counts(library: &Library) -> (i64, i64, i64, i64) {
     sqlx::query_as(
         "SELECT (SELECT count(*) FROM content_removal_reviews),
         (SELECT count(*) FROM content_removal_reviews WHERE cancelled_at_ms IS NOT NULL),

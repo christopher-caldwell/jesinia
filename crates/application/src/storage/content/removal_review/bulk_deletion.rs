@@ -1,6 +1,7 @@
 //! One fixed review over several whole recordings, built only from the reviewed
 //! single-recording flow. Reviews are inert receipts: nothing here confirms,
 //! prepares, resumes or erases.
+use super::manifest::ReviewProof;
 use super::*;
 use crate::LibraryQueries;
 use jesinia_domain::Recording;
@@ -38,6 +39,8 @@ pub enum BulkDeletionBlocker {
     Review(Vec<ContentRemovalReviewBlocker>),
     /// The review ID names a receipt that was already cancelled.
     ReviewCancelled,
+    /// The review ID was already in use, so what it proved is unknown.
+    ReviewReused,
     /// The review was cancelled before reaching this recording.
     NotReviewed,
     Failed(String),
@@ -52,6 +55,8 @@ pub enum BulkDeletionState {
 pub struct BulkDeletionItem {
     request: BulkDeletionRequest,
     state: BulkDeletionState,
+    /// Present exactly when the item is ready.
+    proof: Option<ReviewProof>,
 }
 
 impl BulkDeletionItem {
@@ -76,6 +81,23 @@ impl BulkDeletionReview {
     }
     pub fn items(&self) -> &[BulkDeletionItem] {
         &self.items
+    }
+    pub(super) fn approved(
+        &self,
+        recording: &str,
+    ) -> Option<(
+        &BulkDeletionItem,
+        &ContentRemovalReviewReceipt,
+        &ReviewProof,
+    )> {
+        let item = self
+            .items
+            .iter()
+            .find(|item| item.request.selected.id == recording)?;
+        let BulkDeletionState::Ready(receipt) = &item.state else {
+            return None;
+        };
+        Some((item, receipt, item.proof.as_ref()?))
     }
     pub fn cancelled(&self) -> bool {
         self.cancelled
@@ -112,7 +134,7 @@ pub enum BulkDeletionError {
 
 pub struct BulkDeletionReviewService<S> {
     records: Arc<dyn LibraryQueries>,
-    removal: ContentRemovalReviewService<S>,
+    pub(super) removal: ContentRemovalReviewService<S>,
 }
 
 impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
@@ -136,15 +158,32 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
         self.removal.verify_library(&library).await?;
         let mut items = Vec::with_capacity(requests.len());
         for request in requests {
-            let state = if cancel.load(Ordering::SeqCst) {
-                BulkDeletionState::Blocked(BulkDeletionBlocker::NotReviewed)
+            let result = if cancel.load(Ordering::SeqCst) {
+                Err(BulkDeletionBlocker::NotReviewed)
             } else {
-                match self.review_one(&request, &library, at_ms).await {
-                    Ok(receipt) => BulkDeletionState::Ready(receipt),
-                    Err(blocker) => BulkDeletionState::Blocked(blocker),
-                }
+                self.review_one(&request, &library, at_ms).await
             };
-            items.push(BulkDeletionItem { request, state });
+            let (state, proof) = match result {
+                Ok((receipt, mut proof)) => {
+                    // Each proof lists the whole library's references. Keep one
+                    // copy while they agree.
+                    if let Some(shared) = items
+                        .iter()
+                        .rev()
+                        .find_map(|item: &BulkDeletionItem| item.proof.as_ref())
+                        && shared.references == proof.references
+                    {
+                        proof.references = shared.references.clone();
+                    }
+                    (BulkDeletionState::Ready(receipt), Some(proof))
+                }
+                Err(blocker) => (BulkDeletionState::Blocked(blocker), None),
+            };
+            items.push(BulkDeletionItem {
+                request,
+                state,
+                proof,
+            });
         }
         let mut review = BulkDeletionReview {
             library,
@@ -200,10 +239,54 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
         request: &BulkDeletionRequest,
         library: &OwnedAudioScope,
         at_ms: i64,
-    ) -> Result<ContentRemovalReviewReceipt, BulkDeletionBlocker> {
+    ) -> Result<(ContentRemovalReviewReceipt, ReviewProof), BulkDeletionBlocker> {
         use BulkDeletionBlocker::*;
-        let id = &request.selected.id;
-        self.unchanged(&request.selected).await?;
+        self.available(&request.selected, library).await?;
+        let proof = ProofSink::default();
+        let receipt = match self
+            .removal
+            .save_with_proof(
+                SaveContentRemovalReviewInput {
+                    selection: selection(request, library),
+                    markers: ReviewMarkerProvision::ProvisionStorageMarker,
+                    at_ms,
+                },
+                proof.clone(),
+            )
+            .await
+        {
+            Ok(SaveContentRemovalReviewOutcome::Saved(receipt)) => receipt,
+            Ok(SaveContentRemovalReviewOutcome::Blocked(report)) => {
+                return Err(Review(report.blockers));
+            }
+            Err(error) => {
+                // The receipt may have committed before the failure.
+                self.retire(request, library, at_ms).await;
+                return Err(failed(error));
+            }
+        };
+        if receipt.cancelled_at_ms.is_some() {
+            return Err(ReviewCancelled);
+        }
+        let Some(proof) = proof.lock().ok().and_then(|mut proof| proof.take()) else {
+            return Err(ReviewReused);
+        };
+        if let Err(blocker) = self.unchanged(&request.selected).await {
+            self.retire(request, library, at_ms).await;
+            return Err(blocker);
+        }
+        Ok((receipt, proof))
+    }
+
+    /// The record still matches, nothing is pending on it and it is not in use.
+    pub(super) async fn available(
+        &self,
+        selected: &Recording,
+        library: &OwnedAudioScope,
+    ) -> Result<(), BulkDeletionBlocker> {
+        use BulkDeletionBlocker::*;
+        let id = &selected.id;
+        self.unchanged(selected).await?;
         for scope in [
             ContentInventoryScope::WholeRecording,
             ContentInventoryScope::TranscriptOnly,
@@ -226,33 +309,7 @@ impl<S: TranscriptDeletionStore + 'static> BulkDeletionReviewService<S> {
         if self.removal.in_use(id).await.map_err(failed)? {
             return Err(ActiveWork);
         }
-        let receipt = match self
-            .removal
-            .save(SaveContentRemovalReviewInput {
-                selection: selection(request, library),
-                markers: ReviewMarkerProvision::ProvisionStorageMarker,
-                at_ms,
-            })
-            .await
-        {
-            Ok(SaveContentRemovalReviewOutcome::Saved(receipt)) => receipt,
-            Ok(SaveContentRemovalReviewOutcome::Blocked(report)) => {
-                return Err(Review(report.blockers));
-            }
-            Err(error) => {
-                // The receipt may have committed before the failure.
-                self.retire(request, library, at_ms).await;
-                return Err(failed(error));
-            }
-        };
-        if receipt.cancelled_at_ms.is_some() {
-            return Err(ReviewCancelled);
-        }
-        if let Err(blocker) = self.unchanged(&request.selected).await {
-            self.retire(request, library, at_ms).await;
-            return Err(blocker);
-        }
-        Ok(receipt)
+        Ok(())
     }
 
     async fn unchanged(&self, selected: &Recording) -> Result<(), BulkDeletionBlocker> {
@@ -285,7 +342,7 @@ fn failed(error: impl std::fmt::Display) -> BulkDeletionBlocker {
     BulkDeletionBlocker::Failed(error.to_string())
 }
 
-fn selection(
+pub(super) fn selection(
     request: &BulkDeletionRequest,
     library: &OwnedAudioScope,
 ) -> ContentRemovalReviewSelection {

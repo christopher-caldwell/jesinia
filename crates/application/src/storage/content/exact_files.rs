@@ -328,15 +328,31 @@ pub struct ExactProcessingReport {
 }
 
 /// Private content binding to both scope selectors. This is evidence only.
-pub struct ExactOwnedFileBinding([u8; 32]);
+pub struct ExactOwnedFileBinding {
+    digest: [u8; 32],
+    /// The same evidence before the library-wide references were mixed in.
+    target: [u8; 32],
+    references: Arc<ReferenceEvidence>,
+}
+
+/// Every saved reference seen, by kind, owner and path, with its file stamp.
+pub(super) type ReferenceEvidence = BTreeMap<(u8, String, Option<String>), Option<[u8; 32]>>;
 
 impl ExactOwnedFileBinding {
     pub fn matches(&self, other: &Self) -> bool {
-        self.0 == other.0
+        self.digest == other.digest
     }
 
     pub(super) fn bytes(&self) -> &[u8; 32] {
-        &self.0
+        &self.digest
+    }
+
+    pub(super) fn target(&self) -> &[u8; 32] {
+        &self.target
+    }
+
+    pub(super) fn references(&self) -> Arc<ReferenceEvidence> {
+        self.references.clone()
     }
 }
 
@@ -573,11 +589,18 @@ impl ExactOwnedFileReviewService {
         {
             return Err(Changed);
         }
-        if let Some((aliases, stamp)) = reference_pass {
+        let target = first.content.clone().finalize().into();
+        let mut references = ReferenceEvidence::new();
+        if let Some((aliases, stamp, seen)) = reference_pass {
             first.content.update(stamp);
             first.report.aliases = aliases;
+            references = seen;
         }
-        first.report.binding = ExactOwnedFileBinding(first.content.finalize().into());
+        first.report.binding = ExactOwnedFileBinding {
+            digest: first.content.finalize().into(),
+            target,
+            references: Arc::new(references),
+        };
         Ok(HeldExactFileReview {
             report: first.report,
             access,
@@ -622,7 +645,11 @@ impl PassEvidence {
                 live_journals: 0,
                 terminal_journals: 0,
                 aliases: ExactAliasReport::default(),
-                binding: ExactOwnedFileBinding([0; 32]),
+                binding: ExactOwnedFileBinding {
+                    digest: [0; 32],
+                    target: [0; 32],
+                    references: Arc::default(),
+                },
             },
         })
     }
