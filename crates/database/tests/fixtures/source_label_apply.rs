@@ -813,3 +813,78 @@ async fn an_undo_review_belongs_to_the_selected_source_only() {
     assert_eq!((&after.0, after.1), (&before.0, 0), "nothing was written");
     assert_eq!(scene.shown().await, shown);
 }
+
+#[tokio::test]
+async fn choosing_voice_samples_writes_nothing_and_leaves_automatic_candidates_alone() {
+    use jesinia_application::processing::RunWrites;
+    use jesinia_application::voice_review::{SelectVoiceSamplesInput, VoiceSampleService};
+
+    let scene = Scene::new().await;
+    // Four second turns a minute apart, under one detected voice.
+    sqlx::query("UPDATE tracks SET data=json_set(data,'$.duration_ms',600000,'$.start_offset_ms',0) WHERE id=?1")
+        .bind(&scene.seed.track)
+        .execute(&scene.library.pool)
+        .await
+        .unwrap();
+    for turn in 0..TURNS {
+        sqlx::query(
+            "UPDATE segments SET data=json_set(data,'$.start_ms',?2,'$.end_ms',?3) WHERE id=?1",
+        )
+        .bind(scene.id(turn))
+        .bind(turn as i64 * 60_000)
+        .bind(turn as i64 * 60_000 + 4_000)
+        .execute(&scene.library.pool)
+        .await
+        .unwrap();
+    }
+    let mut run = jesinia_domain::ProcessingRun {
+        id: "synthetic-voices".into(),
+        recording_id: scene.seed.id.clone(),
+        kind: "diarization".into(),
+        model: "synthetic".into(),
+        model_revision: "1".into(),
+        started_at: "2026-01-01".into(),
+        completed_at: None,
+        status: "running".into(),
+        result: serde_json::json!({}),
+        error: None,
+        configuration: serde_json::json!({"track":{"id":scene.seed.track},"request":{}}),
+    };
+    scene.library.store.start(&run).await.unwrap();
+    run.status = "completed".into();
+    run.completed_at = Some("2026-01-01".into());
+    run.result = serde_json::json!({"intervals":[
+        {"start_ms":0,"end_ms":300_000,"speaker":"A","track_id":scene.seed.track}
+    ]});
+    scene.library.store.finish(&run, &[]).await.unwrap();
+    let batch = scene.apply().await;
+
+    let automatic = async || {
+        serde_json::to_value(
+            speaker(&scene.library)
+                .candidates(&scene.seed.id)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let candidates = automatic().await;
+    let before = scene.saved().await;
+    let store = scene.library.store.clone();
+    let review = VoiceSampleService::new(store.clone(), store.clone(), store)
+        .select(SelectVoiceSamplesInput {
+            profile_id: scene.person.id.clone(),
+            recording_id: scene.seed.id.clone(),
+            track_id: scene.seed.track.clone(),
+            batch_id: batch.batch_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(review.samples.len(), batch.turns.len());
+    assert!(!review.samples.is_empty());
+
+    let after = scene.saved().await;
+    assert_eq!((&after.0, after.1), (&before.0, 0));
+    assert_eq!(after.2.len(), before.2.len());
+    assert_eq!(automatic().await, candidates);
+}

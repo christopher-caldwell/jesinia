@@ -28,6 +28,7 @@ pub mod source_labels;
 pub mod speakers;
 mod transcript_export;
 pub mod transcripts;
+pub mod voice_review;
 pub use transcript_export::{ExportJsonlError, ExportXmlError};
 
 #[derive(Debug, thiserror::Error)]
