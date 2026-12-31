@@ -29,6 +29,9 @@ impl Workbench {
     /// Keeps the selection while that person exists, otherwise takes the first.
     fn show_people(&mut self, profiles: Vec<SpeakerProfile>) {
         self.profiles = profiles;
+        // Who counts as confirmed depends on who still has a profile.
+        let anchor = self.review_anchor();
+        self.refresh_review_rows(anchor);
         let profiles = &self.profiles;
         let gone = |id: &String| !profiles.iter().any(|person| person.id == *id);
         if self.replacement_profile.as_ref().is_some_and(gone) {

@@ -18,7 +18,7 @@ impl Document {
         format!("{} {voice}", self.source_name(track_id))
     }
 
-    fn source_name(&self, track_id: Option<&str>) -> String {
+    pub fn source_name(&self, track_id: Option<&str>) -> String {
         let Some(track) = self.tracks.iter().find(|t| Some(t.id.as_str()) == track_id) else {
             return "Unresolved source".into();
         };
@@ -34,6 +34,35 @@ impl Document {
         }
         let number = same.take_while(|t| t.id != track.id).count() + 1;
         format!("{name} {number}")
+    }
+
+    /// Whether the standing decision named a person whose profile has since been
+    /// removed. Storage clears the reference, which otherwise reads as Unknown.
+    pub fn speaker_profile_removed(&self, index: usize) -> bool {
+        jesinia_domain::corrections::surviving(&self.segments[index].id, &self.corrections)
+            .find(|revision| {
+                matches!(
+                    revision.action.as_str(),
+                    "assign" | "unknown" | "reject" | "group"
+                )
+            })
+            .is_some_and(|revision| revision.action == "assign" && revision.profile_id.is_none())
+    }
+
+    /// Whether the evidence itself is doubtful: uncertain words, or voices that
+    /// overlap, take turns or only partly cover the speech.
+    pub fn speaker_uncertain(&self, index: usize) -> bool {
+        self.segments[index].evidence["uncertain_speech"] == true
+            || self.row_attributions[index].is_some_and(|i| {
+                let attribution = &self.attributions[i];
+                attribution.overlapping_speech
+                    || matches!(
+                        attribution.speaker_evidence,
+                        SpeakerEvidence::PartialCoverage
+                            | SpeakerEvidence::SpeakerTurns
+                            | SpeakerEvidence::OverlappingVoices
+                    )
+            })
     }
 
     /// Model evidence behind an unresolved row. A human decision, including an
@@ -258,6 +287,30 @@ mod tests {
             doc.speaker_evidence_details(6)[1],
             "Timing: no reliable time for this segment."
         );
+    }
+
+    #[test]
+    fn a_removed_profile_is_not_an_explicit_unknown() {
+        let correction = |id: &str, segment: &str, action: &str, profile: Value| {
+            json!({"id":id,"segment_id":segment,"profile_id":profile,"replacement_text":null,
+                "action":action,"created_at":"2020-01-01T00:00:00Z"})
+        };
+        let doc = document(json!([
+            correction("a", "turns", "assign", Value::Null),
+            correction("b", "overlap", "unknown", Value::Null),
+            correction("c", "partial", "assign", json!("person")),
+            correction("d", "silent", "assign", Value::Null),
+            correction("e", "silent", "unknown", Value::Null),
+        ]));
+        let removed: Vec<_> = (2..6).map(|row| doc.speaker_profile_removed(row)).collect();
+        assert_eq!(removed, [true, false, false, false]);
+    }
+
+    #[test]
+    fn only_doubtful_evidence_is_uncertain() {
+        let doc = document(json!([]));
+        let uncertain: Vec<_> = (0..7).map(|row| doc.speaker_uncertain(row)).collect();
+        assert_eq!(uncertain, [false, false, true, true, true, false, false]);
     }
 
     #[test]

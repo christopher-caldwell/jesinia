@@ -1579,6 +1579,7 @@ impl Workbench {
     fn transcript_view(&self, detail: &reader::Document, cx: &mut Context<Self>) -> Div {
         let segments = &self.reader_matches;
         let reading = self.showing_reading();
+        let reviewing = self.showing_review();
         let shown_matches = if reading {
             &self.paragraph_matches
         } else {
@@ -1600,7 +1601,12 @@ impl Workbench {
             .gap_2()
             .child(self.transcript_modes(cx))
             .child(
-                caption(if reading {
+                caption(if reviewing {
+                    match self.speaker_review.rows.len() {
+                        1 => "1 segment in review".into(),
+                        count => format!("{count} segments in review"),
+                    }
+                } else if reading {
                     match (shown_matches.len(), self.transcript_query.is_empty()) {
                         (0, _) => "No matching paragraphs".into(),
                         (1, true) => "1 paragraph".into(),
@@ -1621,6 +1627,7 @@ impl Workbench {
             )
             .when(
                 !reading
+                    && !reviewing
                     && (!detail.word_attributions.is_empty()
                         || detail
                             .attributions
@@ -1645,7 +1652,9 @@ impl Workbench {
                 },
             )
             .children(self.follow_control(cx));
-        let content = if reading {
+        let content = if reviewing {
+            self.review_content(detail, cx).into_any_element()
+        } else if reading {
             self.reading_content(detail, cx)
         } else {
             let indices = std::rc::Rc::clone(segments);
@@ -1693,7 +1702,11 @@ impl Workbench {
             .min_h_0()
             .flex()
             .flex_col();
-        if !reading && self.show_timing_details && !detail.word_attributions.is_empty() {
+        if !reading
+            && !reviewing
+            && self.show_timing_details
+            && !detail.word_attributions.is_empty()
+        {
             rows = rows.child(caption("Original estimated word timing is separate from your corrections. Unknown words remain unattributed.").px_5().py_3());
         }
         rows = rows.children(self.suggestion_summary(detail, cx));
@@ -1724,7 +1737,10 @@ impl Workbench {
                     ),
             );
         }
-        let has_matches = if reading {
+        // Review keeps its filters when nothing matches them.
+        let has_matches = if reviewing {
+            true
+        } else if reading {
             !self.paragraph_matches.is_empty()
         } else {
             !segments.is_empty()
@@ -1882,24 +1898,24 @@ impl Workbench {
             .when(!detail.segments.is_empty(), |view| view.child(toolbar))
             .child(rows)
     }
-    pub(super) fn transcript_row(
+    /// The speaker a segment shows: the name, whether a person confirmed it,
+    /// and its color.
+    pub(super) fn speaker_caption(
         &self,
         detail: &reader::Document,
         segment: &TranscriptSegment,
         index: usize,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        #[cfg(test)]
-        self.rows_built.set(self.rows_built.get() + 1);
-        let correction = &detail.row_corrections[index];
-        let words = detail.text(index).to_owned();
+    ) -> (String, bool, u32) {
         let attribution = detail.row_attributions[index].map(|i| &detail.attributions[i]);
-        let (label, confirmed, color) = match &correction.speaker {
+        match &detail.row_corrections[index].speaker {
             Some(SpeakerOverride::Profile(id)) => {
                 match self.profiles.iter().find(|p| &p.id == id) {
                     Some(profile) => (profile.name.clone(), true, voice_color(id)),
                     None => ("Unknown · profile removed".into(), false, WARNING),
                 }
+            }
+            Some(SpeakerOverride::Unknown) if detail.speaker_profile_removed(index) => {
+                ("Unknown · profile removed".into(), false, WARNING)
             }
             Some(SpeakerOverride::Unknown) => ("Unknown · reviewed".into(), false, WARNING),
             Some(SpeakerOverride::Group(name)) => (format!("Group: {name}"), false, MUTED),
@@ -1930,7 +1946,21 @@ impl Workbench {
                 }
                 _ => ("Unknown speaker".into(), false, WARNING),
             },
-        };
+        }
+    }
+    pub(super) fn transcript_row(
+        &self,
+        detail: &reader::Document,
+        segment: &TranscriptSegment,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        #[cfg(test)]
+        self.rows_built.set(self.rows_built.get() + 1);
+        let correction = &detail.row_corrections[index];
+        let words = detail.text(index).to_owned();
+        let attribution = detail.row_attributions[index].map(|i| &detail.attributions[i]);
+        let (label, confirmed, color) = self.speaker_caption(detail, segment, index);
         let track_kind = segment
             .track_id
             .as_ref()
@@ -2008,10 +2038,7 @@ impl Workbench {
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if this.editing_segment.as_deref() == Some(segment_id.as_str()) {
-                        this.editing_segment = None;
-                        this.edit_blocked = None;
-                        this.reset_reader_rows(false);
-                        cx.notify();
+                        this.close_segment_editor(cx);
                     } else {
                         this.open_segment_editor(&segment_id, &edit_text, window, cx);
                     }
@@ -2092,18 +2119,7 @@ impl Workbench {
                 body = body.child(self.speaker_review_actions(detail, segment, index, cx));
             }
         }
-        if self.edit_blocked.as_deref() == Some(segment.id.as_str())
-            && let Some(draft) = self.draft_elsewhere(&segment.id, cx)
-        {
-            body = body.child(
-                caption(format!(
-                    "You have unsaved text on the segment at {}. Save it, or choose Close there, then try again.",
-                    time_label(draft.start_ms)
-                ))
-                .text_color(rgb(WARNING))
-                .debug_selector(move || format!("edit-blocked-{index}")),
-            );
-        }
+        body = body.children(self.edit_blocked_note(&segment.id, index, cx));
         if editing {
             body = body.child(self.segment_editor(detail, segment, correction, cx));
         }
@@ -2165,6 +2181,37 @@ impl Workbench {
             .child(body)
             .when_some(trailing, |row, actions| row.child(actions))
     }
+    /// Why this segment's editor didn't open, while that is still true.
+    pub(super) fn edit_blocked_note(
+        &self,
+        segment_id: &str,
+        index: usize,
+        cx: &App,
+    ) -> Option<Div> {
+        if self.edit_blocked.as_deref() != Some(segment_id) {
+            return None;
+        }
+        let draft = self.draft_elsewhere(segment_id, cx)?;
+        Some(
+            caption(format!(
+                "You have unsaved text on the segment at {}. Save it, or choose Close there, then try again.",
+                time_label(draft.start_ms)
+            ))
+            .text_color(rgb(WARNING))
+            .debug_selector(move || format!("edit-blocked-{index}")),
+        )
+    }
+
+    /// Explicitly closes the editor, discarding its draft.
+    pub(super) fn close_segment_editor(&mut self, cx: &mut Context<Self>) {
+        let anchor = self.review_anchor();
+        self.editing_segment = None;
+        self.edit_blocked = None;
+        self.reset_reader_rows(false);
+        self.refresh_review_rows(anchor);
+        cx.notify();
+    }
+
     /// The other segment whose unsaved words opening `target` would replace.
     fn draft_elsewhere(&self, target: &str, cx: &App) -> Option<&TranscriptSegment> {
         let editing = self.editing_segment.as_deref().filter(|id| *id != target)?;
@@ -2181,7 +2228,7 @@ impl Workbench {
     /// Opens a segment's editor with its current words. An editor already open
     /// on this segment keeps its draft, and a draft on another segment stays
     /// open until it is saved or closed.
-    fn open_segment_editor(
+    pub(super) fn open_segment_editor(
         &mut self,
         segment_id: &str,
         words: &str,
@@ -2201,7 +2248,10 @@ impl Workbench {
             self.edit_text
                 .update(cx, |input, cx| input.set_value(words, window, cx));
             self.edit_baseline = self.edit_text.read(cx).value().to_string();
+            let anchor = self.review_anchor();
             self.reset_reader_rows(false);
+            // A row queued only for the previous editor leaves.
+            self.refresh_review_rows(anchor);
         }
         self.edit_text.focus_handle(cx).focus(window, cx);
         cx.notify();
@@ -2290,7 +2340,7 @@ impl Workbench {
             })
     }
 
-    fn segment_editor(
+    pub(super) fn segment_editor(
         &self,
         detail: &reader::Document,
         segment: &TranscriptSegment,

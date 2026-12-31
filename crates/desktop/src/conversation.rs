@@ -57,7 +57,11 @@ impl Workbench {
             cx.notify();
         })
         .detach();
-        for list in [&self.reader_list, &self.paragraph_list] {
+        for list in [
+            &self.reader_list,
+            &self.paragraph_list,
+            &self.speaker_review.list,
+        ] {
             let owner = cx.entity().downgrade();
             list.set_scroll_handler(move |_, _, cx| {
                 let _ = owner.update(cx, |this, cx| this.suspend_playback_follow(cx));
@@ -190,6 +194,12 @@ impl Workbench {
         };
         if self.showing_reading() {
             self.reveal_playing_paragraph(index);
+            return;
+        }
+        if self.showing_review() {
+            if let Ok(found) = self.speaker_review.rows.binary_search(&index) {
+                self.show_review_row(found);
+            }
             return;
         }
         let Ok(found) = self.reader_matches.binary_search(&index) else {

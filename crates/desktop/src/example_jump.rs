@@ -173,6 +173,10 @@ impl Workbench {
     }
 
     fn reveal_segment(&mut self, segment: String, cx: &mut Context<Self>) {
+        // A linked line may not be queued for review.
+        if self.showing_review() {
+            self.transcript_mode = reader::TranscriptMode::Segments;
+        }
         let row = if self.showing_reading() {
             self.paragraph_row_for_segment(&segment)
         } else {

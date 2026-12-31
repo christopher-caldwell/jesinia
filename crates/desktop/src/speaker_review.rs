@@ -1,0 +1,598 @@
+//! The Speaker review reading of the Current transcript: a filterable queue of
+//! speech whose speaker still needs a person's decision. It shows the same
+//! segments, corrections, editor and playback as Segments, and saves nothing of
+//! its own.
+use super::*;
+use crate::library::time_label;
+use jesinia_domain::corrections::SpeakerOverride;
+use std::{collections::HashMap, rc::Rc};
+
+const ROW_HEIGHT_HINT: f32 = 128.;
+
+/// Where one segment's speaker stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReviewState {
+    Suggested,
+    Uncertain,
+    Unresolved,
+    /// Named for a person whose profile is gone, so it needs a name again.
+    ProfileRemoved,
+    /// Named for a person who still has a profile.
+    Confirmed,
+    /// A group label a person chose. It names nobody.
+    Grouped,
+    Unknown,
+}
+
+impl ReviewState {
+    fn tag(self) -> (&'static str, u32) {
+        match self {
+            Self::Suggested => ("Suggestion pending", ACCENT),
+            Self::Uncertain => ("Uncertain", WARNING),
+            Self::Unresolved => ("Unconfirmed", MUTED),
+            Self::ProfileRemoved => ("Profile removed", WARNING),
+            Self::Confirmed => ("Confirmed", SUCCESS),
+            Self::Grouped => ("Group label", MUTED),
+            Self::Unknown => ("Marked Unknown", MUTED),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ReviewFilter {
+    #[default]
+    Open,
+    Suggested,
+    Uncertain,
+    Unresolved,
+    Confirmed,
+    Grouped,
+    Unknown,
+}
+
+impl ReviewFilter {
+    const ALL: [(Self, &'static str, &'static str); 7] = [
+        (Self::Open, "review-filter-open", "To review"),
+        (Self::Suggested, "review-filter-suggested", "Suggested"),
+        (Self::Uncertain, "review-filter-uncertain", "Uncertain"),
+        (Self::Unresolved, "review-filter-unresolved", "Unconfirmed"),
+        (Self::Confirmed, "review-filter-confirmed", "Confirmed"),
+        (Self::Grouped, "review-filter-grouped", "Group labels"),
+        (Self::Unknown, "review-filter-unknown", "Unknown"),
+    ];
+
+    fn includes(self, state: ReviewState) -> bool {
+        match self {
+            Self::Open => matches!(
+                state,
+                ReviewState::Suggested
+                    | ReviewState::Uncertain
+                    | ReviewState::Unresolved
+                    | ReviewState::ProfileRemoved
+            ),
+            Self::Suggested => state == ReviewState::Suggested,
+            Self::Uncertain => state == ReviewState::Uncertain,
+            Self::Unresolved => {
+                matches!(state, ReviewState::Unresolved | ReviewState::ProfileRemoved)
+            }
+            Self::Confirmed => state == ReviewState::Confirmed,
+            Self::Grouped => state == ReviewState::Grouped,
+            Self::Unknown => state == ReviewState::Unknown,
+        }
+    }
+}
+
+/// A saved, undecided suggestion covering a segment. Deciding it happens in the
+/// comparison review, which shows everything it covers.
+#[derive(Clone, Debug)]
+pub(super) struct PendingSuggestion {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) segments: usize,
+}
+
+/// The segment at the top of the queue, to find again after it changes.
+pub(super) struct ReviewAnchor {
+    recording: String,
+    segment: String,
+    offset: Pixels,
+}
+
+pub(super) struct SpeakerReview {
+    pub(super) filter: ReviewFilter,
+    /// Only this audio source, when chosen.
+    pub(super) source: Option<String>,
+    /// Indices of the queued segments, in transcript order.
+    pub(super) rows: Rc<Vec<usize>>,
+    pub(super) counts: [usize; 7],
+    suggestions: Rc<HashMap<String, PendingSuggestion>>,
+    pub(super) list: ListState,
+    /// The row "Next" last moved to.
+    current: Option<String>,
+    /// The segment the reader was on when review opened, and the queued segment
+    /// it opened at.
+    pub(super) entry: Option<(String, Option<String>)>,
+}
+
+impl SpeakerReview {
+    pub(super) fn new() -> Self {
+        Self {
+            filter: ReviewFilter::default(),
+            source: None,
+            rows: Default::default(),
+            counts: [0; 7],
+            suggestions: Default::default(),
+            list: ListState::new(0, ListAlignment::Top, px(300.)),
+            current: None,
+            entry: None,
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.filter = ReviewFilter::default();
+        self.source = None;
+        self.rows = Default::default();
+        self.counts = [0; 7];
+        self.suggestions = Default::default();
+        self.list.reset(0);
+        self.current = None;
+        self.entry = None;
+    }
+}
+
+impl Workbench {
+    pub(super) fn showing_review(&self) -> bool {
+        self.transcript_mode == reader::TranscriptMode::Review
+            && self.detail.as_ref().is_some_and(|d| !d.segments.is_empty())
+    }
+
+    pub(super) fn review_state(&self, detail: &reader::Document, index: usize) -> ReviewState {
+        match &detail.row_corrections[index].speaker {
+            Some(SpeakerOverride::Profile(id))
+                if self.profiles.iter().any(|profile| &profile.id == id) =>
+            {
+                ReviewState::Confirmed
+            }
+            Some(SpeakerOverride::Profile(_)) => ReviewState::ProfileRemoved,
+            Some(SpeakerOverride::Group(_)) => ReviewState::Grouped,
+            Some(SpeakerOverride::Unknown) if detail.speaker_profile_removed(index) => {
+                ReviewState::ProfileRemoved
+            }
+            Some(SpeakerOverride::Unknown) => ReviewState::Unknown,
+            None if self
+                .speaker_review
+                .suggestions
+                .contains_key(&detail.segments[index].id) =>
+            {
+                ReviewState::Suggested
+            }
+            None if detail.speaker_uncertain(index) => ReviewState::Uncertain,
+            None => ReviewState::Unresolved,
+        }
+    }
+
+    pub(super) fn review_anchor(&self) -> Option<ReviewAnchor> {
+        let detail = self.detail.as_ref()?;
+        let top = self.speaker_review.list.logical_scroll_top();
+        let segment = detail
+            .segments
+            .get(*self.speaker_review.rows.get(top.item_ix)?)?;
+        Some(ReviewAnchor {
+            recording: detail.recording.id.clone(),
+            segment: segment.id.clone(),
+            offset: top.offset_in_item,
+        })
+    }
+
+    /// Rebuilds the queue from the Current transcript, search, source and saved
+    /// suggestions. With an anchor, the queue stays at that place: on the same
+    /// segment, or on the next one after it.
+    pub(super) fn refresh_review_rows(&mut self, anchor: Option<ReviewAnchor>) {
+        // While saved suggestions are being read again, the last ones stand, so
+        // the queue doesn't empty and lose its place.
+        if let Some(suggestions) = match &self.detail {
+            Some(detail) => self.pending_suggestions(&detail.recording.id),
+            None => Some(Default::default()),
+        } {
+            self.speaker_review.suggestions = Rc::new(suggestions);
+        }
+        let mut rows = vec![];
+        let mut counts = [0; 7];
+        if let Some(detail) = &self.detail {
+            for &index in self.reader_matches.iter() {
+                let segment = &detail.segments[index];
+                // The open editor stays in view, whatever it now matches.
+                let editing = self.editing_segment.as_ref() == Some(&segment.id);
+                let in_source = self
+                    .speaker_review
+                    .source
+                    .as_ref()
+                    .is_none_or(|source| segment.track_id.as_ref() == Some(source));
+                let state = self.review_state(detail, index);
+                if in_source {
+                    for (count, (filter, ..)) in counts.iter_mut().zip(ReviewFilter::ALL) {
+                        *count += usize::from(filter.includes(state));
+                    }
+                }
+                if editing || (in_source && self.speaker_review.filter.includes(state)) {
+                    rows.push(index);
+                }
+            }
+        }
+        self.speaker_review.counts = counts;
+        self.speaker_review.rows = Rc::new(rows);
+        self.reset_review_list(true);
+        let Some((anchor, detail)) = anchor.zip(self.detail.as_ref()) else {
+            return;
+        };
+        if anchor.recording != detail.recording.id {
+            return;
+        }
+        let Some(index) = detail.segments.iter().position(|s| s.id == anchor.segment) else {
+            return;
+        };
+        let rows = &self.speaker_review.rows;
+        let item_ix = rows.partition_point(|row| *row < index);
+        let offset_in_item = if rows.get(item_ix) == Some(&index) {
+            anchor.offset
+        } else {
+            px(0.)
+        };
+        self.speaker_review.list.scroll_to(ListOffset {
+            item_ix,
+            offset_in_item,
+        });
+    }
+
+    /// Invalidate the queue's row measurements.
+    pub(super) fn reset_review_list(&self, from_top: bool) {
+        let review = &self.speaker_review;
+        let offset = review.list.logical_scroll_top();
+        review
+            .list
+            .reset_with_uniform_height(review.rows.len(), px(ROW_HEIGHT_HINT));
+        if let Some(row) = self
+            .editing_segment
+            .as_deref()
+            .and_then(|id| self.review_row(id))
+        {
+            review
+                .list
+                .splice_focusable(row..row + 1, [Some(self.reader_editor_focus.clone())]);
+        }
+        if !from_top {
+            review.list.scroll_to(offset);
+        }
+    }
+
+    pub(super) fn review_row(&self, segment_id: &str) -> Option<usize> {
+        let detail = self.detail.as_ref()?;
+        self.speaker_review.rows.iter().position(|index| {
+            detail
+                .segments
+                .get(*index)
+                .is_some_and(|segment| segment.id == segment_id)
+        })
+    }
+
+    /// Opens the queue at this segment, or the first queued one after it.
+    pub(super) fn show_review_from(&mut self, segment_id: &str) {
+        let Some(index) = self
+            .detail
+            .as_ref()
+            .and_then(|detail| detail.segments.iter().position(|s| s.id == segment_id))
+        else {
+            return;
+        };
+        let item_ix = self.speaker_review.rows.partition_point(|row| *row < index);
+        self.speaker_review.list.scroll_to(ListOffset {
+            item_ix,
+            offset_in_item: px(0.),
+        });
+    }
+
+    fn set_review_filter(
+        &mut self,
+        filter: ReviewFilter,
+        source: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let anchor = self.review_anchor();
+        self.speaker_review.filter = filter;
+        self.speaker_review.source = source;
+        self.speaker_review.current = None;
+        self.refresh_review_rows(anchor);
+        cx.notify();
+    }
+
+    fn review_next(&mut self, segment_id: &str, cx: &mut Context<Self>) {
+        let Some(next) = self.review_row(segment_id).map(|row| row + 1) else {
+            return;
+        };
+        let Some(segment) = self.speaker_review.rows.get(next).and_then(|index| {
+            self.detail
+                .as_ref()?
+                .segments
+                .get(*index)
+                .map(|segment| segment.id.clone())
+        }) else {
+            return;
+        };
+        self.speaker_review.current = Some(segment);
+        self.speaker_review.list.scroll_to(ListOffset {
+            item_ix: next,
+            offset_in_item: px(0.),
+        });
+        self.suspend_playback_follow(cx);
+        cx.notify();
+    }
+
+    pub(super) fn review_content(&self, detail: &reader::Document, cx: &mut Context<Self>) -> Div {
+        let review = &self.speaker_review;
+        let filters = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .px_5()
+            .py_1()
+            .children(ReviewFilter::ALL.into_iter().zip(review.counts).map(
+                |((filter, id, label), count)| {
+                    let source = review.source.clone();
+                    div().debug_selector(move || id.into()).child(
+                        choice(id, format!("{label} {count}"), review.filter == filter).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.set_review_filter(filter, source.clone(), cx)
+                            }),
+                        ),
+                    )
+                },
+            ));
+        let sources: Vec<_> = detail
+            .tracks
+            .iter()
+            .filter(|track| {
+                detail
+                    .segments
+                    .iter()
+                    .any(|segment| segment.track_id.as_ref() == Some(&track.id))
+            })
+            .collect();
+        let source_filters =
+            (sources.len() > 1).then(|| {
+                let choices =
+                    std::iter::once((None, "All sources".to_owned())).chain(sources.iter().map(
+                        |track| (Some(track.id.clone()), detail.source_name(Some(&track.id))),
+                    ));
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .px_5()
+                    .pb_1()
+                    .children(choices.enumerate().map(|(n, (source, label))| {
+                        let filter = review.filter;
+                        let selected = review.source == source;
+                        div()
+                            .debug_selector(move || format!("review-source-{n}"))
+                            .child(choice(("review-source", n), label, selected).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.set_review_filter(filter, source.clone(), cx)
+                                }),
+                            ))
+                    }))
+            });
+        let body = if review.rows.is_empty() {
+            div()
+                .debug_selector(|| "review-empty".into())
+                .px_5()
+                .py_3()
+                .child(caption("No speech matches this filter and search."))
+                .into_any_element()
+        } else {
+            let rows = Rc::clone(&review.rows);
+            let weak = cx.entity().downgrade();
+            let recording = detail.recording.id.clone();
+            list(review.list.clone(), move |i, _, cx| {
+                weak.update(cx, |this, cx| {
+                    let Some(detail) = this.detail.as_ref().filter(|d| d.recording.id == recording)
+                    else {
+                        return div().into_any_element();
+                    };
+                    let Some(&index) = rows.get(i) else {
+                        return div().into_any_element();
+                    };
+                    if detail.segments.get(index).is_none() {
+                        return div().into_any_element();
+                    }
+                    div()
+                        .w_full()
+                        .px_5()
+                        .child(this.review_queue_row(detail, index, i + 1 < rows.len(), cx))
+                        .into_any_element()
+                })
+                .unwrap_or_else(|_| div().into_any_element())
+            })
+            .flex_1()
+            .min_h_0()
+            .pb_5()
+            .into_any_element()
+        };
+        div()
+            .debug_selector(|| "speaker-review".into())
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(filters)
+            .children(source_filters)
+            .child(body)
+    }
+
+    fn review_queue_row(
+        &self,
+        detail: &reader::Document,
+        index: usize,
+        has_next: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let segment = &detail.segments[index];
+        let id = segment.id.clone();
+        let words = detail.text(index).to_owned();
+        let state = self.review_state(detail, index);
+        let (speaker, _, color) = self.speaker_caption(detail, segment, index);
+        let (tag, tag_color) = state.tag();
+        let source = detail.source_name(segment.track_id.as_deref());
+        let time = if detail.timing_confidence(index) == "source_local_only" {
+            "Source only".into()
+        } else {
+            time_label(segment.start_ms)
+        };
+        let decided = matches!(
+            state,
+            ReviewState::Confirmed | ReviewState::Grouped | ReviewState::Unknown
+        );
+        let removed = (state == ReviewState::ProfileRemoved)
+            .then_some("The named profile was removed. Listen and choose a speaker again.");
+        let reason = removed
+            .or_else(|| detail.speaker_notice(index))
+            .or_else(|| {
+                (!decided && segment.evidence["uncertain_speech"] == true)
+                    .then_some("The words here are uncertain. Listen before naming.")
+            });
+        let suggestion = (state == ReviewState::Suggested)
+            .then(|| self.speaker_review.suggestions.get(&id).cloned())
+            .flatten();
+        let editing = self.editing_segment.as_deref() == Some(id.as_str());
+        let identify_id = id.clone();
+        let identify_words = words.clone();
+        let next_id = id.clone();
+        let identify = if editing {
+            "Close"
+        } else if decided {
+            "Correct speaker"
+        } else {
+            "Identify speaker"
+        };
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            // The open editor has its own playback control.
+            .when(!editing, |actions| {
+                actions.child(self.segment_playback_control(
+                    detail,
+                    segment,
+                    format!("review-play-{id}"),
+                    cx,
+                ))
+            })
+            .child(gated(
+                format!("review-identify-{id}"),
+                button(format!("review-identify-{id}"), identify).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        if this.editing_segment.as_deref() == Some(identify_id.as_str()) {
+                            this.close_segment_editor(cx);
+                        } else {
+                            this.open_segment_editor(&identify_id, &identify_words, window, cx);
+                        }
+                    },
+                )),
+                None,
+            ))
+            .when(has_next, |actions| {
+                actions.child(gated(
+                    format!("review-next-{id}"),
+                    quiet(format!("review-next-{id}"), "Next")
+                        .accessibility_label("Go to the next segment in this review")
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.review_next(&next_id, cx)),
+                        ),
+                    None,
+                ))
+            });
+        div()
+            .debug_selector(move || format!("review-row-{index}"))
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .py_3()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .when(
+                self.conversation.active_row == Some(index)
+                    || self.speaker_review.current.as_ref() == Some(&id),
+                |row| row.bg(rgb(PLAYING_TINT)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child({
+                        let selector = format!("review-row-source-{index}-{source}");
+                        caption(format!("{time} · {source}")).debug_selector(move || selector)
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w_full()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(color))
+                            .child(speaker),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(move || format!("review-state-{index}-{state:?}"))
+                            .child(status_tag(tag, tag_color)),
+                    ),
+            )
+            .child(
+                div()
+                    .max_w(px(PROSE_WIDTH))
+                    .text_size(px(14.))
+                    .line_height(px(21.))
+                    .child(
+                        gpui_base::SelectableText::new(format!("review-text-{id}"), words)
+                            .document_order(index as u64),
+                    ),
+            )
+            .children(reason.map(caption))
+            .children(suggestion.map(|suggestion| {
+                let covered = match suggestion.segments {
+                    1 => "1 segment".into(),
+                    count => format!("{count} segments"),
+                };
+                let review_id = suggestion.id.clone();
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(caption(format!(
+                        "Possible match: {}. This suggestion covers {covered}.",
+                        suggestion.name
+                    )))
+                    .child(gated(
+                        format!("review-suggested-{id}"),
+                        button(format!("review-suggested-{id}"), "Review suggestion").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.review_from_transcript(review_id.clone(), cx)
+                            }),
+                        ),
+                        None,
+                    ))
+            }))
+            .child(actions)
+            .children(self.edit_blocked_note(&segment.id, index, cx))
+            .when(editing, |row| {
+                row.child(self.segment_editor(detail, segment, &detail.row_corrections[index], cx))
+            })
+    }
+}

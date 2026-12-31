@@ -588,8 +588,9 @@ fn a_new_revision_of_a_model_does_not_inherit_its_scores() {
     );
 }
 
-/// Synthetic inference: one voice speaking alone for eight seconds.
-struct OneVoice;
+/// Synthetic inference: one voice speaking alone for eight seconds, transcribed
+/// as this many lines.
+struct OneVoice(usize);
 
 #[async_trait::async_trait]
 impl crate::SpeechProcessing for OneVoice {
@@ -605,21 +606,27 @@ impl crate::SpeechProcessing for OneVoice {
             .sha256;
         let offset = track.start_offset_ms.unwrap();
         let transcript = request.model.starts_with("whisper");
+        let spans: &[(i64, i64)] = match self.0 {
+            1 => &[(500, 7500)],
+            _ => &[(500, 3500), (4000, 7500)],
+        };
         Ok(crate::EngineOutput {
-            segments: transcript
-                .then(|| crate::TranscriptSegment {
-                    id: format!("{}-s", run.id),
+            segments: spans
+                .iter()
+                .enumerate()
+                .filter(|_| transcript)
+                .map(|(line, &(start, end))| crate::TranscriptSegment {
+                    id: format!("{}-s{line}", run.id),
                     recording_id: run.recording_id.clone(),
                     run_id: run.id.clone(),
                     track_id: Some(track.id.clone()),
-                    ordinal: 0,
-                    start_ms: Some(offset + 500),
-                    end_ms: Some(offset + 7500),
+                    ordinal: line,
+                    start_ms: Some(offset + start),
+                    end_ms: Some(offset + end),
                     text: "Synthetic words".into(),
                     speaker_claim: None,
-                    evidence: serde_json::json!({"local_start_ms":500,"local_end_ms":7500}),
+                    evidence: serde_json::json!({"local_start_ms":start,"local_end_ms":end}),
                 })
-                .into_iter()
                 .collect(),
             intervals: (!transcript)
                 .then(|| crate::SpeakerInterval {
@@ -654,6 +661,7 @@ enum Expect {
     NoFloor,
     NoEvidence,
     Restart,
+    SpeakerReview,
 }
 
 /// Turns suggestions on, records, lets the meeting process itself, then reads
@@ -741,8 +749,12 @@ fn from_settings_to_suggestion(floor: &'static str, reference_source: &str, expe
         (),
         crate::DesktopCapture {
             bridge,
-            speech: Some(Arc::new(OneVoice)),
-            voices: Some(Arc::new(OneVoice)),
+            speech: Some(Arc::new(OneVoice(if expect == Expect::SpeakerReview {
+                2
+            } else {
+                1
+            }))),
+            voices: Some(Arc::new(OneVoice(1))),
         },
         None,
         false,
@@ -784,7 +796,9 @@ fn from_settings_to_suggestion(floor: &'static str, reference_source: &str, expe
             suggestion.decision.reason.as_str()
         ),
         match expect {
-            Expect::Name | Expect::Restart => (Some("alex"), "meets_single_candidate_floor"),
+            Expect::Name | Expect::Restart | Expect::SpeakerReview => {
+                (Some("alex"), "meets_single_candidate_floor")
+            }
             Expect::NoFloor => (None, "unknown_single_candidate_without_floor"),
             Expect::NoEvidence => (None, "unknown_no_compatible_references"),
         }
@@ -800,6 +814,12 @@ fn from_settings_to_suggestion(floor: &'static str, reference_source: &str, expe
     settled(&cx, &view);
     assert!(shown(&mut visual, "suggestion-summary"));
     assert!(shown(&mut visual, "review-suggestion-0"));
+
+    if expect == Expect::SpeakerReview {
+        speaker_review_round_trip(&cx, &view, &mut visual, &suggestion.id);
+        assert!(detail().corrections.is_empty());
+        return;
+    }
 
     if expect == Expect::Restart {
         use jesinia_application::analysis::{MeetingAnalysis, MeetingAnalysisWrites};
@@ -971,6 +991,56 @@ fn from_settings_to_suggestion(floor: &'static str, reference_source: &str, expe
         &meeting,
         &segment,
     );
+}
+
+/// From a queued row to the full comparison and back, deciding nothing.
+fn speaker_review_round_trip(
+    cx: &TestAppContext,
+    view: &Entity<Workbench>,
+    visual: &mut VisualTestContext,
+    suggestion: &str,
+) {
+    let leak = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
+    let press = |visual: &mut VisualTestContext, button: &'static str| {
+        click(visual, button);
+        settled(cx, view);
+    };
+    press(visual, "speaker-review-view");
+    press(visual, "review-filter-suggested");
+    let ids: Vec<String> = cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.speaker_review.rows.as_slice(), [0, 1]);
+        let detail = view.detail.as_ref().unwrap();
+        detail.segments.iter().map(|s| s.id.clone()).collect()
+    });
+    press(visual, leak(format!("review-identify-{}", ids[1])));
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.edit_text
+                .update(cx, |input, cx| input.set_value("Unsaved draft", window, cx))
+        })
+    });
+
+    press(visual, leak(format!("review-suggested-{}", ids[0])));
+    assert!(shown(visual, "comparison-review"));
+    cx.update(|cx| {
+        let review = view.read(cx).suggestion_review.as_ref().unwrap();
+        assert_eq!(review.suggestion.id, suggestion);
+        assert_eq!(review.eligible_segments.len(), 2);
+    });
+
+    press(visual, "back-to-recording");
+    assert!(shown(visual, "speaker-review"));
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(
+            view.speaker_review.filter,
+            crate::speaker_review::ReviewFilter::Suggested
+        );
+        assert_eq!(view.speaker_review.rows.as_slice(), [0, 1]);
+        assert_eq!(view.editing_segment.as_ref(), Some(&ids[1]));
+        assert_eq!(view.edit_text.read(cx).value().to_string(), "Unsaved draft");
+    });
 }
 
 /// Every decision from an already confirmed result, through the card and the
@@ -1238,4 +1308,9 @@ fn a_reference_from_another_kind_of_source_is_not_compared() {
 #[test]
 fn changed_references_require_a_reviewed_restart() {
     from_settings_to_suggestion("0.9", "microphone", Expect::Restart);
+}
+
+#[test]
+fn speaker_review_opens_the_full_comparison_and_returns_in_place() {
+    from_settings_to_suggestion("0.9", "microphone", Expect::SpeakerReview);
 }

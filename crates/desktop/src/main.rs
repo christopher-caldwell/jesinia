@@ -36,6 +36,7 @@ mod settings_view;
 mod shell;
 mod source_label_history;
 mod source_label_view;
+mod speaker_review;
 mod speaker_view;
 mod startup;
 mod storage;
@@ -308,6 +309,7 @@ struct Workbench {
     reader_list: ListState,
     transcript_mode: reader::TranscriptMode,
     paragraph_list: ListState,
+    speaker_review: speaker_review::SpeakerReview,
     paragraph_matches: std::rc::Rc<Vec<usize>>,
     reader_editor_focus: FocusHandle,
     /// Transcript rows constructed, for virtualization checks.
@@ -750,6 +752,8 @@ impl Workbench {
                             }
                             Update::SuggestionSummary(request, result) => {
                                 this.receive_suggestion_summary(request, result);
+                                let anchor = this.review_anchor();
+                                this.refresh_review_rows(anchor);
                                 cx.notify();
                                 return;
                             }
@@ -1090,6 +1094,7 @@ impl Workbench {
         self.reader_list.reset(0);
         self.paragraph_matches = Default::default();
         self.paragraph_list.reset(0);
+        self.speaker_review.clear();
         self.reset_paragraph_rows(true);
         self.cluster_review = None;
         self.selected_clusters.clear();
@@ -2737,6 +2742,7 @@ fn prepare_desktop(
                             reader_list: ListState::new(0, ListAlignment::Top, px(300.)),
                             transcript_mode: reader::TranscriptMode::Segments,
                             paragraph_list: ListState::new(0, ListAlignment::Top, px(300.)),
+                            speaker_review: speaker_review::SpeakerReview::new(),
                             paragraph_matches: Default::default(),
                             reader_editor_focus,
                             #[cfg(test)]
