@@ -35,6 +35,23 @@ Per-recording file leases serialize controllers across CLI/desktop. An owned Tok
 
 After-Stop intent is saved in the existing capture/finalization sidecar before capture. Final ASR completion can remain durable while analysis needs attention. `meetings finalize` and native resume continue requested analysis; pending-meeting inspection includes this state. Storage cleanup protects unfinished analysis, including the gap after ASR completion before the first analysis checkpoint. No automatic cleanup or new retention permission is introduced.
 
+## Pinned recognition for new meeting plans
+
+`RecordMeetingInput.recognition` accepts an optional `RecognitionConfig`. It is off when absent. No CLI command, desktop control or preference sets it, so shipped entry points keep it off. It requires `analyze_speakers`.
+
+```json
+{"version":1,"embedding":{"id":"MODEL","revision":"REVISION"},"scoring":"mean",
+ "policy":{"minimum_score":SCORE,"minimum_margin":MARGIN,"minimum_examples":COUNT}}
+```
+
+There are no default values. `scoring` must be the model's existing method: `strongest_independent` with at least two references for ReDimNet2 B2, `mean` with at least one otherwise. The model must be installed, verified, at the stated revision and supply voice embeddings. Invalid settings are refused before capture.
+
+The configuration is saved as `speaker_analysis.recognition` in the finalization plan and capture sidecar, then as `recognition` in the analysis receipt. Resume and recovery use that copy regardless of later model selections. A plan that opted in runs its comparisons when its analysis runs, including after Stop. Results are suggestions or Unknown and never enroll a voice.
+
+Version 1 compares only verified references of the same capture domain and embedding space, excludes the recording under analysis and counts one reference per person per recording. For `mean`, that is the longest compatible clip. The reference set is not snapshotted: comparison uses the references verified at that time, and saved suggestions are reused unchanged.
+
+Without recognition, saved plans have the same shape as before. A build that predates this field ignores it: it would finalize such a plan without comparisons, or resume an existing analysis receipt under the older reference rules.
+
 ## Verification and limits
 
 Twelve new tests exercise actual SQLite, external SQL, filesystem identity and ownership with deterministic inference. They cover anonymous defaults, compatible synthetic identities, Unknown, explicit policy conflict, partial-source publication, manual job retry/correlation, resume, orphan recovery, caller abort, typed cancellation, source/model changes, archived recipes/corrections and automatic after-Stop failures. An additional CLI contract test verifies read-only behavior, complete thresholds and opt-in preference dependencies. These tests do not prove acoustic quality or actual capture.

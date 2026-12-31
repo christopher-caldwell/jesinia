@@ -9,7 +9,10 @@ use jesinia_application::{
     speakers::*, *,
 };
 use jesinia_database::*;
-use jesinia_domain::{recognition::MatchPolicy, *};
+use jesinia_domain::{
+    recognition::{MatchPolicy, ReferenceScoring},
+    *,
+};
 use jesinia_infrastructure::{
     audio::LocalAudioIdentity, jobs::FileProcessingOwnership, native::NativeBridge,
 };
@@ -26,6 +29,7 @@ struct Models {
     revision: Mutex<String>,
     wrong: AtomicBool,
     meeting_asr: Mutex<Option<String>>,
+    embedding: Mutex<Option<String>>,
     residency: Mutex<DictationResidency>,
 }
 #[async_trait]
@@ -34,7 +38,12 @@ impl LocalModels for Models {
         Ok(ModelSelection {
             asr: "asr".into(),
             diarization: "diari".into(),
-            embedding: "embed".into(),
+            embedding: self
+                .embedding
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "embed".into()),
             meeting_asr: self.meeting_asr.lock().unwrap().clone(),
             dictation_residency: *self.residency.lock().unwrap(),
         })
@@ -79,6 +88,7 @@ struct Engine {
     calls: Mutex<Vec<(String, String)>>,
     fail: Mutex<Option<String>>,
     embeddings: AtomicUsize,
+    embedded_with: Mutex<Vec<String>>,
     yielding_embeddings: AtomicUsize,
     priorities: Mutex<Vec<ModelPriority>>,
     meetings: Mutex<Vec<bool>>,
@@ -178,6 +188,10 @@ impl VoiceEmbeddings for Engine {
         self.yielding_embeddings
             .fetch_add(request.yields_to_dictation.into(), Ordering::SeqCst);
         self.embeddings.fetch_add(1, Ordering::SeqCst);
+        self.embedded_with
+            .lock()
+            .unwrap()
+            .push(request.model.clone());
         Ok(EmbeddingOutput {
             model: "fixture-space".into(),
             revision: "1".into(),
@@ -263,6 +277,7 @@ impl Fixture {
             revision: Mutex::new("1".into()),
             wrong: AtomicBool::new(false),
             meeting_asr: Mutex::new(None),
+            embedding: Mutex::new(None),
             residency: Default::default(),
         });
         let engine = Arc::new(Engine::default());
@@ -374,6 +389,7 @@ fn native_meeting_input(microphone: bool, analysis: bool) -> RecordMeetingInput 
         },
         transcribe_after_stop: true,
         analyze_speakers: analysis,
+        recognition: None,
     }
 }
 
@@ -926,6 +942,7 @@ async fn after_stop_intent_preflights_and_completes_shared_workflow() {
                 },
                 transcribe_after_stop: true,
                 analyze_speakers: true,
+                recognition: None,
             },
             Arc::new(AtomicBool::new(false)),
         )
@@ -978,6 +995,7 @@ async fn after_stop_analysis_failure_can_resume_through_finalization() {
                 },
                 transcribe_after_stop: true,
                 analyze_speakers: true,
+                recognition: None,
             },
             Arc::new(AtomicBool::new(false)),
         )
@@ -1075,7 +1093,8 @@ async fn wrong_model_role_refuses_capture_and_pending_analysis_protects_processi
                         release: None,
                     },
                     transcribe_after_stop: true,
-                    analyze_speakers: true
+                    analyze_speakers: true,
+                    recognition: None,
                 },
                 Arc::new(AtomicBool::new(false))
             )
@@ -1103,7 +1122,8 @@ async fn wrong_model_role_refuses_capture_and_pending_analysis_protects_processi
                         release: None,
                     },
                     transcribe_after_stop: true,
-                    analyze_speakers: true
+                    analyze_speakers: true,
+                    recognition: None,
                 },
                 Arc::new(AtomicBool::new(false))
             )
@@ -1983,4 +2003,307 @@ async fn notes_follow_effective_current_after_staging_decisions_attribution_and_
         requests[1]["transcript"][0]["speaker"],
         "Unidentified speaker 1"
     );
+}
+
+fn recognition() -> RecognitionConfig {
+    RecognitionConfig {
+        version: 1,
+        embedding: AnalysisModel {
+            id: "embed".into(),
+            revision: "1".into(),
+        },
+        scoring: ReferenceScoring::Mean,
+        policy: MatchPolicy {
+            minimum_score: 0.8,
+            minimum_margin: 0.1,
+            minimum_examples: 2,
+        },
+    }
+}
+fn recognition_input(microphone: bool) -> RecordMeetingInput {
+    RecordMeetingInput {
+        recognition: Some(recognition()),
+        ..native_meeting_input(microphone, true)
+    }
+}
+impl Fixture {
+    /// Two separate verified clips of one synthetic person in one recording.
+    async fn enroll_references(&self, recording: &str) {
+        if self.store.detail(recording).await.unwrap().is_none() {
+            let mut other = self.bundle.clone();
+            other.recording.id = recording.into();
+            other.recording.source_key = format!("fixture:{recording}");
+            for track in &mut other.tracks {
+                track.id = format!("{recording}-{}", track.id);
+                track.recording_id = recording.into();
+            }
+            other.segments.clear();
+            self.store.import(&other).await.unwrap();
+        }
+        if self.store.profiles().await.unwrap().is_empty() {
+            self.store
+                .create_profile(&SpeakerProfile {
+                    id: "fixture-person".into(),
+                    name: "Fixture person".into(),
+                    created_at: now(),
+                })
+                .await
+                .unwrap();
+        }
+        let detail = self.store.detail(recording).await.unwrap().unwrap();
+        for n in 0..2 {
+            self.store
+                .enroll(&VoiceExample {
+                    id: format!("{recording}-{n}"),
+                    profile_id: "fixture-person".into(),
+                    recording_id: recording.into(),
+                    track_id: detail.tracks[0].id.clone(),
+                    start_ms: n * 4000,
+                    end_ms: n * 4000 + 4000,
+                    model: "fixture-space".into(),
+                    revision: "1".into(),
+                    capture_domain: "system".into(),
+                    vector: vec![1., 0.],
+                    verified_at: now(),
+                })
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn pinned_recognition_resumes_unchanged_and_counts_independent_recordings() {
+    for (references, expected) in [(&["r2"][..], None), (&["r2", "r3"], Some("fixture-person"))] {
+        let f = Fixture::new(false, false).await;
+        for recording in references {
+            f.enroll_references(recording).await;
+        }
+        *f.engine.fail.lock().unwrap() = Some("system:diari".into());
+        let service = f.meeting();
+        service
+            .record(recognition_input(false), Arc::new(AtomicBool::new(true)))
+            .await
+            .unwrap_err();
+        let plan = service.pending().await.unwrap().pop().unwrap();
+        let recipe = plan.speaker_analysis.clone().unwrap();
+        assert_eq!(recipe.recognition, Some(recognition()));
+        assert_eq!(recipe.embedding, None);
+
+        // Verified references from the recording under analysis never count.
+        f.enroll_references("r").await;
+        *f.models.embedding.lock().unwrap() = Some("other-embedding".into());
+        f.choose_meeting_model(Some("asr-later"));
+        *f.engine.fail.lock().unwrap() = None;
+        let done = f
+            .meeting()
+            .finalize(FinalizeMeetingInput {
+                id: "r".into(),
+                model: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(done.speaker_analysis, Some(recipe));
+        let analysis = f.analysis.show("r").await.unwrap().unwrap();
+        assert_eq!(analysis.recognition, Some(recognition()));
+        assert_eq!(analysis.embedding, Some(recognition().embedding));
+        assert_eq!(analysis.matching_policy, Some(recognition().policy));
+        assert_eq!(*f.engine.embedded_with.lock().unwrap(), ["embed"]);
+        let suggestions = f.store.suggestions(Some("r")).await.unwrap();
+        let decision = &suggestions[0].decision;
+        assert_eq!(decision.suggested_profile.as_deref(), expected);
+        assert_eq!(decision.reference_scoring, ReferenceScoring::Mean);
+        assert_eq!(decision.candidates[0].examples, references.len());
+
+        // A manual resume keeps the saved choice without repeating comparison.
+        assert_eq!(
+            f.analysis.analyze(f.input()).await.unwrap().recognition,
+            Some(recognition())
+        );
+        assert_eq!(f.engine.embeddings.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn capture_recovery_keeps_pinned_recognition() {
+    let f = Fixture::new(false, false).await;
+    let pool = open_existing(&f.tmp.path().join("db")).await.unwrap();
+    sqlx::query("CREATE TRIGGER reject_track BEFORE INSERT ON tracks BEGIN SELECT RAISE(ABORT, 'injected track import failure'); END")
+        .execute(&pool).await.unwrap();
+    let service = f.meeting_with_capture(f.native_capture());
+    service
+        .capture_and_save(recognition_input(false), Arc::new(AtomicBool::new(true)))
+        .await
+        .unwrap_err();
+    let directory = std::fs::read_dir(f.tmp.path().join("captures"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let session: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(directory.join("session.json")).unwrap()).unwrap();
+    assert_eq!(
+        session["final_transcription"]["speaker_analysis"]["recognition"],
+        json!(recognition())
+    );
+    sqlx::query("DROP TRIGGER reject_track")
+        .execute(&pool)
+        .await
+        .unwrap();
+    *f.models.embedding.lock().unwrap() = Some("other-embedding".into());
+    CaptureRecoveryService::new(
+        Arc::new(NativeBridge::new("unused".into(), f.tmp.path().into())),
+        f.store.clone(),
+        f.store.clone(),
+        f.store.clone(),
+    )
+    .recover_directory(&directory)
+    .await
+    .unwrap();
+    let plan = service.pending().await.unwrap().pop().unwrap();
+    assert_eq!(
+        json!(plan.speaker_analysis),
+        session["final_transcription"]["speaker_analysis"]
+    );
+    service
+        .finalize(FinalizeMeetingInput {
+            id: plan.recording_id.clone(),
+            model: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(*f.engine.embedded_with.lock().unwrap(), ["embed"]);
+    let analysis = f.analysis.show(&plan.recording_id).await.unwrap().unwrap();
+    assert_eq!(analysis.recognition, Some(recognition()));
+}
+
+#[tokio::test]
+async fn malformed_recognition_is_refused_before_capture_and_on_resume() {
+    let f = Fixture::new(false, false).await;
+    let service = f.meeting_with_capture(f.native_capture());
+    type Change = fn(&mut RecognitionConfig);
+    let changes: [Change; 11] = [
+        |c| c.version = 2,
+        |c| c.embedding.id = " ".into(),
+        |c| c.embedding.revision = String::new(),
+        |c| c.embedding.revision = "2".into(),
+        |c| c.embedding.id = "diari".into(),
+        |c| c.scoring = ReferenceScoring::StrongestIndependent,
+        |c| c.policy.minimum_score = f64::NAN,
+        |c| c.policy.minimum_score = 1.5,
+        |c| c.policy.minimum_margin = -0.1,
+        |c| c.policy.minimum_examples = 0,
+        // This model's existing minimum is two independent recordings.
+        |c| {
+            c.embedding.id = REDIMNET2_B2.into();
+            c.scoring = ReferenceScoring::StrongestIndependent;
+            c.policy.minimum_examples = 1;
+        },
+    ];
+    for change in changes {
+        let mut config = recognition();
+        change(&mut config);
+        let mut input = recognition_input(false);
+        input.recognition = Some(config.clone());
+        assert!(
+            service
+                .capture_and_save(input, Arc::new(AtomicBool::new(true)))
+                .await
+                .is_err(),
+            "{config:?}"
+        );
+    }
+    let mut input = recognition_input(false);
+    input.analyze_speakers = false;
+    assert_eq!(
+        service
+            .capture_and_save(input, Arc::new(AtomicBool::new(true)))
+            .await
+            .unwrap_err()
+            .kind(),
+        "invalid_input"
+    );
+    assert!(!f.tmp.path().join("captures").exists());
+    assert!(f.store.list(None).await.unwrap().is_empty());
+
+    for (field, value) in [("unexpected", json!(true)), ("scoring", json!("median"))] {
+        let mut saved = json!(recognition());
+        saved[field] = value;
+        assert!(serde_json::from_value::<RecognitionConfig>(saved).is_err());
+    }
+    let mut incomplete = json!(recognition());
+    incomplete.as_object_mut().unwrap().remove("policy");
+    assert!(serde_json::from_value::<RecognitionConfig>(incomplete).is_err());
+
+    service
+        .capture_and_save(recognition_input(false), Arc::new(AtomicBool::new(true)))
+        .await
+        .unwrap();
+    let plan = service.pending().await.unwrap().pop().unwrap();
+    let mut invalid = plan.clone();
+    invalid
+        .speaker_analysis
+        .as_mut()
+        .unwrap()
+        .recognition
+        .as_mut()
+        .unwrap()
+        .version = 2;
+    assert!(
+        f.store
+            .replace_finalization(&plan.recording_id, Some(&plan), &invalid)
+            .await
+            .is_err()
+    );
+    let pool = open_existing(&f.tmp.path().join("db")).await.unwrap();
+    sqlx::query("UPDATE recordings SET metadata=json_set(metadata, '$.meeting_finalization.speaker_analysis.recognition.version', 2)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let error = service
+        .finalize(FinalizeMeetingInput {
+            id: plan.recording_id,
+            model: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), "invalid_input");
+    assert!(f.engine.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn plans_without_recognition_keep_their_saved_shape_and_stay_off() {
+    let model = |id: &str| json!({"id":id,"revision":"1"});
+    let legacy = json!({"asr":model("asr"),"diarization":model("diari"),"embedding":null});
+    let recipe: AnalysisRecipe = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(recipe.recognition, None);
+    assert_eq!(json!(recipe), legacy);
+
+    let f = Fixture::new(false, false).await;
+    f.enroll_references("r2").await;
+    let service = f.meeting();
+    let input = RecordMeetingInput {
+        recognition: None,
+        ..native_meeting_input(false, true)
+    };
+    let done = service
+        .record(input, Arc::new(AtomicBool::new(true)))
+        .await
+        .unwrap()
+        .finalization
+        .unwrap();
+    assert!(
+        !json!(done)["speaker_analysis"]
+            .as_object()
+            .unwrap()
+            .contains_key("recognition")
+    );
+    let saved = json!(f.analysis.show("r").await.unwrap().unwrap());
+    assert!(!saved.as_object().unwrap().contains_key("recognition"));
+    let reread: MeetingAnalysis = serde_json::from_value(saved.clone()).unwrap();
+    reread.validate().unwrap();
+    assert_eq!(json!(reread), saved);
+    assert_eq!(f.engine.embeddings.load(Ordering::SeqCst), 0);
+    assert!(f.store.suggestions(Some("r")).await.unwrap().is_empty());
 }

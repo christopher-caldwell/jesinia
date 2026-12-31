@@ -7,20 +7,90 @@ use crate::{
         CheckpointAsr, CheckpointWorkflow, ProcessingError, ProcessingService, PublicationGroup,
         RunProcessingInput,
     },
-    speakers::{EnrollmentCandidate, SpeakerService, SuggestSpeakerInput},
+    speakers::{EnrollmentCandidate, REDIMNET2_B2, SpeakerService, SuggestSpeakerInput},
 };
-use jesinia_domain::recognition::MatchPolicy;
+use jesinia_domain::recognition::{MatchPolicy, ReferenceScoring};
 use std::collections::BTreeMap;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AnalysisModel {
     pub id: String,
     pub revision: String,
 }
+/// Explicit opt-in identity comparison for one new meeting plan. Absent means off.
+///
+/// Version 1 compares only verified references from the same capture domain and
+/// the same embedding space, never from the recording under analysis, and counts
+/// one reference per person per recording.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RecognitionConfig {
+    pub version: u32,
+    pub embedding: AnalysisModel,
+    pub scoring: ReferenceScoring,
+    pub policy: MatchPolicy,
+}
+impl RecognitionConfig {
+    pub const VERSION: u32 = 1;
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.version != Self::VERSION {
+            return Err(ValidationError(format!(
+                "unsupported recognition configuration version {}",
+                self.version
+            )));
+        }
+        if self.embedding.id.trim().is_empty() || self.embedding.revision.trim().is_empty() {
+            return Err(ValidationError(
+                "recognition requires a pinned embedding model and revision".into(),
+            ));
+        }
+        // Each model keeps its existing scoring method and evidence minimum.
+        let (scoring, minimum_examples) = if self.embedding.id == REDIMNET2_B2 {
+            (ReferenceScoring::StrongestIndependent, 2)
+        } else {
+            (ReferenceScoring::Mean, 1)
+        };
+        if self.scoring != scoring {
+            return Err(ValidationError(format!(
+                "recognition scoring does not match embedding model {}",
+                self.embedding.id
+            )));
+        }
+        self.policy.validate()?;
+        if self.policy.minimum_examples < minimum_examples {
+            return Err(ValidationError(format!(
+                "embedding model {} requires at least {minimum_examples} independent references",
+                self.embedding.id
+            )));
+        }
+        Ok(())
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AnalysisRecipe {
     pub asr: AnalysisModel,
     pub diarization: AnalysisModel,
     pub embedding: Option<AnalysisModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recognition: Option<RecognitionConfig>,
+}
+impl AnalysisRecipe {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if let Some(recognition) = &self.recognition {
+            recognition.validate()?;
+            if self.embedding.is_some() {
+                return Err(ValidationError(
+                    "recognition pins its own embedding model".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+    fn pinned_embedding(&self) -> Option<&AnalysisModel> {
+        self.recognition
+            .as_ref()
+            .map(|r| &r.embedding)
+            .or(self.embedding.as_ref())
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalysisSource {
@@ -40,6 +110,9 @@ pub struct MeetingAnalysis {
     pub diarization: AnalysisModel,
     pub embedding: Option<AnalysisModel>,
     pub matching_policy: Option<MatchPolicy>,
+    /// Present only for a plan that opted in; `embedding` and `matching_policy` mirror it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recognition: Option<RecognitionConfig>,
     pub sources: Vec<AnalysisSource>,
     pub publication_group: PublicationGroup,
     pub candidates: Vec<EnrollmentCandidate>,
@@ -66,6 +139,16 @@ impl MeetingAnalysis {
             if self.embedding.is_none() {
                 return Err(ValidationError(
                     "matching requires a pinned embedding model".into(),
+                ));
+            }
+        }
+        if let Some(recognition) = &self.recognition {
+            recognition.validate()?;
+            if self.embedding.as_ref() != Some(&recognition.embedding)
+                || self.matching_policy.as_ref() != Some(&recognition.policy)
+            {
+                return Err(ValidationError(
+                    "analysis differs from its pinned recognition configuration".into(),
                 ));
             }
         }
@@ -170,12 +253,24 @@ impl MeetingAnalysisService {
     ) -> Result<MeetingAnalysis, AnalyzeMeetingError> {
         self.analyze_pinned(input, None).await
     }
-    pub(crate) async fn prepare_recipe(&self) -> Result<AnalysisRecipe, AnalyzeMeetingError> {
+    pub(crate) async fn prepare_recipe(
+        &self,
+        recognition: Option<RecognitionConfig>,
+    ) -> Result<AnalysisRecipe, AnalyzeMeetingError> {
+        if let Some(config) = &recognition {
+            config.validate()?;
+            if self.pin(&config.embedding.id, "embedding").await? != config.embedding {
+                return Err(AnalyzeMeetingError::Conflict(
+                    "embedding model differs from the recognition configuration".into(),
+                ));
+            }
+        }
         let selected = self.models.selection().await?;
         Ok(AnalysisRecipe {
             asr: self.pin(selected.meeting_asr_id(), "asr").await?,
             diarization: self.pin(&selected.diarization, "diarization").await?,
             embedding: None,
+            recognition,
         })
     }
     pub(crate) async fn analyze_pinned(
@@ -260,7 +355,8 @@ impl MeetingAnalysisService {
             if recipe.as_ref().is_some_and(|r| {
                 r.asr != plan.asr
                     || r.diarization != plan.diarization
-                    || r.embedding != plan.embedding
+                    || r.pinned_embedding() != plan.embedding.as_ref()
+                    || r.recognition != plan.recognition
             }) {
                 return Err(AnalyzeMeetingError::Conflict("saved analysis differs from the after-stop recipe; inspect it before continuing".into()));
             }
@@ -279,13 +375,21 @@ impl MeetingAnalysisService {
                     } else {
                         None
                     },
+                    recognition: None,
                 }
             };
+            recipe.validate()?;
+            let embedding = recipe.pinned_embedding().cloned();
             let AnalysisRecipe {
                 asr,
                 diarization,
-                embedding,
+                recognition,
+                ..
             } = recipe;
+            let matching_policy = recognition
+                .as_ref()
+                .map(|r| r.policy.clone())
+                .or(input.matching_policy);
             let finalization = &d.recording.metadata["meeting_finalization"];
             let mut sources = vec![];
             for track in d.tracks.iter().filter(|t| t.kind != TrackKind::Playback) {
@@ -367,7 +471,8 @@ impl MeetingAnalysisService {
                 asr,
                 diarization,
                 embedding,
-                matching_policy: input.matching_policy,
+                matching_policy,
+                recognition,
                 sources,
                 publication_group,
                 candidates: vec![],
@@ -642,6 +747,7 @@ impl MeetingAnalysisService {
                             policy: policy.clone(),
                         },
                         &model,
+                        plan.recognition.as_ref().map(|r| r.scoring),
                         &id,
                     )
                     .await

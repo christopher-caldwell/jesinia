@@ -8,7 +8,8 @@ mod suggestion_decision;
 pub use suggestion_decision::{ReviewedCorrectionStore, SuggestionDecisionStore};
 
 use jesinia_domain::recognition::{
-    IdentityDecision, MatchPolicy, ReferenceScoring, suggest_with_scoring,
+    IdentityDecision, MatchPolicy, ReferenceScoring, one_reference_per_recording,
+    suggest_with_scoring,
 };
 pub const REDIMNET2_B2: &str = "redimnet2-b2";
 operation_error!(ListSpeakersError,sources{Persistence:PersistenceError=>"persistence"},values{});
@@ -197,12 +198,13 @@ impl SpeakerService {
         &self,
         input: SuggestSpeakerInput,
     ) -> Result<SpeakerSuggestion, SuggestSpeakerError> {
-        self.suggest_inner(input, None, None).await
+        self.suggest_inner(input, None, None, None).await
     }
     pub(crate) async fn suggest_for_analysis(
         &self,
         input: SuggestSpeakerInput,
         model: &crate::analysis::AnalysisModel,
+        pinned: Option<ReferenceScoring>,
         id: &str,
     ) -> Result<SpeakerSuggestion, SuggestSpeakerError> {
         if let Some(existing) = self.queries.suggestion(id).await? {
@@ -211,7 +213,8 @@ impl SpeakerService {
                 && existing.start_ms == input.start_ms
                 && existing.end_ms == input.end_ms
                 && existing.source_model.as_ref() == Some(model)
-                && json!(existing.policy) == json!(input.policy)
+                && existing.policy == input.policy
+                && pinned.is_none_or(|scoring| existing.decision.reference_scoring == scoring)
             {
                 return Ok(existing);
             }
@@ -223,12 +226,14 @@ impl SpeakerService {
         if self.models.readiness(&model.id).await?.revision != model.revision {
             return Err(ValidationError("analysis embedding model revision changed".into()).into());
         }
-        self.suggest_inner(input, Some(model), Some(id)).await
+        self.suggest_inner(input, Some(model), pinned, Some(id))
+            .await
     }
     async fn suggest_inner(
         &self,
         input: SuggestSpeakerInput,
         model: Option<&crate::analysis::AnalysisModel>,
+        pinned: Option<ReferenceScoring>,
         id: Option<&str>,
     ) -> Result<SpeakerSuggestion, SuggestSpeakerError> {
         let recording_id = input.recording_id.as_str();
@@ -267,17 +272,24 @@ impl SpeakerService {
             })
             .await?;
         let mut examples = self.queries.examples(None).await?;
-        let scoring = if e.model == REDIMNET2_B2 {
-            examples.retain(|reference| reference.recording_id != recording_id);
+        let scoring = pinned.unwrap_or(if e.model == REDIMNET2_B2 {
             ReferenceScoring::StrongestIndependent
         } else {
             ReferenceScoring::Mean
-        };
+        });
+        // A pinned plan never compares a recording with itself.
+        if pinned.is_some() || scoring == ReferenceScoring::StrongestIndependent {
+            examples.retain(|reference| reference.recording_id != recording_id);
+        }
+        let domain = format!("{:?}", t.kind).to_lowercase();
+        if pinned == Some(ReferenceScoring::Mean) {
+            examples = one_reference_per_recording(&examples, &e.model, &e.revision, &domain);
+        }
         let decision = suggest_with_scoring(
             &e.vector,
             &e.model,
             &e.revision,
-            &format!("{:?}", t.kind).to_lowercase(),
+            &domain,
             &examples,
             &policy,
             scoring,

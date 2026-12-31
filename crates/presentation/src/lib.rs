@@ -272,6 +272,7 @@ pub fn saved_meeting(
         },
         transcribe_after_stop: preferences.transcribe_meetings_after_stop,
         analyze_speakers: preferences.analyze_meetings_after_stop,
+        recognition: None,
     })
 }
 

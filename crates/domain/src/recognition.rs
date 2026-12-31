@@ -14,7 +14,7 @@ pub fn cosine(a: &[f32], b: &[f32]) -> Option<f64> {
         Some((dot / (an * bn).sqrt()).clamp(-1., 1.))
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MatchPolicy {
     pub minimum_score: f64,
     pub minimum_margin: f64,
@@ -59,6 +59,46 @@ pub struct IdentityDecision {
     #[serde(default, skip_serializing_if = "ReferenceScoring::is_mean")]
     pub reference_scoring: ReferenceScoring,
 }
+/// Compatible verified references, longest first.
+fn eligible_references<'a>(
+    examples: &'a [VoiceExample],
+    model: &str,
+    revision: &str,
+    capture_domain: &str,
+) -> Vec<&'a VoiceExample> {
+    let mut eligible: Vec<_> = examples
+        .iter()
+        .filter(|e| {
+            e.model == model
+                && e.revision == revision
+                && e.capture_domain == capture_domain
+                && !e.verified_at.is_empty()
+                && e.start_ms >= 0
+                && e.end_ms - e.start_ms >= 3000
+        })
+        .collect();
+    eligible.sort_by(|a, b| {
+        (b.end_ms - b.start_ms)
+            .cmp(&(a.end_ms - a.start_ms))
+            .then(a.id.cmp(&b.id))
+    });
+    eligible
+}
+/// Keeps the longest compatible reference for each person and recording, so a
+/// mean over the result counts only independent recordings.
+pub fn one_reference_per_recording(
+    examples: &[VoiceExample],
+    model: &str,
+    revision: &str,
+    capture_domain: &str,
+) -> Vec<VoiceExample> {
+    let mut seen = std::collections::BTreeSet::new();
+    eligible_references(examples, model, revision, capture_domain)
+        .into_iter()
+        .filter(|e| seen.insert((&e.profile_id, &e.recording_id)))
+        .cloned()
+        .collect()
+}
 /// Suggestions never modify verified examples. Different model versions or capture domains are excluded.
 pub fn suggest(
     vector: &[f32],
@@ -95,22 +135,7 @@ pub fn suggest_with_scoring(
         ));
     }
     let mut grouped = std::collections::BTreeMap::<String, Vec<(&str, f64)>>::new();
-    let mut eligible: Vec<_> = examples
-        .iter()
-        .filter(|e| {
-            e.model == model
-                && e.revision == revision
-                && e.capture_domain == capture_domain
-                && !e.verified_at.is_empty()
-                && e.start_ms >= 0
-                && e.end_ms - e.start_ms >= 3000
-        })
-        .collect();
-    eligible.sort_by(|a, b| {
-        (b.end_ms - b.start_ms)
-            .cmp(&(a.end_ms - a.start_ms))
-            .then(a.id.cmp(&b.id))
-    });
+    let eligible = eligible_references(examples, model, revision, capture_domain);
     let mut admitted: Vec<&VoiceExample> = vec![];
     for e in eligible {
         if admitted.iter().any(|previous| {

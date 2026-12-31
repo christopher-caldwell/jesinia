@@ -1921,6 +1921,7 @@ async fn meeting_capture_saves_a_durable_plan_and_finalization_is_idempotent() {
                 },
                 transcribe_after_stop: true,
                 analyze_speakers: false,
+                recognition: None,
             },
             Arc::new(AtomicBool::new(false)),
         )

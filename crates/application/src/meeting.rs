@@ -57,6 +57,9 @@ impl MeetingFinalization {
         {
             return Err(ValidationError("invalid meeting finalization plan".into()));
         }
+        if let Some(recipe) = &self.speaker_analysis {
+            recipe.validate()?;
+        }
         let unique: std::collections::BTreeSet<_> = self.track_ids.iter().collect();
         if unique.len() != self.track_ids.len()
             || self.track_ids.iter().any(|id| id.trim().is_empty())
@@ -219,6 +222,9 @@ pub struct RecordMeetingInput {
     pub capture: CaptureRecordingInput,
     pub transcribe_after_stop: bool,
     pub analyze_speakers: bool,
+    /// Opt-in identity comparison pinned into this new plan; `None` is off.
+    /// Requires `analyze_speakers`.
+    pub recognition: Option<crate::analysis::RecognitionConfig>,
 }
 #[derive(Debug, Clone)]
 pub struct FinalizeMeetingInput {
@@ -340,7 +346,14 @@ impl MeetingService {
             capture: mut request,
             transcribe_after_stop,
             analyze_speakers,
+            recognition,
         } = input;
+        if recognition.is_some() && !analyze_speakers {
+            return Err(FinalizeMeetingError::Invalid(ValidationError(
+                "recognition requires speaker analysis".into(),
+            ))
+            .into());
+        }
         request
             .validate()
             .map_err(crate::capture::CaptureRecordingError::Invalid)?;
@@ -354,7 +367,7 @@ impl MeetingService {
                     )
                 })?;
                 let recipe = service
-                    .prepare_recipe()
+                    .prepare_recipe(recognition)
                     .await
                     .map_err(|source| SaveMeetingError::AnalysisPreparation(Box::new(source)))?;
                 if recipe.asr.id != plan.model || recipe.asr.revision != plan.model_revision {

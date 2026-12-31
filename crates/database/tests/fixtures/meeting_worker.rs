@@ -115,6 +115,7 @@ fn input(id: &str) -> RecordMeetingInput {
         },
         transcribe_after_stop: true,
         analyze_speakers: false,
+        recognition: None,
     }
 }
 

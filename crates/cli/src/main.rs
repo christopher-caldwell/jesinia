@@ -1877,6 +1877,7 @@ async fn execute(
                     },
                     transcribe_after_stop: transcribe,
                     analyze_speakers,
+                    recognition: None,
                 }
             };
             input.capture.app_fallback_title = app_fallback_title;
