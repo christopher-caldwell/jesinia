@@ -229,6 +229,7 @@ struct Workbench {
     rematch_service: RematchService,
     rematch_history_service: RematchHistoryService,
     rematch_review_service: RematchReviewService,
+    rematch_confirm_service: RematchConfirmService,
     rematch: rematch_view::Rematch,
     models: Arc<ModelService>,
     processing: Arc<ProcessingService>,
@@ -2323,6 +2324,8 @@ fn prepare_desktop(
         recording_work.clone(),
         audio_identity.clone(),
     ));
+    let rematch_confirm_service =
+        RematchConfirmService::new(rematch_review_service.clone(), speakers.as_ref().clone());
     let voice_samples = jesinia_application::voice_review::VoiceSampleService::new(
         store.clone(),
         store.clone(),
@@ -2669,6 +2672,7 @@ fn prepare_desktop(
                             rematch_service,
                             rematch_history_service,
                             rematch_review_service,
+                            rematch_confirm_service,
                             rematch: Default::default(),
                             models,
                             processing,
