@@ -1,5 +1,6 @@
 //! Opting future meetings into speaker name suggestions, in Recording settings.
-//! Nothing here chooses a threshold, a model or a name.
+//! Suggestions are off until the user turns them on. Nothing here chooses a
+//! model or a name.
 use super::*;
 use crate::availability::Blocker;
 use jesinia_application::{
@@ -9,7 +10,14 @@ use jesinia_application::{
     },
     speakers::REDIMNET2_B2,
 };
-use jesinia_domain::recognition::MatchPolicy;
+use jesinia_domain::recognition::{AnalysisModel, MatchPolicy, SuggestionStrictness};
+
+/// How the matching values are chosen in the setup form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    Named(SuggestionStrictness),
+    Custom,
+}
 
 pub(super) struct View {
     service: Arc<MeetingRecognitionSettingsService>,
@@ -20,6 +28,8 @@ pub(super) struct View {
     checking: bool,
     /// Something changed while a check was running.
     recheck: bool,
+    /// Picked in this window. Otherwise the saved values decide.
+    chosen: Option<Choice>,
     score: Entity<InputState>,
     margin: Entity<InputState>,
     recordings: Entity<InputState>,
@@ -46,6 +56,7 @@ impl View {
             error: None,
             checking: false,
             recheck: false,
+            chosen: None,
             score: input("-1 to 1"),
             margin: input("0 to 2"),
             recordings: input("Count"),
@@ -109,7 +120,124 @@ fn chosen_values(
     ))
 }
 
+/// Name and consequence, in plain words.
+fn describe(choice: Choice) -> (&'static str, &'static str, &'static str) {
+    match choice {
+        Choice::Named(SuggestionStrictness::Cautious) => (
+            "recognition-strictness-cautious",
+            "Cautious",
+            "Suggests a name only for a close match. Expect fewer suggestions and more speakers left unnamed. It can still be wrong.",
+        ),
+        Choice::Named(SuggestionStrictness::Balanced) => (
+            "recognition-strictness-balanced",
+            "Balanced",
+            "Suggests names more often than Cautious, with more risk of a wrong name.",
+        ),
+        Choice::Named(SuggestionStrictness::Frequent) => (
+            "recognition-strictness-frequent",
+            "More suggestions",
+            "Suggests names most often. Expect more wrong names, including for people you haven’t verified.",
+        ),
+        Choice::Custom => (
+            "recognition-strictness-custom",
+            "Custom",
+            "Set the matching numbers yourself.",
+        ),
+    }
+}
+
+fn values_text(policy: &MatchPolicy, single: Option<f64>) -> String {
+    let single = single.map_or_else(|| "none".into(), |score| score.to_string());
+    format!(
+        "Minimum similarity {} · minimum separation {} · recordings per person {} · one-person minimum {single}",
+        policy.minimum_score, policy.minimum_margin, policy.minimum_examples
+    )
+}
+
 impl Workbench {
+    /// Saved custom values, only for the very model they were chosen for.
+    fn custom_recognition_for(&self, model: &AnalysisModel) -> Option<&RecognitionConfig> {
+        self.audio_preferences
+            .custom_recognition
+            .as_ref()
+            .filter(|saved| saved.embedding == *model)
+    }
+
+    fn recognition_choice(&self, model: &AnalysisModel) -> Choice {
+        if let Some(chosen) = self.recognition.chosen {
+            return chosen;
+        }
+        let last = self
+            .audio_preferences
+            .last_recognition
+            .as_ref()
+            .filter(|saved| saved.embedding == *model);
+        let named = match last {
+            Some(saved) => SuggestionStrictness::of(saved),
+            None => Some(SuggestionStrictness::default()),
+        };
+        named
+            .filter(|choice| choice.rules(&model.id).is_some())
+            .map_or(Choice::Custom, Choice::Named)
+    }
+
+    /// Puts saved custom values in fields the user hasn't typed in.
+    pub(super) fn restore_recognition_fields(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(saved) = self.audio_preferences.custom_recognition.clone() else {
+            return;
+        };
+        self.fill_recognition_fields(&saved, window, cx);
+    }
+
+    fn fill_recognition_fields(
+        &mut self,
+        saved: &RecognitionConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fields = [
+            &self.recognition.score,
+            &self.recognition.margin,
+            &self.recognition.recordings,
+            &self.recognition.floor,
+        ];
+        if fields
+            .iter()
+            .any(|field| !field.read(cx).value().is_empty())
+        {
+            return;
+        }
+        let values = [
+            saved.policy.minimum_score.to_string(),
+            saved.policy.minimum_margin.to_string(),
+            saved.policy.minimum_examples.to_string(),
+            saved
+                .single_candidate_minimum_score
+                .map(|score| score.to_string())
+                .unwrap_or_default(),
+        ];
+        for (field, value) in fields.into_iter().zip(values) {
+            field.update(cx, |state, cx| state.set_value(value, window, cx));
+        }
+    }
+
+    fn choose_recognition(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
+        self.recognition.chosen = Some(choice);
+        if choice == Choice::Custom
+            && let Some(model) = self
+                .recognition_status()
+                .map(|status| status.selected.model.clone())
+            && let Some(saved) = self.custom_recognition_for(&model).cloned()
+        {
+            self.fill_recognition_fields(&saved, window, cx);
+        }
+        cx.notify();
+    }
+
     /// The status, only while it describes the preferences on screen.
     fn recognition_status(&self) -> Option<&MeetingRecognitionStatus> {
         self.recognition
@@ -185,17 +313,30 @@ impl Workbench {
 
     fn recognition_values(
         &self,
-        model: &str,
+        model: &AnalysisModel,
         cx: &App,
     ) -> Result<(MatchPolicy, Option<f64>), String> {
+        if let Choice::Named(choice) = self.recognition_choice(model) {
+            return choice
+                .rules(&model.id)
+                .map(|(policy, single)| (policy, Some(single)))
+                .ok_or_else(|| "This voice model has no preset values. Choose Custom.".into());
+        }
         let text = |input: &Entity<InputState>| input.read(cx).value().to_string();
-        chosen_values(
-            model,
-            &text(&self.recognition.score),
-            &text(&self.recognition.margin),
-            &text(&self.recognition.recordings),
-            &text(&self.recognition.floor),
-        )
+        let fields = [
+            text(&self.recognition.score),
+            text(&self.recognition.margin),
+            text(&self.recognition.recordings),
+            text(&self.recognition.floor),
+        ];
+        // Untouched fields stand for the saved values shown above them.
+        if fields.iter().all(|field| field.trim().is_empty())
+            && let Some(saved) = self.custom_recognition_for(model)
+        {
+            return Ok((saved.policy.clone(), saved.single_candidate_minimum_score));
+        }
+        let [score, margin, recordings, floor] = &fields;
+        chosen_values(&model.id, score, margin, recordings, floor)
     }
 
     fn enable_recognition_blocker(&self, cx: &App) -> Option<Blocker> {
@@ -217,7 +358,7 @@ impl Workbench {
         if !status.selected.ready {
             return Some(Blocker::VoiceModelNotReady);
         }
-        self.recognition_values(&status.selected.model.id, cx)
+        self.recognition_values(&status.selected.model, cx)
             .is_err()
             .then_some(Blocker::IncompleteThresholds)
     }
@@ -238,7 +379,7 @@ impl Workbench {
         };
         let shown_model = status.selected.model.clone();
         let Ok((policy, single_candidate_minimum_score)) =
-            self.recognition_values(&shown_model.id, cx)
+            self.recognition_values(&shown_model, cx)
         else {
             return;
         };
@@ -261,9 +402,25 @@ impl Workbench {
         );
     }
 
-    fn disable_recognition(&mut self, cx: &mut Context<Self>) {
+    fn disable_recognition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.recording_settings_blocker().is_some() {
             return;
+        }
+        // The form returns with what was just in use.
+        self.recognition.chosen = None;
+        if let Some(saved) = self.audio_preferences.meeting_recognition.clone()
+            && SuggestionStrictness::of(&saved).is_none()
+        {
+            let fields = [
+                &self.recognition.score,
+                &self.recognition.margin,
+                &self.recognition.recordings,
+                &self.recognition.floor,
+            ];
+            for field in fields {
+                field.update(cx, |state, cx| state.set_value("", window, cx));
+            }
+            self.fill_recognition_fields(&saved, window, cx);
         }
         let service = self.recognition.service.clone();
         let settings = self.audio_settings.clone();
@@ -385,34 +542,34 @@ impl Workbench {
         saved: &RecognitionConfig,
         cx: &mut Context<Self>,
     ) -> Div {
-        let policy = &saved.policy;
-        let single = saved.single_candidate_minimum_score.map_or_else(
-            || "none, so nothing is suggested when only one person has enough recordings".into(),
-            |score| score.to_string(),
-        );
+        let (_, name, consequence) =
+            describe(SuggestionStrictness::of(saved).map_or(Choice::Custom, Choice::Named));
         panel
             .child(supporting(format!(
                 "Voice model: {}",
                 model_label(&saved.embedding.id, &saved.embedding.revision)
             )))
-            .child(supporting(format!(
-                "Minimum similarity {} · minimum separation {} · recordings per person {}",
-                policy.minimum_score, policy.minimum_margin, policy.minimum_examples
+            .child(label(name))
+            .child(supporting(consequence))
+            .child(caption(values_text(
+                &saved.policy,
+                saved.single_candidate_minimum_score,
             )))
-            .child(supporting(format!("One-person minimum: {single}")))
             .when_some(self.saved_recognition_blocker(), |panel, blocker| {
                 panel
                     .child(status_tag(blocker.reason(), WARNING))
                     .child(supporting(blocker.remedy()))
             })
             .child(caption(
-                "To change these values or the voice model, turn suggestions off and on again.",
+                "To change how often names are suggested or the voice model, turn suggestions off and on again. Your values are kept.",
             ))
             .child(
                 gated(
                     "recognition-disable",
                     button("recognition-disable", "Turn off suggestions")
-                        .on_click(cx.listener(|this, _, _, cx| this.disable_recognition(cx))),
+                        .on_click(
+                        cx.listener(|this, _, window, cx| this.disable_recognition(window, cx)),
+                    ),
                     self.recording_settings_blocker(),
                 )
                 .self_start(),
@@ -421,7 +578,7 @@ impl Workbench {
 
     fn recognition_setup(&self, mut panel: Div, cx: &mut Context<Self>) -> Div {
         let status = self.recognition_status();
-        let model = status.map(|status| status.selected.model.id.clone());
+        let model = status.map(|status| status.selected.model.clone());
         if !self.audio_preferences.analyze_meetings_after_stop {
             return panel
                 .child(supporting(
@@ -447,48 +604,36 @@ impl Workbench {
                     );
             }
         }
-        let fewest = if model.as_deref() == Some(REDIMNET2_B2) {
-            "at least 2"
-        } else {
-            "at least 1"
+        panel = panel.child(supporting(
+            "A name can be suggested only for someone whose voice you verified in Speakers, usually in two or more separate recordings. Only clips of 3 seconds or more from the same kind of source (microphone or system audio) count, never from the meeting being analyzed.",
+        ));
+        let Some(model) = model else {
+            return panel.child(self.enable_recognition_button(cx));
         };
-        let stack = self.group_width < px(640.);
-        let row = |title: &'static str, help: &'static str, input: &Entity<InputState>| {
-            setting_row(title, Some(help.into()), field(input).w(px(120.)), stack)
-        };
+        let selected = self.recognition_choice(&model);
+        let choices = SuggestionStrictness::ALL
+            .into_iter()
+            .filter(|choice| choice.rules(&model.id).is_some())
+            .map(Choice::Named)
+            .chain([Choice::Custom]);
         panel = panel
-            .child(supporting(format!(
-                "A voice counts only if you verified it, it lasts 3 seconds or more, it comes from the same kind of source (microphone or system audio) and the same voice model, and it isn’t from the meeting being analyzed. Each recording counts once, and this model needs {fewest} per person."
-            )))
-            .child(label("Matching thresholds (advanced)"))
-            .child(supporting(
-                "Jesinia has no recommended values. Similarity is a model score, not a probability, and no value has been calibrated for your voices.",
-            ))
-            .child(group([
-                row(
-                    "Minimum similarity",
-                    "A lower score is never suggested.",
-                    &self.recognition.score,
-                ),
-                row(
-                    "Minimum separation",
-                    "How far the best person must be ahead of the next one.",
-                    &self.recognition.margin,
-                ),
-                row(
-                    "Recordings per person",
-                    "Separate verified recordings needed before someone can be suggested.",
-                    &self.recognition.recordings,
-                ),
-                row(
-                    "One-person minimum",
-                    "Used when fewer than two people have enough recordings, so there is nobody to be ahead of. Left empty, nobody is suggested then.",
-                    &self.recognition.floor,
-                ),
-            ]));
-        if let Some(model) = &model
-            && let Err(problem) = self.recognition_values(model, cx)
-        {
+            .child(label("How often to suggest names"))
+            .child(div().flex().flex_wrap().gap_2().children(choices.map(|option| {
+                let (id, name, _) = describe(option);
+                choice(id, name, option == selected)
+                    .debug_selector(move || id.into())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.choose_recognition(option, window, cx)
+                    }))
+            })))
+            .child(supporting(describe(selected).2))
+            .child(caption(
+                "Similarity is a model score, not a probability. No setting has been calibrated for your voices, so check every suggestion.",
+            ));
+        if selected == Choice::Custom {
+            panel = self.custom_recognition_fields(panel, &model);
+        }
+        if let Err(problem) = self.recognition_values(&model, cx) {
             panel = panel.child(
                 div()
                     .debug_selector(|| "recognition-problem".into())
@@ -496,6 +641,59 @@ impl Workbench {
             );
         }
         panel.child(self.enable_recognition_button(cx))
+    }
+
+    fn custom_recognition_fields(&self, mut panel: Div, model: &AnalysisModel) -> Div {
+        let stack = self.group_width < px(640.);
+        let row = |title: &'static str, help: &'static str, input: &Entity<InputState>| {
+            setting_row(title, Some(help.into()), field(input).w(px(120.)), stack)
+        };
+        let fewest = if model.id == REDIMNET2_B2 {
+            "at least 2"
+        } else {
+            "at least 1"
+        };
+        if let Some(saved) = self.custom_recognition_for(model) {
+            panel = panel.child(div().debug_selector(|| "recognition-saved".into()).child(
+                supporting(format!(
+                    "Your saved values, used while all four fields are empty: {}",
+                    values_text(&saved.policy, saved.single_candidate_minimum_score)
+                )),
+            ));
+        }
+        // Flat rows inside the settings panel, without a card of their own.
+        panel
+            .child(supporting(format!(
+                "Each recording counts once, and this model needs {fewest} per person."
+            )))
+            .child(
+                hairlines(
+                    div(),
+                    [
+                        row(
+                            "Minimum similarity",
+                            "A lower score is never suggested.",
+                            &self.recognition.score,
+                        ),
+                        row(
+                            "Minimum separation",
+                            "How far the best person must be ahead of the next one.",
+                            &self.recognition.margin,
+                        ),
+                        row(
+                            "Recordings per person",
+                            "Separate verified recordings needed before someone can be suggested.",
+                            &self.recognition.recordings,
+                        ),
+                        row(
+                            "One-person minimum",
+                            "Used when fewer than two people have enough recordings, so there is nobody to be ahead of. Left empty, nobody is suggested then.",
+                            &self.recognition.floor,
+                        ),
+                    ],
+                )
+                .debug_selector(|| "recognition-fields".into()),
+            )
     }
 
     fn enable_recognition_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {

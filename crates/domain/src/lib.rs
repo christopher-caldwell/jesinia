@@ -375,6 +375,13 @@ pub struct AudioPreferences {
     /// Voice recognition opted into for future meetings; absent is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meeting_recognition: Option<recognition::RecognitionConfig>,
+    /// What recognition last used before it was turned off. It only prefills the
+    /// form and never turns recognition on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_recognition: Option<recognition::RecognitionConfig>,
+    /// The last values that were not one of the named choices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_recognition: Option<recognition::RecognitionConfig>,
 }
 fn is_unsaved(revision: &u64) -> bool {
     *revision == 0
@@ -386,8 +393,19 @@ impl AudioPreferences {
         self.transcribe_meetings_after_stop = transcribe;
         self.analyze_meetings_after_stop = analyze;
         if !analyze {
-            self.meeting_recognition = None;
+            self.turn_recognition_off();
         }
+    }
+
+    /// Turns recognition off, keeping its values for a later explicit opt-in.
+    pub fn turn_recognition_off(&mut self) {
+        let Some(config) = self.meeting_recognition.take() else {
+            return;
+        };
+        if recognition::SuggestionStrictness::of(&config).is_none() {
+            self.custom_recognition = Some(config.clone());
+        }
+        self.last_recognition = Some(config);
     }
 
     /// Resolve a meeting input from the devices visible at start. Keep the

@@ -2802,6 +2802,7 @@ fn prepare_desktop(
                             this.subscribe_content_fields(cx);
                             this.subscribe_assistance_model(cx);
                             this.subscribe_recognition_fields(cx);
+                            this.restore_recognition_fields(window, cx);
                             this.watch_suggestion_summary(cx);
                             this.recognition_outdated(cx);
                             // Read-only checks, so the status menu is right

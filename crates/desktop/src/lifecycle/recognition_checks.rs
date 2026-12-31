@@ -14,6 +14,9 @@ use jesinia_application::{
     processing::{EmbeddingOutput, EmbeddingRequest, VoiceEmbeddings},
     speakers::{SpeakerQueries, SpeakerWrites},
 };
+use jesinia_domain::recognition::{
+    AnalysisModel, MatchPolicy, RecognitionConfig, SuggestionStrictness,
+};
 use jesinia_domain::{SpeakerProfile, VoiceExample};
 
 const SPEAKRS: &str = "speakrs-community-1-cpu";
@@ -188,7 +191,11 @@ fn speaker_name_suggestions_are_set_up_recorded_and_turned_off() {
     model_fixture(&root, &runtime, SPEAKRS);
     go(&cx, &view, Area::Library);
     go(&cx, &view, recording);
-    // Nothing is filled in for the user.
+    // Custom values start empty.
+    assert!(!shown(&mut visual, "recognition-fields"));
+    click(&mut visual, "recognition-strictness-custom");
+    settled(&cx, &view);
+    assert!(shown(&mut visual, "recognition-fields"));
     assert!(shown(&mut visual, "recognition-problem"));
     hover_explains(
         &mut visual,
@@ -287,6 +294,176 @@ fn speaker_name_suggestions_are_set_up_recorded_and_turned_off() {
     assert_eq!(read(&cx).start_meeting, None);
     // The recorded meeting's plan is unchanged.
     assert_eq!(plans(), 1);
+}
+
+/// Launches the desktop on a ready library whose saved preferences were first
+/// adjusted by `prepare`, on the Recording settings screen.
+fn recording_settings_check(
+    prepare: impl FnOnce(&mut jesinia_domain::AudioPreferences),
+    check: impl FnOnce(
+        &TestAppContext,
+        &Entity<Workbench>,
+        &mut VisualTestContext,
+        &dyn Fn() -> jesinia_domain::AudioPreferences,
+    ),
+) {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let bridge = helper(&root);
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    fixture_library(&root, &runtime);
+    selected_models(&root);
+    model_fixture(&root, &runtime, "whisper-base.en");
+    model_fixture(&root, &runtime, SPEAKRS);
+    let store = runtime
+        .block_on(async { open_existing(&root.join("jesinia.db")).await })
+        .map(SqliteStore::new)
+        .unwrap();
+    let saved = || runtime.block_on(store.audio_preferences()).unwrap();
+    let mut preferences = saved();
+    preferences.set_after_stop(true, true);
+    prepare(&mut preferences);
+    runtime
+        .block_on(store.save_audio_preferences(&preferences))
+        .unwrap()
+        .expect("preferences were saved");
+    let reservation =
+        jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, &root)
+            .unwrap();
+    let (_events, launch) = prepare_desktop(
+        root.clone(),
+        runtime.clone(),
+        reservation,
+        #[cfg(feature = "performance")]
+        None,
+        #[cfg(not(feature = "performance"))]
+        (),
+        bridge.into(),
+        None,
+        false,
+    )
+    .unwrap();
+    let cx = context();
+    let _release = release_on_drop(&cx);
+    cx.update(|cx| launch(cx, false));
+    let (window, view) = cx.update(|cx| {
+        let desktop = cx.global::<Desktop>();
+        (desktop.window, desktop.view.clone())
+    });
+    let mut visual = VisualTestContext::from_window(window, &cx);
+    visual.simulate_resize(gpui::size(px(1100.), px(3200.)));
+    settled(&cx, &view);
+    go(&cx, &view, Area::Settings(SettingsTab::Recording));
+    check(&cx, &view, &mut visual, &saved);
+}
+
+fn press(
+    cx: &TestAppContext,
+    view: &Entity<Workbench>,
+    visual: &mut VisualTestContext,
+    button: &'static str,
+) {
+    click(visual, button);
+    settled(cx, view);
+}
+
+#[test]
+fn one_action_opts_in_and_custom_values_survive_toggles() {
+    recording_settings_check(
+        |_| {},
+        |cx, view, visual, saved| {
+            let named = |choice: SuggestionStrictness| {
+                let config = saved().meeting_recognition.expect("suggestions are on");
+                assert_eq!(SuggestionStrictness::of(&config), Some(choice));
+            };
+            // Ready to use, and still off until asked.
+            assert_eq!(saved().meeting_recognition, None);
+            assert!(!shown(visual, "recognition-fields"));
+            assert!(!shown(visual, "recognition-problem"));
+            press(cx, view, visual, "recognition-enable");
+            named(SuggestionStrictness::Cautious);
+
+            press(cx, view, visual, "recognition-disable");
+            assert_eq!(saved().meeting_recognition, None);
+            assert_eq!(saved().custom_recognition, None);
+            press(cx, view, visual, "recognition-strictness-balanced");
+            press(cx, view, visual, "recognition-enable");
+            named(SuggestionStrictness::Balanced);
+            press(cx, view, visual, "recognition-disable");
+
+            // Blank custom fields are refused.
+            press(cx, view, visual, "recognition-strictness-custom");
+            assert!(shown(visual, "recognition-problem"));
+            press(cx, view, visual, "recognition-enable");
+            assert_eq!(saved().meeting_recognition, None);
+            type_values(cx, view, visual, ["0.8", "0.1", "3", ""]);
+            press(cx, view, visual, "recognition-enable");
+            let custom = saved().meeting_recognition.expect("suggestions are on");
+            assert_eq!(custom.policy.minimum_score, 0.8);
+            assert_eq!(custom.policy.minimum_examples, 3);
+            assert_eq!(custom.single_candidate_minimum_score, None);
+
+            // Off and on again gives back exactly those values.
+            press(cx, view, visual, "recognition-disable");
+            assert_eq!(saved().custom_recognition, Some(custom.clone()));
+            assert!(shown(visual, "recognition-saved"));
+            press(cx, view, visual, "recognition-enable");
+            assert_eq!(saved().meeting_recognition, Some(custom.clone()));
+
+            // A named choice in between does not replace them.
+            press(cx, view, visual, "recognition-disable");
+            press(cx, view, visual, "recognition-strictness-cautious");
+            press(cx, view, visual, "recognition-enable");
+            named(SuggestionStrictness::Cautious);
+            press(cx, view, visual, "recognition-disable");
+            assert_eq!(saved().custom_recognition, Some(custom.clone()));
+            press(cx, view, visual, "recognition-strictness-custom");
+            press(cx, view, visual, "recognition-enable");
+            assert_eq!(saved().meeting_recognition, Some(custom));
+        },
+    );
+}
+
+#[test]
+fn saved_custom_values_return_on_reopening_without_turning_suggestions_on() {
+    let empty = tempfile::tempdir().unwrap();
+    let revision = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(jesinia_infrastructure::models::ModelFiles::new(empty.path().into()).list())
+        .unwrap()
+        .into_iter()
+        .find(|model| model.id == SPEAKRS)
+        .unwrap()
+        .revision;
+    let config = RecognitionConfig::new(
+        AnalysisModel {
+            id: SPEAKRS.into(),
+            revision,
+        },
+        MatchPolicy {
+            minimum_score: 0.81,
+            minimum_margin: 0.12,
+            minimum_examples: 4,
+        },
+        Some(0.83),
+    );
+    let earlier = config.clone();
+    recording_settings_check(
+        |preferences| {
+            preferences.last_recognition = Some(earlier.clone());
+            preferences.custom_recognition = Some(earlier);
+        },
+        move |cx, view, visual, saved| {
+            assert_eq!(saved().meeting_recognition, None);
+            assert!(shown(visual, "recognition-off"));
+            assert!(shown(visual, "recognition-fields"));
+            let fields = cx.update(|cx| view.read(cx).recognition.fields());
+            let values = fields.map(|field| cx.update(|cx| field.read(cx).value().to_string()));
+            assert_eq!(values, ["0.81", "0.12", "4", "0.83"]);
+            press(cx, view, visual, "recognition-enable");
+            assert_eq!(saved().meeting_recognition, Some(config));
+        },
+    );
 }
 
 /// Synthetic inference: one voice speaking alone for eight seconds.
@@ -461,6 +638,8 @@ fn from_settings_to_suggestion(floor: &'static str, reference_source: &str, expe
     settled(&cx, &view);
 
     go(&cx, &view, Area::Settings(SettingsTab::Recording));
+    click(&mut visual, "recognition-strictness-custom");
+    settled(&cx, &view);
     type_values(&cx, &view, &mut visual, ["0.8", "0.1", "1", floor]);
     click(&mut visual, "recognition-enable");
     settled(&cx, &view);

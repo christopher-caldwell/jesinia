@@ -1580,3 +1580,11 @@ The static local-processing footer is gone. Shared text and blocker tooltips wra
 Automated GPUI on synthetic fixtures, plus unit checks: tooltip width, wrapping and viewport bounds at 560 and 180 px wide, blocker tooltip bounds, repeated versus distinct diagnostics, dismissal, metrics-only Details, status-line hover and the dictation status colour. Desktop crate: 108 passed, 2 ignored, plus 3 startup tests. Workspace Clippy with `-D warnings` passed.
 
 Not exercised: a running signed app, native rendering by eye, VoiceOver, keyboard-only access to the full status line, or a person's review. A recovery line appears only for the storage inspection, cleanup and preview-policy failures, which record their own; other errors show their diagnostic alone. The counts above predate that change, whose regression test has not been compiled or run by its author.
+
+## Speaker suggestion opt-in (speaker review item 2, December 31, 2026)
+
+One action turns suggestions on with a named [strictness choice](speaker-recognition.md#suggestion-strictness), initially Cautious. Custom numbers are optional and flat within the panel. Turning off, or turning speaker identification off, keeps the values without turning anything on.
+
+Written but **not compiled or run** by their author: domain tests `strictness_choices_*`; desktop GPUI tests `one_action_opts_in_and_custom_values_survive_toggles`, `saved_custom_values_return_on_reopening_without_turning_suggestions_on` and the updated `recognition_checks`; the updated database test `recognition_opt_in_round_trips_and_pins_the_selected_model`. Reopening is exercised from seeded preferences, not a second launch.
+
+Not exercised: real models, real recordings, a signed app, VoiceOver or a person's review. No accuracy claim follows from synthetic vectors.
