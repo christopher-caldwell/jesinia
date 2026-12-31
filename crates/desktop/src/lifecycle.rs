@@ -279,6 +279,7 @@ impl Workbench {
 
     fn drain_for_quit(&mut self, cx: &mut Context<Self>) {
         self.meeting_work.close_admission();
+        self.stop_bulk_deletion(cx);
         self.stop_capture(cx);
         self.dictation_shutdown.store(true, Ordering::SeqCst);
         self.finish_quit(cx);
@@ -291,7 +292,8 @@ impl Workbench {
             self.dictation_stop.is_some(),
             self.meeting_work.open
                 || self.capture_recovery.mutation_pending()
-                || self.transcript_review.writing,
+                || self.transcript_review.writing
+                || self.bulk_deletion.deleting(),
         ) {
             Settlement::Wait => {}
             Settlement::Exit => {

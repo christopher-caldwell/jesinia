@@ -23,6 +23,11 @@ pub trait MeetingDiscoveryQueries: Send + Sync {
 #[derive(Debug)]
 pub enum MeetingProcessingEvent {
     DiscoveryFailed(PersistenceError),
+    /// Every other unstarted plan this worker will still reach, replacing any
+    /// earlier list. Sent in order with dispatch events while work is running.
+    Waiting {
+        recording_ids: Vec<String>,
+    },
     Dispatching {
         recording_id: String,
     },
@@ -71,6 +76,7 @@ impl MeetingProcessingWorker {
         let (wake, requests) = mpsc::channel(1);
         let (resume, resumes) = mpsc::channel(1);
         let (events, receiver) = mpsc::channel(16);
+        let rewake = wake.downgrade();
         let worker = Self {
             wake,
             resume,
@@ -79,7 +85,14 @@ impl MeetingProcessingWorker {
         // A notification is just a request to re-read committed plans. A single
         // buffered slot also preserves a wake arriving during discovery or inference.
         let _ = worker.wake.try_send(());
-        tokio::spawn(Self::run(meetings, discovery, requests, resumes, events));
+        let queue = Queue {
+            discovery,
+            rewake,
+            requests,
+            events,
+            announced: false,
+        };
+        tokio::spawn(Self::run(meetings, queue, resumes));
         (worker, receiver)
     }
 
@@ -110,58 +123,64 @@ impl MeetingProcessingWorker {
 
     async fn run(
         meetings: Arc<MeetingService>,
-        discovery: Arc<dyn MeetingDiscoveryQueries>,
-        mut requests: mpsc::Receiver<()>,
+        mut queue: Queue,
         mut resumes: mpsc::Receiver<ResumeRequest>,
-        events: mpsc::Sender<MeetingProcessingEvent>,
     ) {
         loop {
             tokio::select! {
                 biased;
-                _ = events.closed() => return,
+                _ = queue.events.closed() => return,
                 resume = resumes.recv() => {
                     let Some(resume) = resume else { return };
-                    if !Self::resume(&meetings, &requests, &events, resume).await {
+                    if !queue.resume(&meetings, resume, None).await {
                         return;
                     }
                     continue;
                 }
-                wake = requests.recv() => {
-                    if wake.is_none() || requests.is_closed() {
+                wake = queue.requests.recv() => {
+                    if wake.is_none() || queue.requests.is_closed() {
                         return;
                     }
                 }
             }
-            if !Self::discover(
-                &meetings,
-                discovery.as_ref(),
-                &requests,
-                &mut resumes,
-                &events,
-            )
-            .await
-            {
+            if !queue.discover(&meetings, &mut resumes).await {
                 return;
             }
         }
     }
+}
+
+/// The worker's side of the channels, plus what it last said was waiting.
+struct Queue {
+    discovery: Arc<dyn MeetingDiscoveryQueries>,
+    rewake: mpsc::WeakSender<()>,
+    requests: mpsc::Receiver<()>,
+    events: mpsc::Sender<MeetingProcessingEvent>,
+    announced: bool,
+}
+
+impl Queue {
+    fn closed(&self) -> bool {
+        self.requests.is_closed() || self.events.is_closed()
+    }
 
     async fn discover(
+        &mut self,
         meetings: &MeetingService,
-        discovery: &dyn MeetingDiscoveryQueries,
-        requests: &mpsc::Receiver<()>,
         resumes: &mut mpsc::Receiver<ResumeRequest>,
-        events: &mpsc::Sender<MeetingProcessingEvent>,
     ) -> bool {
         let mut after = None;
+        // IDs above this one are still ahead of this pass.
+        let mut handled = String::new();
         loop {
-            if requests.is_closed() || events.is_closed() {
+            if self.closed() {
                 return false;
             }
-            let page = match discovery.unstarted_page(after.as_deref()).await {
+            let page = match self.discovery.unstarted_page(after.as_deref()).await {
                 Ok(page) => page,
                 Err(error) => {
-                    return events
+                    return self
+                        .events
                         .send(MeetingProcessingEvent::DiscoveryFailed(error))
                         .await
                         .is_ok();
@@ -171,29 +190,30 @@ impl MeetingProcessingWorker {
             // Advance past every candidate, including those skipped under ownership.
             after = page.last().map(|candidate| candidate.recording_id.clone());
             for MeetingDiscoveryCandidate { recording_id, plan } in page {
-                if requests.is_closed() || events.is_closed() {
+                if self.closed() {
                     return false;
                 }
                 if let Ok(resume) = resumes.try_recv()
-                    && !Self::resume(meetings, requests, events, resume).await
+                    && !self.resume(meetings, resume, Some(handled.clone())).await
                 {
                     return false;
                 }
+                handled.clone_from(&recording_id);
                 let keep_running = match plan.and_then(|plan| {
                     plan.validate_for_recording(&recording_id)?;
                     Ok(plan)
                 }) {
                     Ok(plan) if is_unstarted(&plan) => {
-                        Self::dispatch(
-                            requests,
-                            events,
+                        self.dispatch(
                             recording_id,
+                            Some(handled.clone()),
                             meetings.finalize_unstarted(plan),
                         )
                         .await
                     }
                     Ok(_) => continue,
-                    Err(error) => events
+                    Err(error) => self
+                        .events
                         .send(MeetingProcessingEvent::Finished {
                             recording_id,
                             outcome: Err(error.into()),
@@ -206,22 +226,29 @@ impl MeetingProcessingWorker {
                 }
             }
             if !full {
+                // With no further pass due, nothing listed is still waiting.
+                if self.announced && self.requests.is_empty() {
+                    self.announced = false;
+                    let recording_ids = Vec::new();
+                    let event = MeetingProcessingEvent::Waiting { recording_ids };
+                    return self.events.send(event).await.is_ok();
+                }
                 return true;
             }
         }
     }
 
     async fn resume(
+        &mut self,
         meetings: &MeetingService,
-        requests: &mpsc::Receiver<()>,
-        events: &mpsc::Sender<MeetingProcessingEvent>,
         ResumeRequest { recording_id, slot }: ResumeRequest,
+        ahead: Option<String>,
     ) -> bool {
         let input = FinalizeMeetingInput {
             id: recording_id.clone(),
             model: None,
         };
-        Self::dispatch(requests, events, recording_id, async {
+        self.dispatch(recording_id, ahead, async {
             let outcome = meetings
                 .finalize(input)
                 .await
@@ -233,31 +260,101 @@ impl MeetingProcessingWorker {
         .await
     }
 
+    /// `ahead` is the discovery position while a pass is in progress.
     async fn dispatch(
-        requests: &mpsc::Receiver<()>,
-        events: &mpsc::Sender<MeetingProcessingEvent>,
+        &mut self,
         recording_id: String,
+        ahead: Option<String>,
         work: impl std::future::Future<Output = Result<MeetingProcessingOutcome, FinalizeMeetingError>>,
     ) -> bool {
-        if requests.is_closed()
-            || events
+        if self.requests.is_closed()
+            || self
+                .events
                 .send(MeetingProcessingEvent::Dispatching {
                     recording_id: recording_id.clone(),
                 })
                 .await
                 .is_err()
-            || requests.is_closed()
+            || self.requests.is_closed()
         {
             return false;
         }
-        let outcome = work.await;
-        events
+        // A wake received here means another pass will revisit every plan.
+        let mut woken = false;
+        let outcome = {
+            let Self {
+                discovery,
+                requests,
+                events,
+                announced,
+                ..
+            } = self;
+            let observe = async {
+                loop {
+                    let ids = waiting(discovery.as_ref(), &recording_id, ahead.as_deref(), woken);
+                    let ids = ids.await;
+                    if !ids.is_empty() || *announced {
+                        *announced = !ids.is_empty();
+                        let event = MeetingProcessingEvent::Waiting { recording_ids: ids };
+                        if events.send(event).await.is_err() {
+                            return std::future::pending::<()>().await;
+                        }
+                    }
+                    if requests.recv().await.is_none() {
+                        return std::future::pending::<()>().await;
+                    }
+                    woken = true;
+                }
+            };
+            tokio::pin!(work, observe);
+            tokio::select! {
+                biased;
+                outcome = &mut work => outcome,
+                () = &mut observe => unreachable!("observation only ends with the work"),
+            }
+        };
+        if woken && let Some(wake) = self.rewake.upgrade() {
+            let _ = wake.try_send(());
+        }
+        self.events
             .send(MeetingProcessingEvent::Finished {
                 recording_id,
                 outcome,
             })
             .await
             .is_ok()
+    }
+}
+
+/// Committed unstarted plans the worker will reach. An unreadable list claims
+/// nothing.
+async fn waiting(
+    discovery: &dyn MeetingDiscoveryQueries,
+    current: &str,
+    ahead: Option<&str>,
+    woken: bool,
+) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let Ok(page) = discovery.unstarted_page(after.as_deref()).await else {
+            return Vec::new();
+        };
+        let full = page.len() == MEETING_DISCOVERY_PAGE_SIZE;
+        after = page.last().map(|candidate| candidate.recording_id.clone());
+        found.extend(page.into_iter().filter_map(|candidate| {
+            let id = candidate.recording_id;
+            let plan = candidate.plan.ok()?;
+            let reached = woken || ahead.is_some_and(|ahead| id.as_str() > ahead);
+            (reached
+                && id != current
+                && plan.validate_for_recording(&id).is_ok()
+                && is_unstarted(&plan))
+            .then_some(id)
+        }));
+        if !full {
+            return found;
+        }
     }
 }
 

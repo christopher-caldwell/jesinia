@@ -1,4 +1,5 @@
 //! Durable review receipts. This service confers no removal authority.
+use super::manifest::ReviewProof;
 use super::*;
 use crate::storage::content::{
     exact_review::{ContentReviewFreshness, ExactContentReviewStore},
@@ -148,6 +149,20 @@ pub enum ContentRemovalReviewPersistenceError {
     Worker(#[source] tokio::task::JoinError),
 }
 
+/// What one save call did itself. A receipt that another request saved, even
+/// under the same ID, leaves this at `Nothing`.
+#[derive(Default)]
+pub(super) enum SaveTrace {
+    #[default]
+    Nothing,
+    /// This call inserted the receipt, but whether it committed is unknown.
+    Committing,
+    /// This call inserted and committed the receipt, proving this.
+    Inserted(ReviewProof),
+}
+
+pub(super) type TraceSink = Arc<std::sync::Mutex<SaveTrace>>;
+
 pub struct ContentRemovalReviewService<S> {
     pub(super) store: Arc<S>,
     pub(super) planner: ContentRemovalReviewPlanner,
@@ -171,6 +186,15 @@ impl<S: ContentRemovalReviewStore + 'static> ContentRemovalReviewService<S> {
         &self,
         input: SaveContentRemovalReviewInput,
     ) -> Result<SaveContentRemovalReviewOutcome, ContentRemovalReviewPersistenceError> {
+        self.save_traced(input, TraceSink::default()).await
+    }
+
+    /// Also reports whether this call is the one that saved the review.
+    pub(super) async fn save_traced(
+        &self,
+        input: SaveContentRemovalReviewInput,
+        trace: TraceSink,
+    ) -> Result<SaveContentRemovalReviewOutcome, ContentRemovalReviewPersistenceError> {
         validate_selection(&input.selection)?;
         validate_time(input.at_ms)?;
         let worker = Self::new(
@@ -178,7 +202,7 @@ impl<S: ContentRemovalReviewStore + 'static> ContentRemovalReviewService<S> {
             self.planner.clone(),
             self.ownership.clone(),
         );
-        tokio::spawn(async move { worker.save_inner(input).await })
+        tokio::spawn(async move { worker.save_inner(input, trace).await })
             .await
             .map_err(ContentRemovalReviewPersistenceError::Worker)?
     }
@@ -186,6 +210,7 @@ impl<S: ContentRemovalReviewStore + 'static> ContentRemovalReviewService<S> {
     async fn save_inner(
         &self,
         input: SaveContentRemovalReviewInput,
+        trace: TraceSink,
     ) -> Result<SaveContentRemovalReviewOutcome, ContentRemovalReviewPersistenceError> {
         use SaveContentRemovalReviewOutcome::*;
         self.verify_library(&input.selection.library).await?;
@@ -197,7 +222,7 @@ impl<S: ContentRemovalReviewStore + 'static> ContentRemovalReviewService<S> {
             return Ok(Saved(match_request(saved, &input.selection)?));
         }
 
-        let mut attempted = self.plan_and_save(&input).await?;
+        let mut attempted = self.plan_and_save(&input, &trace).await?;
         if input.markers == ReviewMarkerProvision::ProvisionStorageMarker
             && matches!(&attempted, Blocked(report) if report.blockers == [ContentRemovalReviewBlocker::OwnershipUncertain])
         {
@@ -205,7 +230,7 @@ impl<S: ContentRemovalReviewStore + 'static> ContentRemovalReviewService<S> {
                 .provision_storage_marker(&input.selection.library)
                 .await
                 .map_err(map_ownership)?;
-            attempted = self.plan_and_save(&input).await?;
+            attempted = self.plan_and_save(&input, &trace).await?;
         }
         // Another request can commit while this one is discovering a busy guard.
         if matches!(attempted, Blocked(_))
@@ -223,6 +248,7 @@ impl<S: ContentRemovalReviewStore + 'static> ContentRemovalReviewService<S> {
     async fn plan_and_save(
         &self,
         input: &SaveContentRemovalReviewInput,
+        trace: &TraceSink,
     ) -> Result<SaveContentRemovalReviewOutcome, ContentRemovalReviewPersistenceError> {
         use SaveContentRemovalReviewOutcome::*;
         let selection = input.selection.clone();
@@ -237,10 +263,11 @@ impl<S: ContentRemovalReviewStore + 'static> ContentRemovalReviewService<S> {
             self.ownership.clone(),
         );
         let at_ms = input.at_ms;
+        let trace = trace.clone();
         let outcome = self
             .planner
             .with_review(planning, move |held| {
-                Box::pin(async move { worker.save_held(held, &selection, at_ms).await })
+                Box::pin(async move { worker.save_held(held, &selection, at_ms, &trace).await })
             })
             .await
             .map_err(|error| match error {
@@ -263,6 +290,7 @@ impl<S: ContentRemovalReviewStore + 'static> ContentRemovalReviewService<S> {
         held: GuardedContentRemovalReview<'_>,
         selection: &ContentRemovalReviewSelection,
         at_ms: i64,
+        trace: &TraceSink,
     ) -> Result<ContentRemovalReviewReceipt, ContentRemovalReviewPersistenceError> {
         use ContentRemovalReviewPersistenceError::*;
         let manifest = held.manifest();
@@ -302,7 +330,10 @@ impl<S: ContentRemovalReviewStore + 'static> ContentRemovalReviewService<S> {
             )
             .await?;
         verify_held(&held).await?;
+        let proof = held.manifest().proof();
+        record(trace, SaveTrace::Committing);
         self.store.commit_content_review_write(unit).await?;
+        record(trace, SaveTrace::Inserted(proof));
         Ok(receipt)
     }
 
@@ -389,6 +420,12 @@ impl<S: ContentRemovalReviewStore + 'static> ContentRemovalReviewService<S> {
             return Err(ContentRemovalReviewPersistenceError::ScopeChanged);
         }
         Ok(())
+    }
+}
+
+fn record(trace: &TraceSink, step: SaveTrace) {
+    if let Ok(mut trace) = trace.lock() {
+        *trace = step;
     }
 }
 

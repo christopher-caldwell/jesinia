@@ -476,6 +476,7 @@ async fn actual_recording_writers_and_automatic_claims_observe_the_fence() {
         replacement_text: Some("a delayed synthetic correction".into()),
         action: "text".into(),
         created_at: THEN.into(),
+        batch: None,
     };
     let receipt = prepared(worker.prepare_execution(start(&intent)).await.unwrap());
     rejected(library.store.start(&new_run(&recording)).await);
@@ -1010,6 +1011,51 @@ async fn delete_transcript_native_can_resume_after_file_erase_and_failed_settlem
 }
 
 #[tokio::test]
+async fn interrupted_deletion_retries_its_snapshot_and_spares_a_different_file() {
+    let library = Library::new().await;
+    let seed = library.seed(A, None, &TEXT).await;
+    captured_sidecars(&library, &seed, A);
+    let snapshot = seed.path.with_file_name("current-transcript.jsonl");
+    let header = jesinia_application::transcript_snapshot::transcript_snapshot_header(
+        &jesinia_application::capture::CaptureSessionId::parse(A).unwrap(),
+    );
+    std::fs::write(&snapshot, &header).unwrap();
+    gate(&library).await;
+    let worker = service(&library, library.store.clone()).await;
+    let review = save_review(&library, &seed.id, TranscriptOnly).await;
+    let selected = confirm(&review).selection;
+    sqlx::query("CREATE TRIGGER interrupt_transcript_deletion BEFORE UPDATE OF completed_at_ms ON transcript_deletions BEGIN SELECT RAISE(ABORT, 'fixture interruption'); END")
+        .execute(&library.pool).await.unwrap();
+    assert!(matches!(
+        worker.delete_transcript(selected.clone(), NOW + 4).await,
+        Err(DeleteTranscriptError::Persistence(_))
+    ));
+    assert!(!snapshot.exists());
+    sqlx::query("DROP TRIGGER interrupt_transcript_deletion")
+        .execute(&library.pool)
+        .await
+        .unwrap();
+
+    // Whatever now holds the name was never reviewed.
+    for replacement in ["my own notes\n", header.as_str()] {
+        std::fs::write(&snapshot, replacement).unwrap();
+        assert!(
+            worker
+                .delete_transcript(selected.clone(), NOW + 5)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&snapshot).unwrap(), replacement.as_bytes());
+        std::fs::remove_file(&snapshot).unwrap();
+    }
+    assert!(matches!(
+        worker.delete_transcript(selected, NOW + 6).await.unwrap(),
+        DeleteTranscriptOutcome::Deleted(_)
+    ));
+    assert!(seed.path.exists());
+}
+
+#[tokio::test]
 async fn delete_transcript_refuses_a_new_file_link_and_allows_fresh_explicit_processing() {
     let library = Library::new().await;
     let seed = library.seed(A, None, &TEXT).await;
@@ -1028,6 +1074,7 @@ async fn delete_transcript_refuses_a_new_file_link_and_allows_fresh_explicit_pro
                 replacement_text: Some("stale original correction".into()),
                 action: "text".into(),
                 created_at: THEN.into(),
+                batch: None,
             },
             0,
         )
@@ -1563,6 +1610,7 @@ printf '%s\n' '{"event":"capture_started","duration_mode":"user_stopped"}'"#,
     let manual_guard = manual.acquire(&physical).await.unwrap();
     let meeting = CaptureRecordingInput {
         microphone_uid: None,
+        backup_microphone_uid: None,
         system_audio: true,
         title: "Synthetic capture during retention".into(),
         app_fallback_title: false,

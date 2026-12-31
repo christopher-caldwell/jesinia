@@ -608,6 +608,8 @@ enum Speakers {
     ResolveSuggestion {
         id: String,
         #[arg(long)]
+        review_revision: String,
+        #[arg(long)]
         action: String,
         #[arg(long)]
         segment: Option<String>,
@@ -1280,6 +1282,7 @@ async fn execute(
         models.clone(),
         store.clone(),
         recording_work.clone(),
+        Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
     ));
     let settings = Arc::new(SettingsService::new(
         store.clone(),
@@ -1601,6 +1604,11 @@ async fn execute(
                     json!({"segment":segment, "text":document.text(i), "correction":correction,
                         "attribution":document.row_attributions[i].map(|index| &document.attributions[index]),
                         "words":words, "speaker_provenance":document.speaker_provenance(i),
+                        "speaker_label":matches!(document.speaker_provenance(i), jesinia_application::playback::ReaderSpeaker::AnonymousModel)
+                            .then(|| document.row_attributions[i].and_then(|index| document.attributions[index].anonymous_speakers.first()))
+                            .flatten()
+                            .map(|speaker| document.anonymous_speaker_label(segment.track_id.as_deref(), speaker)),
+                        "speaker_explanation":document.speaker_explanation(i),
                         "timing_confidence":document.timing_confidence(i),
                         "source":source.map(|track| json!({"track_id":track.id,"kind":track.kind,
                             "recording_offset_ms":track.meeting_offset_ms(),"timeline_integrity":track.timeline_integrity(),
@@ -1724,7 +1732,7 @@ async fn execute(
                 if let Some(enabled) = system {
                     preferences.system_audio = enabled;
                 }
-                service.save(&preferences).await?;
+                preferences = service.save(&preferences).await?;
             }
             value(preferences)
         }
@@ -1792,16 +1800,12 @@ async fn execute(
             let service = AudioSettingsService::new(store.clone(), store.clone());
             let mut preferences = service.get().await?;
             if let Some(enabled) = analyze_after_stop {
-                preferences.analyze_meetings_after_stop = enabled;
-                if enabled {
-                    preferences.transcribe_meetings_after_stop = true;
-                }
+                let transcribe = enabled || preferences.transcribe_meetings_after_stop;
+                preferences.set_after_stop(transcribe, enabled);
             }
             if let Some(enabled) = transcribe_after_stop {
-                preferences.transcribe_meetings_after_stop = enabled;
-                if !enabled {
-                    preferences.analyze_meetings_after_stop = false;
-                }
+                let analyze = enabled && preferences.analyze_meetings_after_stop;
+                preferences.set_after_stop(enabled, analyze);
             }
             if let Some(ref source) = sources {
                 preferences.meeting_audio_sources = serde_json::from_value(json!(source))?;
@@ -1815,7 +1819,7 @@ async fn execute(
                 || clear_backup_microphone
                 || backup_microphone_uid.is_some()
             {
-                service.save(&preferences).await?;
+                preferences = service.save(&preferences).await?;
             }
             value(preferences)
         }
@@ -1857,6 +1861,7 @@ async fn execute(
                 meeting::RecordMeetingInput {
                     capture: CaptureRecordingInput {
                         microphone_uid,
+                        backup_microphone_uid: None,
                         system_audio: system,
                         title,
                         duration: jesinia_application::capture::CaptureDuration::Timed {
@@ -1868,6 +1873,7 @@ async fn execute(
                     },
                     transcribe_after_stop: transcribe,
                     analyze_speakers,
+                    recognition: None,
                 }
             };
             input.capture.app_fallback_title = app_fallback_title;
@@ -2096,6 +2102,7 @@ async fn execute(
             }
             Speakers::ResolveSuggestion {
                 id,
+                review_revision,
                 action,
                 segment,
                 profile,
@@ -2103,6 +2110,7 @@ async fn execute(
                 speakers
                     .resolve_suggestion(ResolveSuggestionInput {
                         id,
+                        review_revision,
                         action,
                         segment_id: segment,
                         profile_id: profile,

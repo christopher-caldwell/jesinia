@@ -49,6 +49,9 @@ impl CaptureStopReason {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptureRecordingInput {
     pub microphone_uid: Option<String>,
+    /// A meeting's configured second input, tried once if `microphone_uid` fails to start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_microphone_uid: Option<String>,
     pub system_audio: bool,
     pub title: String,
     #[serde(default)]
@@ -72,6 +75,19 @@ impl CaptureRecordingInput {
             .is_some_and(|uid| uid.trim().is_empty())
         {
             return Err(ValidationError("microphone UID cannot be empty".into()));
+        }
+        if let Some(backup) = &self.backup_microphone_uid {
+            if backup.trim().is_empty() {
+                return Err(ValidationError("microphone UID cannot be empty".into()));
+            }
+            if self.microphone_uid.is_none()
+                || self.microphone_uid.as_ref() == Some(backup)
+                || self.duration == CaptureDuration::Dictation
+            {
+                return Err(ValidationError(
+                    "a backup microphone needs a different preferred meeting input".into(),
+                ));
+            }
         }
         if self.microphone_uid.is_none() && !self.system_audio {
             return Err(ValidationError(
@@ -214,6 +230,7 @@ mod tests {
     fn duration_modes_keep_timed_meeting_and_dictation_limits_separate() {
         let mut request = CaptureRecordingInput {
             microphone_uid: Some("fixture".into()),
+            backup_microphone_uid: None,
             system_audio: false,
             title: "Fixture".into(),
             app_fallback_title: false,
@@ -223,6 +240,22 @@ mod tests {
         };
         assert!(request.validate().is_ok());
         assert_eq!(request.duration.maximum_seconds(), None);
+        for (backup, valid) in [("other", true), ("fixture", false), (" ", false)] {
+            request.backup_microphone_uid = Some(backup.into());
+            assert_eq!(request.validate().is_ok(), valid, "{backup:?}");
+        }
+        request.backup_microphone_uid = Some("other".into());
+        request.microphone_uid = None;
+        request.system_audio = true;
+        assert!(request.validate().is_err());
+        request.microphone_uid = Some("fixture".into());
+        request.system_audio = false;
+        request.duration = CaptureDuration::Dictation;
+        request.release = Some(ReleaseTime::default());
+        assert!(request.validate().is_err());
+        request.backup_microphone_uid = None;
+        request.release = None;
+        request.duration = CaptureDuration::UserStopped;
         for seconds in [0, 1, 7200, 7201] {
             request.duration = CaptureDuration::Timed {
                 maximum_seconds: seconds,

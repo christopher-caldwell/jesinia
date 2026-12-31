@@ -382,6 +382,7 @@ fn meeting_input() -> RecordMeetingInput {
     RecordMeetingInput {
         capture: CaptureRecordingInput {
             microphone_uid: None,
+            backup_microphone_uid: None,
             system_audio: true,
             title: "Synthetic meeting".into(),
             duration: jesinia_application::capture::CaptureDuration::Timed { maximum_seconds: 1 },
@@ -391,6 +392,7 @@ fn meeting_input() -> RecordMeetingInput {
         },
         transcribe_after_stop: true,
         analyze_speakers: false,
+        recognition: None,
     }
 }
 async fn record_meeting(meeting: Arc<MeetingService>) {

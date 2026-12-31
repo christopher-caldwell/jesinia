@@ -221,6 +221,7 @@ fn edit(id: &str, segment_id: &str, action: &str, text: Option<&str>) -> Correct
         replacement_text: text.map(str::to_owned),
         action: action.into(),
         created_at: "2026-12-28".into(),
+        batch: None,
     }
 }
 

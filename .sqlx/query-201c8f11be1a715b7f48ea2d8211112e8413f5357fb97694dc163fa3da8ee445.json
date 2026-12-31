@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO audio_preferences(id,data)\nSELECT 1,?1 WHERE ?2=0 OR EXISTS(SELECT 1 FROM audio_preferences WHERE id=1)\nON CONFLICT(id) DO UPDATE SET data=excluded.data\nWHERE coalesce(json_extract(audio_preferences.data,'$.revision'),0)=?2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "201c8f11be1a715b7f48ea2d8211112e8413f5357fb97694dc163fa3da8ee445"
+}

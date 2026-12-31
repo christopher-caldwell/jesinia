@@ -22,9 +22,9 @@ impl ContentStorage {
         self.view.sync_fields(window, cx);
     }
 }
-use jesinia_application::storage::StorageArea;
+use jesinia_application::storage::{SaveRetentionPolicyInput, StorageArea};
 use jesinia_domain::storage::{RetentionPolicy, StorageProtection};
-fn size_label(bytes: u64) -> String {
+pub(super) fn size_label(bytes: u64) -> String {
     if bytes >= 1024 * 1024 * 1024 {
         format!("{:.2} GiB", bytes as f64 / (1024. * 1024. * 1024.))
     } else if bytes >= 1024 * 1024 {
@@ -156,7 +156,7 @@ impl Workbench {
                                     move |this, _, _, cx| {
                                         if this.content_storage.scratch != target {
                                             this.content_storage.scratch = target;
-                                            this.navigation_generation += 1;
+                                            this.advance_navigation();
                                             this.enter_storage(cx);
                                             cx.notify();
                                         }
@@ -175,6 +175,7 @@ impl Workbench {
 
     fn scratch_storage_view(&self, cx: &mut Context<Self>) -> Div {
         let stack = stacked(self.group_width);
+        let blocked = self.storage_busy.then_some(Blocker::StorageBusy);
         let mut controls = vec![setting_row(
             "Usage",
             Some(if self.storage_busy {
@@ -182,9 +183,12 @@ impl Workbench {
             } else {
                 "Measuring does not change any files.".into()
             }),
-            button("refresh-storage", "Refresh storage usage")
-                .disabled(self.storage_busy)
-                .on_click(cx.listener(|this, _, _, cx| this.preview_storage(None, cx))),
+            gated(
+                "refresh-storage",
+                button("refresh-storage", "Refresh storage usage")
+                    .on_click(cx.listener(|this, _, _, cx| this.preview_storage(None, cx))),
+                blocked,
+            ),
             stack,
         )];
         if let Some(policy) = &self.storage_policy {
@@ -198,11 +202,13 @@ impl Workbench {
         controls.push(setting_row(
             "Keep everything",
             None,
-            button("preview-keep-all", "Preview keep all")
-                .disabled(self.storage_busy)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.preview_storage(Some(RetentionPolicy::default()), cx)
-                })),
+            gated(
+                "preview-keep-all",
+                button("preview-keep-all", "Preview keep all").on_click(cx.listener(
+                    |this, _, _, cx| this.preview_storage(Some(RetentionPolicy::default()), cx),
+                )),
+                blocked,
+            ),
             stack,
         ));
         let age = div()
@@ -211,25 +217,25 @@ impl Workbench {
             .items_center()
             .gap_2()
             .child(field(&self.storage_days).w(px(100.)))
-            .child(
-                button("preview-storage-age", "Preview by age")
-                    .disabled(self.storage_busy)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        match this.storage_days.read(cx).value().parse::<u16>() {
-                            Ok(days) => this.preview_storage(
-                                Some(RetentionPolicy {
-                                    completed_scratch_after_days: Some(days),
-                                }),
-                                cx,
-                            ),
-                            Err(_) => {
-                                this.last_error =
-                                    Some("Enter a whole number of days from 1 to 3650".into());
-                                cx.notify();
-                            }
+            .child(gated(
+                "preview-storage-age",
+                button("preview-storage-age", "Preview by age").on_click(cx.listener(
+                    |this, _, _, cx| match this.storage_days.read(cx).value().parse::<u16>() {
+                        Ok(days) => this.preview_storage(
+                            Some(RetentionPolicy {
+                                completed_scratch_after_days: Some(days),
+                            }),
+                            cx,
+                        ),
+                        Err(_) => {
+                            this.last_error =
+                                Some("Enter a whole number of days from 1 to 3650".into());
+                            cx.notify();
                         }
-                    })),
-            );
+                    },
+                )),
+                blocked,
+            ));
         controls.push(setting_row("Age in days", None, age, stack));
         let groups = div().flex().flex_col().gap_6().child(settings_group(
             "Processing scratch",
@@ -259,26 +265,36 @@ impl Workbench {
             let policy = preview.effective_policy.clone();
             let revision = preview.saved_policy.revision;
             summary = summary.child(
-                button("save-retention-policy", "Save this preview policy")
-                    .self_start()
-                    .disabled(self.storage_busy)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.storage_busy = true;
-                        let service = service.clone();
-                        let policy = policy.clone();
-                        this.task(
-                            "Saving preview policy only",
-                            async move {
-                                Ok(Update::StoragePolicySaved(
-                                    service
-                                        .save_policy(jesinia_application::storage::SaveRetentionPolicyInput{policy,expected_revision:revision})
-                                        .await
-                                        .map_err(|e| e.to_string()),
-                                ))
-                            },
-                            cx,
-                        );
-                    })),
+                gated(
+                    "save-retention-policy",
+                    button("save-retention-policy", "Save this preview policy").on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            if this.storage_busy {
+                                return;
+                            }
+                            this.storage_busy = true;
+                            let service = service.clone();
+                            let policy = policy.clone();
+                            this.task(
+                                "Saving preview policy only",
+                                async move {
+                                    Ok(Update::StoragePolicySaved(
+                                        service
+                                            .save_policy(SaveRetentionPolicyInput {
+                                                policy,
+                                                expected_revision: revision,
+                                            })
+                                            .await
+                                            .map_err(|e| e.to_string()),
+                                    ))
+                                },
+                                cx,
+                            );
+                        }),
+                    ),
+                    blocked,
+                )
+                .self_start(),
             );
         }
         let groups = groups
@@ -472,36 +488,43 @@ impl Workbench {
             .storage_preview
             .as_ref()
             .map(|p| p.effective_policy.clone());
+        let blocked = self.storage_busy.then_some(Blocker::StorageBusy);
+        let review_blocked =
+            blocked.or_else(|| policy.is_none().then_some(Blocker::StorageNotMeasured));
         view = view.child(
-            button("review-cleanup", "Review up to 40 eligible files")
-                .self_start()
-                .disabled(self.storage_busy || policy.is_none())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.storage_busy {
-                        return;
-                    }
-                    this.storage_busy = true;
-                    let service = this.cleanup.clone();
-                    let policy = policy.clone();
-                    this.task(
-                        "Hashing a concrete cleanup review",
-                        async move {
-                            let result = async {
-                                let review = service
-                                    .review(jesinia_application::cleanup::ReviewCleanupInput {
-                                        policy,
-                                        limit: 40,
-                                    })
-                                    .await
-                                    .map_err(|e| e.to_string())?;
-                                Ok((service.list().await.map_err(|e| e.to_string())?, review))
-                            }
-                            .await;
-                            Ok(Update::CleanupReviews(result))
-                        },
-                        cx,
-                    );
-                })),
+            gated(
+                "review-cleanup",
+                button("review-cleanup", "Review up to 40 eligible files").on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        if this.storage_busy {
+                            return;
+                        }
+                        this.storage_busy = true;
+                        let service = this.cleanup.clone();
+                        let policy = policy.clone();
+                        this.task(
+                            "Hashing a concrete cleanup review",
+                            async move {
+                                let result = async {
+                                    let review = service
+                                        .review(jesinia_application::cleanup::ReviewCleanupInput {
+                                            policy,
+                                            limit: 40,
+                                        })
+                                        .await
+                                        .map_err(|e| e.to_string())?;
+                                    Ok((service.list().await.map_err(|e| e.to_string())?, review))
+                                }
+                                .await;
+                                Ok(Update::CleanupReviews(result))
+                            },
+                            cx,
+                        );
+                    },
+                )),
+                review_blocked,
+            )
+            .self_start(),
         );
         if !self.cleanup_reviews.is_empty() {
             view = view.child(supporting(
@@ -521,16 +544,19 @@ impl Workbench {
                 },
                 display::when(&review.reviewed_at)
             );
+            let selector = SharedString::from(format!("cleanup-{id}"));
             view = view.child(
-                button(SharedString::from(format!("cleanup-{id}")), label)
-                    .self_start()
-                    .disabled(self.storage_busy)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                gated(
+                    selector.clone(),
+                    button(selector, label).on_click(cx.listener(move |this, _, _, cx| {
                         this.cleanup_selected =
                             this.cleanup_reviews.iter().find(|r| r.id == id).cloned();
                         this.confirm_action = None;
                         cx.notify();
                     })),
+                    blocked,
+                )
+                .self_start(),
             );
         }
         if let Some(review) = &self.cleanup_selected {
@@ -568,25 +594,31 @@ impl Workbench {
             let digest = review.digest.clone();
             if review.state == CleanupState::Reviewed {
                 view = view.child(
-                    button("stage-cleanup", "Move reviewed files to recovery…")
-                        .self_start()
-                        .disabled(self.storage_busy)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.confirm_action = Some(shell::ConfirmAction::StageCleanup {
-                                id: id.clone(),
-                                digest: digest.clone(),
-                            });
-                            cx.notify();
-                        })),
+                    gated(
+                        "stage-cleanup",
+                        button("stage-cleanup", "Move reviewed files to recovery…").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.confirm_action = Some(shell::ConfirmAction::StageCleanup {
+                                    id: id.clone(),
+                                    digest: digest.clone(),
+                                });
+                                cx.notify();
+                            }),
+                        ),
+                        blocked,
+                    )
+                    .self_start(),
                 );
             } else if review.state != CleanupState::Restored {
                 view = view.child(
-                    button("restore-cleanup", "Restore retained files")
-                        .self_start()
-                        .disabled(self.storage_busy)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.run_cleanup(id.clone(), None, cx)
-                        })),
+                    gated(
+                        "restore-cleanup",
+                        button("restore-cleanup", "Restore retained files").on_click(cx.listener(
+                            move |this, _, _, cx| this.run_cleanup(id.clone(), None, cx),
+                        )),
+                        blocked,
+                    )
+                    .self_start(),
                 );
             }
         }

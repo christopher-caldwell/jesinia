@@ -15,6 +15,9 @@ struct Turn<'a> {
     end: String,
     source: &'static str,
     speaker: &'a str,
+    /// Present when `speaker` is a label that is not a person's name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speaker_kind: Option<&'static str>,
     text: &'a str,
 }
 
@@ -26,13 +29,7 @@ impl LibraryService {
         profiles: &[SpeakerProfile],
     ) -> Result<String, ExportJsonlError> {
         let detail = self.show(id).await?;
-        let mut output = String::new();
-        for_each_turn(&detail, profiles, |turn| {
-            output.push_str(&serde_json::to_string(&turn)?);
-            output.push('\n');
-            Ok::<_, serde_json::Error>(())
-        })?;
-        Ok(output)
+        Ok(render_jsonl(&detail, profiles)?.0)
     }
 
     /// Export the same corrected turns as XML 1.0.
@@ -57,6 +54,11 @@ impl LibraryService {
                 append_xml(&mut output, value, true)?;
                 output.push('"');
             }
+            if let Some(kind) = turn.speaker_kind {
+                output.push_str(" speaker_kind=\"");
+                output.push_str(kind);
+                output.push('"');
+            }
             output.push('>');
             append_xml(&mut output, turn.text, false)?;
             output.push_str("</turn>\n");
@@ -65,6 +67,23 @@ impl LibraryService {
         output.push_str("</transcript>\n");
         Ok(output)
     }
+}
+
+/// Render from an already checked Current detail. Also report whether any
+/// corrected turn contains readable text.
+pub(crate) fn render_jsonl(
+    detail: &RecordingDetail,
+    profiles: &[SpeakerProfile],
+) -> Result<(String, bool), serde_json::Error> {
+    let mut output = String::new();
+    let mut has_text = false;
+    for_each_turn(detail, profiles, |turn| {
+        has_text |= !turn.text.trim().is_empty();
+        output.push_str(&serde_json::to_string(&turn)?);
+        output.push('\n');
+        Ok::<_, serde_json::Error>(())
+    })?;
+    Ok((output, has_text))
 }
 
 fn for_each_turn<E>(
@@ -108,7 +127,11 @@ fn for_each_turn<E>(
             Some(TrackKind::Playback) => "Playback mix",
             None => "Unresolved source",
         };
+        let mut group_name = None;
         let speaker = match correction.speaker.as_ref() {
+            Some(SpeakerOverride::Group(label)) => {
+                group_name.insert(format!("Group: {label}")).as_str()
+            }
             Some(SpeakerOverride::Profile(id)) => {
                 names.get(id.as_str()).copied().unwrap_or("Unknown")
             }
@@ -130,12 +153,15 @@ fn for_each_turn<E>(
                 }
             }
         };
+        let speaker_kind =
+            matches!(correction.speaker, Some(SpeakerOverride::Group(_))).then_some("group");
         visit(Turn {
             start: timestamp(segment.start_ms),
             end: timestamp(segment.end_ms),
             source,
             speaker,
             text: correction.text.as_deref().unwrap_or(&segment.text),
+            speaker_kind,
         })?;
     }
     Ok(())

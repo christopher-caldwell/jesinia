@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT s.data AS \"data!: String\" FROM segments s\nWHERE s.recording_id = ?1\n  AND EXISTS (SELECT 1 FROM corrections c\n              WHERE c.segment_id = s.id AND json_extract(c.data, '$.batch.id') IS NOT NULL)\nORDER BY s.start_ms, s.ordinal, s.id\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "data!: String",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "bb7ed79b78482fd4b64562a97fc0493095278489d125997737297f195cc618d7"
+}

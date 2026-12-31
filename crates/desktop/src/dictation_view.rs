@@ -94,6 +94,7 @@ impl Workbench {
             .flex_col()
             .gap_3()
             .child(self.dictation_header(cx))
+            .children(self.dictation_setup_view(cx))
             .child(
                 quiet(
                     "recover-clipboard",

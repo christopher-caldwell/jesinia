@@ -7,7 +7,9 @@ pub mod evaluation;
 pub mod gestures;
 pub mod meeting_assistance;
 pub mod recognition;
+pub mod source_labels;
 pub mod speaker_wer;
+pub mod voice_samples;
 pub mod word_timing;
 
 pub fn stable_id(namespace: &str, key: &str) -> String {
@@ -223,6 +225,19 @@ pub struct VoiceExample {
     pub vector: Vec<f32>,
     pub verified_at: String,
 }
+/// Corrections saved together by one reviewed action, so they can be undone
+/// together. It lives inside each correction and is deleted with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorrectionBatch {
+    pub id: String,
+    /// How many corrections the action saved.
+    pub size: usize,
+    /// The label of a mixed source, on `group` corrections only. It names no
+    /// person and no detected voice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Correction {
     pub id: String,
@@ -231,6 +246,8 @@ pub struct Correction {
     pub replacement_text: Option<String>,
     pub action: String,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<CorrectionBatch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -339,8 +356,12 @@ impl MeetingAudioSources {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AudioPreferences {
+    /// The saved version these values were read from. A save made from an
+    /// older version is refused.
+    #[serde(default, skip_serializing_if = "is_unsaved")]
+    pub revision: u64,
     pub microphone_uid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meeting_backup_microphone_uid: Option<String>,
@@ -351,8 +372,24 @@ pub struct AudioPreferences {
     pub transcribe_meetings_after_stop: bool,
     #[serde(default)]
     pub analyze_meetings_after_stop: bool,
+    /// Voice recognition opted into for future meetings; absent is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meeting_recognition: Option<recognition::RecognitionConfig>,
+}
+fn is_unsaved(revision: &u64) -> bool {
+    *revision == 0
 }
 impl AudioPreferences {
+    /// Sets what follows Stop. Recognition needs speaker analysis, so turning
+    /// analysis off discards it rather than leaving it to return later.
+    pub fn set_after_stop(&mut self, transcribe: bool, analyze: bool) {
+        self.transcribe_meetings_after_stop = transcribe;
+        self.analyze_meetings_after_stop = analyze;
+        if !analyze {
+            self.meeting_recognition = None;
+        }
+    }
+
     /// Resolve a meeting input from the devices visible at start. Keep the
     /// resolved UID for the entire recording.
     pub fn meeting_microphone(&self, mut available: impl FnMut(&str) -> bool) -> Option<&str> {
@@ -387,6 +424,14 @@ impl AudioPreferences {
             return Err(ValidationError(
                 "speaker analysis after Stop requires local transcription".into(),
             ));
+        }
+        if let Some(recognition) = &self.meeting_recognition {
+            if !self.analyze_meetings_after_stop {
+                return Err(ValidationError(
+                    "voice recognition requires speaker analysis after Stop".into(),
+                ));
+            }
+            recognition.validate()?;
         }
         Ok(())
     }

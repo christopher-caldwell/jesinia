@@ -243,23 +243,8 @@ impl Workbench {
         )
     }
 
-    pub(super) fn can_enable_dictation(&self) -> bool {
-        self.dictation_stop.is_none()
-            && !self.quit.in_progress()
-            && !self.update_installing
-            && self.recording_shortcut.is_none()
-            && self
-                .shortcuts
-                .iter()
-                .any(|b| b.enabled && !b.key.eq_ignore_ascii_case("escape"))
-    }
-
     pub(super) fn can_disable_dictation(&self) -> bool {
-        !self.quit.draining()
-            && self
-                .dictation_stop
-                .as_ref()
-                .is_some_and(|stop| !stop.load(Ordering::SeqCst))
+        self.dictation_disable_blocker().is_none()
     }
 
     pub(super) fn stop_dictation(&mut self, cx: &mut Context<Self>) {
@@ -348,7 +333,7 @@ impl Workbench {
         let stack = stacked(self.group_width);
         let restore = self.listener_preferences.restore_listener;
         let requested = self.listener_preferences.listener_requested;
-        let busy = self.quit.in_progress() || self.update_installing;
+        let closing = self.shutdown_blocker();
         let mut rows = vec![setting_row(
             "Restore previously enabled dictation",
             Some(if requested {
@@ -360,7 +345,8 @@ impl Workbench {
                 .flex()
                 .gap_2()
                 .flex_wrap()
-                .child(
+                .child(gated(
+                    "restore-listener",
                     button(
                         "restore-listener",
                         if restore {
@@ -369,21 +355,23 @@ impl Workbench {
                             "Turn restoration on"
                         },
                     )
-                    .disabled(busy)
                     .on_click(cx.listener(|this, _, _, cx| {
                         let mut preferences = this.listener_preferences;
                         preferences.restore_listener = !preferences.restore_listener;
                         this.save_listener_startup(preferences, cx);
                     })),
-                )
+                    closing,
+                ))
                 .when(requested && self.dictation_stop.is_none(), |actions| {
-                    actions.child(
-                        quiet("clear-listener-request", "Clear enable request")
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                    actions.child(gated(
+                        "clear-listener-request",
+                        quiet("clear-listener-request", "Clear enable request").on_click(
+                            cx.listener(|this, _, _, cx| {
                                 Control::DisableDictation.dispatch(this, cx)
-                            })),
-                    )
+                            }),
+                        ),
+                        closing,
+                    ))
                 }),
             stack,
         )];
@@ -400,7 +388,7 @@ impl Workbench {
                 Ok(None) => "Off".into(),
                 Err(_) => "Unreadable".into(),
             };
-            let actions_disabled = busy || self.login_update_pending;
+            let login_blocker = self.login_blocker();
             rows.push(setting_row(
                 "Launch at login",
                 Some(format!("Saved request: {request} · macOS: {observed}").into()),
@@ -408,25 +396,26 @@ impl Workbench {
                     .flex()
                     .gap_2()
                     .flex_wrap()
-                    .child(
-                        button("login-on", "Use this library at login")
-                            .disabled(actions_disabled)
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.change_login(Some(true), cx)),
-                            ),
-                    )
-                    .child(
-                        quiet("login-off", "Turn off")
-                            .disabled(actions_disabled)
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.change_login(Some(false), cx)),
-                            ),
-                    )
-                    .child(
+                    .child(gated(
+                        "login-on",
+                        button("login-on", "Use this library at login").on_click(
+                            cx.listener(|this, _, _, cx| this.change_login(Some(true), cx)),
+                        ),
+                        login_blocker,
+                    ))
+                    .child(gated(
+                        "login-off",
+                        quiet("login-off", "Turn off").on_click(
+                            cx.listener(|this, _, _, cx| this.change_login(Some(false), cx)),
+                        ),
+                        login_blocker,
+                    ))
+                    .child(gated(
+                        "login-refresh",
                         quiet("login-refresh", "Refresh status")
-                            .disabled(actions_disabled)
                             .on_click(cx.listener(|this, _, _, cx| this.change_login(None, cx))),
-                    ),
+                        login_blocker,
+                    )),
                 stack,
             ));
         }
@@ -437,30 +426,40 @@ impl Workbench {
         )
     }
 
-    fn dictation_action(&self, cx: &mut Context<Self>) -> gpui_base::Button {
+    fn dictation_action(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         if self.dictation_stop.is_some() {
-            let stopping = !self.can_disable_dictation();
-            button(
+            let blocker = self.dictation_disable_blocker();
+            gated(
                 "stop-listening",
-                if stopping {
-                    "Stopping…"
-                } else {
-                    "Disable dictation"
-                },
+                button(
+                    "stop-listening",
+                    if blocker.is_some() {
+                        "Stopping…"
+                    } else {
+                        "Disable dictation"
+                    },
+                )
+                .on_click(
+                    cx.listener(|this, _, _, cx| Control::DisableDictation.dispatch(this, cx)),
+                ),
+                blocker,
             )
-            .disabled(stopping)
-            .on_click(cx.listener(|this, _, _, cx| Control::DisableDictation.dispatch(this, cx)))
         } else {
-            primary("start-listening", "Enable dictation")
-                .disabled(!self.can_enable_dictation())
-                .on_click(cx.listener(|this, _, _, cx| Control::EnableDictation.dispatch(this, cx)))
+            gated(
+                "start-listening",
+                primary("start-listening", "Enable dictation").on_click(
+                    cx.listener(|this, _, _, cx| Control::EnableDictation.dispatch(this, cx)),
+                ),
+                self.dictation_enable_blocker(),
+            )
         }
     }
 
     pub(super) fn dictation_header(&self, cx: &mut Context<Self>) -> Div {
         let action = self.dictation_action(cx);
         use crate::activity::DictationStatus;
-        let status = self.activity().dictation;
+        let activity = self.activity();
+        let status = activity.dictation;
         div().flex().flex_col().gap_2()
             .child(page_header("Dictation", action))
             .when_some(self.last_error.as_deref().filter(|e| e.contains("Privacy & Security")), |view, error| {
@@ -488,7 +487,7 @@ impl Workbench {
                             .items_center()
                             .gap_2()
                             .min_w_0()
-                            .child(status_tag(status.label(), if matches!(status, DictationStatus::Listening | DictationStatus::Recording | DictationStatus::Saving) { SUCCESS } else { MUTED }))
+                            .child(status_tag(activity.dictation_label(), if matches!(status, DictationStatus::Listening | DictationStatus::Recording | DictationStatus::Saving) { SUCCESS } else { MUTED }))
                             .child(supporting(self.shortcut_hint())),
                     )
                     .child(
@@ -508,10 +507,12 @@ impl Workbench {
             .filter(|b| b.enabled)
             .map(shortcut_label)
             .collect::<Vec<_>>();
-        if shortcuts.is_empty() {
+        use crate::activity::DictationStatus::*;
+        if self.activity().dictation == Off && self.dictation_needs_setup() {
+            "Finish the setup below to use dictation.".into()
+        } else if shortcuts.is_empty() {
             "Choose a hold key in Dictation settings.".into()
         } else {
-            use crate::activity::DictationStatus::*;
             match self.activity().dictation {
                 Listening | Recording | Saving => {
                     format!(
@@ -616,13 +617,13 @@ impl Workbench {
     }
 
     pub(super) fn dictation_settings(&self, cx: &mut Context<Self>) -> Div {
-        let busy = self.busy();
+        let busy = self.busy_blocker();
         let stack = stacked(self.group_width);
         let listening = self.dictation_stop.is_some();
         // A saved binding only works while the listener runs.
         let mut shortcuts = vec![setting_row(
             "Dictation listener",
-            Some(self.activity().dictation.label().into()),
+            Some(self.activity().dictation_label().into()),
             self.dictation_action(cx),
             stack,
         )];
@@ -642,12 +643,12 @@ impl Workbench {
                 } else {
                     status_tag("Saved", MUTED)
                 })
-                .child(
+                .child(gated(
+                    ("toggle-binding", index),
                     button(
                         ("toggle-binding", index),
                         if binding.enabled { "Disable" } else { "Enable" },
                     )
-                    .disabled(busy)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let mut bindings = this.shortcuts.clone();
                         if let Some(b) = bindings.iter_mut().find(|b| b.id == toggle) {
@@ -655,11 +656,12 @@ impl Workbench {
                             this.persist_shortcuts(bindings, cx);
                         }
                     })),
-                )
-                .child(
-                    quiet(("remove-binding", index), "Remove")
-                        .disabled(busy)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    busy,
+                ))
+                .child(gated(
+                    ("remove-binding", index),
+                    quiet(("remove-binding", index), "Remove").on_click(cx.listener(
+                        move |this, _, _, cx| {
                             this.persist_shortcuts(
                                 this.shortcuts
                                     .iter()
@@ -668,8 +670,10 @@ impl Workbench {
                                     .collect(),
                                 cx,
                             );
-                        })),
-                );
+                        },
+                    )),
+                    busy,
+                ));
             shortcuts.push(setting_row(name, None, actions, stack));
         }
         if self.shortcuts.is_empty() {
@@ -707,16 +711,18 @@ impl Workbench {
                     .iter()
                     .any(|b| b.key.eq_ignore_ascii_case(key) && b.enabled)
                 {
-                    controls = controls.child(button(key, label).disabled(busy).on_click(
-                        cx.listener(move |this, _, _, cx| {
+                    controls = controls.child(gated(
+                        key,
+                        button(key, label).on_click(cx.listener(move |this, _, _, cx| {
                             this.add_shortcut(key, vec![], cx);
-                        }),
+                        })),
+                        busy,
                     ));
                 }
             }
-            controls = controls.child(
+            controls = controls.child(gated(
+                "record-shortcut",
                 primary("record-shortcut", "Record shortcut")
-                    .disabled(busy)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.focus.focus(window, cx);
                         this.held_modifier = None;
@@ -735,7 +741,8 @@ impl Workbench {
                         }).detach();
                         cx.notify();
                     })),
-            );
+                busy,
+            ));
         }
         let guidance = if self.recording_shortcut.is_some() {
             "Press your shortcut, then release it. Escape cancels."
@@ -782,7 +789,7 @@ impl Workbench {
     }
 }
 
-fn shortcut_label(binding: &gestures::Shortcut) -> String {
+pub(super) fn shortcut_label(binding: &gestures::Shortcut) -> String {
     let mut parts = binding
         .modifiers
         .iter()

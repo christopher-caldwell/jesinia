@@ -1,9 +1,6 @@
 use super::until;
 use crate::{Workbench, library::RecordingTab};
-use gpui::{
-    Bounds, ClipboardItem, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, point, px,
-    size,
-};
+use gpui::{Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, point, px, size};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -45,6 +42,16 @@ pub(crate) fn press(visual: &mut VisualTestContext, key: &str) {
         prefer_character_input: false,
     });
     visual.simulate_event(gpui::KeyUpEvent { keystroke });
+}
+
+/// Opens the recording actions, and More when `control` didn't fit the row.
+#[track_caller]
+pub(crate) fn open_actions(visual: &mut VisualTestContext, control: &'static str) {
+    click(visual, "recording-actions");
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    if visual.debug_bounds(control).is_none() {
+        click(visual, "more-actions");
+    }
 }
 
 pub(crate) fn compact(
@@ -158,16 +165,16 @@ pub(super) fn current_matches_cli(
         .map(|row| row["text"].as_str().unwrap())
         .collect::<Vec<_>>()
         .join("\n\n");
-    cx.write_to_clipboard(ClipboardItem::new_string(
-        "Synthetic clipboard sentinel".into(),
-    ));
-    click(visual, "copy-transcript");
-    until(&cx, |_| {
-        cx.read_from_clipboard()
-            .and_then(|item| item.text())
-            .as_deref()
-            == Some(&expected_text)
+    bounds(visual, "export-transcript");
+    assert!(visual.debug_bounds("copy-transcript").is_none());
+    let (runtime, library) = cx.update(|cx| {
+        let view = view.read(cx);
+        (view.runtime.clone(), view.library.clone())
     });
+    assert_eq!(
+        runtime.block_on(library.export_text(recording)).unwrap(),
+        expected_text
+    );
 
     click(visual, "notes-tab");
     until(&cx, |_| cx.update(|cx| !view.read(cx).busy()));

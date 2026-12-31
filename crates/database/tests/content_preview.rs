@@ -522,6 +522,7 @@ async fn playback_processing_enrollment_and_saved_text_dependencies_are_scoped()
                 replacement_text: Some("saved fixture correction".into()),
                 action: "text".into(),
                 created_at: THEN.into(),
+                batch: None,
             },
             0,
         )
@@ -998,3 +999,11 @@ mod manual_assistance_admission;
 
 #[path = "fixtures/enrollment_admission.rs"]
 mod enrollment_admission;
+
+#[path = "fixtures/bulk_carry_approval.rs"]
+mod bulk_carry_approval;
+
+#[path = "fixtures/bulk_content_removal_review.rs"]
+mod bulk_content_removal_review;
+#[path = "fixtures/bulk_execution.rs"]
+mod bulk_execution;

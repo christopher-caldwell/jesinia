@@ -57,6 +57,9 @@ impl MeetingFinalization {
         {
             return Err(ValidationError("invalid meeting finalization plan".into()));
         }
+        if let Some(recipe) = &self.speaker_analysis {
+            recipe.validate()?;
+        }
         let unique: std::collections::BTreeSet<_> = self.track_ids.iter().collect();
         if unique.len() != self.track_ids.len()
             || self.track_ids.iter().any(|id| id.trim().is_empty())
@@ -156,6 +159,46 @@ impl FinalizeMeetingError {
         }
     }
 }
+#[derive(Debug, Clone)]
+pub struct RestartRecognitionInput {
+    pub recording_id: String,
+    /// The unfinished analysis the user reviewed.
+    pub expected_analysis_id: String,
+}
+/// An unfinished comparison that can't continue because the verified
+/// references it started with have changed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecognitionRestartOffer {
+    pub recording_id: String,
+    pub analysis_id: String,
+}
+#[derive(Debug, thiserror::Error)]
+pub enum RestartRecognitionError {
+    #[error(transparent)]
+    Persistence(#[from] PersistenceError),
+    #[error(transparent)]
+    Capability(#[from] CapabilityError),
+    #[error(transparent)]
+    Invalid(#[from] ValidationError),
+    #[error(transparent)]
+    Analysis(#[from] crate::analysis::AnalyzeMeetingError),
+    #[error("recording not found: {0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Conflict(String),
+}
+impl RestartRecognitionError {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Persistence(_) => "persistence",
+            Self::Capability(_) => "capability",
+            Self::Invalid(_) => "invalid_input",
+            Self::Analysis(source) => source.kind(),
+            Self::NotFound(_) => "not_found",
+            Self::Conflict(_) => "conflict",
+        }
+    }
+}
 #[derive(Debug, thiserror::Error)]
 pub enum SaveMeetingError {
     #[error(transparent)]
@@ -219,6 +262,9 @@ pub struct RecordMeetingInput {
     pub capture: CaptureRecordingInput,
     pub transcribe_after_stop: bool,
     pub analyze_speakers: bool,
+    /// Opt-in identity comparison pinned into this new plan; `None` is off.
+    /// Requires `analyze_speakers`.
+    pub recognition: Option<crate::analysis::RecognitionConfig>,
 }
 #[derive(Debug, Clone)]
 pub struct FinalizeMeetingInput {
@@ -340,7 +386,14 @@ impl MeetingService {
             capture: mut request,
             transcribe_after_stop,
             analyze_speakers,
+            recognition,
         } = input;
+        if recognition.is_some() && !analyze_speakers {
+            return Err(FinalizeMeetingError::Invalid(ValidationError(
+                "recognition requires speaker analysis".into(),
+            ))
+            .into());
+        }
         request
             .validate()
             .map_err(crate::capture::CaptureRecordingError::Invalid)?;
@@ -354,7 +407,7 @@ impl MeetingService {
                     )
                 })?;
                 let recipe = service
-                    .prepare_recipe()
+                    .prepare_recipe(recognition)
                     .await
                     .map_err(|source| SaveMeetingError::AnalysisPreparation(Box::new(source)))?;
                 if recipe.asr.id != plan.model || recipe.asr.revision != plan.model_revision {
@@ -785,6 +838,73 @@ impl MeetingService {
                 report: Box::new(plan),
             })
         }
+    }
+    /// Whether `restart_recognition` is the way forward for this meeting.
+    /// Reads only.
+    pub async fn recognition_restart_offer(
+        &self,
+        recording_id: &str,
+    ) -> Result<Option<RecognitionRestartOffer>, RestartRecognitionError> {
+        let detail = self
+            .queries
+            .detail(recording_id)
+            .await?
+            .ok_or_else(|| RestartRecognitionError::NotFound(recording_id.into()))?;
+        let opted_in = Self::read_plan(&detail.recording)?.is_some_and(|plan| {
+            plan.status == "completed"
+                && plan
+                    .speaker_analysis
+                    .is_some_and(|recipe| recipe.recognition.is_some())
+        });
+        let Some(service) = self.analysis.as_ref().filter(|_| opted_in) else {
+            return Ok(None);
+        };
+        Ok(service
+            .unfinished_with_changed_references(recording_id)
+            .await?
+            .map(|analysis_id| RecognitionRestartOffer {
+                recording_id: recording_id.into(),
+                analysis_id,
+            }))
+    }
+    /// Starts an opted-in meeting's unfinished analysis again with the recipe
+    /// and policy saved for it and the references verified now. Nothing calls
+    /// this automatically; `finalize` only ever resumes.
+    pub async fn restart_recognition(
+        &self,
+        input: RestartRecognitionInput,
+    ) -> Result<crate::analysis::MeetingAnalysis, RestartRecognitionError> {
+        let id = input.recording_id.as_str();
+        let not_found = || RestartRecognitionError::NotFound(id.into());
+        let conflict = |message: &str| RestartRecognitionError::Conflict(message.into());
+        let detail = self.queries.detail(id).await?.ok_or_else(not_found)?;
+        let plan = Self::read_plan(&detail.recording)?
+            .ok_or_else(|| conflict("this recording has no meeting plan"))?;
+        // The same ownership order as `finalize`.
+        let _lease = self
+            .ownership
+            .try_acquire(&plan.id)
+            .await?
+            .ok_or_else(|| conflict("another process is finalizing this recording"))?;
+        let detail = self.queries.detail(id).await?.ok_or_else(not_found)?;
+        let plan = Self::read_plan(&detail.recording)?
+            .filter(|current| current.id == plan.id && current.status == "completed")
+            .ok_or_else(|| conflict("this meeting's transcription is not complete"))?;
+        let recipe = plan
+            .speaker_analysis
+            .filter(|recipe| recipe.recognition.is_some())
+            .ok_or_else(|| conflict("this meeting did not opt in to recognition"))?;
+        let service = self
+            .analysis
+            .as_ref()
+            .ok_or_else(|| conflict("speaker analysis is not configured at this entry point"))?;
+        Ok(service
+            .restart_pinned(
+                input.recording_id.clone(),
+                recipe,
+                input.expected_analysis_id,
+            )
+            .await?)
     }
     async fn finish_analysis(
         &self,

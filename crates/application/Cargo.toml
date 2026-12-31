@@ -15,3 +15,8 @@ chrono.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
 sha2 = "0.10"
+
+# Offline attribution evaluation. It never ships and changes no decision.
+[[example]]
+name = "attribution_eval"
+test = true

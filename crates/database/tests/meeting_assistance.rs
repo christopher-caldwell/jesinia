@@ -253,6 +253,7 @@ async fn notes_preserve_templates_and_history_and_detect_speaker_and_text_change
                     replacement_text: Some("Corrected release transcript.".into()),
                     action: "assign".into(),
                     created_at: now(),
+                    batch: None,
                 },
                 0
             )
@@ -302,6 +303,7 @@ async fn notes_preserve_templates_and_history_and_detect_speaker_and_text_change
                     replacement_text: Some("A later correction.".into()),
                     action: "text".into(),
                     created_at: now(),
+                    batch: None,
                 },
                 0
             )

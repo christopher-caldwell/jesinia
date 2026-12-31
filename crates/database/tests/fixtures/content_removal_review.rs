@@ -130,6 +130,7 @@ async fn native_whole_and_transcript_reviews_bind_distinct_exact_manifests() {
                 profile_id: None,
                 action: "text".into(),
                 created_at: THEN.into(),
+                batch: None,
             },
             0,
         )

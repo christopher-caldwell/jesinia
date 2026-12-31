@@ -234,7 +234,7 @@ impl Workbench {
         selection: &ModelSelection,
         meetings: bool,
         cx: &Context<Self>,
-    ) -> gpui_base::Button {
+    ) -> Stateful<Div> {
         let (title, id) = if meetings {
             ("Meetings", selection.meeting_asr_id())
         } else {
@@ -249,22 +249,24 @@ impl Workbench {
             (false, true) => "Same as dictation (not ready)".to_owned(),
             (false, false) => format!("{name} (not ready)"),
         };
-        let button = picker(
-            SharedString::from(format!("model-picker-{title}")),
-            title,
-            current,
-        )
-        .disabled(
-            self.busy()
-                || !cfg!(target_os = "macos")
-                || (!meetings
-                    && !self
-                        .model_list
-                        .iter()
-                        .any(|m| m.category == "asr" && m.verified)),
-        );
+        let selector = if meetings {
+            "model-picker-Meetings"
+        } else {
+            "model-picker-Dictation"
+        };
+        // Meetings can always follow dictation; dictation needs a ready model.
+        let blocker = self.busy_blocker().or_else(|| {
+            (!meetings
+                && !self
+                    .model_list
+                    .iter()
+                    .any(|m| m.category == "asr" && m.verified))
+            .then_some(Blocker::NoReadyModel)
+        });
         popup_menu(
-            button,
+            selector,
+            picker(selector, title, current),
+            blocker,
             cx,
             move |this, _| {
                 let Some(selection) = &this.model_selection else {
@@ -313,18 +315,21 @@ impl Workbench {
             .gap_1()
             .children(options.into_iter().enumerate().map(|(index, option)| {
                 let change = ModelChange::Meeting(option.id);
-                recording_radio(
+                let blocker = (!option.available)
+                    .then_some(Blocker::ModelNotReady)
+                    .or_else(|| self.busy_blocker());
+                let radio = recording_radio(
                     ("meeting-model", index),
                     option.label.clone(),
                     option.checked,
                 )
                 .set_position(index + 1, count)
-                .disabled(self.busy() || !option.available)
                 .child(radio_mark(option.checked))
                 .child(option.label)
                 .on_change(radio_listener(cx, move |this, _, cx| {
                     this.change_models(change.clone(), cx);
-                }))
+                }));
+                gated(("meeting-model-gate", index), radio, blocker)
             }));
         let mut rows = vec![div().py_2().child(radios)];
         if unavailable || follows_missing {
@@ -372,16 +377,17 @@ impl Workbench {
                 div()
                     .flex()
                     .flex_col()
-                    .child(
+                    .child(gated(
+                        ("dictation-residency-gate", index),
                         recording_radio(("dictation-residency", index), label, checked)
                             .set_position(index + 1, choices.len())
-                            .disabled(self.busy())
                             .child(radio_mark(checked))
                             .child(label)
                             .on_change(radio_listener(cx, move |this, _, cx| {
                                 this.change_models(ModelChange::Residency(value), cx);
                             })),
-                    )
+                        self.busy_blocker(),
+                    ))
                     // Lines up with the text beside the radio mark.
                     .child(supporting(detail).pl(px(30.)).pr_2())
             }));
@@ -402,7 +408,7 @@ impl Workbench {
         )
     }
 
-    fn model_card(&self, m: &ModelInfo, cx: &mut Context<Self>) -> Div {
+    pub(super) fn model_card(&self, m: &ModelInfo, cx: &mut Context<Self>) -> Div {
         let roles = selected_roles(m);
         let matching = m.detail["provides_voice_embeddings"] == true;
         let expanded = self.expanded_models.contains(&m.id);
@@ -419,25 +425,26 @@ impl Workbench {
             .flex_shrink_0()
             .gap_2()
             .child(supporting(size));
-        let busy = self.busy();
+        let blocked = self.busy_blocker();
         if !m.installed {
             let id = m.id.clone();
-            side = side.child(
-                primary(format!("install-{id}"), "Download")
-                    .disabled(busy)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let service = this.models.clone();
-                        let id = id.clone();
-                        this.task(
-                            "Downloading local model",
-                            async move {
-                                service.install(&id).await?;
-                                Ok(Update::Models(service.list().await?))
-                            },
-                            cx,
-                        );
-                    })),
-            );
+            let selector = SharedString::from(format!("install-{id}"));
+            side = side.child(gated(
+                selector.clone(),
+                primary(selector, "Download").on_click(cx.listener(move |this, _, _, cx| {
+                    let service = this.models.clone();
+                    let id = id.clone();
+                    this.task(
+                        "Downloading local model",
+                        async move {
+                            service.install(&id).await?;
+                            Ok(Update::Models(service.list().await?))
+                        },
+                        cx,
+                    );
+                })),
+                blocked,
+            ));
         } else {
             if m.verified {
                 side = side.child(status_tag("Installed", SUCCESS));
@@ -445,20 +452,22 @@ impl Workbench {
             if expanded && m.verified && m.category == "diarization" && m.detail["selected"] != true
             {
                 let change = ModelChange::Primary(m.id.clone());
-                actions = actions.child(
-                    button(format!("select-{}", m.id), "Use for speaker detection")
-                        .disabled(busy)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.change_models(change.clone(), cx)
-                        })),
-                );
+                let selector = SharedString::from(format!("select-{}", m.id));
+                actions = actions.child(gated(
+                    selector.clone(),
+                    button(selector, "Use for speaker detection").on_click(
+                        cx.listener(move |this, _, _, cx| this.change_models(change.clone(), cx)),
+                    ),
+                    blocked,
+                ));
             }
             if expanded && m.verified && matching && m.detail["selected_for_embeddings"] != true {
                 let id = m.id.clone();
-                actions = actions.child(
-                    button(format!("embedding-{id}"), "Use for voice matching")
-                        .disabled(busy)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                let selector = SharedString::from(format!("embedding-{id}"));
+                actions = actions.child(gated(
+                    selector.clone(),
+                    button(selector, "Use for voice matching").on_click(cx.listener(
+                        move |this, _, _, cx| {
                             let service = this.models.clone();
                             let id = id.clone();
                             this.task(
@@ -469,13 +478,15 @@ impl Workbench {
                                 },
                                 cx,
                             );
-                        })),
-                );
+                        },
+                    )),
+                    blocked,
+                ));
             }
             let id = m.id.clone();
-            let check = button(format!("verify-{id}"), "Check download")
-                .disabled(busy)
-                .on_click(cx.listener(move |this, _, _, cx| {
+            let selector = SharedString::from(format!("verify-{id}"));
+            let check = button(selector.clone(), "Check download").on_click(cx.listener(
+                move |this, _, _, cx| {
                     let service = this.models.clone();
                     let id = id.clone();
                     this.task(
@@ -486,21 +497,24 @@ impl Workbench {
                         },
                         cx,
                     );
-                }));
+                },
+            ));
+            let check = gated(selector, check, blocked);
             if m.verified {
                 actions = actions.child(check);
             } else {
                 side = side.child(check);
             }
             let id = m.id.clone();
-            actions = actions.child(
-                danger(format!("remove-model-{id}"), "Remove…")
-                    .disabled(busy)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.confirm_action = Some(shell::ConfirmAction::RemoveModel(id.clone()));
-                        cx.notify();
-                    })),
-            );
+            let selector = SharedString::from(format!("remove-model-{id}"));
+            actions = actions.child(gated(
+                selector.clone(),
+                danger(selector, "Remove…").on_click(cx.listener(move |this, _, _, cx| {
+                    this.confirm_action = Some(shell::ConfirmAction::RemoveModel(id.clone()));
+                    cx.notify();
+                })),
+                blocked,
+            ));
         }
         let id = m.id.clone();
         let more = quiet(

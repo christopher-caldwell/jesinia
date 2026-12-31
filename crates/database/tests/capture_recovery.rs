@@ -90,6 +90,7 @@ impl Library {
             json!({
                 "id": id, "title": "Requested title", "created_at": "2026-12-28T11:00:00Z",
                 "microphone_uid": uid, "system_audio": !dictation, "dictation": dictation,
+                "backup_microphone_uid": if dictation { None } else { Some("fixture-backup") },
                 "app_fallback_title": true, "final_transcription": plan,
             }),
         );
@@ -482,6 +483,7 @@ async fn ownership_covers_both_save_and_recovery_through_commit() {
             .record(
                 CaptureRecordingInput {
                     microphone_uid: None,
+                    backup_microphone_uid: None,
                     system_audio: true,
                     title: "Save race".into(),
                     duration: CaptureDuration::Timed { maximum_seconds: 1 },
@@ -607,4 +609,98 @@ async fn unsafe_or_mismatched_entries_do_not_hide_a_trusted_session() {
     assert!(service.recover_directory(external.path()).await.is_err());
     assert_eq!(originals(&path), before);
     assert_eq!(originals(external.path()), external_before);
+}
+
+#[tokio::test]
+async fn recovery_keeps_backup_microphone_provenance() {
+    let lib = Library::new().await;
+    let service = lib.service(lib.guarded());
+    let (id, path) = lib.session(false, None);
+    audio(&path, "microphone-raw.caf");
+    fs::write(path.join("events.jsonl"), concat!(
+        "{\"event\":\"capture_health\",\"source\":\"microphone\",\"code\":\"backup_microphone\",\"backup_microphone_uid\":\"fixture-backup\",\"primary_code\":\"stalled\"}\n",
+        "{\"event\":\"first_buffer\",\"source\":\"microphone\",\"start_offset_ms\":12400}\n",
+    ))
+    .unwrap();
+
+    let bundle = imported(&service, &id).await;
+    let capture = &bundle.recording.metadata["capture"];
+    assert_eq!(capture["requestedMicrophoneUID"], "fixture-meeting");
+    assert_eq!(capture["backupMicrophoneUID"], "fixture-backup");
+    assert_eq!(capture["health_events"][0]["primary_code"], "stalled");
+    assert_eq!(bundle.tracks[0].start_offset_ms, Some(12400));
+}
+
+#[tokio::test]
+async fn recovery_keeps_only_the_input_the_helper_last_bound() {
+    let started = |event: &str, device: Option<&str>| {
+        json!({
+            "event": event,
+            "effective_microphone_uid": device.map(|name| format!("uid-{name}")),
+            "effective_microphone_name": device,
+        })
+        .to_string()
+    };
+    let primary = started("capture_started", Some("Synthetic primary"));
+    let switching = started("microphone_switching", None);
+    let backup = started("microphone_started", Some("Synthetic backup"));
+    for (events, expected) in [
+        (vec![&primary], json!("Synthetic primary")),
+        (
+            vec![&primary, &switching, &backup],
+            json!("Synthetic backup"),
+        ),
+        (vec![&primary, &switching], Value::Null),
+        (vec![], Value::Null),
+    ] {
+        let lib = Library::new().await;
+        let service = lib.service(lib.guarded());
+        let (id, path) = lib.session(false, None);
+        audio(&path, "microphone-raw.caf");
+        let log: String = events.iter().map(|line| format!("{line}\n")).collect();
+        fs::write(path.join("events.jsonl"), log).unwrap();
+        let bundle = imported(&service, &id).await;
+        assert_eq!(
+            bundle.recording.metadata["capture"]["effectiveMicrophoneName"],
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn recovery_respects_the_reported_input_when_filling_in_its_name() {
+    let log = "{\"event\":\"microphone_started\",\"effective_microphone_uid\":\"backup\",\"effective_microphone_name\":\"Synthetic backup\"}\n";
+    for (report, expected_uid, expected_name) in [
+        (
+            json!({"effectiveMicrophoneUID": "primary"}),
+            json!("primary"),
+            Value::Null,
+        ),
+        (
+            json!({"effectiveMicrophoneUID": "backup"}),
+            json!("backup"),
+            json!("Synthetic backup"),
+        ),
+        (
+            json!({"effectiveMicrophoneUID": null, "effectiveMicrophoneName": null}),
+            Value::Null,
+            Value::Null,
+        ),
+        (
+            json!({"effectiveMicrophoneUID": "primary", "effectiveMicrophoneName": "Synthetic primary"}),
+            json!("primary"),
+            json!("Synthetic primary"),
+        ),
+    ] {
+        let lib = Library::new().await;
+        let service = lib.service(lib.guarded());
+        let (id, path) = lib.session(false, None);
+        audio(&path, "microphone-raw.caf");
+        write_json(&path, "meeting-recording-metadata.json", report);
+        fs::write(path.join("events.jsonl"), log).unwrap();
+        let bundle = imported(&service, &id).await;
+        let capture = &bundle.recording.metadata["capture"];
+        assert_eq!(capture["effectiveMicrophoneUID"], expected_uid);
+        assert_eq!(capture["effectiveMicrophoneName"], expected_name);
+    }
 }

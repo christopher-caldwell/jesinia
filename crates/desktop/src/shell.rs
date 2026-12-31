@@ -38,8 +38,17 @@ impl Workbench {
         self.pending > usize::from(self.dictation_stop.is_some())
     }
     pub(super) fn navigate(&mut self, area: Area, cx: &mut Context<Self>) {
+        if area != Area::Library {
+            self.stop_bulk_deletion(cx);
+        }
         self.recording_audio.close();
-        self.navigation_generation += 1;
+        self.selection = Default::default();
+        self.advance_navigation();
+        self.cancel_example_jump();
+        self.revealed_segment = None;
+        self.source_label.dismiss_confirmation();
+        self.source_label_history.dismiss_review();
+        self.leave_voice_audition(cx);
         self.dismiss_transcript_overlay();
         if matches!(self.confirm_action, Some(ConfirmAction::TeachVoice(_))) {
             self.confirm_action = None;
@@ -50,6 +59,7 @@ impl Workbench {
         self.area = area;
         if area == Area::Library {
             self.library_list_only = true;
+            self.suggestion_summary_outdated();
         }
         if area != Area::Settings(SettingsTab::Dictation) {
             self.recording_shortcut = None;
@@ -68,6 +78,7 @@ impl Workbench {
             }
             Area::Capture => {
                 self.refresh_recent_meetings(cx);
+                self.recognition_outdated(cx);
                 if self
                     .audio_preferences
                     .meeting_audio_sources
@@ -79,6 +90,7 @@ impl Workbench {
             Area::Settings(SettingsTab::Recording) => {
                 self.refresh_recording_inputs(cx);
                 self.refresh_models(cx);
+                self.recognition_outdated(cx);
             }
             Area::Speakers => {
                 self.refresh_profiles(cx);
@@ -99,6 +111,7 @@ impl Workbench {
                 }
             }
             Area::Dictation => {
+                self.refresh_dictation_requirements(cx);
                 let service = self.dictation_history.clone();
                 self.task(
                     "Reading retained dictations",
@@ -111,7 +124,7 @@ impl Workbench {
                 if area == Area::Settings(SettingsTab::Privacy) {
                     self.refresh_assistance_settings(cx);
                 } else {
-                    self.refresh_models(cx);
+                    self.refresh_dictation_requirements(cx);
                 }
                 let service = self.settings.clone();
                 self.task(
@@ -257,11 +270,8 @@ impl Workbench {
     }
     pub(super) fn status_bar(&self, cx: &mut Context<Self>) -> Div {
         let activity = self.activity();
-        let processing_meeting = self.meeting_work.active.is_some();
-        let jobs = self
-            .pending
-            .saturating_sub(usize::from(self.dictation_stop.is_some()))
-            + usize::from(processing_meeting);
+        let processing = self.processing_summary();
+        let jobs = self.activity_count();
         let working = jobs > 0;
         let color =
             if (activity.capture_attention || activity.recovery_attention) && !activity.failed {
@@ -285,12 +295,23 @@ impl Workbench {
             "Review interrupted captures".to_owned()
         } else if activity.needs_attention() {
             "Needs attention".to_owned()
-        } else if processing_meeting {
-            "Processing meeting transcript".to_owned()
+        } else if matches!(
+            activity.dictation,
+            crate::activity::DictationStatus::Recording | crate::activity::DictationStatus::Saving
+        ) {
+            activity.dictation_label().to_owned()
+        } else if let Some(processing) = &processing {
+            processing.clone()
         } else if !working && activity.has_listener {
-            activity.dictation.label().to_owned()
+            activity.dictation_label().to_owned()
         } else if working && self.status == "Ready" {
             "Working in the background".to_owned()
+        } else {
+            self.status.clone()
+        };
+        // Details never add an idle claim or an unrelated task label to live work.
+        let detail_status = if processing.is_some() || activity.meeting.active() {
+            message.clone()
         } else {
             self.status.clone()
         };
@@ -352,7 +373,7 @@ impl Workbench {
                     )
                     .when(playing && short, |row| row.child(stop()))
                     .when(
-                        activity.stop_meeting && (short || self.area != Area::Capture),
+                        activity.stop_meeting.is_none() && (short || self.area != Area::Capture),
                         |row| {
                             row.child(
                                 div()
@@ -383,7 +404,11 @@ impl Workbench {
                         )
                     })
                     .when(working, |row| {
-                        row.child(pill(format!("{} active", jobs), ACCENT))
+                        row.child(
+                            div()
+                                .debug_selector(move || format!("activity-count-{jobs}"))
+                                .child(pill(format!("{jobs} active"), ACCENT)),
+                        )
                     })
                     .child(
                         quiet(
@@ -417,10 +442,17 @@ impl Workbench {
                     })
                     .flex()
                     .flex_col()
-                    .child(caption(format!(
-                        "{} background tasks · render peak {:.2} ms · heartbeat max {:.0} ms",
-                        self.pending, self.render_peak_ms, self.heartbeat_max_ms
-                    )))
+                    // Developer measurements appear only when diagnostics were requested.
+                    .when(self.metrics_path.is_some(), |body| {
+                        body.child(caption(format!(
+                            "render peak {:.2} ms · heartbeat max {:.0} ms",
+                            self.render_peak_ms, self.heartbeat_max_ms
+                        )))
+                    })
+                    .children(self.processing_recordings().into_iter().filter_map(|id| {
+                        let stage = self.recording_work(id)?.stage;
+                        Some(caption(format!("{} · {stage}", self.recording_title(id))))
+                    }))
                     .children(
                         jesinia_presentation::capture_health::live_warnings(&self.meeting_health())
                             .into_iter()
@@ -435,11 +467,7 @@ impl Workbench {
                                 })
                         },
                     )
-                    .child(
-                        self.last_error
-                            .clone()
-                            .unwrap_or_else(|| self.status.clone()),
-                    ),
+                    .child(self.last_error.clone().unwrap_or(detail_status)),
             );
         }
         status
@@ -519,8 +547,8 @@ impl Workbench {
                     .map(|person| person.name.as_str())
                     .unwrap_or("the assigned speaker");
                 format!(
-                    "Listen to this {:.1}-second clip. Save it only if you hear {name} speaking alone.",
-                    input.clip.interval.duration_ms as f64 / 1000.
+                    "Listen to this {} clip. Save it only if you hear {name} speaking alone.",
+                    clock::format(input.clip.interval.duration_ms)
                 )
             }
             None => String::new(),
@@ -573,10 +601,10 @@ impl Workbench {
             .children(match &self.confirm_action {
                 Some(ConfirmAction::TeachVoice(input)) => {
                     let input = input.clone();
-                    Some(
+                    Some(gated(
+                        "play-teaching-clip",
                         button("play-teaching-clip", "Play clip")
                             .flex_shrink_0()
-                            .disabled(self.busy())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let playback = this.playback.clone();
                                 let speakers = this.speakers.clone();
@@ -590,7 +618,8 @@ impl Workbench {
                                     cx,
                                 );
                             })),
-                    )
+                        self.busy_blocker(),
+                    ))
                 }
                 _ => None,
             })
@@ -613,7 +642,7 @@ impl Workbench {
                 .flex_shrink_0(),
             )
             .child(
-                transcript_review::transcript_control(
+                gated(
                     "confirm-delete",
                     if matches!(self.confirm_action, Some(ConfirmAction::TeachVoice(_))) {
                         primary("confirm-delete", confirm_label)
@@ -621,16 +650,6 @@ impl Workbench {
                         danger("confirm-delete", confirm_label)
                     }
                     .flex_shrink_0()
-                    .disabled(
-                        if matches!(
-                            self.confirm_action,
-                            Some(ConfirmAction::StageCleanup { .. })
-                        ) {
-                            self.storage_busy
-                        } else {
-                            self.busy()
-                        },
-                    )
                     .on_click(cx.listener(|this, _, _, cx| {
                         match this.confirm_action.take() {
                             Some(ConfirmAction::Transcript(request)) => {
@@ -646,7 +665,7 @@ impl Workbench {
                                     "Deleting local voice profile",
                                     async move {
                                         service.delete(&id).await?;
-                                        Ok(Update::Profiles(service.profiles().await?))
+                                        Ok(Update::PeopleChanged(None, service.profiles().await?))
                                     },
                                     cx,
                                 );
@@ -657,10 +676,7 @@ impl Workbench {
                                     "Removing voice example",
                                     async move {
                                         service.remove_example(&id).await?;
-                                        Ok(Update::Examples(
-                                            profile.clone(),
-                                            service.examples(Some(&profile)).await?,
-                                        ))
+                                        Ok(Update::ExamplesChanged(profile))
                                     },
                                     cx,
                                 );
@@ -695,6 +711,14 @@ impl Workbench {
                         }
                         cx.notify();
                     })),
+                    if matches!(
+                        self.confirm_action,
+                        Some(ConfirmAction::StageCleanup { .. })
+                    ) {
+                        self.storage_busy.then_some(Blocker::StorageBusy)
+                    } else {
+                        self.busy_blocker()
+                    },
                 )
                 .flex_shrink_0(),
             )
@@ -717,12 +741,15 @@ impl Workbench {
         if let Some(row) = self.records.iter_mut().find(|r| r.id == d.recording.id) {
             *row = d.recording.clone();
         }
+        let row = self.reader_list.logical_scroll_top().item_ix;
+        let anchor = self.reader_anchor();
         self.reader_matches = d.matching(&self.transcript_query);
-        self.segment_page = self
-            .segment_page
-            .min(self.reader_matches.len().saturating_sub(1) / 40);
+        self.source_label.detail_changed(&d);
+        self.voice_samples.detail_changed(&d);
+        self.source_label_history.detail_changed(&d);
         self.detail = Some(d);
         self.reset_reader_rows(false);
+        self.restore_reader_anchor(anchor, row);
     }
     pub(super) fn subscribe_search(&mut self, cx: &mut Context<Self>) {
         cx.subscribe(&self.dictation_search, |this, _, event, cx| {
@@ -737,6 +764,8 @@ impl Workbench {
             InputEvent::Change => {
                 this.search_generation += 1;
                 let generation = this.search_generation;
+                // A deletion review must see the new search before its rows.
+                cx.notify();
                 cx.spawn(async move |this, cx| {
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(220))
@@ -762,7 +791,7 @@ impl Workbench {
         .detach();
         cx.subscribe(&self.edit_text, |this, _, event, cx| {
             if matches!(event, InputEvent::Change) && this.editing_segment.is_some() {
-                this.reset_reader_rows(false);
+                this.remeasure_editing_row();
                 cx.notify();
             }
         })

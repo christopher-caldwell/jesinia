@@ -1,5 +1,8 @@
 use super::*;
-use jesinia_domain::gestures::Shortcut;
+use jesinia_domain::{
+    gestures::Shortcut,
+    recognition::{AnalysisModel, MatchPolicy, RecognitionConfig},
+};
 operation_error!(ListPromptsError,sources{Persistence:PersistenceError=>"persistence"},values{});
 operation_error!(SavePromptError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence"},values{});
 operation_error!(RevokePromptError,sources{Persistence:PersistenceError=>"persistence"},values{NotFound=>"not_found"});
@@ -7,7 +10,9 @@ operation_error!(ListShortcutsError,sources{Persistence:PersistenceError=>"persi
 operation_error!(SaveShortcutsError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence"},values{Conflict=>"conflict"});
 operation_error!(TransformTextError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence"},values{});
 operation_error!(ReadAudioPreferencesError,sources{Persistence:PersistenceError=>"persistence"},values{});
-operation_error!(SaveAudioPreferencesError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence"},values{});
+operation_error!(SaveAudioPreferencesError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence"},values{Stale=>"conflict"});
+const STALE_PREFERENCES: &str =
+    "Recording settings changed since they were loaded. Reload them and try again";
 #[derive(Debug, Clone)]
 pub struct TransformTextInput {
     pub bundle_id: String,
@@ -147,10 +152,150 @@ pub trait AudioPreferencesQueries: Send + Sync {
 }
 #[async_trait]
 pub trait AudioPreferencesWrites: Send + Sync {
+    /// Atomically replaces the preferences only while the saved revision is
+    /// still `preferences.revision`. Returns what was saved, with its new
+    /// revision, or `None` when another save came first.
     async fn save_audio_preferences(
         &self,
         preferences: &AudioPreferences,
-    ) -> Result<(), PersistenceError>;
+    ) -> Result<Option<AudioPreferences>, PersistenceError>;
+}
+/// Explicit values the user chose. Nothing here has a default.
+#[derive(Debug, Clone)]
+pub struct EnableMeetingRecognitionInput {
+    /// The preference revision the user was looking at.
+    pub shown_revision: u64,
+    /// The voice model the user was told recognition would use.
+    pub shown_model: AnalysisModel,
+    pub policy: MatchPolicy,
+    pub single_candidate_minimum_score: Option<f64>,
+}
+/// The voice model selected for voice examples, and whether it can be used.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceModel {
+    pub model: AnalysisModel,
+    pub ready: bool,
+}
+#[derive(Debug, Clone)]
+pub struct MeetingRecognitionStatus {
+    /// The preferences this status describes.
+    pub preferences: AudioPreferences,
+    pub selected: VoiceModel,
+    /// While recognition is on, whether its saved model can still be used.
+    /// That model need not be the selected one.
+    pub saved_ready: Option<bool>,
+}
+operation_error!(ReadMeetingRecognitionError,sources{Persistence:PersistenceError=>"persistence",Capability:CapabilityError=>"model"},values{});
+operation_error!(EnableMeetingRecognitionError,sources{Persistence:PersistenceError=>"persistence",Capability:CapabilityError=>"model",Invalid:ValidationError=>"invalid_input"},values{Conflict=>"conflict"});
+/// Opts future meetings into suggestion-only voice recognition.
+pub struct MeetingRecognitionSettingsService {
+    queries: Arc<dyn AudioPreferencesQueries>,
+    writes: Arc<dyn AudioPreferencesWrites>,
+    models: Arc<dyn LocalModels>,
+}
+impl MeetingRecognitionSettingsService {
+    pub fn new(
+        queries: Arc<dyn AudioPreferencesQueries>,
+        writes: Arc<dyn AudioPreferencesWrites>,
+        models: Arc<dyn LocalModels>,
+    ) -> Self {
+        Self {
+            queries,
+            writes,
+            models,
+        }
+    }
+    async fn voice_model(&self, id: &str) -> Result<VoiceModel, CapabilityError> {
+        let info = self.models.readiness(id).await?;
+        Ok(VoiceModel {
+            ready: info.installed
+                && info.verified
+                && info.detail["provides_voice_embeddings"] == true,
+            model: AnalysisModel {
+                id: info.id,
+                revision: info.revision,
+            },
+        })
+    }
+    /// Reads what a recognition control needs to show. Changes and installs
+    /// nothing.
+    pub async fn status(&self) -> Result<MeetingRecognitionStatus, ReadMeetingRecognitionError> {
+        let preferences = self.queries.audio_preferences().await?;
+        let selected = self.models.selection().await?.embedding;
+        let selected = self.voice_model(&selected).await?;
+        let saved_ready = match &preferences.meeting_recognition {
+            Some(saved) => Some(
+                self.voice_model(&saved.embedding.id)
+                    .await
+                    .is_ok_and(|model| model.ready && model.model == saved.embedding),
+            ),
+            None => None,
+        };
+        Ok(MeetingRecognitionStatus {
+            preferences,
+            selected,
+            saved_ready,
+        })
+    }
+    /// Turns recognition on with the model and preferences the user was shown,
+    /// and refuses if either has changed. Installs nothing.
+    pub async fn enable(
+        &self,
+        input: EnableMeetingRecognitionInput,
+    ) -> Result<AudioPreferences, EnableMeetingRecognitionError> {
+        let mut preferences = self.queries.audio_preferences().await?;
+        if preferences.revision != input.shown_revision {
+            return Err(EnableMeetingRecognitionError::Conflict(
+                STALE_PREFERENCES.into(),
+            ));
+        }
+        if !preferences.analyze_meetings_after_stop {
+            return Err(EnableMeetingRecognitionError::Conflict(
+                "Choose to transcribe and identify speakers after recording first".into(),
+            ));
+        }
+        let selected = self.models.selection().await?.embedding;
+        let selected_model = self.voice_model(&selected).await?;
+        if selected_model.model != input.shown_model {
+            return Err(EnableMeetingRecognitionError::Conflict(
+                "The selected voice model changed since it was shown. Check it and try again"
+                    .into(),
+            ));
+        }
+        if !selected_model.ready {
+            return Err(EnableMeetingRecognitionError::Conflict(format!(
+                "Install and verify a voice model, and select it for voice examples; {selected} is not ready"
+            )));
+        }
+        preferences.meeting_recognition = Some(RecognitionConfig::new(
+            input.shown_model,
+            input.policy,
+            input.single_candidate_minimum_score,
+        ));
+        preferences.validate()?;
+        // Saved against the version read before the model check, so nothing
+        // changed in the meantime is overwritten.
+        self.writes
+            .save_audio_preferences(&preferences)
+            .await?
+            .ok_or_else(|| EnableMeetingRecognitionError::Conflict(STALE_PREFERENCES.into()))
+    }
+    /// Turns recognition off for future meetings. Saved plans keep their choice.
+    /// Turning off is applied to the latest preferences, whatever changed.
+    pub async fn disable(&self) -> Result<AudioPreferences, SaveAudioPreferencesError> {
+        for _ in 0..8 {
+            let mut preferences = self
+                .queries
+                .audio_preferences()
+                .await
+                .map_err(SaveAudioPreferencesError::Persistence)?;
+            preferences.meeting_recognition = None;
+            if let Some(saved) = self.writes.save_audio_preferences(&preferences).await? {
+                return Ok(saved);
+            }
+        }
+        Err(SaveAudioPreferencesError::Stale(STALE_PREFERENCES.into()))
+    }
 }
 pub struct AudioSettingsService {
     queries: Arc<dyn AudioPreferencesQueries>,
@@ -166,10 +311,17 @@ impl AudioSettingsService {
     pub async fn get(&self) -> Result<AudioPreferences, ReadAudioPreferencesError> {
         Ok(self.queries.audio_preferences().await?)
     }
-    pub async fn save(&self, p: &AudioPreferences) -> Result<(), SaveAudioPreferencesError> {
+    /// Saves edits of the preferences read at `p.revision` and returns the
+    /// saved state. Stale edits are refused and change nothing.
+    pub async fn save(
+        &self,
+        p: &AudioPreferences,
+    ) -> Result<AudioPreferences, SaveAudioPreferencesError> {
         p.validate()?;
-        self.writes.save_audio_preferences(p).await?;
-        Ok(())
+        self.writes
+            .save_audio_preferences(p)
+            .await?
+            .ok_or_else(|| SaveAudioPreferencesError::Stale(STALE_PREFERENCES.into()))
     }
 }
 

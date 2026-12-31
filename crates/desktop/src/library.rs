@@ -1,4 +1,5 @@
 use super::*;
+use crate::processing_activity::WAITING;
 use gpui_base::{Slider, SliderIndicator, SliderThumb, SliderTrack};
 use jesinia_application::processing::uses_meeting_asr;
 use jesinia_domain::corrections::{self, SpeakerOverride};
@@ -61,6 +62,25 @@ pub(super) fn track_name(kind: &TrackKind) -> &'static str {
         TrackKind::File => "Audio file",
     }
 }
+pub(super) fn audio_source_name<'a>(recording: &'a Recording, track: &AudioTrack) -> &'a str {
+    jesinia_presentation::capture_health::recorded_microphone_name(recording, track)
+        .unwrap_or_else(|| track_name(&track.kind))
+}
+
+pub(super) fn audio_source_details(track: &AudioTrack) -> String {
+    let mut details = track
+        .duration_ms
+        .filter(|duration| *duration >= 0)
+        .map_or_else(
+            || "Duration unknown".into(),
+            |duration| time_label(Some(duration)),
+        );
+    if track.available && track.meeting_offset_ms().is_none() {
+        details.push_str(" · Timing unresolved");
+    }
+    details
+}
+
 pub(super) fn time_label(ms: Option<i64>) -> String {
     match ms {
         Some(ms) if ms >= 0 => {
@@ -90,39 +110,6 @@ fn voice_color(id: &str) -> u32 {
         % 6]
 }
 
-fn clip_time(value: &str) -> Option<i64> {
-    let (minutes, seconds) = value.trim().split_once(':')?;
-    if minutes.is_empty()
-        || seconds.len() != 2
-        || !value
-            .trim()
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b == b':')
-    {
-        return None;
-    }
-    let seconds: i64 = seconds.parse().ok()?;
-    if seconds >= 60 {
-        return None;
-    }
-    minutes
-        .parse::<i64>()
-        .ok()?
-        .checked_mul(60)?
-        .checked_add(seconds)?
-        .checked_mul(1000)
-}
-
-#[cfg(test)]
-#[::core::prelude::v1::test]
-fn clip_time_checks_both_fields_and_overflow() {
-    assert_eq!(clip_time(" 1:05 "), Some(65_000));
-    assert_eq!(clip_time("0:00"), Some(0));
-    for invalid in ["", "5", "1:5", "1:60", "-1:00", "9223372036854775807:00"] {
-        assert_eq!(clip_time(invalid), None, "{invalid}");
-    }
-}
-
 impl Workbench {
     fn set_library_drawer_collapsed(&mut self, collapsed: bool) {
         if self.library_drawer_collapsed == collapsed {
@@ -136,7 +123,7 @@ impl Workbench {
     }
 
     pub(super) fn focus_library_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.navigation_generation += 1;
+        self.advance_navigation();
         self.dismiss_transcript_overlay();
         self.area = Area::Library;
         self.library_list_only = true;
@@ -325,17 +312,17 @@ impl Workbench {
         let start = if from.trim().is_empty() {
             Some(0)
         } else {
-            clip_time(&from)
+            clock::parse(&from)
         };
         let end = if to.trim().is_empty() {
             start
                 .and_then(|start| start.checked_add(30_000))
                 .map(|max| track.duration_ms.map_or(max, |duration| duration.min(max)))
         } else {
-            clip_time(&to)
+            clock::parse(&to)
         };
         let (Some(start), Some(end)) = (start, end) else {
-            self.status = "Enter clip times as minutes:seconds, for example 1:05".into();
+            self.status = "Enter clip times as m:ss or h:mm:ss, for example 1:05.25".into();
             cx.notify();
             return;
         };
@@ -353,7 +340,14 @@ impl Workbench {
             start_ms: start,
             duration_ms: end - start,
         };
+        #[cfg(test)]
+        {
+            self.test_plays.push(input);
+            cx.notify();
+        }
+        #[cfg(not(test))]
         let player = self.playback.clone();
+        #[cfg(not(test))]
         self.playback_task(
             "Playing clip",
             async move {
@@ -370,90 +364,90 @@ impl Workbench {
         let playing = self.playing_source.as_ref() == Some(&track.id);
         div()
             .flex()
-            .items_center()
-            .gap_3()
-            .map(|bar| {
-                if self.short_window {
-                    bar.px_2()
-                } else {
-                    bar.p_2()
-                }
-            })
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .p_2()
             .rounded_md()
             .bg(rgb(PANEL))
+            .debug_selector(|| "source-player".into())
             .child(
-                button(
-                    "play-source-audio",
-                    if playing { "Stop" } else { "Play source" },
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if playing {
-                        this.stop_playback(cx);
-                    } else {
-                        this.play_selected_source(cx);
-                    }
-                })),
+                div()
+                    .debug_selector(|| "play-source-audio".into())
+                    .self_start()
+                    .child(
+                        button(
+                            "play-source-audio",
+                            if playing { "Stop" } else { "Play source" },
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if playing {
+                                this.stop_playback(cx);
+                            } else {
+                                this.play_selected_source(cx);
+                            }
+                        })),
+                    ),
             )
             .when_some(
                 track.duration_ms.filter(|duration| *duration > 0),
                 |row, duration| {
-                    row.child(caption(time_label(Some(self.playback_start(track, cx)))))
-                        .child(
-                            Slider::new(state)
-                                .accessibility_label("Playback start position")
-                                .flex_1()
-                                .min_w(px(40.))
-                                .cursor_pointer()
-                                .child(
-                                    SliderTrack::new(state).h(px(20.)).px_2().child(
-                                        SliderIndicator::new(state)
-                                            .relative()
-                                            .size_full()
-                                            .child(
-                                                div()
-                                                    .absolute()
-                                                    .top(px(8.))
-                                                    .h(px(4.))
-                                                    .w_full()
-                                                    .rounded_full()
-                                                    .bg(rgb(BORDER)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .absolute()
-                                                    .top(px(8.))
-                                                    .h(px(4.))
-                                                    .w(relative(position))
-                                                    .rounded_full()
-                                                    .bg(rgb(ACCENT)),
-                                            )
-                                            .child(
-                                                SliderThumb::new(state)
-                                                    .absolute()
-                                                    .top(px(4.))
-                                                    .left(relative(position))
-                                                    .ml(px(-6.))
-                                                    .size(px(12.))
-                                                    .rounded_full()
-                                                    .bg(rgb(ACCENT)),
-                                            ),
+                    row.child(
+                        div()
+                            .w_full()
+                            .debug_selector(|| "source-timeline".into())
+                            .child(
+                                Slider::new(state)
+                                    .accessibility_label("Playback start position")
+                                    .w_full()
+                                    .min_w_0()
+                                    .cursor_pointer()
+                                    .child(
+                                        SliderTrack::new(state).h(px(20.)).px_2().child(
+                                            SliderIndicator::new(state)
+                                                .relative()
+                                                .size_full()
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(8.))
+                                                        .h(px(4.))
+                                                        .w_full()
+                                                        .rounded_full()
+                                                        .bg(rgb(BORDER)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(8.))
+                                                        .h(px(4.))
+                                                        .w(relative(position))
+                                                        .rounded_full()
+                                                        .bg(rgb(ACCENT)),
+                                                )
+                                                .child(
+                                                    SliderThumb::new(state)
+                                                        .absolute()
+                                                        .top(px(4.))
+                                                        .left(relative(position))
+                                                        .ml(px(-6.))
+                                                        .size(px(12.))
+                                                        .rounded_full()
+                                                        .bg(rgb(ACCENT)),
+                                                ),
+                                        ),
                                     ),
-                                ),
-                        )
-                        .child(caption(time_label(Some(duration))))
-                },
-            )
-            .when(
-                self.detail
-                    .as_ref()
-                    .is_some_and(|d| d.tracks.iter().filter(|track| track.available).count() > 1),
-                |row| {
-                    row.child(quiet("player-source", track_name(&track.kind)).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.recording_tab = RecordingTab::Audio;
-                            cx.notify();
-                        }),
-                    ))
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .gap_2()
+                            .child(caption(time_label(Some(self.playback_start(track, cx)))))
+                            .child(caption(time_label(Some(duration)))),
+                    )
                 },
             )
     }
@@ -466,8 +460,14 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Div {
         let plan = &detail.recording.metadata["meeting_finalization"];
-        let running =
-            track.is_none() && self.meeting_running(&detail.recording.id, plan["id"].as_str());
+        let work = self.recording_work(&detail.recording.id);
+        let running = work.map(|work| {
+            if work.stage == crate::processing_activity::WAITING {
+                Blocker::WaitingForProcessing
+            } else {
+                Blocker::ProcessingRecording
+            }
+        });
         let pinned = plan["model"].as_str();
         let selected = if track.is_none() || uses_meeting_asr(&detail.recording) {
             "selected_for_meetings"
@@ -484,6 +484,7 @@ impl Workbench {
         let Some(model) = model else {
             return div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .child(caption("Choose a local transcription model to continue."))
@@ -524,22 +525,28 @@ impl Workbench {
             .items_center()
             .flex_wrap()
             .gap_2()
-            .child(
-                primary("transcribe-recording", action_label.to_owned())
-                    .disabled(
-                        running || self.quit.in_progress() || (track.is_some() && self.busy()),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.transcribe_from_library(
-                            id.clone(),
-                            track.clone(),
-                            model_id.clone(),
-                            download,
-                            verify,
-                            cx,
-                        );
-                    })),
-            )
+            .child({
+                let blocker = self
+                    .shutdown_blocker()
+                    .or(running)
+                    .or_else(|| track.is_some().then(|| self.busy_blocker()).flatten());
+                gated(
+                    "transcribe-recording",
+                    primary("transcribe-recording", action_label.to_owned()).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.transcribe_from_library(
+                                id.clone(),
+                                track.clone(),
+                                model_id.clone(),
+                                download,
+                                verify,
+                                cx,
+                            );
+                        },
+                    )),
+                    blocker,
+                )
+            })
             .child(caption(info))
     }
 
@@ -562,6 +569,7 @@ impl Workbench {
         let models = self.models.clone();
         let processing = self.processing.clone();
         let library = self.library.clone();
+        let downloading = download.then(|| model.clone());
         let status = if download {
             "Downloading a local model, then transcribing"
         } else if verify {
@@ -569,8 +577,10 @@ impl Workbench {
         } else {
             "Transcribing on this Mac"
         };
-        self.task(
+        self.processing_task(
+            id.clone(),
             status,
+            downloading,
             async move {
                 let result = async {
                     if download {
@@ -622,7 +632,33 @@ impl Workbench {
             cx,
         );
     }
+    /// Selects the whole title once, on entering; later renders leave it alone.
+    fn begin_title_edit(&mut self, title: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_title = true;
+        self.title.update(cx, |input, cx| {
+            input.set_value(title, window, cx);
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        cx.notify();
+    }
+    /// Only moves focus that is still in the field being closed.
+    pub(super) fn restore_rename_focus(&mut self, cx: &mut Context<Self>) {
+        if !self.editing_title {
+            return;
+        }
+        let (title, rename) = (self.title.focus_handle(cx), self.rename_focus.clone());
+        let _ = cx.update_window(self.main_window, |_, window, cx| {
+            if title.is_focused(window) {
+                rename.focus(window, cx);
+            }
+        });
+    }
+    /// Keys reach this even while the Save button is disabled.
     pub(super) fn save_title(&mut self, cx: &mut Context<Self>) {
+        if self.busy_blocker().is_some() {
+            return;
+        }
         let Some(detail) = &self.detail else { return };
         let id = detail.recording.id.clone();
         let title = self.title.read(cx).value().to_string();
@@ -641,7 +677,11 @@ impl Workbench {
             cx,
         );
     }
+    /// Keys reach this even while the Save button is disabled.
     pub(super) fn save_segment_text(&mut self, cx: &mut Context<Self>) {
+        if self.busy_blocker().is_some() {
+            return;
+        }
         let Some(segment_id) = self.editing_segment.clone() else {
             return;
         };
@@ -740,6 +780,17 @@ impl Workbench {
             cx,
         );
     }
+    /// The open recording's reader is on screen. A narrow window can show the
+    /// list instead, while a wide one keeps the reader beside it.
+    pub(super) fn reader_visible(&self) -> bool {
+        self.area == Area::Library
+            && self.requested_recording.is_some()
+            && !(self.single_pane && self.library_list_only)
+            && self.selection.is_empty()
+            && !self.recording_audio.is_open()
+            && !self.bulk_deletion.is_open()
+    }
+
     pub(super) fn library_view(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let single = single_library_pane(window.viewport_size().width, self.sidebar_collapsed);
         let short = self.short_window;
@@ -807,7 +858,9 @@ impl Workbench {
                 )),
             )
             .child(popup_menu(
+                "import-file",
                 primary("import-file", "Import…"),
+                None,
                 cx,
                 |_, _| {
                     (
@@ -881,7 +934,7 @@ impl Workbench {
             view=view.child(div().px_5().py_3().border_b_1().border_color(rgb(BORDER)).bg(rgb(PANEL)).flex().flex_col().gap_2()
                 .child(caption(format!("YouTube · Local meeting model · {model}")))
                 .child(div().flex().flex_wrap().items_center().gap_2().child(div().flex_1().min_w(px(200.)).child(field(&self.media_url)))
-                    .child(primary("import-youtube","Download & transcribe").disabled(self.busy()).on_click(cx.listener(|this,_,_,cx|{
+                    .child(gated("import-youtube",primary("import-youtube","Download & transcribe").on_click(cx.listener(|this,_,_,cx|{
                         let service = this.media.clone();
                         let library = this.library.clone();
                         let url = this.media_url.read(cx).value().to_string();
@@ -902,11 +955,12 @@ impl Workbench {
                                     retention.send_replace(());
                                 }
                                 let search = (!query.is_empty()).then_some(query.as_str());
-                                Ok(Update::LibrarySearch(generation, library.list(search).await))
+                                let rows = library.list(search).await;
+                                Ok(Update::LibrarySearch(generation, query, rows))
                             },
                             cx,
                         );
-                    })))
+                    })),self.busy_blocker()))
                     .child(quiet("close-media-import","Cancel").on_click(cx.listener(|this,_,_,cx|{this.show_media_import=false;cx.notify();})))));
         }
         view.child(
@@ -920,15 +974,8 @@ impl Workbench {
     }
     fn recording_list(&self, single: bool, cx: &mut Context<Self>) -> Div {
         let collapsed = !single && self.library_drawer_collapsed;
-        let matching = |r: &&Recording| match self.library_filter {
-            LibraryFilter::All => true,
-            LibraryFilter::Meetings => {
-                r.source_kind == "meeting" && !jesinia_presentation::is_dictation(r)
-            }
-            LibraryFilter::Dictations => jesinia_presentation::is_dictation(r),
-            LibraryFilter::Media => r.source_kind != "meeting",
-        };
-        let visible = self.records.iter().filter(matching).collect::<Vec<_>>();
+        let visible = self.visible_recordings();
+        let selecting = !self.selection.is_empty();
         let mut filters = div().flex().flex_wrap().gap_0p5();
         for (i, (filter, label)) in [
             (LibraryFilter::All, "All"),
@@ -960,7 +1007,11 @@ impl Workbench {
             .gap_1();
         for (index, recording) in visible.iter().enumerate() {
             let id = recording.id.clone();
-            let active = self.requested_recording.as_deref() == Some(id.as_str());
+            let active = if selecting {
+                self.selection.contains(&id)
+            } else {
+                self.requested_recording.as_deref() == Some(id.as_str())
+            };
             let title = display::title(recording);
             let glyph = match recording.source_kind.as_str() {
                 "meeting" if jesinia_presentation::is_dictation(recording) => "keyboard",
@@ -969,7 +1020,11 @@ impl Workbench {
                 _ => "file",
             };
             let item = choice(format!("recording-{id}"), "", active)
-                .accessibility_label(title.clone())
+                .accessibility_label(if selecting && active {
+                    format!("{title}, selected")
+                } else {
+                    title.clone()
+                })
                 .w_full()
                 .when(collapsed, |item| {
                     item.h(px(32.))
@@ -1013,19 +1068,25 @@ impl Workbench {
                             ))),
                     )
                 })
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.open(id.clone(), window, cx)),
-                );
-            rows = if collapsed {
-                rows.child(
-                    div()
-                        .id(("recording-hint", index))
-                        .tooltip(text_tooltip(title))
-                        .child(item),
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    this.click_recording(id.clone(), event.modifiers(), window, cx);
+                }));
+            let target = recording.id.clone();
+            let selector = format!("recording-row:{target}");
+            let row = div()
+                .id(("recording-row", index))
+                .debug_selector(move || selector)
+                .flex_shrink_0()
+                .when(collapsed, |row| row.tooltip(text_tooltip(title)))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        this.open_recording_menu(target.clone(), event.position, window, cx);
+                        cx.stop_propagation();
+                    }),
                 )
-            } else {
-                rows.child(item)
-            };
+                .child(item);
+            rows = rows.child(row);
         }
         if !collapsed && visible.is_empty() {
             rows = rows.child(
@@ -1129,29 +1190,29 @@ impl Workbench {
                 drawer.child(div().px_3().pb_3().child(filters))
             })
             .child(rows)
-            .when(!collapsed, |drawer| {
-                drawer.child(
-                    caption(format!(
-                        "{} {}",
-                        visible.len(),
-                        if visible.len() == 1 {
-                            "recording"
-                        } else {
-                            "recordings"
-                        }
-                    ))
-                    .px_4()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(rgb(BORDER)),
-                )
+            .when(!collapsed || selecting, |drawer| {
+                drawer.child(self.list_footer(visible.len(), collapsed, single, cx))
             })
     }
-    fn back_to_library(&self, label: &'static str, cx: &mut Context<Self>) -> Button {
+    /// The recordings the list shows, in the order it shows them.
+    pub(super) fn visible_recordings(&self) -> Vec<&Recording> {
+        self.records
+            .iter()
+            .filter(|r| match self.library_filter {
+                LibraryFilter::All => true,
+                LibraryFilter::Meetings => {
+                    r.source_kind == "meeting" && !jesinia_presentation::is_dictation(r)
+                }
+                LibraryFilter::Dictations => jesinia_presentation::is_dictation(r),
+                LibraryFilter::Media => r.source_kind != "meeting",
+            })
+            .collect()
+    }
+    pub(super) fn back_to_library(&self, label: &'static str, cx: &mut Context<Self>) -> Button {
         quiet("back-to-recordings", label)
             .accessibility_label("Back to Library")
             .on_click(cx.listener(|this, _, _, cx| {
-                this.navigation_generation += 1;
+                this.advance_navigation();
                 this.dismiss_transcript_overlay();
                 this.library_list_only = true;
                 cx.notify();
@@ -1223,7 +1284,24 @@ impl Workbench {
     }
 
     fn recording_reader(&self, back: bool, cx: &mut Context<Self>) -> Div {
-        let mut reader = div().flex_1().min_w_0().h_full().flex().flex_col();
+        let mut reader = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                // Fn stays allowed: Mac laptops type these keys with it.
+                let held = event.keystroke.modifiers;
+                if !(held.control || held.alt || held.shift || held.platform)
+                    && this.reader_key(&event.keystroke.key, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }));
+        if !self.selection.is_empty() {
+            return self.selection_summary(back, cx);
+        }
         let Some(detail) = &self.detail else {
             let loading = self.requested_recording.is_some() && self.busy();
             return reader.items_center().justify_center().gap_3().p_8()
@@ -1237,7 +1315,7 @@ impl Workbench {
         let mut heading = div()
             .map(|heading| {
                 if short {
-                    heading.px_3().py_1().gap_1()
+                    heading.px_3().gap_0p5()
                 } else {
                     heading.px_5().pt_3().pb_2().gap_2()
                 }
@@ -1252,18 +1330,28 @@ impl Workbench {
                     .items_center()
                     .gap_2()
                     .when(back, |row| row.child(self.back_to_library("‹ Back", cx)))
-                    .child(field(&self.title).flex_1().min_w_0())
                     .child(
-                        primary("save-title", "Save title")
-                            .disabled(self.busy())
-                            .on_click(cx.listener(|this, _, _, cx| this.save_title(cx))),
+                        div()
+                            .debug_selector(|| "title-field".into())
+                            .flex_1()
+                            .min_w_0()
+                            .child(field(&self.title).border_color(rgb(ACCENT))),
                     )
-                    .child(quiet("cancel-title", "Cancel").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.editing_title = false;
-                            cx.notify();
-                        },
-                    ))),
+                    .child(gated(
+                        "save-title",
+                        primary("save-title", "Save title")
+                            .on_click(cx.listener(|this, _, _, cx| this.save_title(cx))),
+                        self.busy_blocker(),
+                    ))
+                    .child(div().debug_selector(|| "cancel-title".into()).child(
+                        quiet("cancel-title", "Cancel").on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.editing_title = false;
+                                this.rename_focus.focus(window, cx);
+                                cx.notify();
+                            },
+                        )),
+                    )),
             );
         } else {
             let title = display::title(&detail.recording);
@@ -1286,19 +1374,21 @@ impl Workbench {
                             .tooltip(text_tooltip(title.clone()))
                             .child(title),
                     )
-                    .child(quiet("rename-recording", "Rename").on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            this.editing_title = true;
-                            this.title
-                                .update(cx, |input, cx| input.set_value(copy.clone(), window, cx));
-                            this.title.focus_handle(cx).focus(window, cx);
-                            cx.notify();
-                        },
-                    )))
+                    .child(
+                        div().debug_selector(|| "rename-recording".into()).child(
+                            quiet("rename-recording", "Rename")
+                                .track_focus(&self.rename_focus)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.begin_title_edit(copy.clone(), window, cx);
+                                })),
+                        ),
+                    )
                     .when(!detail.segments.is_empty(), |row| {
                         row.child(popup_menu(
+                            "export-transcript",
                             quiet("export-transcript", "Export")
                                 .accessibility_label("Export current transcript"),
+                            None,
                             cx,
                             |_, _| {
                                 (
@@ -1317,30 +1407,6 @@ impl Workbench {
                             },
                             |this, format, _, cx| this.export_transcript(format, cx),
                         ))
-                        .child(transcript_review::transcript_control(
-                            "copy-transcript",
-                            quiet(
-                                "copy-transcript",
-                                if self.recording_tab == RecordingTab::Preview {
-                                    "Copy Current"
-                                } else {
-                                    "Copy transcript"
-                                },
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(detail) = &this.detail {
-                                    let id = detail.recording.id.clone();
-                                    let library = this.library.clone();
-                                    this.task(
-                                        "Preparing corrected transcript",
-                                        async move {
-                                            Ok(Update::CopyText(library.export_text(&id).await?))
-                                        },
-                                        cx,
-                                    );
-                                }
-                            })),
-                        ))
                     }),
             );
         }
@@ -1353,7 +1419,14 @@ impl Workbench {
             .items_center()
             .gap_2()
             .child(pill(recording_kind(&detail.recording), ACCENT))
-            .child(caption(date_label(&detail.recording.created_at)))
+            .child({
+                let recorded = display::recorded_at(&detail.recording.created_at);
+                let selector = format!("recorded-at:{recorded}");
+                div()
+                    .debug_selector(move || selector)
+                    .flex_shrink_0()
+                    .child(caption(recorded))
+            })
             .child(self.generated_title_control(detail, cx))
             .when(!detail.tracks.iter().any(|t| t.available), |row| {
                 let removed = !detail.tracks.is_empty()
@@ -1366,8 +1439,7 @@ impl Workbench {
                 } else {
                     pill("Source unavailable", WARNING)
                 })
-            })
-            .when(!reviewing_edits, |row| self.transcript_actions(row, cx));
+            });
         heading = heading.child(div().flex().items_center().gap_2().child(metadata).when(
             self.recording_tab == RecordingTab::Transcript
                 && !reviewing_edits
@@ -1384,23 +1456,21 @@ impl Workbench {
                 )
             },
         ));
+        // Its own row of fixed height, so opening actions moves nothing below.
+        heading = heading.child(self.transcript_actions(!reviewing_edits, cx));
         if !reviewing_edits {
             heading = heading.when_some(self.transcript_actions_feedback(), |heading, feedback| {
                 heading.child(feedback)
             });
         }
-        if detail.tracks.iter().any(|track| track.available)
-            && !detail
-                .tracks
-                .iter()
-                .any(|track| track.intentional_removal_plan_id().is_some())
-        {
+        // A text-only recording never had a conversation to play.
+        if !detail.tracks.is_empty() {
             heading = heading.child(self.conversation_bar(cx));
         }
         let mut tabs = div()
             .map(|tabs| {
                 if short {
-                    tabs.px_3().pb_1()
+                    tabs.px_3()
                 } else {
                     tabs.px_5().pb_2()
                 }
@@ -1441,6 +1511,9 @@ impl Workbench {
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.recording_tab = tab;
+                    this.source_label.dismiss_confirmation();
+                    this.source_label_history.dismiss_review();
+                    this.leave_voice_audition(cx);
                     this.dismiss_transcript_overlay();
                     if tab == RecordingTab::Preview
                         && let Some(id) = this.requested_recording.clone()
@@ -1487,9 +1560,6 @@ impl Workbench {
     }
     fn transcript_view(&self, detail: &reader::Document, cx: &mut Context<Self>) -> Div {
         let segments = &self.reader_matches;
-        let page = self.segment_page.min(segments.len().saturating_sub(1) / 40);
-        let begin = page * 40;
-        let end = (begin + 40).min(segments.len());
         let toolbar = div()
             .flex_shrink_0()
             .px_5()
@@ -1505,22 +1575,12 @@ impl Workbench {
             .items_center()
             .gap_2()
             .child(
-                caption(if segments.is_empty() {
-                    "No matching speech".into()
-                } else if segments.len() == 1 {
-                    "1 segment".into()
-                } else {
-                    format!(
-                        "{}–{} of {} {} · All sources",
-                        begin + 1,
-                        end,
-                        segments.len(),
-                        if segments.len() == 1 {
-                            "segment"
-                        } else {
-                            "segments"
-                        }
-                    )
+                caption(match (segments.len(), self.transcript_query.is_empty()) {
+                    (0, _) => "No matching speech".into(),
+                    (1, true) => "1 segment".into(),
+                    (count, true) => format!("{count} segments · All sources"),
+                    (1, false) => "1 matching segment".into(),
+                    (count, false) => format!("{count} matching segments"),
                 })
                 .flex_1(),
             )
@@ -1548,33 +1608,7 @@ impl Workbench {
                     )
                 },
             )
-            .children(self.follow_control(cx))
-            .when(segments.len() > 40, |row| {
-                row.child(transcript_review::transcript_control(
-                    "previous-segments",
-                    quiet("previous-segments", "Previous")
-                        .disabled(page == 0)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.suspend_playback_follow(cx);
-                            this.segment_page = this.segment_page.saturating_sub(1);
-                            this.reset_reader_rows(true);
-                            this.editing_segment = None;
-                            cx.notify();
-                        })),
-                ))
-                .child(transcript_review::transcript_control(
-                    "next-segments",
-                    quiet("next-segments", "Next")
-                        .disabled(end >= segments.len())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.suspend_playback_follow(cx);
-                            this.segment_page += 1;
-                            this.reset_reader_rows(true);
-                            this.editing_segment = None;
-                            cx.notify();
-                        })),
-                ))
-            });
+            .children(self.follow_control(cx));
         let indices = std::rc::Rc::clone(segments);
         let weak = cx.entity().downgrade();
         let recording_id = detail.recording.id.clone();
@@ -1587,7 +1621,7 @@ impl Workbench {
                 else {
                     return div().into_any_element();
                 };
-                let Some(index) = indices.get(begin + i) else {
+                let Some(index) = indices.get(i) else {
                     return div().into_any_element();
                 };
                 let Some(segment) = detail.segments.get(*index) else {
@@ -1621,10 +1655,71 @@ impl Workbench {
         if self.show_timing_details && !detail.word_attributions.is_empty() {
             rows = rows.child(caption("Original estimated word timing is separate from your corrections. Unknown words remain unattributed.").px_5().py_3());
         }
+        rows = rows.children(self.suggestion_summary(detail, cx));
+        let work = self.recording_work(&detail.recording.id);
+        // A rerun keeps the current transcript readable and says what is happening.
+        if let Some(work) = &work
+            && !detail.segments.is_empty()
+        {
+            rows = rows.child(
+                div()
+                    .debug_selector(|| "reader-processing-banner".into())
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .px_5()
+                    .py_2()
+                    .child(status_tag(work.stage.clone(), ACCENT))
+                    .child(caption("The current transcript stays available.").flex_1())
+                    .child(
+                        quiet("reader-processing-details", "Processing details").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.recording_tab = RecordingTab::Processing;
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            );
+        }
         if !segments.is_empty() {
             rows = rows.child(content);
         }
-        if detail.segments.is_empty() {
+        if detail.segments.is_empty()
+            && let Some(work) = &work
+        {
+            // Running work replaces the empty state and its Transcribe action.
+            rows = rows.child(
+                div()
+                    .debug_selector(|| "reader-processing".into())
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .map(|card| {
+                        if self.short_window {
+                            card.p_3()
+                        } else {
+                            card.p_5()
+                        }
+                    })
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(if work.stage == WAITING {
+                                "Waiting to transcribe"
+                            } else {
+                                "Processing this recording"
+                            }),
+                    )
+                    .when(work.runs.is_empty(), |card| {
+                        card.child(status_tag(work.stage.clone(), ACCENT))
+                    })
+                    .children(work.runs.iter().map(|run| self.processing_job(run, cx))),
+            );
+        } else if detail.segments.is_empty() {
             let mut available = detail
                 .tracks
                 .iter()
@@ -1646,10 +1741,13 @@ impl Workbench {
                     })
                 })
                 .or(first);
-            let processed = detail
-                .runs
-                .iter()
-                .any(|run| run.kind == "transcription" && run.status == "completed");
+            // The newest attempt decides between failed, cancelled and empty.
+            let unfinished = crate::processing_activity::unfinished_transcription(&detail.runs);
+            let processed = unfinished.is_none()
+                && detail
+                    .runs
+                    .iter()
+                    .any(|run| run.kind == "transcription" && run.status == "completed");
             let mut next = div()
                 .flex_shrink_0()
                 .map(|card| {
@@ -1668,11 +1766,11 @@ impl Workbench {
                     div()
                         .text_size(px(18.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(if processed {
+                        .child(unfinished.unwrap_or(if processed {
                             "Transcription returned no text"
                         } else {
                             "No transcript yet"
-                        }),
+                        })),
                 );
             if first.is_none() || (processed && multiple) {
                 next = next
@@ -1690,7 +1788,9 @@ impl Workbench {
                             })),
                     );
             } else {
-                let description = if processed {
+                let description = if unfinished.is_some() {
+                    "The saved audio is retained. You can try again."
+                } else if processed {
                     "Check the sound in Audio & sources. You can transcribe the available audio again."
                 } else if whole_recording {
                     "Turn the saved audio sources into a transcript on this Mac."
@@ -1702,7 +1802,9 @@ impl Workbench {
                     .child(self.transcription_action(
                         detail,
                         if whole_recording { None } else { track },
-                        if processed {
+                        if unfinished.is_some() {
+                            "Try again"
+                        } else if processed {
                             "Transcribe again"
                         } else {
                             "Transcribe"
@@ -1741,6 +1843,8 @@ impl Workbench {
         index: usize,
         cx: &mut Context<Self>,
     ) -> Div {
+        #[cfg(test)]
+        self.rows_built.set(self.rows_built.get() + 1);
         let correction = &detail.row_corrections[index];
         let words = detail.text(index).to_owned();
         let attribution = detail.row_attributions[index].map(|i| &detail.attributions[i]);
@@ -1752,6 +1856,7 @@ impl Workbench {
                 }
             }
             Some(SpeakerOverride::Unknown) => ("Unknown · reviewed".into(), false, WARNING),
+            Some(SpeakerOverride::Group(name)) => (format!("Group: {name}"), false, MUTED),
             None => match detail.speaker_provenance(index) {
                 jesinia_application::playback::ReaderSpeaker::ImportedUnverified { label } => {
                     (format!("{label} · unverified"), false, WARNING)
@@ -1762,7 +1867,9 @@ impl Workbench {
                         attribution
                             .anonymous_speakers
                             .iter()
-                            .map(|id| anonymous_label(id))
+                            .map(|id| {
+                                detail.anonymous_speaker_label(segment.track_id.as_deref(), id)
+                            })
                             .collect::<Vec<_>>()
                             .join(", "),
                         false,
@@ -1793,6 +1900,12 @@ impl Workbench {
         let editing = self.editing_segment.as_deref() == Some(segment.id.as_str());
         // Time and speaker get their own columns when the reader has room.
         let columns = self.group_width >= px(720.);
+        // An anonymous label already names its source.
+        let names_source = correction.speaker.is_none()
+            && matches!(
+                detail.speaker_provenance(index),
+                jesinia_application::playback::ReaderSpeaker::AnonymousModel
+            );
         let speaker = div()
             .flex()
             .flex_wrap()
@@ -1807,10 +1920,14 @@ impl Workbench {
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(color))
+                    // Source-qualified names wrap inside the speaker column.
+                    .min_w_0()
+                    .max_w_full()
+                    .debug_selector(move || format!("speaker-label-{index}"))
                     .child(label.clone()),
             )
             .when(confirmed, |row| row.child(status_tag("Confirmed", SUCCESS)))
-            .child(caption(source));
+            .when(!names_source, |row| row.child(caption(source)));
         let recorded = jesinia_application::playback::recording_interval(segment).is_some();
         let local = detail.timing_confidence(index) == "source_local_only";
         let can_play_speech = detail.tracks.iter().any(|track| {
@@ -1823,13 +1940,16 @@ impl Workbench {
         } else {
             time_label(segment.start_ms)
         };
-        let time = quiet(format!("play-speech-{}", segment.id), time_text.clone())
-            .px_1()
-            .disabled(!can_play_speech)
-            .accessibility_label(format!("Play speech · {time_text}"))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.play_speech(recording.clone(), play_id.clone(), cx)
-            }));
+        let time = gated(
+            format!("play-speech-{}", segment.id),
+            quiet(format!("play-speech-{}", segment.id), time_text.clone())
+                .px_1()
+                .accessibility_label(format!("Play speech · {time_text}"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.play_speech(recording.clone(), play_id.clone(), cx)
+                })),
+            (!can_play_speech).then(|| Self::unplayable_speech(detail, segment, local)),
+        );
         let actions = div()
             .flex()
             .flex_shrink_0()
@@ -1896,7 +2016,7 @@ impl Workbench {
         };
         if let Some(a) = attribution {
             let uncertain = segment.evidence["uncertain_speech"] == true;
-            let ambiguous = a.state == "ambiguous" && correction.speaker.is_none();
+            let explanation = detail.speaker_explanation(index);
             let timing_overlap = self.show_timing_details && a.overlapping_source_audio;
             let mut evidence = div().flex().flex_wrap().gap_2();
             if a.overlapping_speech {
@@ -1908,10 +2028,13 @@ impl Workbench {
             if uncertain {
                 evidence = evidence.child(pill("Uncertain speech", WARNING));
             }
-            if ambiguous && !a.overlapping_speech {
-                evidence = evidence.child(caption(
-                    "Multiple voices or a turn boundary · identity unresolved",
-                ));
+            let explained = explanation.is_some();
+            if let Some(explanation) = explanation {
+                evidence = evidence.child(
+                    caption(explanation)
+                        .min_w_0()
+                        .debug_selector(move || format!("speaker-explanation-{index}")),
+                );
             }
             if timing_overlap {
                 evidence = evidence.child(caption("Timing overlaps another audio source"));
@@ -1919,7 +2042,7 @@ impl Workbench {
             if a.overlapping_speech
                 || a.possible_cross_source_duplicate
                 || uncertain
-                || ambiguous
+                || explained
                 || timing_overlap
             {
                 body = body.child(evidence);
@@ -1941,7 +2064,9 @@ impl Workbench {
                             w.attribution
                                 .anonymous_speakers
                                 .iter()
-                                .map(|s| anonymous_label(s))
+                                .map(|s| {
+                                    detail.anonymous_speaker_label(segment.track_id.as_deref(), s)
+                                })
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         } else {
@@ -1964,9 +2089,11 @@ impl Workbench {
             .border_b_1()
             .border_color(rgb(BORDER))
             .when(is_microphone, |row| row.bg(rgb(0x242932)))
-            .when(self.conversation.active_row == Some(index), |row| {
-                row.bg(rgb(0x23394A))
-            })
+            .when(
+                self.conversation.active_row == Some(index)
+                    || self.revealed_segment.as_ref() == Some(&segment.id),
+                |row| row.bg(rgb(0x23394A)),
+            )
             .child(
                 div()
                     .w(px(60.))
@@ -1995,26 +2122,29 @@ impl Workbench {
             .gap_2()
             .child(caption("Speaker").py_1());
         let unknown_id = id.clone();
-        people = people.child(
-            button(format!("unknown-{}", id), "Unknown")
-                .disabled(self.busy())
-                .on_click(cx.listener(move |this, _, _, cx| {
+        people = people.child(gated(
+            format!("unknown-{}", id),
+            button(format!("unknown-{}", id), "Unknown").on_click(cx.listener(
+                move |this, _, _, cx| {
                     this.assign_segment(unknown_id.clone(), None, cx);
-                })),
-        );
+                },
+            )),
+            self.busy_blocker(),
+        ));
         for profile in &self.profiles {
             let profile_id = profile.id.clone();
             let segment_id = id.clone();
-            people = people.child(
+            people = people.child(gated(
+                format!("assign-{}-{}", id, profile.id),
                 button(
                     format!("assign-{}-{}", id, profile.id),
                     profile.name.clone(),
                 )
-                .disabled(self.busy())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.assign_segment(segment_id.clone(), Some(profile_id.clone()), cx)
                 })),
-            );
+                self.busy_blocker(),
+            ));
         }
         let undo_id = id.clone();
         let teaching = match (&correction.speaker, &self.detail) {
@@ -2043,19 +2173,19 @@ impl Workbench {
             .child(caption(
                 "Assign after listening. Use Teach this voice to save a separate voice example.",
             ))
-            .children(teaching.map(|teaching| {
-                match teaching {
-                    Ok(input) => div().child(
-                        button(format!("teach-voice-{id}"), "Teach this voice…")
-                            .disabled(self.busy())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.confirm_action =
-                                    Some(shell::ConfirmAction::TeachVoice(Box::new(input.clone())));
-                                cx.notify();
-                            })),
-                    ),
-                    Err(error) => div().child(caption(error.to_string())),
-                }
+            .children(teaching.map(|teaching| match teaching {
+                Ok(input) => div().child(gated(
+                    format!("teach-voice-{id}"),
+                    button(format!("teach-voice-{id}"), "Teach this voice…").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.confirm_action =
+                                Some(shell::ConfirmAction::TeachVoice(Box::new(input.clone())));
+                            cx.notify();
+                        },
+                    )),
+                    self.busy_blocker(),
+                )),
+                Err(error) => div().child(caption(error.to_string())),
             }))
             .child(
                 div()
@@ -2074,18 +2204,23 @@ impl Workbench {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(
+                    .child(gated(
+                        format!("save-text-{id}"),
                         primary(format!("save-text-{id}"), "Save text")
-                            .disabled(self.busy())
                             .on_click(cx.listener(|this, _, _, cx| this.save_segment_text(cx))),
-                    )
-                    .child(
-                        quiet(format!("undo-{id}"), "Undo latest correction")
-                            .disabled(!correction.can_undo || self.busy())
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                        self.busy_blocker(),
+                    ))
+                    .child(gated(
+                        format!("undo-{id}"),
+                        quiet(format!("undo-{id}"), "Undo latest correction").on_click(
+                            cx.listener(move |this, _, _, cx| {
                                 this.undo_segment(undo_id.clone(), cx)
-                            })),
-                    )
+                            }),
+                        ),
+                        (!correction.can_undo)
+                            .then_some(Blocker::NothingToUndo)
+                            .or_else(|| self.busy_blocker()),
+                    ))
                     .child(caption("⌘↵ to save text")),
             )
     }
@@ -2131,96 +2266,217 @@ impl Workbench {
         {
             view = view.child(self.processing_job(run, cx));
         }
+        let mut sources = div().flex().flex_wrap().gap_2();
         for track in &detail.tracks {
             let id = track.id.clone();
             let selected = self.selected_track.as_deref() == Some(id.as_str());
-            view = view.child(
-                button(format!("source-{id}"), "")
-                    .accessibility_label(format!("Select {}", track_name(&track.kind)))
-                    .aria_selected(selected)
-                    .w_full()
-                    .justify_start()
-                    .p_3()
-                    .gap_3()
-                    .when(selected, |b| b.bg(rgb(SELECTED)).border_color(rgb(ACCENT)))
-                    .child(
-                        icon(if track.kind == TrackKind::Microphone {
-                            "mic"
-                        } else {
-                            "wave"
-                        })
-                        .text_color(rgb(ACCENT)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(track_name(&track.kind))
-                            .child(caption(format!(
-                                "{} · {} · {}",
-                                time_label(track.duration_ms),
-                                track
-                                    .sample_rate
-                                    .map(|r| format!("{} Hz", r))
-                                    .unwrap_or("Rate unknown".into()),
-                                if track.meeting_offset_ms().is_some() {
-                                    "Aligned to recording"
+            let source_name = audio_source_name(&detail.recording, track).to_owned();
+            let selector = format!("source-card-{id}");
+            let card = button(format!("source-{id}"), "")
+                .accessibility_label(format!("Select {source_name}"))
+                .aria_selected(selected)
+                .w_full()
+                .min_w_0()
+                .items_start()
+                .justify_start()
+                .p_3()
+                .gap_3()
+                .when(selected, |b| b.bg(rgb(SELECTED)).border_color(rgb(ACCENT)))
+                .child(
+                    icon(if track.kind == TrackKind::Microphone {
+                        "mic"
+                    } else {
+                        "wave"
+                    })
+                    .text_color(rgb(ACCENT)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(track_name(&track.kind))
+                        .when_some(
+                            jesinia_presentation::capture_health::recorded_microphone_name(
+                                &detail.recording,
+                                track,
+                            ),
+                            |labels, name| labels.child(caption(name.to_owned()).overflow_hidden()),
+                        )
+                        .child(caption(audio_source_details(track)))
+                        .when(!track.available, |labels| {
+                            labels.child(div().self_start().child(pill(
+                                if track.intentional_removal_plan_id().is_some() {
+                                    "Audio removed"
                                 } else {
-                                    "Timing unresolved"
-                                }
-                            ))),
-                    )
-                    .child(pill(
-                        if track.intentional_removal_plan_id().is_some() {
-                            "Audio removed"
-                        } else if track.available {
-                            "Saved source"
-                        } else {
-                            "Source missing"
-                        },
-                        if track.available { SUCCESS } else { WARNING },
-                    ))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.selected_track.as_ref() != Some(&id) {
-                            this.reset_playback_position(window, cx);
-                        }
-                        this.selected_track = Some(id.clone());
-                        this.cluster_review = None;
-                        this.selected_clusters.clear();
-                        cx.notify();
-                    })),
+                                    "Source missing"
+                                },
+                                WARNING,
+                            )))
+                        }),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.selected_track.as_ref() != Some(&id) {
+                        this.reset_playback_position(window, cx);
+                        this.source_label.close();
+                        this.source_label_history.close();
+                        this.close_voice_samples(cx);
+                    }
+                    this.selected_track = Some(id.clone());
+                    this.cluster_review = None;
+                    this.selected_clusters.clear();
+                    cx.notify();
+                }));
+            sources = sources.child(
+                div()
+                    .debug_selector(move || selector.clone())
+                    .w(px(232.))
+                    .max_w_full()
+                    .min_w_0()
+                    .flex_grow_1()
+                    .flex()
+                    .child(card),
             );
         }
+        view = view.child(sources);
         if let Some(track) = self
             .selected_track
             .as_ref()
             .and_then(|id| detail.tracks.iter().find(|t| &t.id == id))
         {
-            view=view.child(div().mt_2().flex().flex_col().gap_2().child(caption(format!("Selected source: {}",track_name(&track.kind))))
-                .when(track.available, |panel| panel.child(self.transcription_action(detail, Some(track), if source_count > 1 { "Transcribe this source" } else { "Transcribe" }, cx)))
-                .child(div().flex().flex_wrap().gap_2()
-                    .child(button("diarize-source","Detect speakers").disabled(!track.available||self.busy()).on_click(cx.listener(|this,_,_,cx|this.process(true,false,cx))))
-                    .child(quiet("review-source-clusters","Review clusters").on_click(cx.listener(|this,_,_,cx|{this.speaker_mode=SpeakerMode::Clusters;this.navigate(Area::Speakers,cx);this.inspect_clusters(cx);}))))
-                .child(caption("Processing creates a new result. Existing audio, title, and corrections are retained.")));
-            view = view.when(track.available, |view| {
-                view.child(self.source_playback_bar(track, cx)).child(
-                    quiet(
-                        "show-clip",
-                        if self.show_clip {
-                            "Hide clip controls"
+            let mut actions = div().flex().flex_wrap().items_center().gap_2();
+            if track.available {
+                actions = actions
+                    .child(self.transcription_action(
+                        detail,
+                        Some(track),
+                        if source_count > 1 {
+                            "Transcribe this source"
                         } else {
-                            "Play a clip…"
+                            "Transcribe"
                         },
+                        cx,
+                    ))
+                    .child(
+                        div().debug_selector(|| "show-clip".into()).child(
+                            quiet("show-clip", "Play a clip…")
+                                .accessibility_label(if self.show_clip {
+                                    "Hide clip controls"
+                                } else {
+                                    "Play a clip…"
+                                })
+                                .child(div().w(px(10.)).child(if self.show_clip {
+                                    "▾"
+                                } else {
+                                    "▸"
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_clip = !this.show_clip;
+                                    cx.notify();
+                                })),
+                        ),
+                    );
+            }
+            actions =
+                actions
+                    .child(
+                        div().debug_selector(|| "audio-locations".into()).child(
+                            quiet("audio-locations", "File details & moved audio")
+                                .accessibility_label(if self.show_location_tools {
+                                    "Hide file details"
+                                } else {
+                                    "File details & moved audio"
+                                })
+                                .child(div().w(px(10.)).child(if self.show_location_tools {
+                                    "▾"
+                                } else {
+                                    "▸"
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_location_tools = !this.show_location_tools;
+                                    cx.notify();
+                                })),
+                        ),
                     )
-                    .self_start()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_clip = !this.show_clip;
-                        cx.notify();
-                    })),
-                )
-            });
+                    .child(gated(
+                        "diarize-source",
+                        button("diarize-source", "Detect speakers")
+                            .on_click(cx.listener(|this, _, _, cx| this.process(true, false, cx))),
+                        Self::source_blocker(track).or_else(|| self.busy_blocker()),
+                    ))
+                    .child(quiet("review-source-clusters", "Review clusters").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.speaker_mode = SpeakerMode::Clusters;
+                            this.navigate(Area::Speakers, cx);
+                            this.inspect_clusters(cx);
+                        }),
+                    ));
+            if track.kind != TrackKind::Playback {
+                let labeling = self
+                    .source_label
+                    .is_open_for(&detail.recording.id, &track.id);
+                let source = track.id.clone();
+                let has_turns = detail
+                    .segments
+                    .iter()
+                    .any(|segment| segment.track_id.as_ref() == Some(&track.id));
+                actions = actions.child(
+                    gated(
+                        "label-source",
+                        button(
+                            "label-source",
+                            if labeling {
+                                "Close source label"
+                            } else {
+                                "Label this source…"
+                            },
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.toggle_source_label(source.clone(), window, cx)
+                            },
+                        )),
+                        (!has_turns).then_some(Blocker::NoTranscript),
+                    )
+                    .self_start(),
+                );
+                if detail.corrections.iter().any(|c| c.batch.is_some()) {
+                    let source = track.id.clone();
+                    let showing = self.source_label_history.open.is_some();
+                    actions = actions.child(
+                        div().flex().flex_wrap().child(
+                            div()
+                                .debug_selector(|| "label-history-toggle".into())
+                                .child(
+                                    button(
+                                        "label-history-toggle",
+                                        if showing {
+                                            "Hide saved source labels"
+                                        } else {
+                                            "Saved source labels · Undo…"
+                                        },
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.toggle_source_label_history(source.clone(), cx)
+                                        },
+                                    )),
+                                ),
+                        ),
+                    );
+                }
+            }
+            view = view
+                .child(caption(format!("Selected source: {}", track_name(&track.kind))))
+                .when(track.available, |view| view.child(self.source_playback_bar(track, cx)))
+                .child(actions)
+                .child(caption("Processing creates a new result. Existing audio, title, and corrections are retained."));
+            if track.kind != TrackKind::Playback {
+                view = view.children(self.source_label_panel(detail, cx));
+                view = view.children(self.source_label_history_panel(detail, cx));
+            }
             if self.show_clip && track.available {
                 view = view.child(
                     div()
@@ -2233,7 +2489,7 @@ impl Workbench {
                         .gap_2()
                         .child(div().font_weight(FontWeight::SEMIBOLD).child("Play a clip"))
                         .child(caption(
-                            "Use minutes:seconds. Leave the end blank to play up to 30 seconds.",
+                            "From the start of this source: m:ss or h:mm:ss, such as 1:05.25. Leave the end blank to play up to 30 seconds.",
                         ))
                         .child(
                             div()
@@ -2241,35 +2497,27 @@ impl Workbench {
                                 .flex_wrap()
                                 .items_center()
                                 .gap_2()
-                                .child(caption("Start"))
-                                .child(field(&self.clip_start).w(px(110.)))
-                                .child(caption("End"))
-                                .child(field(&self.clip_end).w(px(110.)))
+                                .child(div().flex().items_center().gap_2()
+                                    .child(caption("Start"))
+                                    .child(field(&self.clip_start).w(px(110.))))
+                                .child(div().flex().items_center().gap_2()
+                                    .child(caption("End"))
+                                    .child(field(&self.clip_end).w(px(110.))))
                                 .child(
-                                    button("play-interval", "Play clip")
-                                        .on_click(cx.listener(|this, _, _, cx| this.play_clip(cx))),
+                                    div().debug_selector(|| "play-interval".into()).child(
+                                        button("play-interval", "Play clip").on_click(
+                                            cx.listener(|this, _, _, cx| this.play_clip(cx)),
+                                        ),
+                                    ),
                                 ),
                         ),
                 );
             }
-            view = view.child(
-                quiet(
-                    "audio-locations",
-                    if self.show_location_tools {
-                        "Hide file details"
-                    } else {
-                        "File details & moved audio"
-                    },
-                )
-                .self_start()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.show_location_tools = !this.show_location_tools;
-                    cx.notify();
-                })),
-            );
             if self.show_location_tools {
                 view=view.child(div().p_4().bg(rgb(PANEL)).rounded_lg().flex().flex_col().gap_2()
                     .child(caption(track.path.clone()))
+                    .child(caption(track.sample_rate.map_or_else(|| "Sample rate unknown".into(), |rate| format!("{rate} Hz"))))
+                    .when(track.meeting_offset_ms().is_some(), |panel| panel.child(caption("Aligned to recording")))
                     .child(button("fingerprint-audio","Save content fingerprint").self_start().on_click(cx.listener(|this,_,_,cx|this.fingerprint_audio(cx))))
                     .child(caption("A moved file must be byte-identical. Relinking updates this library only."))
                     .child(field(&self.relink_path))
@@ -2279,7 +2527,7 @@ impl Workbench {
             view=view.child(div().mt_3().p_4().rounded_lg().border_1().border_color(rgb(BORDER)).flex().flex_col().gap_2()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("Experimental word timing"))
                 .child(caption("Whisper and Parakeet can retain estimated word times for speaker review. These estimates are not verified alignments."))
-                .child(button("transcribe-estimated-words","Transcribe with word estimates").self_start().disabled(!track.available||self.busy()).on_click(cx.listener(|this,_,_,cx|this.process(false,true,cx)))));
+                .child(gated("transcribe-estimated-words",button("transcribe-estimated-words","Transcribe with word estimates").on_click(cx.listener(|this,_,_,cx|this.process(false,true,cx))),Self::source_blocker(track).or_else(||self.busy_blocker())).self_start()));
         }
         div()
             .id("recording-audio")
@@ -2385,17 +2633,18 @@ impl Workbench {
                         |row| {
                             let transcription = run.kind == "transcription";
                             let recording_id = run.recording_id.clone();
-                            row.child(
+                            row.child(gated(
+                                format!("retry-{}", run.id),
                                 button(format!("retry-{}", run.id), "Retry with saved audio")
-                                    .self_start()
-                                    .disabled(self.busy())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let service = this.processing.clone();
                                         let library = this.library.clone();
                                         let id = id.clone();
                                         let recording_id = recording_id.clone();
-                                        this.task(
+                                        this.processing_task(
+                                            recording_id.clone(),
                                             "Retrying retained audio",
+                                            None,
                                             async move {
                                                 let result = service.retry(&id).await;
                                                 if transcription {
@@ -2409,8 +2658,7 @@ impl Workbench {
                                             },
                                             cx,
                                         );
-                                    })),
-                            )
+                                    })),self.busy_blocker(),).self_start())
                         },
                     ),
             );

@@ -34,12 +34,13 @@ impl Workbench {
                 .child(actions)
                 .child(supporting("Checking the first page…"));
         };
+        let blocked = self.content_request_blocker();
         if matches!(page.selection, ContentPolicySelection::Hypothetical { .. }) {
-            actions = actions.child(content_control(
+            actions = actions.child(gated(
                 "save-content-policy",
                 primary("save-content-policy", "Save reviewed settings")
-                    .disabled(view.pending)
                     .on_click(cx.listener(|this, _, _, cx| this.save_content_preview(cx))),
+                blocked,
             ));
         }
         if matches!(page.selection, ContentPolicySelection::Saved)
@@ -49,31 +50,30 @@ impl Workbench {
                 .is_some_and(|status| !status.enabled && status.has_expiring_rules)
         {
             body = body.child(supporting("Enable these saved rules to permanently remove eligible audio or transcripts as they come due. Protected recordings and entire recording rows are kept."));
-            actions = actions.child(content_control(
+            actions = actions.child(gated(
                 "enable-auto-retention",
-                danger("enable-auto-retention", "Enable automatic deletion")
-                    .disabled(view.pending)
-                    .on_click(
-                        cx.listener(|this, _, _, cx| this.change_automatic_retention(true, cx)),
-                    ),
+                danger("enable-auto-retention", "Enable automatic deletion").on_click(
+                    cx.listener(|this, _, _, cx| this.change_automatic_retention(true, cx)),
+                ),
+                blocked,
             ));
         }
         let paging = toolbar()
             .child(caption(format!("Page {}", view.page_number)))
             .when(view.page_number > 1, |paging| {
-                paging.child(content_control(
+                paging.child(gated(
                     "first-content-page",
                     quiet("first-content-page", "First page")
-                        .disabled(view.pending)
                         .on_click(cx.listener(|this, _, _, cx| this.move_content_page(true, cx))),
+                    blocked,
                 ))
             })
             .when(page.coverage.more_recordings, |paging| {
-                paging.child(content_control(
+                paging.child(gated(
                     "next-content-page",
                     button("next-content-page", "Next page")
-                        .disabled(view.pending)
                         .on_click(cx.listener(|this, _, _, cx| this.move_content_page(false, cx))),
+                    blocked,
                 ))
             });
         let totals = &page.totals;

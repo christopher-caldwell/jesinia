@@ -63,13 +63,19 @@ impl jesinia_application::settings::AudioPreferencesQueries for SqliteStore {
 }
 #[async_trait]
 impl jesinia_application::settings::AudioPreferencesWrites for SqliteStore {
-    async fn save_audio_preferences(&self, p: &AudioPreferences) -> Result<(), PersistenceError> {
-        let data = encode(p)?;
-        sqlx::query_file!("src/settings/save_audio.sql", data)
+    async fn save_audio_preferences(
+        &self,
+        p: &AudioPreferences,
+    ) -> Result<Option<AudioPreferences>, PersistenceError> {
+        let expected = i64::try_from(p.revision).map_err(PersistenceError::new)?;
+        let mut saved = p.clone();
+        saved.revision += 1;
+        let data = encode(&saved)?;
+        let result = sqlx::query_file!("src/settings/save_audio.sql", data, expected)
             .execute(&self.pool)
             .await
             .map_err(PersistenceError::new)?;
-        Ok(())
+        Ok((result.rows_affected() == 1).then_some(saved))
     }
 }
 #[async_trait]

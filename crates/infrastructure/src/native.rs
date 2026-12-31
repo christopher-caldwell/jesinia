@@ -19,7 +19,10 @@ use tokio::{
 };
 
 mod recovery;
-pub use recovery::{CaptureDiscoveryPriority, LocalCaptureSourceInspection};
+pub use recovery::{
+    CaptureDiscoveryPriority, LocalCaptureSourceInspection, LocalRecordingFolders,
+    LocalTranscriptSnapshots,
+};
 pub(crate) use recovery::{inspect_exact_capture, maintenance_capture_available};
 
 struct CaptureWatchdog {
@@ -300,7 +303,7 @@ impl AudioCapture for NativeBridge {
         lock.create_session_directory(id.clone())?;
         let options = directory.join("session.json");
         let created_at = now();
-        let value = json!({"id":id,"created_at":created_at,"directory":directory,"title":request.title,"microphone_uid":request.microphone_uid,"system_audio":request.system_audio,"duration":request.duration,"maximum_seconds":request.duration.maximum_seconds(),"final_transcription":request.final_transcription,"app_fallback_title":request.app_fallback_title,"dictation":request.release.is_some(),"state":"starting"});
+        let value = json!({"id":id,"created_at":created_at,"directory":directory,"title":request.title,"microphone_uid":request.microphone_uid,"backup_microphone_uid":request.backup_microphone_uid,"system_audio":request.system_audio,"duration":request.duration,"maximum_seconds":request.duration.maximum_seconds(),"final_transcription":request.final_transcription,"app_fallback_title":request.app_fallback_title,"dictation":request.release.is_some(),"state":"starting"});
         tokio::fs::write(
             &options,
             serde_json::to_vec_pretty(&value).map_err(CapabilityError::new)?,
@@ -847,6 +850,7 @@ mod tests {
             .replace(
                 "    read -r command\n    [ \"$command\" = stop ]\n    reason=user_stop",
                 r#"    [ "$(/usr/bin/plutil -extract duration.mode raw -o - "$session")" = user_stopped ]
+    [ "$(/usr/bin/plutil -extract backup_microphone_uid raw -o - "$session")" = fixture-backup ]
     printf '%s\n' '{"event":"capture_started","duration_mode":"user_stopped"}'
     printf '%s\n' '{"event":"health","elapsed_seconds":7201,"system":{"is_receiving":true}}'
     printf '%s\n' '{"event":"capture_health","code":"disconnected","source":"microphone"}'
@@ -863,6 +867,7 @@ mod tests {
         let bridge = NativeBridge::new(helper, temp.path().join("library"));
         let request = CaptureRecordingInput {
             microphone_uid: Some("fixture-mic".into()),
+            backup_microphone_uid: Some("fixture-backup".into()),
             system_audio: true,
             title: "Partial fixture".into(),
             duration: CaptureDuration::UserStopped,
@@ -940,6 +945,7 @@ exit 1
         let bridge = NativeBridge::new(helper, temp.path().join("library"));
         let request = CaptureRecordingInput {
             microphone_uid: None,
+            backup_microphone_uid: None,
             system_audio: true,
             title: "Helper death fixture".into(),
             duration: CaptureDuration::UserStopped,
@@ -1037,6 +1043,7 @@ printf '{{"requestedMicrophoneUID":"mic","requestedSystemAudio":false,"sourceAli
         let bridge = NativeBridge::new(helper, tmp.path().join("data"));
         let request = CaptureRecordingInput {
             microphone_uid: Some("mic".into()),
+            backup_microphone_uid: None,
             system_audio: false,
             title: "Synthetic".into(),
             duration: if release.is_some() {

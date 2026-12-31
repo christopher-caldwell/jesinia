@@ -1,6 +1,6 @@
 //! User-facing summaries of the native capture report and live observations.
 use jesinia_application::{RecordingDetail, capture::CaptureStopReason, meeting::SavedMeeting};
-use jesinia_domain::TrackKind;
+use jesinia_domain::{AudioTrack, Recording, TrackKind};
 use serde_json::Value;
 
 pub const SOURCES: [(&str, &str, TrackKind); 2] = [
@@ -79,6 +79,9 @@ fn event_message(code: &str, source: &str, live: bool) -> Option<String> {
         "disconnected" => format!("{source} disconnected. Check the input before starting again."),
         "stalled" => {
             format!("{source} stopped delivering audio. Check the input before starting again.")
+        }
+        "backup_microphone" => {
+            "The preferred microphone didn’t start, so the backup was tried.".into()
         }
         "format_changed" => format!(
             "{source} stopped after its format changed. Check the input before starting again."
@@ -241,6 +244,31 @@ fn active_sources_accurately_report_partial_capture() {
     assert_eq!(receiving_label(&health), None);
 }
 
+/// A friendly name saved with the effective device for this native capture.
+pub fn recorded_microphone_name<'a>(
+    recording: &'a Recording,
+    track: &AudioTrack,
+) -> Option<&'a str> {
+    if track.kind != TrackKind::Microphone
+        || track.recording_id != recording.id
+        || !recording.source_key.starts_with("parakeet:capture:")
+    {
+        return None;
+    }
+    let report = &recording.metadata["capture"];
+    let frames = report["sourceAlignment"]["microphone"]["writtenFrameCount"].as_u64();
+    if frames == Some(0) {
+        return None;
+    }
+    report["effectiveMicrophoneUID"]
+        .as_str()
+        .filter(|uid| !uid.trim().is_empty())?;
+    report["effectiveMicrophoneName"]
+        .as_str()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
 pub fn recording_warnings(detail: &RecordingDetail) -> Vec<String> {
     if !detail.recording.source_key.starts_with("parakeet:capture:") {
         return Vec::new();
@@ -310,6 +338,83 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn saved_microphone_name_requires_native_effective_evidence_for_the_microphone_track() {
+        let mut recording = Recording {
+            id: "fixture".into(),
+            source_key: "parakeet:capture:fixture".into(),
+            source_kind: "meeting".into(),
+            source_title: "Fixture".into(),
+            title_override: None,
+            generated_title: None,
+            created_at: "unknown".into(),
+            duration_ms: Some(1000),
+            metadata: json!({}),
+        };
+        let mut track = AudioTrack {
+            id: "mic".into(),
+            recording_id: recording.id.clone(),
+            kind: TrackKind::Microphone,
+            path: "fixture.caf".into(),
+            start_offset_ms: None,
+            sample_rate: None,
+            duration_ms: Some(1000),
+            available: true,
+            size_bytes: None,
+            modified_unix_ms: None,
+            provenance: json!({}),
+        };
+        for (uid, name, expected) in [
+            (
+                json!("primary"),
+                json!("Synthetic primary"),
+                Some("Synthetic primary"),
+            ),
+            (
+                json!("backup"),
+                json!(" Synthetic backup "),
+                Some("Synthetic backup"),
+            ),
+            (json!("backup"), Value::Null, None),
+            (json!("backup"), json!(" "), None),
+            (Value::Null, json!("Unconfirmed microphone"), None),
+        ] {
+            recording.metadata = json!({"capture": {
+                "requestedMicrophoneUID": "primary",
+                "requestedMicrophoneName": "Configured primary",
+                "devices": [{"uid": "backup", "name": "Renamed synthetic input"}],
+                "backupMicrophoneUID": "backup",
+                "effectiveMicrophoneUID": uid,
+                "effectiveMicrophoneName": name,
+            }});
+            assert_eq!(recorded_microphone_name(&recording, &track), expected);
+        }
+
+        recording.metadata["capture"]["effectiveMicrophoneUID"] = json!("backup");
+        recording.metadata["capture"]["effectiveMicrophoneName"] = json!("Synthetic backup");
+        track.kind = TrackKind::System;
+        assert_eq!(recorded_microphone_name(&recording, &track), None);
+        track.kind = TrackKind::Microphone;
+        recording.source_key = "macparakeet:meeting:fixture".into();
+        assert_eq!(recorded_microphone_name(&recording, &track), None);
+        recording.source_key = "parakeet:capture:fixture".into();
+
+        recording.metadata["capture"]["sourceAlignment"] =
+            json!({"microphone": {"writtenFrameCount": 0}});
+        assert_eq!(recorded_microphone_name(&recording, &track), None);
+        recording.metadata["capture"]["sourceAlignment"]["microphone"]["writtenFrameCount"] =
+            json!(16000);
+        track.available = false;
+        assert_eq!(
+            recorded_microphone_name(&recording, &track),
+            Some("Synthetic backup")
+        );
+
+        recording.metadata["capture"] = json!({"requestedMicrophoneUID": "primary"});
+        track.available = true;
+        assert_eq!(recorded_microphone_name(&recording, &track), None);
+    }
+
+    #[test]
     fn stalled_and_terminal_sources_keep_the_other_source_visible() {
         let status = json!({
             "state": "recording",
@@ -351,6 +456,29 @@ mod tests {
             }))
             .is_empty()
         );
+    }
+
+    #[test]
+    fn a_failed_backup_is_reported_while_system_audio_continues() {
+        let warnings = live_warnings(&json!({
+            "state": "recording",
+            "health_events": {
+                "microphone:backup_microphone": {"source": "microphone", "code": "backup_microphone"},
+                "microphone:startup_failed": {"source": "microphone", "code": "startup_failed"}
+            },
+            "microphone": {"terminal_code": "startup_failed", "is_receiving": false},
+            "system": {"is_receiving": true}
+        }));
+        for expected in [
+            "the backup was tried",
+            "Microphone couldn’t start",
+            "Still receiving: System audio",
+        ] {
+            assert!(
+                warnings.iter().any(|warning| warning.contains(expected)),
+                "{expected}: {warnings:?}"
+            );
+        }
     }
 
     #[test]

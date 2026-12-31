@@ -21,12 +21,16 @@ pub mod meeting;
 pub mod meeting_assistance;
 pub mod processing;
 pub mod processing_control;
+pub mod recording_folder;
 pub mod recording_work;
 pub mod reservation;
 pub mod settings;
+pub mod source_labels;
 pub mod speakers;
 mod transcript_export;
+pub mod transcript_snapshot;
 pub mod transcripts;
+pub mod voice_review;
 pub use transcript_export::{ExportJsonlError, ExportXmlError};
 
 #[derive(Debug, thiserror::Error)]
@@ -97,6 +101,10 @@ pub struct RecordingDetail {
     #[serde(default)]
     pub word_attributions: Vec<jesinia_domain::word_timing::WordAttribution>,
     pub unmapped_corrected_segments: Vec<String>,
+    /// Advances whenever Current membership or a correction changes, including
+    /// a change that restores an earlier state.
+    #[serde(default, skip_serializing)]
+    pub transcript_revision: i64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Discovery {
@@ -276,6 +284,147 @@ pub(crate) fn covers_full_source(run: &ProcessingRun, runs: &[ProcessingRun]) ->
     }
     false
 }
+/// The retained intervals that currently speak for each source.
+pub struct SpeakerIntervalSelection {
+    pub intervals: Vec<SpeakerInterval>,
+    /// Sources whose selected run covers the whole source.
+    pub analyzed_tracks: std::collections::BTreeSet<String>,
+}
+/// The speaker-detection run that currently speaks for one source.
+pub(crate) struct SpeakerRun<'a> {
+    pub run: &'a ProcessingRun,
+    /// False for a bounded run, which may be shown but never counts as full.
+    pub full: bool,
+    intervals: Option<Vec<SpeakerInterval>>,
+}
+impl SpeakerRun<'_> {
+    /// Evidence used for teaching must describe this exact source timeline.
+    pub(crate) fn teaching_intervals(&self, track: &AudioTrack) -> Option<&[SpeakerInterval]> {
+        let intervals = self.intervals.as_deref()?;
+        let offset = track.meeting_offset_ms()?;
+        let within_source = intervals.iter().all(|interval| {
+            interval.validate().is_ok()
+                && interval.track_id.as_deref() == Some(track.id.as_str())
+                && interval.start_ms >= offset
+                && interval
+                    .end_ms
+                    .checked_sub(offset)
+                    .is_some_and(|end| track.duration_ms.is_none_or(|duration| end <= duration))
+        });
+        within_source.then_some(intervals)
+    }
+}
+/// The one run selection shared by displayed attribution and enrollment
+/// candidates, keyed by source. Completed runs are read in recorded order; a run
+/// made for a transcript that is not Current is skipped, and a bounded run never
+/// replaces a full-source one. `only` names an analysis's own runs, which may
+/// preview a transcript that has not become Current.
+pub(crate) fn current_speaker_runs<'a>(
+    d: &'a RecordingDetail,
+    only: Option<&[String]>,
+) -> std::collections::BTreeMap<String, SpeakerRun<'a>> {
+    speaker_runs(d, only, false)
+}
+
+fn speaker_runs<'a>(
+    d: &'a RecordingDetail,
+    only: Option<&[String]>,
+    skip_unreadable: bool,
+) -> std::collections::BTreeMap<String, SpeakerRun<'a>> {
+    let mut latest = std::collections::BTreeMap::<String, SpeakerRun<'a>>::new();
+    for run in d.runs.iter().filter(|r| {
+        r.kind == "diarization"
+            && r.status == "completed"
+            && only.is_none_or(|ids| ids.contains(&r.id))
+    }) {
+        let track = run.configuration["track"]["id"]
+            .as_str()
+            .unwrap_or("unknown")
+            .to_owned();
+        if only.is_none()
+            && let Some(transcription) =
+                run.configuration["attribution_transcription_run_id"].as_str()
+            && !d.segments.iter().any(|segment| {
+                segment.run_id == transcription && segment.track_id.as_deref() == Some(&track)
+            })
+        {
+            continue;
+        }
+        let full = covers_full_source(run, &d.runs);
+        if latest
+            .get(&track)
+            .is_some_and(|current| current.full && !full)
+        {
+            continue;
+        }
+        let intervals = serde_json::from_value(run.result["intervals"].clone()).ok();
+        if !skip_unreadable || intervals.is_some() {
+            latest.insert(
+                track,
+                SpeakerRun {
+                    run,
+                    full,
+                    intervals,
+                },
+            );
+        }
+    }
+    latest
+}
+/// Choose intervals from completed runs, given in the order they were recorded.
+pub fn select_speaker_intervals(d: &RecordingDetail) -> SpeakerIntervalSelection {
+    // The reader keeps its existing fallback when a newer payload is unreadable.
+    let latest = speaker_runs(d, None, true);
+    let analyzed_tracks = latest
+        .iter()
+        .filter(|(_, selected)| selected.full)
+        .map(|(track, _)| track.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let intervals = latest
+        .into_values()
+        .filter_map(|selected| selected.intervals)
+        .flatten()
+        .collect::<Vec<_>>();
+    SpeakerIntervalSelection {
+        intervals,
+        analyzed_tracks,
+    }
+}
+/// Derive anonymous attribution from retained intervals at read time. Nothing
+/// here is persisted, so original runs replay unchanged.
+pub fn attribute_speakers(d: &mut RecordingDetail) {
+    let SpeakerIntervalSelection {
+        intervals,
+        analyzed_tracks,
+    } = select_speaker_intervals(d);
+    d.attributions = jesinia_domain::reconciliation::reconcile(&d.segments, &intervals);
+    d.word_attributions = jesinia_domain::word_timing::reconcile_words(
+        &d.segments,
+        &intervals,
+        &d.attributions,
+        &d.tracks,
+    );
+    let unanalyzed = d
+        .segments
+        .iter()
+        .filter(|s| {
+            s.track_id
+                .as_ref()
+                .is_none_or(|t| !analyzed_tracks.contains(t))
+        })
+        .map(|s| s.id.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    for attribution in &mut d.attributions {
+        if unanalyzed.contains(attribution.segment_id.as_str()) {
+            attribution.mark_unanalyzed();
+        }
+    }
+    for word in &mut d.word_attributions {
+        if unanalyzed.contains(word.segment_id.as_str()) {
+            word.attribution.mark_unanalyzed();
+        }
+    }
+}
 #[derive(Clone)]
 pub struct LibraryService {
     queries: Arc<dyn LibraryQueries>,
@@ -347,46 +496,7 @@ impl LibraryService {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        let mut latest = std::collections::BTreeMap::<String, (bool, Vec<SpeakerInterval>)>::new();
-        for run in d
-            .runs
-            .iter()
-            .filter(|r| r.kind == "diarization" && r.status == "completed")
-        {
-            let track = run.configuration["track"]["id"]
-                .as_str()
-                .unwrap_or("unknown")
-                .to_owned();
-            if let Some(transcription) =
-                run.configuration["attribution_transcription_run_id"].as_str()
-                && !d.segments.iter().any(|segment| {
-                    segment.run_id == transcription && segment.track_id.as_deref() == Some(&track)
-                })
-            {
-                continue;
-            }
-            let full = covers_full_source(run, &d.runs);
-            if latest
-                .get(&track)
-                .is_some_and(|(current, _)| *current && !full)
-            {
-                continue;
-            }
-            if let Ok(intervals) = serde_json::from_value(run.result["intervals"].clone()) {
-                latest.insert(track, (full, intervals));
-            }
-        }
-        let intervals = latest
-            .into_values()
-            .flat_map(|(_, intervals)| intervals)
-            .collect::<Vec<_>>();
-        d.attributions = jesinia_domain::reconciliation::reconcile(&d.segments, &intervals);
-        d.word_attributions = jesinia_domain::word_timing::reconcile_words(
-            &d.segments,
-            &intervals,
-            &d.attributions,
-            &d.tracks,
-        );
+        attribute_speakers(&mut d);
         Ok(d)
     }
     pub async fn tracks(&self, id: &str) -> Result<Vec<Value>, InspectTracksError> {
@@ -403,6 +513,7 @@ impl LibraryService {
         Ok(())
     }
     pub async fn export_markdown(&self, id: &str) -> Result<String, ExportMarkdownError> {
+        use jesinia_domain::corrections::SpeakerOverride;
         let d = self.show(id).await?;
         let mut text = format!(
             "# {}\n\nRecording: {}\n\n",
@@ -413,8 +524,9 @@ impl LibraryService {
             let correction = jesinia_domain::corrections::resolve(&segment.id, &d.corrections);
             let words = correction.text.as_deref().unwrap_or(&segment.text);
             let speaker = match correction.speaker.as_ref() {
-                Some(jesinia_domain::corrections::SpeakerOverride::Profile(id)) => id.as_str(),
-                _ => "Unknown",
+                Some(SpeakerOverride::Profile(id)) => id.clone(),
+                Some(SpeakerOverride::Group(label)) => format!("Group: {label}"),
+                Some(SpeakerOverride::Unknown) | None => "Unknown".into(),
             };
             let time = segment
                 .start_ms
@@ -1104,6 +1216,25 @@ fn segment_local_bounds(segment: &TranscriptSegment, track: &AudioTrack) -> Opti
         bound("local_start_ms", segment.start_ms)?,
         bound("local_end_ms", segment.end_ms)?,
     ))
+}
+
+/// Source-local bounds only when every retained time for the turn agrees with
+/// the source timeline.
+fn reliable_local_bounds(segment: &TranscriptSegment, track: &AudioTrack) -> Option<(i64, i64)> {
+    let offset = track.meeting_offset_ms()?;
+    let (start, end) = segment_local_bounds(segment, track)?;
+    let consistent = start >= 0
+        && end > start
+        && track.duration_ms.is_none_or(|duration| end <= duration)
+        && start.checked_add(offset) == Some(segment.start_ms?)
+        && end.checked_add(offset) == Some(segment.end_ms?)
+        && ["local_start_ms", "local_end_ms"].iter().all(|key| {
+            segment
+                .evidence
+                .get(key)
+                .is_none_or(|value| value.is_null() || value.is_i64())
+        });
+    consistent.then_some((start, end))
 }
 
 impl PlaybackService {

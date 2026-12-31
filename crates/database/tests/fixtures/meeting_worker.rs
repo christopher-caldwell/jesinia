@@ -106,6 +106,7 @@ fn input(id: &str) -> RecordMeetingInput {
         capture: CaptureRecordingInput {
             title: id.into(),
             microphone_uid: None,
+            backup_microphone_uid: None,
             system_audio: true,
             app_fallback_title: false,
             final_transcription: None,
@@ -114,6 +115,7 @@ fn input(id: &str) -> RecordMeetingInput {
         },
         transcribe_after_stop: true,
         analyze_speakers: false,
+        recognition: None,
     }
 }
 
@@ -133,8 +135,33 @@ fn finalize(id: &str) -> FinalizeMeetingInput {
     }
 }
 
+/// The next dispatch or outcome; waiting lists have their own test.
+async fn next(
+    events: &mut mpsc::Receiver<MeetingProcessingEvent>,
+) -> Option<MeetingProcessingEvent> {
+    loop {
+        match wait(events.recv()).await {
+            Some(MeetingProcessingEvent::Waiting { .. }) => {}
+            event => return event,
+        }
+    }
+}
+
+async fn waiting(events: &mut mpsc::Receiver<MeetingProcessingEvent>, expected: &[&str]) {
+    loop {
+        match wait(events.recv()).await {
+            Some(MeetingProcessingEvent::Waiting { recording_ids }) => {
+                if recording_ids == expected {
+                    return;
+                }
+            }
+            event => panic!("expected waiting {expected:?}, got {event:?}"),
+        }
+    }
+}
+
 async fn dispatch(events: &mut mpsc::Receiver<MeetingProcessingEvent>, id: &str) {
-    let event = wait(events.recv()).await;
+    let event = next(events).await;
     assert!(
         matches!(&event, Some(MeetingProcessingEvent::Dispatching { recording_id }) if recording_id == id),
         "{event:?}"
@@ -145,7 +172,7 @@ async fn finished(
     events: &mut mpsc::Receiver<MeetingProcessingEvent>,
     id: &str,
 ) -> Result<MeetingProcessingOutcome, FinalizeMeetingError> {
-    match wait(events.recv()).await {
+    match next(events).await {
         Some(MeetingProcessingEvent::Finished {
             recording_id,
             outcome,
@@ -207,7 +234,7 @@ async fn saves_behind_stalled_work_and_dispatches_a_coalesced_wake_after_cancell
     engine.release.notify_one();
     completed(&mut events, "B").await;
     drop(worker);
-    assert!(wait(events.recv()).await.is_none());
+    assert!(next(&mut events).await.is_none());
 
     // A fresh worker ignores the cancelled A and the completed B.
     save(&meeting, "C").await;
@@ -233,7 +260,7 @@ async fn saves_behind_stalled_work_and_dispatches_a_coalesced_wake_after_cancell
         panic!("explicit Resume did not finalize A");
     };
     drop(worker);
-    assert!(wait(events.recv()).await.is_none());
+    assert!(next(&mut events).await.is_none());
     assert_eq!(resumed.attempts, 2);
     assert_eq!(resumed.model, a_run.model);
     assert_eq!(resumed.model_revision, a_run.model_revision);
@@ -252,6 +279,57 @@ async fn saves_behind_stalled_work_and_dispatches_a_coalesced_wake_after_cancell
         "interrupted"
     );
     assert_eq!(store.detail("B").await.unwrap().unwrap().runs.len(), 1);
+}
+
+#[tokio::test]
+async fn busy_worker_lists_every_saved_plan_it_will_still_reach() {
+    let (tmp, store) = database().await;
+    let store = Arc::new(store);
+    let engine = Arc::new(GatedControlEngine::default());
+    let meeting = Arc::new(service(&tmp, store.clone(), engine.clone()));
+    // B and C are committed before the pass that dispatches A.
+    let b = save(&meeting, "B").await;
+    save(&meeting, "A").await;
+    save(&meeting, "C").await;
+    let (worker, mut events) = MeetingProcessingWorker::start(meeting.clone(), store.clone());
+    dispatch(&mut events, "A").await;
+    waiting(&mut events, &["B", "C"]).await;
+    wait(engine.started.notified()).await;
+    // A later save behind the scan is listed once its wake arrives.
+    worker.notify_saved(&save(&meeting, "0-late").await);
+    waiting(&mut events, &["0-late", "B", "C"]).await;
+    // Dismissal drops out of the next list.
+    meeting.set_dismissed(&b.recording_id, true).await.unwrap();
+    worker.notify_saved(&b);
+    waiting(&mut events, &["0-late", "C"]).await;
+    engine.release.notify_one();
+    completed(&mut events, "A").await;
+    // The page read before dismissal still names B; ownership rechecks it.
+    dispatch(&mut events, "B").await;
+    assert!(matches!(
+        finished(&mut events, "B").await.unwrap(),
+        MeetingProcessingOutcome::NoLongerEligible
+    ));
+    for id in ["C", "0-late"] {
+        dispatch(&mut events, id).await;
+        wait(engine.started.notified()).await;
+        engine.release.notify_one();
+        completed(&mut events, id).await;
+    }
+
+    // A listed plan that stops being eligible is withdrawn without another run.
+    worker.notify_saved(&save(&meeting, "D").await);
+    dispatch(&mut events, "D").await;
+    wait(engine.started.notified()).await;
+    let e = save(&meeting, "E").await;
+    worker.notify_saved(&e);
+    waiting(&mut events, &["E"]).await;
+    meeting.set_dismissed(&e.recording_id, true).await.unwrap();
+    engine.release.notify_one();
+    completed(&mut events, "D").await;
+    waiting(&mut events, &[]).await;
+    drop(worker);
+    assert!(next(&mut events).await.is_none());
 }
 
 #[tokio::test]
@@ -342,7 +420,7 @@ async fn paged_discovery_skips_unrelated_rows_and_owners_without_losing_a_wake()
         MeetingProcessingOutcome::OwnedElsewhere
     ));
     drop(worker);
-    assert!(wait(events.recv()).await.is_none());
+    assert!(next(&mut events).await.is_none());
     drop(owner);
     let remaining = store.unstarted_page(None).await.unwrap();
     assert_eq!(remaining.len(), 1);
@@ -408,7 +486,7 @@ async fn queued_snapshots_respect_cli_ownership_and_dismiss_then_restore() {
     cli_engine.release.notify_one();
     assert_eq!(wait(cli_b).await.unwrap().attempts, 1);
     drop(worker);
-    assert!(wait(events.recv()).await.is_none());
+    assert!(next(&mut events).await.is_none());
     assert_eq!(store.detail("B").await.unwrap().unwrap().runs.len(), 1);
     assert!(store.detail("C").await.unwrap().unwrap().runs.is_empty());
 }
@@ -461,7 +539,7 @@ async fn startup_leaves_interrupted_failed_and_legacy_plans_for_explicit_resume(
         Err(FinalizeMeetingError::Incomplete { .. })
     ));
     drop(worker);
-    assert!(wait(events.recv()).await.is_none());
+    assert!(next(&mut events).await.is_none());
 
     let meeting = Arc::new(service(&tmp, store.clone(), engine.clone()));
     save(&meeting, "C").await;
@@ -469,7 +547,7 @@ async fn startup_leaves_interrupted_failed_and_legacy_plans_for_explicit_resume(
     dispatch(&mut events, "C").await;
     completed(&mut events, "C").await;
     drop(worker);
-    assert!(wait(events.recv()).await.is_none());
+    assert!(next(&mut events).await.is_none());
     assert_eq!(
         *engine.calls.lock().unwrap(),
         ["A:system", "B:system", "C:system"]
@@ -579,7 +657,7 @@ async fn discovers_saved_work_after_reopen_and_does_not_replay_automatic_assista
     assert_eq!(assistance.history("A").await.unwrap().automatic.len(), 1);
     worker.notify_saved(&saved);
     drop(worker);
-    assert!(wait(events.recv()).await.is_none());
+    assert!(next(&mut events).await.is_none());
 
     // Startup reads past completed A with opt-in still on. B provides a
     // deterministic end-of-scan witness without relying on a quiet-time sleep.
@@ -606,7 +684,7 @@ async fn discovers_saved_work_after_reopen_and_does_not_replay_automatic_assista
     dispatch(&mut events, "C").await;
     completed(&mut events, "C").await;
     drop(worker);
-    assert!(wait(events.recv()).await.is_none());
+    assert!(next(&mut events).await.is_none());
     drop(meeting);
     assert!(wait(assistance_events.recv()).await.is_none());
     assert_eq!(provider.0.load(Ordering::SeqCst), 2);
@@ -766,6 +844,7 @@ async fn first_publication_survives_checkpoint_loss_and_restarts_assistance_only
                         replacement_text: Some("Edited while Europe was asleep".into()),
                         action: "text".into(),
                         created_at: jesinia_application::now(),
+                        batch: None,
                     },
                     0,
                 )
@@ -1232,6 +1311,7 @@ async fn correction_during_finalization_keeps_the_candidate_stale_and_provider_i
                 replacement_text: Some("User text remains searchable".into()),
                 action: "text".into(),
                 created_at: jesinia_application::now(),
+                batch: None,
             },
             0,
         )
@@ -1342,6 +1422,7 @@ async fn finalization_replays_exact_acceptance_after_edit_restore_or_supersessio
                                 replacement_text: Some("Corrected release plan".into()),
                                 action: "text".into(),
                                 created_at: jesinia_application::now(),
+                                batch: None,
                             },
                             0
                         )

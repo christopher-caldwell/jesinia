@@ -174,14 +174,12 @@ impl Workbench {
         cx.notify();
     }
 
-    fn reveal_playing_row(&mut self) {
+    pub(super) fn reveal_playing_row(&mut self) {
         if !self.conversation.follow
-            || self.area != Area::Library
+            || !self.reader_visible()
             || self.recording_tab != library::RecordingTab::Transcript
             || self.editing_segment.is_some()
             || self.transcript_review.retained.is_open()
-            || self.library_list_only
-            || self.recording_audio.is_open()
         {
             return;
         }
@@ -191,12 +189,7 @@ impl Workbench {
         let Ok(found) = self.reader_matches.binary_search(&index) else {
             return;
         };
-        let page = found / 40;
-        if page != self.segment_page {
-            self.segment_page = page;
-            self.reset_reader_rows(true);
-        }
-        self.reader_list.scroll_to_reveal_item(found % 40);
+        self.show_reader_row(found);
     }
 
     pub(super) fn conversation_duration(&self) -> i64 {
@@ -235,28 +228,35 @@ impl Workbench {
             (Some(PlaybackMode::SingleSource), _) => "One source",
             _ => "",
         };
+        // Stopping is always possible.
+        let blocker = self
+            .detail
+            .as_ref()
+            .filter(|_| !running)
+            .and_then(Self::conversation_blocker);
         div()
             .flex()
             .items_center()
             .gap_2()
             .px_2()
             .bg(rgb(PANEL))
-            .child(
-                div().debug_selector(|| "play-conversation".into()).child(
-                    button(
-                        "play-conversation",
-                        if running { "Stop" } else { "Play conversation" },
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if running {
-                            this.stop_playback(cx);
-                        } else {
-                            this.play_recording(cx);
-                        }
-                    })),
-                ),
-            )
-            .when(duration > 0, |bar| {
+            .child(gated(
+                "play-conversation",
+                button(
+                    "play-conversation",
+                    if running { "Stop" } else { "Play conversation" },
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if running {
+                        this.stop_playback(cx);
+                    } else {
+                        this.play_recording(cx);
+                    }
+                })),
+                blocker,
+            ))
+            // Without readable audio there is nothing to seek.
+            .when(duration > 0 && blocker.is_none(), |bar| {
                 bar.child(caption(library::time_label(Some(shown))))
                     .child(
                         div()

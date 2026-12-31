@@ -1,5 +1,43 @@
+#[path = "availability_checks.rs"]
+pub(crate) mod availability_checks;
+#[path = "bulk_deletion_checks.rs"]
+mod bulk_deletion_checks;
+#[path = "bulk_execution_checks.rs"]
+mod bulk_execution_checks;
+#[path = "deletion_entry_checks.rs"]
+mod deletion_entry_checks;
+#[path = "dictation_setup_checks.rs"]
+mod dictation_setup_checks;
+#[path = "folder_action_checks.rs"]
+mod folder_action_checks;
+#[path = "header_checks.rs"]
+mod header_checks;
+#[path = "model_assistance_checks.rs"]
+mod model_assistance_checks;
+#[path = "people_checks.rs"]
+mod people_checks;
+#[path = "processing_page_checks.rs"]
+mod processing_page_checks;
+#[path = "reader_benchmark.rs"]
+mod reader_benchmark;
+#[path = "reader_checks.rs"]
+mod reader_checks;
+#[path = "recognition_checks.rs"]
+mod recognition_checks;
+#[path = "save_key_checks.rs"]
+mod save_key_checks;
+#[path = "selection_checks.rs"]
+mod selection_checks;
+#[path = "source_label_checks.rs"]
+mod source_label_checks;
+#[path = "source_label_history_checks.rs"]
+mod source_label_history_checks;
+#[path = "title_edit_checks.rs"]
+mod title_edit_checks;
 #[path = "transcript_review_checks.rs"]
 pub(crate) mod transcript_review_checks;
+#[path = "voice_sample_checks.rs"]
+mod voice_sample_checks;
 
 use super::*;
 use crate::{
@@ -69,7 +107,13 @@ case "$1" in
         fi
         ;;
     permissions)
-        if [ -e "$root/revoked-microphone" ]; then
+        echo read >> "$root/permission-reads"
+        if [ -e "$root/fail-permissions" ]; then
+            echo 'Fixture permission query failed' >&2
+            exit 1
+        elif [ -e "$root/denied-all" ]; then
+            echo '{"microphone_status":2,"accessibility":false,"input_monitoring":false}'
+        elif [ -e "$root/revoked-microphone" ]; then
             echo '{"microphone_status":0,"accessibility":true,"input_monitoring":true}'
         elif [ -e "$root/revoked-monitoring" ]; then
             echo '{"microphone_status":3,"accessibility":true,"input_monitoring":false}'
@@ -133,7 +177,7 @@ case "$1" in
         test "$command" = stop
         cp "$root/fixture.wav" "$dir/microphone-raw.caf"
         printf '{"schema":"com.parakeet.local.capture","schemaVersion":1,"meeting":{"id":"%s"}}\n' "$(basename "$dir")" > "$dir/manifest.json"
-        echo '{"requestedMicrophoneUID":"fixture-mic","requestedSystemAudio":false,"sourceAlignment":{"microphone":{"startOffsetMs":0,"sampleRate":16000,"writtenFrameCount":16000,"timelineFrameCount":16000,"droppedBuffers":0,"gaps":[],"errors":[],"firstBufferReceived":true}}}' > "$dir/meeting-recording-metadata.json"
+        echo '{"requestedMicrophoneUID":"fixture-mic","effectiveMicrophoneUID":"fixture-mic","effectiveMicrophoneName":"Saved synthetic microphone","requestedSystemAudio":false,"sourceAlignment":{"microphone":{"startOffsetMs":0,"sampleRate":16000,"writtenFrameCount":16000,"timelineFrameCount":16000,"droppedBuffers":0,"gaps":[],"errors":[],"firstBufferReceived":true}}}' > "$dir/meeting-recording-metadata.json"
         echo '{"event":"completed"}'
         ;;
     *) exit 1 ;;
@@ -141,6 +185,41 @@ esac
 "#).unwrap();
     fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
     helper
+}
+
+/// Releases a launched test app's workbench when its fixture ends. Otherwise the
+/// global and the window hold it, and with it that fixture's runtime and database
+/// connections, for as long as the test process runs. This doesn't quit the app:
+/// `TestAppContext::quit` blocks on the test scheduler and can deadlock.
+pub(crate) struct ReleaseOnDrop(TestAppContext);
+
+pub(crate) fn release_on_drop(cx: &TestAppContext) -> ReleaseOnDrop {
+    ReleaseOnDrop(cx.clone())
+}
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        // A failing test may still hold the app, and the process is ending.
+        if std::thread::panicking() {
+            return;
+        }
+        self.0.update(|cx| {
+            // A launch that never happened, or a test that already let go.
+            if !cx.has_global::<Desktop>() {
+                return;
+            }
+            let window = cx.global::<Desktop>().window;
+            cx.remove_global::<Desktop>();
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        });
+        // Timer loops, such as the job monitor, hold the runtime until they
+        // next wake and find the workbench gone.
+        for _ in 0..2 {
+            self.0.run_until_parked();
+            self.0.executor().advance_clock(Duration::from_secs(1));
+        }
+        self.0.run_until_parked();
+    }
 }
 
 fn read(cx: &TestAppContext) -> Activity {
@@ -191,7 +270,8 @@ fn fixture_library(root: &Path, runtime: &tokio::runtime::Runtime) {
                 ..Default::default()
             })
             .await
-            .unwrap();
+            .unwrap()
+            .expect("preferences were saved");
         store
             .replace_shortcuts(&[Shortcut {
                 id: "fixture".into(),
@@ -212,6 +292,7 @@ fn shared_controls_survive_hidden_close_reopen_and_preserve_quit_settlement() {
     let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
     let db = root.join("jesinia.db");
     fixture_library(root, &runtime);
+    verified_model_fixture(root);
     fs::create_dir(root.join("clipboard-recovery")).unwrap();
     let reservation =
         jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, root)
@@ -234,6 +315,7 @@ fn shared_controls_survive_hidden_close_reopen_and_preserve_quit_settlement() {
         "start\n"
     );
     let cx = TestAppContext::single();
+    let _release = release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, owner) = cx.update(|cx| {
         let desktop = cx.global::<Desktop>();
@@ -260,7 +342,7 @@ fn shared_controls_survive_hidden_close_reopen_and_preserve_quit_settlement() {
     menu_action(&cx, &events, Control::EnableDictation);
     until(&cx, |state| {
         assert_ne!(state.dictation, DictationStatus::Listening);
-        state.dictation == DictationStatus::Failed && state.enable_dictation
+        state.dictation == DictationStatus::Failed && state.enable_dictation.is_none()
     });
     cx.update(|cx| {
         assert!(
@@ -281,7 +363,7 @@ fn shared_controls_survive_hidden_close_reopen_and_preserve_quit_settlement() {
     }
     until(&cx, |state| state.dictation == DictationStatus::Listening);
     for _ in 0..3 {
-        assert!(hide_and_reopen(&mut visual).disable_dictation);
+        assert!(hide_and_reopen(&mut visual).disable_dictation.is_none());
         cx.update(|cx| {
             assert!(Arc::ptr_eq(
                 owner.read(cx).dictation_stop.as_ref().unwrap(),
@@ -301,7 +383,7 @@ fn shared_controls_survive_hidden_close_reopen_and_preserve_quit_settlement() {
     fs::write(root.join("fail-record"), []).unwrap();
     window_action(&cx, Control::StartMeeting);
     until(&cx, |state| {
-        state.meeting == MeetingStatus::Failed && state.start_meeting
+        state.meeting == MeetingStatus::Failed && state.start_meeting.is_none()
     });
     assert!(read(&cx).needs_attention());
     fs::remove_file(root.join("fail-record")).unwrap();
@@ -328,7 +410,7 @@ fn shared_controls_survive_hidden_close_reopen_and_preserve_quit_settlement() {
     for _ in 0..3 {
         let hidden = hide_and_reopen(&mut visual);
         assert_eq!(hidden.meeting, MeetingStatus::Recording);
-        assert!(hidden.stop_meeting);
+        assert!(hidden.stop_meeting.is_none());
         cx.update(|cx| {
             assert!(Arc::ptr_eq(
                 owner.read(cx).capture_stop.as_ref().unwrap(),
@@ -339,7 +421,7 @@ fn shared_controls_survive_hidden_close_reopen_and_preserve_quit_settlement() {
     cx.simulate_window_visibility_change(window, WindowVisibility::Hidden);
     window_action(&cx, Control::StopMeeting);
     assert_eq!(read(&cx).meeting, MeetingStatus::Saving);
-    assert!(!read(&cx).stop_meeting);
+    assert!(read(&cx).stop_meeting.is_some());
     menu_action(&cx, &events, Control::StopMeeting);
     until(&cx, |state| state.meeting == MeetingStatus::Idle);
     assert_eq!(
@@ -360,7 +442,7 @@ fn shared_controls_survive_hidden_close_reopen_and_preserve_quit_settlement() {
         .unwrap();
     cx.run_until_parked();
     assert!(
-        read(&cx).stop_meeting,
+        read(&cx).stop_meeting.is_none(),
         "a former session cannot change the current one"
     );
     menu_action(&cx, &events, Control::StopMeeting);
@@ -372,11 +454,13 @@ fn shared_controls_survive_hidden_close_reopen_and_preserve_quit_settlement() {
     menu_action(&cx, &events, Control::Quit);
     assert!(cx.has_pending_prompt());
     cx.simulate_prompt_answer("Cancel");
-    until(&cx, |state| state.quit && state.stop_meeting);
+    until(&cx, |state| {
+        state.quit.is_none() && state.stop_meeting.is_none()
+    });
     menu_action(&cx, &events, Control::Quit);
     cx.simulate_prompt_answer("Stop and Save");
     until(&cx, |state| {
-        !state.quit && state.meeting == MeetingStatus::Idle
+        state.quit.is_some() && state.meeting == MeetingStatus::Idle
     });
     cx.update(|cx| assert!(owner.read(cx).quit.phase == QuitPhase::Exiting));
     runtime.block_on(async {
@@ -400,16 +484,20 @@ fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
     let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
     let db = root.join("jesinia.db");
     fixture_library(root, &runtime);
+    verified_model_fixture(root);
     let store = runtime.block_on(async {
         let store = SqliteStore::new(open_existing(&db).await.unwrap());
+        let revision = store.audio_preferences().await.unwrap().revision;
         store
             .save_audio_preferences(&AudioPreferences {
                 microphone_uid: Some("fixture-mic".into()),
                 meeting_audio_sources: MeetingAudioSources::MicrophoneAndSystem,
+                revision,
                 ..Default::default()
             })
             .await
-            .unwrap();
+            .unwrap()
+            .expect("preferences were saved");
         store
     });
     fs::write(root.join("health-fixture"), []).unwrap();
@@ -430,6 +518,7 @@ fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
     )
     .unwrap();
     let cx = TestAppContext::single();
+    let _release = release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, owner) = cx.update(|cx| {
         let desktop = cx.global::<Desktop>();
@@ -439,7 +528,7 @@ fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
     visual.simulate_resize(gpui::size(gpui::px(560.), gpui::px(420.)));
     menu_action(&cx, &events, Control::StartMeeting);
     until(&cx, |state| state.meeting == MeetingStatus::Recording);
-    assert!(read(&cx).stop_meeting);
+    assert!(read(&cx).stop_meeting.is_none());
     assert!(!read(&cx).needs_attention());
     cx.update(|cx| assert_eq!(owner.read(cx).meeting_health()["elapsed_seconds"], 7201));
     let directory = fs::read_dir(root.join("captures"))
@@ -457,7 +546,7 @@ fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
     fs::write(root.join("degrade"), []).unwrap();
     until(&cx, |state| {
         let health = cx.update(|cx| owner.read(cx).meeting_health());
-        assert!(state.stop_meeting);
+        assert!(state.stop_meeting.is_none());
         health["microphone"]["terminal_code"] == "disconnected" && state.needs_attention()
     });
     let warnings = cx.update(|cx| capture_health::live_warnings(&owner.read(cx).meeting_health()));
@@ -475,9 +564,23 @@ fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
         );
     }
 
+    cx.update(|cx| owner.update(cx, |view, cx| view.navigate(Area::Capture, cx)));
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("recording-health").is_some());
+    assert!(visual.debug_bounds("saving-notice").is_none());
     fs::write(root.join("force-stop"), []).unwrap();
     until(&cx, |state| state.meeting == MeetingStatus::Saving);
-    assert!(!read(&cx).stop_meeting);
+    assert!(read(&cx).stop_meeting.is_some());
+    // Saving explains itself and leaves no empty bordered health panel.
+    cx.update(|cx| owner.update(cx, |_, cx| cx.notify()));
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("saving-notice").is_some());
+    assert!(visual.debug_bounds("recording-health").is_none());
+    cx.update(|cx| {
+        let view = owner.read(cx);
+        assert_eq!(view.activity_count(), 1);
+        assert_eq!(view.processing_summary(), None);
+    });
     assert!(read(&cx).needs_attention());
     let finalizing =
         cx.update(|cx| capture_health::live_warnings(&owner.read(cx).meeting_health()));
@@ -505,6 +608,15 @@ fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
         && track.kind == jesinia_domain::TrackKind::System
         && track.meeting_offset_ms().is_none()));
     let document = jesinia_presentation::Document::new(detail);
+    let system = document
+        .tracks
+        .iter()
+        .find(|track| track.available)
+        .unwrap();
+    assert_eq!(
+        crate::library::audio_source_details(system),
+        "0:01 · Timing unresolved"
+    );
     for message in [
         "storage ran low",
         "Microphone audio is unavailable",
@@ -521,7 +633,7 @@ fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
     fs::remove_file(root.join("health-fixture")).unwrap();
     visual.simulate_visibility_change(WindowVisibility::Visible);
     cx.update(|cx| owner.update(cx, |view, cx| view.navigate(Area::Capture, cx)));
-    until(&cx, |state| state.start_meeting);
+    until(&cx, |state| state.start_meeting.is_none());
     menu_action(&cx, &events, Control::StartMeeting);
     assert!(
         !read(&cx).capture_attention,
@@ -546,6 +658,12 @@ fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
         .unwrap()
         .unwrap();
     assert!(detail.recording.metadata["capture"]["stop_reason"].is_null());
+    let microphone = &detail.tracks[0];
+    assert_eq!(
+        crate::library::audio_source_name(&detail.recording, microphone),
+        "Saved synthetic microphone"
+    );
+    assert_eq!(crate::library::audio_source_details(microphone), "0:01");
     assert!(
         jesinia_presentation::Document::new(detail)
             .capture_warnings
@@ -556,7 +674,7 @@ fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
     fs::write(root.join("no-audio"), []).unwrap();
     menu_action(&cx, &events, Control::StartMeeting);
     until(&cx, |state| {
-        state.meeting == MeetingStatus::Failed && state.start_meeting
+        state.meeting == MeetingStatus::Failed && state.start_meeting.is_none()
     });
     cx.update(|cx| {
         let view = owner.read(cx);
@@ -566,6 +684,27 @@ fn user_stopped_capture_surfaces_health_and_preserves_partial_save_evidence() {
             error.contains("no usable audio") && error.contains("low_disk"),
             "{error}"
         );
+    });
+    assert_eq!(runtime.block_on(store.list(None)).unwrap().len(), 2);
+
+    // A change saved elsewhere stops the next start and replaces the cache.
+    fs::remove_file(root.join("no-audio")).unwrap();
+    let mut elsewhere = runtime.block_on(store.audio_preferences()).unwrap();
+    elsewhere.microphone_uid = Some("changed-elsewhere".into());
+    let latest = runtime
+        .block_on(store.save_audio_preferences(&elsewhere))
+        .unwrap()
+        .unwrap();
+    menu_action(&cx, &events, Control::StartMeeting);
+    until(&cx, |_| {
+        cx.update(|cx| {
+            let view = owner.read(cx);
+            view.capture_stop.is_none() && view.audio_preferences == latest
+        })
+    });
+    cx.update(|cx| {
+        let error = owner.read(cx).capture_setup.recording_error.clone();
+        assert!(error.unwrap().contains("Recording settings changed"));
     });
     assert_eq!(runtime.block_on(store.list(None)).unwrap().len(), 2);
 }
@@ -643,6 +782,7 @@ fn silent_startup_uses_prerequisites_and_acknowledged_listener_state() {
     )
     .unwrap();
     let cx = TestAppContext::single();
+    let _release = release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     cx.run_until_parked();
     assert_eq!(read(&cx).dictation, DictationStatus::Off);
@@ -728,7 +868,7 @@ fn silent_startup_uses_prerequisites_and_acknowledged_listener_state() {
         activity.dictation == DictationStatus::Listening
     });
     assert_eq!(listener_preferences(root).unwrap(), saved);
-    assert!(!read(&cx).enable_dictation);
+    assert!(read(&cx).enable_dictation.is_some());
     window_action(&cx, Control::DisableDictation);
     until(&cx, |activity| activity.dictation == DictationStatus::Off);
     assert!(!listener_preferences(root).unwrap().listener_requested);
@@ -826,7 +966,7 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
         let store = SqliteStore::new(pool.clone());
         let mut audio = store.audio_preferences().await.unwrap();
         audio.transcribe_meetings_after_stop = true;
-        store.save_audio_preferences(&audio).await.unwrap();
+        store.save_audio_preferences(&audio).await.unwrap().expect("preferences were saved");
         sqlx::query(
             "WITH RECURSIVE ids(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM ids WHERE n<31)
              INSERT INTO recordings (id, source_key, source_kind, source_title, created_at, metadata, original)
@@ -875,6 +1015,7 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
             DesktopCapture {
                 bridge: bridge.clone(),
                 speech: Some(speech.clone()),
+                voices: None,
             },
             None,
             true,
@@ -892,6 +1033,7 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
         };
     let (events, launch) = prepare();
     let cx = TestAppContext::single();
+    let _release = release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, owner) = cx.update(|cx| {
         let desktop = cx.global::<Desktop>();
@@ -901,12 +1043,12 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
 
     window_action(&cx, Control::StartMeeting);
     until(&cx, |state| {
-        state.meeting == MeetingStatus::Recording && state.stop_meeting
+        state.meeting == MeetingStatus::Recording && state.stop_meeting.is_none()
     });
     window_action(&cx, Control::StopMeeting);
     let a = next_run(&cx, &mut started);
     until(&cx, |state| {
-        state.meeting == MeetingStatus::Idle && state.start_meeting
+        state.meeting == MeetingStatus::Idle && state.start_meeting.is_none()
     });
     until(&cx, |_| {
         cx.update(|cx| {
@@ -916,6 +1058,27 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
                 .is_some_and(|d| d.recording.id == a.recording_id)
                 && view.pending_jobs.iter().any(|r| r.id == a.id)
         })
+    });
+    // The first meeting is processing: the reader says so instead of offering
+    // Transcribe, and the run and its worker count as one activity.
+    cx.update(|cx| {
+        owner.update(cx, |view, cx| {
+            view.navigate(Area::Library, cx);
+            view.recording_tab = RecordingTab::Transcript;
+            cx.notify();
+        })
+    });
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("reader-processing").is_some());
+    cx.update(|cx| {
+        let view = owner.read(cx);
+        assert_eq!(view.activity_count(), 1);
+        assert!(
+            view.processing_summary()
+                .unwrap()
+                .starts_with("Processing ")
+        );
+        assert_eq!(view.recording_work(&a.recording_id).unwrap().runs.len(), 1);
     });
 
     visual.update(|window, cx| {
@@ -935,9 +1098,10 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
     assert!(!visual.update(|window, _| window.is_visible()));
     menu_action(&cx, &events, Control::StartMeeting);
     until(&cx, |state| {
-        state.meeting == MeetingStatus::Recording && state.stop_meeting
+        state.meeting == MeetingStatus::Recording && state.stop_meeting.is_none()
     });
     assert_eq!(run(&a.id).status, "running");
+    cx.update(|cx| assert_eq!(owner.read(cx).activity_count(), 2));
 
     // Keep A's title draft across both B's delayed save and A's terminal event.
     cx.update(|cx| {
@@ -953,7 +1117,7 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
     });
     menu_action(&cx, &events, Control::StopMeeting);
     until(&cx, |state| {
-        state.meeting == MeetingStatus::Idle && state.start_meeting
+        state.meeting == MeetingStatus::Idle && state.start_meeting.is_none()
     });
     until(&cx, |_| {
         cx.update(|cx| {
@@ -979,6 +1143,28 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
             .clone()
     });
     assert_eq!(b.metadata["meeting_finalization"]["attempts"], 0);
+    // B was saved while A holds the worker. It waits, counted once, with no run.
+    until(&cx, |_| {
+        cx.update(|cx| owner.read(cx).meeting_work.waiting.contains(&b.id))
+    });
+    cx.update(|cx| {
+        owner.update(cx, |view, cx| {
+            let work = view.recording_work(&b.id).unwrap();
+            assert_eq!(work.stage, "Waiting to start");
+            assert!(work.runs.is_empty());
+            assert_eq!(view.activity_count(), 2);
+            assert_eq!(
+                view.processing_summary().as_deref(),
+                Some("Processing 2 recordings")
+            );
+            view.navigate(Area::Jobs, cx);
+        })
+    });
+    cx.simulate_window_visibility_change(window, WindowVisibility::Visible);
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("meeting-waiting").is_some());
+    cx.update(|cx| owner.update(cx, |view, cx| view.navigate(Area::Library, cx)));
+    cx.simulate_window_visibility_change(window, WindowVisibility::Hidden);
     cx.update(|cx| {
         owner.update(cx, |view, cx| {
             view.cancel_processing_run(
@@ -996,6 +1182,21 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
     let b_run = next_run(&cx, &mut started);
     assert_eq!(b_run.recording_id, b.id);
     assert_eq!(run(&a.id).status, "interrupted");
+    // Waiting becomes processing, and the cancelled run stops counting.
+    until(&cx, |_| {
+        cx.update(|cx| {
+            let view = owner.read(cx);
+            !view.meeting_work.waiting.contains(&b.id)
+                && view.pending_jobs.iter().any(|run| run.id == b_run.id)
+                && !view.pending_jobs.iter().any(|run| run.id == a.id)
+                && !view.busy()
+        })
+    });
+    cx.update(|cx| {
+        let view = owner.read(cx);
+        assert_eq!(view.recording_work(&b.id).unwrap().runs.len(), 1);
+        assert_eq!(view.activity_count(), 1);
+    });
     cx.update(|cx| {
         let view = owner.read(cx);
         assert!(view.editing_title);
@@ -1036,6 +1237,16 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
         owner.update(cx, |view, cx| {
             view.last_error = None;
             view.resume_meeting(a.recording_id.clone(), cx);
+            // B is still running: A is queued, and each keeps its own status.
+            assert_eq!(view.activity_count(), 2);
+            assert_eq!(
+                view.recording_work(&a.recording_id).unwrap().stage,
+                "Waiting to start"
+            );
+            assert_eq!(
+                view.processing_summary().as_deref(),
+                Some("Processing 2 recordings")
+            );
         })
     });
     speech.release.add_permits(1);
@@ -1104,12 +1315,12 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
 
     menu_action(&cx, &events, Control::StartMeeting);
     until(&cx, |state| {
-        state.meeting == MeetingStatus::Recording && state.stop_meeting
+        state.meeting == MeetingStatus::Recording && state.stop_meeting.is_none()
     });
     menu_action(&cx, &events, Control::Quit);
     cx.simulate_prompt_answer("Stop and Save");
     until(&cx, |state| {
-        state.meeting == MeetingStatus::Idle && !state.quit
+        state.meeting == MeetingStatus::Idle && state.quit.is_some()
     });
     let c: Recording = recordings()
         .into_iter()
@@ -1138,6 +1349,7 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
 
     let (_, launch) = prepare();
     let reopened = TestAppContext::single();
+    let _release_reopened = release_on_drop(&reopened);
     reopened.update(|cx| launch(cx, false));
     let c_run = next_run(&reopened, &mut started);
     assert_eq!(c_run.recording_id, c.id);
@@ -1163,6 +1375,11 @@ fn meeting_worker_drains_across_hidden_capture_edit_cancel_resume_and_quit() {
         assert!(!view.job_monitor_running);
     });
     assert_eq!(run(&c_run.id).status, "completed");
+    reopened.update(|cx| {
+        let view = cx.global::<Desktop>().view.read(cx);
+        assert_eq!(view.activity_count(), 0);
+        assert_eq!(view.processing_summary(), None);
+    });
     assert!(started.try_recv().is_err());
     assert!(!root.join("unexpected-assistance-dispatch").exists());
 }
@@ -1204,7 +1421,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
     }
 
     use transcript_review_checks::{
-        bounds, capture, click, compact, context, current_matches_cli, press,
+        bounds, capture, click, compact, context, current_matches_cli, open_actions, press,
     };
 
     const RECORDING: &str = "source-fixture";
@@ -1271,6 +1488,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
             crate::DesktopCapture {
                 bridge: bridge.clone(),
                 speech: Some(speech.clone()),
+                voices: None,
             },
             None,
             true,
@@ -1279,6 +1497,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
         .1
     };
     let cx = context();
+    let _release = release_on_drop(&cx);
     let launch = prepare();
     cx.update(|cx| launch(cx, false));
     let (window, view) = cx.update(|cx| {
@@ -1354,6 +1573,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                         replacement_text: Some("Corrected original".into()),
                         action: "unknown".into(),
                         created_at: jesinia_application::now(),
+                        batch: None,
                     },
                     0
                 )
@@ -1451,6 +1671,8 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
     current_matches_cli(&mut visual, &view, root, RECORDING, false);
     click(&mut visual, "preview-tab");
     query(&|view| view.transcript_review.page_for_test().is_some());
+    query(&|view| !view.busy() && !view.transcript_review.loading);
+    availability_checks::hover_explains(&mut visual, "accept-preview", "reason:PreviewStale");
     click(&mut visual, "accept-preview");
     assert!(cx.update(|cx| view.read(cx).confirm_action.is_none()));
     click(&mut visual, "discard-preview");
@@ -1603,6 +1825,41 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
     current_matches_cli(&mut visual, &view, root, RECORDING, false);
     click(&mut visual, "preview-tab");
     query(&|view| view.transcript_review.page_for_test().is_some());
+    query(&|view| !view.busy() && !view.transcript_review.loading);
+    availability_checks::hover_explains(&mut visual, "previous-preview", "reason:FirstPage");
+    assert!(!availability_checks::shown(
+        &mut visual,
+        "blocked:next-preview"
+    ));
+    header_checks::actions_hold_still(&mut visual);
+    header_checks::restore_waits_for_preview(&cx, &view, &mut visual);
+    compact(&mut visual, &view, 560., false, 76.);
+    // An enabled hint stays, and gives way to the reason while blocked.
+    open_actions(&mut visual, "refresh-transcript-options");
+    availability_checks::hover_explains(&mut visual, "refresh-transcript-options", "text-tooltip");
+    let loading = |loading| {
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.transcript_review.loading = loading;
+                cx.notify();
+            })
+        })
+    };
+    loading(true);
+    for control in [
+        "refresh-transcript-options",
+        "accept-preview",
+        "next-preview",
+    ] {
+        availability_checks::hover_explains(&mut visual, control, "reason:LoadingTranscript");
+        assert!(!availability_checks::shown(&mut visual, "text-tooltip"));
+    }
+    loading(false);
+    assert!(!availability_checks::shown(
+        &mut visual,
+        "blocked:accept-preview"
+    ));
+    open_actions(&mut visual, "next-preview");
     click(&mut visual, "next-preview");
     query(&|view| {
         view.transcript_review
@@ -1634,6 +1891,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                 offset == 1000 && state.preview.as_ref().unwrap().attempts[0].segments.len() == 3
             })
     });
+    availability_checks::hover_explains(&mut visual, "next-preview", "reason:LastPage");
     capture(
         &mut visual,
         "05-preview-tail-560x420-nav76",
@@ -1776,14 +2034,14 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
     capture(
         &mut visual,
         "06-current-b-560x420-nav76",
-        &["copy-transcript", "next-segments", "current-transcript-tab"],
+        &["export-transcript", "current-transcript-tab"],
         Some(("current-reader-body", "current-segment-0")),
     );
-    click(&mut visual, "next-segments");
+    visual.update(|_, cx| view.update(cx, |view, _| view.show_reader_row(40)));
     capture(
         &mut visual,
-        "07-current-b-page2-560x420-nav76",
-        &["previous-segments", "next-segments"],
+        "07-current-b-row40-560x420-nav76",
+        &["export-transcript", "current-transcript-tab"],
         Some(("current-reader-body", "current-segment-40")),
     );
     assert!(bounds(&mut visual, "current-segment-40").size.height > gpui::px(32.));
@@ -1793,11 +2051,11 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
         delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-780.))),
         ..Default::default()
     });
-    query(&|view| view.reader_list.logical_scroll_top().item_ix > 0);
+    query(&|view| view.reader_list.logical_scroll_top().item_ix > 40);
     capture(
         &mut visual,
         "07b-current-b-scrolled-560x420-nav76",
-        &["previous-segments", "next-segments"],
+        &["export-transcript", "current-transcript-tab"],
         None,
     );
 
@@ -1827,6 +2085,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                             replacement_text: (sequence > 0)
                                 .then(|| format!("Retained revision {sequence}")),
                             created_at: jesinia_application::now(),
+                            batch: None,
                         },
                         sequence
                     )
@@ -1845,6 +2104,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                             action: action.into(),
                             replacement_text: (sequence == 0).then(|| "Undone wording".into()),
                             created_at: jesinia_application::now(),
+                            batch: None,
                         },
                         sequence
                     )
@@ -1863,6 +2123,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                             action: "text".into(),
                             replacement_text: Some("Other saved edit".into()),
                             created_at: jesinia_application::now(),
+                            batch: None,
                         },
                         0
                     )
@@ -1889,7 +2150,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                         .any(|id| id == "model-b-1")
             })
     });
-    click(&mut visual, "recording-actions");
+    open_actions(&mut visual, "review-restore-edits");
     click(&mut visual, "review-restore-edits");
     compact(&mut visual, &view, 560., true, 44.);
     capture(
@@ -1970,7 +2231,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                 .proposed_transcript_decision(Decision::Restore)
                 .is_some()
     });
-    click(&mut visual, "recording-actions");
+    open_actions(&mut visual, "restore-original");
     click(&mut visual, "restore-original");
     capture(
         &mut visual,
@@ -1998,6 +2259,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
     });
 
     current_matches_cli(&mut visual, &view, root, RECORDING, false);
+    header_checks::actions_hold_still(&mut visual);
     compact(&mut visual, &view, 1240., false, 196.);
     let competing = stage("competing", 1);
     let before_competing = runtime
@@ -2129,6 +2391,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                         replacement_text: Some("Corrected original".into()),
                         action: "text".into(),
                         created_at: jesinia_application::now(),
+                        batch: None,
                     },
                     1
                 )
@@ -2162,6 +2425,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
     );
 
     let reopened = context();
+    let _release_reopened = release_on_drop(&reopened);
     let launch = prepare();
     reopened.update(|cx| launch(cx, false));
     let (window, view) = reopened.update(|cx| {
@@ -2196,7 +2460,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
         reopened.update(|cx| view.read(cx).assistance.notes_for_test().is_some())
     });
     current_matches_cli(&mut visual, &view, root, RECORDING, false);
-    click(&mut visual, "recording-actions");
+    open_actions(&mut visual, "review-retained-edits");
     click(&mut visual, "review-retained-edits");
     capture(
         &mut visual,
@@ -2253,19 +2517,61 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
 #[path = "../../../../scripts/fixtures/recording_audio.rs"]
 pub(crate) mod recording_audio_fixture;
 
+/// While the audio panel works, each control keeps its place, says why and
+/// ignores clicks. The busy state is set directly, so nothing is running.
+#[track_caller]
+fn check_audio_busy(
+    cx: &TestAppContext,
+    view: &gpui::Entity<Workbench>,
+    visual: &mut VisualTestContext,
+    controls: &[(&'static str, &'static str)],
+) {
+    use availability_checks::{hover_explains, shown};
+    use transcript_review_checks::{bounds, click};
+
+    let busy = |busy: bool| {
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.recording_audio.set_busy(busy);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+    };
+    let idle: Vec<_> = controls
+        .iter()
+        .map(|(control, _)| bounds(visual, control))
+        .collect();
+    busy(true);
+    for ((control, blocked), idle) in controls.iter().zip(idle) {
+        assert_eq!(bounds(visual, control), idle, "{control}");
+        assert!(shown(visual, blocked), "{control}");
+        hover_explains(visual, control, "reason:RecordingAudioBusy");
+        click(visual, control);
+    }
+    cx.run_until_parked();
+    assert!(cx.update(|cx| !view.read(cx).busy()), "nothing started");
+    busy(false);
+    for (control, blocked) in controls {
+        assert!(!shown(visual, blocked), "{control}");
+    }
+}
+
 #[test]
 fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_after_reopen() {
     use crate::recording_audio;
+    use availability_checks::{hover_explains, shown};
     use jesinia_application::{
         LibraryQueries, storage::content::audio_workflow::RecordingAudioReview,
     };
     use recording_audio_fixture::{WORDS, seed, stop_after_first_move};
-    use transcript_review_checks::{click, compact, context, press};
+    use transcript_review_checks::{click, compact, context, open_actions, press};
 
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
     let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
     let bridge = helper(&root);
+    verified_model_fixture(&root);
     let (store, meeting, dictation) = runtime.block_on(async {
         let database = root.join("jesinia.db");
         create_empty(&database).await.unwrap();
@@ -2302,6 +2608,24 @@ fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_aft
         ));
         migrate(&database).await.unwrap();
         let store = Arc::new(SqliteStore::new(open_existing(&database).await.unwrap()));
+        // Set up for dictation, so the history isn't below the setup steps.
+        store
+            .save_audio_preferences(&AudioPreferences {
+                microphone_uid: Some("fixture-mic".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .expect("preferences were saved");
+        store
+            .replace_shortcuts(&[Shortcut {
+                id: "fixture".into(),
+                key: "right_ctrl".into(),
+                enabled: true,
+                modifiers: vec![],
+            }])
+            .await
+            .unwrap();
         (store, meeting, dictation)
     });
     let prepare = || {
@@ -2319,6 +2643,7 @@ fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_aft
             crate::DesktopCapture {
                 bridge: bridge.clone(),
                 speech: None,
+                voices: None,
             },
             None,
             true,
@@ -2327,6 +2652,7 @@ fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_aft
         .1
     };
     let cx = context();
+    let _release = release_on_drop(&cx);
     let launch = prepare();
     cx.update(|cx| launch(cx, false));
     let (window, view) = cx.update(|cx| {
@@ -2344,9 +2670,25 @@ fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_aft
         cx.update(|cx| view.read(cx).detail.is_some() && !view.read(cx).busy())
     });
     compact(&mut visual, &view, 560., false, 76.);
-    click(&mut visual, "recording-actions");
+    open_actions(&mut visual, "recording-audio-actions");
     click(&mut visual, "recording-audio-actions");
     wait();
+    check_audio_busy(
+        &cx,
+        &view,
+        &mut visual,
+        &[
+            ("protect-recording-audio", "blocked:protect-recording-audio"),
+            ("review-recording-audio", "blocked:review-recording-audio"),
+            (
+                "open-transcript-deletion",
+                "blocked:open-transcript-deletion",
+            ),
+            ("open-recording-deletion", "blocked:open-recording-deletion"),
+            ("refresh-recording-audio", "blocked:refresh-recording-audio"),
+        ],
+    );
+    assert!(!shown(&mut visual, "review-transcript-deletion"));
     click(&mut visual, "protect-recording-audio");
     wait();
 
@@ -2362,27 +2704,84 @@ fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_aft
     wait();
     click(&mut visual, "review-recording-audio");
     wait();
+    // Deleting waits for the open review.
+    for control in ["open-transcript-deletion", "open-recording-deletion"] {
+        hover_explains(&mut visual, control, "reason:AudioReviewOpen");
+        click(&mut visual, control);
+        cx.run_until_parked();
+        assert!(!shown(&mut visual, "review-transcript-deletion"));
+    }
+    check_audio_busy(
+        &cx,
+        &view,
+        &mut visual,
+        &[
+            (
+                "cancel-recording-audio-review",
+                "blocked:cancel-recording-audio-review",
+            ),
+            ("confirm-recording-audio", "blocked:confirm-recording-audio"),
+        ],
+    );
+    assert!(meeting.files[0].is_file());
     click(&mut visual, "cancel-recording-audio-review");
     wait();
     assert!(meeting.files[0].is_file());
+    assert!(!shown(&mut visual, "blocked:open-transcript-deletion"));
+
+    // A review blocked by real playback use is closed by Refresh.
+    std::fs::create_dir_all(root.join("playback")).unwrap();
+    let playback = std::fs::File::create(root.join("playback/.source-use.lock")).unwrap();
+    playback.lock_shared().unwrap();
+    click(&mut visual, "review-recording-audio");
+    wait();
+    hover_explains(
+        &mut visual,
+        "open-recording-deletion",
+        "reason:AudioReviewBlocked",
+    );
+    drop(playback);
+    click(&mut visual, "refresh-recording-audio");
+    wait();
+    assert!(!shown(&mut visual, "blocked:open-recording-deletion"));
     click(&mut visual, "review-recording-audio");
     wait();
     click(&mut visual, "confirm-recording-audio");
     wait();
     assert!(!meeting.files[0].exists());
+    until(&cx, |_| {
+        cx.update(|cx| {
+            view.read(cx)
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail.tracks[0].intentional_removal_plan_id().is_some())
+                && !view.read(cx).busy()
+        })
+    });
 
     press(&mut visual, "escape");
     assert!(!cx.update(|cx| view.read(cx).recording_audio.is_open()));
+    hover_explains(&mut visual, "play-conversation", "reason:AudioRemoved");
     cx.update(|cx| view.update(cx, |view, cx| view.navigate(Area::Dictation, cx)));
     until(&cx, |_| {
         cx.update(|cx| view.read(cx).dictations.len() == 1 && !view.read(cx).busy())
     });
     click(&mut visual, "dictation-audio-actions-0");
     wait();
+    check_audio_busy(
+        &cx,
+        &view,
+        &mut visual,
+        &[
+            ("restore-recording-audio", "blocked:restore-recording-audio"),
+            ("resume-recording-audio", "blocked:resume-recording-audio"),
+        ],
+    );
     click(&mut visual, "resume-recording-audio");
     wait();
 
     let reopened = context();
+    let _release_reopened = release_on_drop(&reopened);
     let launch = prepare();
     reopened.update(|cx| launch(cx, false));
     let (window, view) = reopened.update(|cx| {
@@ -2404,7 +2803,7 @@ fn desktop_meeting_and_dictation_audio_controls_keep_transcripts_and_recover_aft
         })
     });
     compact(&mut visual, &view, 560., true, 44.);
-    click(&mut visual, "recording-actions");
+    open_actions(&mut visual, "recording-audio-actions");
     click(&mut visual, "recording-audio-actions");
     until(&reopened, |_| reopened.update(|cx| !view.read(cx).busy()));
     let status = runtime
@@ -2463,6 +2862,7 @@ fn desktop_imports_and_follows_conversation_until_manual_scroll_and_stop() {
         crate::DesktopCapture {
             bridge,
             speech: None,
+            voices: None,
         },
         None,
         true,
@@ -2470,6 +2870,7 @@ fn desktop_imports_and_follows_conversation_until_manual_scroll_and_stop() {
     .unwrap()
     .1;
     let cx = context();
+    let _release = release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, view) = cx.update(|cx| {
         let desktop = cx.global::<Desktop>();
@@ -2504,9 +2905,14 @@ fn desktop_imports_and_follows_conversation_until_manual_scroll_and_stop() {
     compact(&mut visual, &view, 560., false, 76.);
     click(&mut visual, "play-conversation");
     query(&|view| view.conversation.progress.position_ms >= 3900);
-    assert_eq!(cx.update(|cx| view.read(cx).segment_page), 0);
+    let shows = |view: &crate::Workbench, row: usize| {
+        let viewport = view.reader_list.viewport_bounds();
+        view.reader_list.bounds_for_item(row).is_some_and(|bounds| {
+            bounds.top() < viewport.bottom() && bounds.bottom() > viewport.top()
+        })
+    };
     grant(192_000);
-    query(&|view| view.segment_page == 1 && view.conversation.active_row == Some(40));
+    query(&|view| view.conversation.active_row == Some(40) && shows(view, 40));
     let body = bounds(&mut visual, "current-reader-body");
     visual.simulate_event(gpui::ScrollWheelEvent {
         position: body.center(),
@@ -2514,12 +2920,49 @@ fn desktop_imports_and_follows_conversation_until_manual_scroll_and_stop() {
         ..Default::default()
     });
     query(&|view| !view.conversation.following());
-    click(&mut visual, "previous-segments");
+    cx.update(|cx| view.update(cx, |view, _| view.show_reader_row(0)));
     grant(244_000);
     query(&|view| view.conversation.progress.position_ms >= 5000);
-    assert_eq!(cx.update(|cx| view.read(cx).segment_page), 0);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(
+        cx.update(|cx| view.read(cx).reader_list.logical_scroll_top().item_ix),
+        0
+    );
     click(&mut visual, "playback-follow");
-    query(&|view| view.segment_page == 1 && view.conversation.following());
+    query(&|view| {
+        view.conversation.following()
+            && view
+                .conversation
+                .active_row
+                .is_some_and(|row| row > 40 && shows(view, row))
+    });
+
+    // Follow reaches the reader beside the list after wide Library navigation,
+    // and leaves a narrow window's hidden reader alone.
+    for (width, navigation, follows) in [(1240., 196., true), (560., 76., false)] {
+        compact(&mut visual, &view, width, false, navigation);
+        cx.update(|cx| view.update(cx, |view, cx| view.navigate(Area::Library, cx)));
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.show_reader_row(0);
+                view.reveal_playing_row();
+                cx.notify();
+            })
+        });
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            cx.update(|cx| view.read(cx).reader_list.logical_scroll_top().item_ix > 0),
+            follows,
+            "{width}"
+        );
+    }
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.library_list_only = false;
+            cx.notify();
+        })
+    });
 
     grant(4096);
     let slider = bounds(&mut visual, "conversation-seek");
@@ -2570,7 +3013,7 @@ fn desktop_imports_and_follows_conversation_until_manual_scroll_and_stop() {
 fn desktop_delete_recording_and_transcript_for_meeting_and_dictation() {
     use jesinia_application::{LibraryQueries, dictation::DictationQueries};
     use recording_audio_fixture::{WORDS, seed};
-    use transcript_review_checks::{click, compact, context};
+    use transcript_review_checks::{click, compact, context, open_actions};
 
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
@@ -2615,6 +3058,7 @@ fn desktop_delete_recording_and_transcript_for_meeting_and_dictation() {
         crate::DesktopCapture {
             bridge,
             speech: None,
+            voices: None,
         },
         None,
         true,
@@ -2622,6 +3066,7 @@ fn desktop_delete_recording_and_transcript_for_meeting_and_dictation() {
     .unwrap()
     .1;
     let cx = context();
+    let _release = release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, view) = cx.update(|cx| {
         let desktop = cx.global::<Desktop>();
@@ -2638,13 +3083,37 @@ fn desktop_delete_recording_and_transcript_for_meeting_and_dictation() {
         cx.update(|cx| view.read(cx).detail.is_some() && !view.read(cx).busy())
     });
     compact(&mut visual, &view, 560., false, 76.);
-    click(&mut visual, "recording-actions");
+    open_actions(&mut visual, "recording-audio-actions");
     click(&mut visual, "recording-audio-actions");
     wait();
     click(&mut visual, "open-transcript-deletion");
     wait();
+    check_audio_busy(
+        &cx,
+        &view,
+        &mut visual,
+        &[(
+            "review-transcript-deletion",
+            "blocked:review-transcript-deletion",
+        )],
+    );
     click(&mut visual, "review-transcript-deletion");
     wait();
+    check_audio_busy(
+        &cx,
+        &view,
+        &mut visual,
+        &[
+            (
+                "confirm-transcript-deletion",
+                "blocked:confirm-transcript-deletion",
+            ),
+            (
+                "cancel-transcript-deletion",
+                "blocked:cancel-transcript-deletion",
+            ),
+        ],
+    );
     click(&mut visual, "cancel-transcript-deletion");
     wait();
     let detail = runtime
@@ -2667,7 +3136,7 @@ fn desktop_delete_recording_and_transcript_for_meeting_and_dictation() {
     );
     assert!(meeting.files[0].exists());
     click(&mut visual, "close-transcript-deletion");
-    click(&mut visual, "recording-actions");
+    open_actions(&mut visual, "recording-audio-actions");
     click(&mut visual, "recording-audio-actions");
     wait();
     click(&mut visual, "open-recording-deletion");
@@ -2703,7 +3172,7 @@ fn desktop_delete_recording_and_transcript_for_meeting_and_dictation() {
                 && !view.read(cx).busy()
         })
     });
-    click(&mut visual, "recording-actions");
+    open_actions(&mut visual, "recording-audio-actions");
     click(&mut visual, "recording-audio-actions");
     wait();
     click(&mut visual, "open-transcript-deletion");
@@ -2727,7 +3196,7 @@ fn desktop_delete_recording_and_transcript_for_meeting_and_dictation() {
                 && receipt.status == "transcript_deleted")
     );
     click(&mut visual, "close-transcript-deletion");
-    click(&mut visual, "recording-actions");
+    open_actions(&mut visual, "recording-audio-actions");
     click(&mut visual, "recording-audio-actions");
     wait();
     click(&mut visual, "open-recording-deletion");

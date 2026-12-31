@@ -60,7 +60,7 @@ fn interrupted_capture_startup_busy_review_and_scoped_import() {
             meeting_audio_sources: MeetingAudioSources::System,
             microphone_uid: Some("fixture-mic".into()),
             ..Default::default()
-        }).await.unwrap();
+        }).await.unwrap().expect("preferences were saved");
         store.replace_shortcuts(&[Shortcut {
             id: "fixture-shortcut".into(),
             key: "right_ctrl".into(),
@@ -88,6 +88,7 @@ fn interrupted_capture_startup_busy_review_and_scoped_import() {
             DesktopCapture {
                 bridge: root.join("unused-helper"),
                 speech: None,
+                voices: None,
             },
             None,
             true,
@@ -108,26 +109,30 @@ fn interrupted_capture_startup_busy_review_and_scoped_import() {
     // A live owner hides even trusted fixture sessions. Startup remains ready.
     {
         let cx = TestAppContext::single();
+        let _release = crate::lifecycle::desktop_tests::release_on_drop(&cx);
         let (_events, (_, view)) = launch(&cx);
         wait(&cx, &view, active);
         cx.update(|cx| {
             let state = view.read(cx);
             assert_eq!(state.capture_recovery.count(), 0);
-            assert!(state.activity().start_meeting);
+            assert!(state.activity().start_meeting.is_none());
             assert!(!state.activity().recovery_attention);
         });
     }
     drop(lease);
 
     let cx = TestAppContext::single();
+    let _release = crate::lifecycle::desktop_tests::release_on_drop(&cx);
     let (_events, (window, view)) = launch(&cx);
     wait(&cx, &view, |view| view.capture_recovery.count() == 1);
     cx.update(|cx| {
         let state = view.read(cx);
         assert!(state.area == Area::Library);
         assert!(state.activity().recovery_attention);
-        assert!(state.activity().start_meeting);
-        assert!(state.activity().enable_dictation);
+        assert!(state.activity().start_meeting.is_none());
+        // This library has no dictation model or microphone; recovery isn't why.
+        assert!(state.dictation_shortcut_blocker().is_none());
+        assert!(state.dictation_stop.is_none());
     });
     assert!(
         runtime
@@ -335,7 +340,8 @@ fn capture_discovery_retries_missed_work_and_skips_saved_hidden_holds() {
                 ..Default::default()
             })
             .await
-            .unwrap();
+            .unwrap()
+            .expect("preferences were saved");
     });
     let (events, launch) = prepare_desktop(
         root.into(),
@@ -349,6 +355,7 @@ fn capture_discovery_retries_missed_work_and_skips_saved_hidden_holds() {
         DesktopCapture {
             bridge: root.join("unavailable-helper"),
             speech: None,
+            voices: None,
         },
         None,
         true,
@@ -365,6 +372,7 @@ fn capture_discovery_retries_missed_work_and_skips_saved_hidden_holds() {
     });
     worker_parked.recv_timeout(Duration::from_secs(8)).unwrap();
     let cx = TestAppContext::single();
+    let _release = crate::lifecycle::desktop_tests::release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     let (window, owner) = cx.update(|cx| cx.global::<Desktop>().test_handles());
     cx.simulate_window_visibility_change(window, WindowVisibility::Hidden);

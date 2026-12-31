@@ -11,8 +11,10 @@ use std::{
 };
 
 mod inventory;
-pub use inventory::LocalCaptureSourceInspection;
 pub(crate) use inventory::inspect_exact_capture;
+pub use inventory::{
+    LocalCaptureSourceInspection, LocalRecordingFolders, LocalTranscriptSnapshots,
+};
 
 const MANIFEST: &str = "manifest.json";
 const REPORT: &str = "meeting-recording-metadata.json";
@@ -385,6 +387,8 @@ struct Request {
     title: String,
     created_at: String,
     microphone_uid: Option<String>,
+    #[serde(default)]
+    backup_microphone_uid: Option<String>,
     system_audio: bool,
     dictation: bool,
     #[serde(default)]
@@ -663,7 +667,8 @@ impl Evidence {
             return Ok(facts);
         };
         // Progress can be long-lived. Bound the explicit read, and downgrade
-        // event-derived offsets if evidence beyond the bound is unavailable.
+        // event-derived offsets and input identity if evidence beyond the
+        // bound is unavailable.
         const MAX: u64 = 64 * 1024 * 1024;
         let lines = io::BufReader::new((&events.file).take(MAX));
         for line in lines.split(b'\n') {
@@ -688,6 +693,17 @@ impl Evidence {
                     .health
                     .insert((source.into(), code.into()), event.clone());
             }
+            // The last input the helper bound. A switch to the backup reports
+            // none until that device starts, which drops the preferred one.
+            if matches!(
+                event["event"].as_str(),
+                Some("capture_started" | "microphone_started" | "microphone_switching")
+            ) {
+                facts.microphone = Some((
+                    event["effective_microphone_uid"].clone(),
+                    event["effective_microphone_name"].clone(),
+                ));
+            }
             let index = match event["source"].as_str() {
                 Some("microphone") => 0,
                 Some("system") => 1,
@@ -706,6 +722,7 @@ impl Evidence {
         }
         if events.metadata.len() > MAX {
             facts.unaligned = [true; 2];
+            facts.microphone = None;
         }
         Ok(facts)
     }
@@ -722,6 +739,8 @@ struct EventFacts {
     unaligned: [bool; 2],
     stop: Option<String>,
     health: std::collections::BTreeMap<(String, String), Value>,
+    /// Effective microphone UID and name.
+    microphone: Option<(Value, Value)>,
 }
 
 #[async_trait]
@@ -856,9 +875,32 @@ impl CaptureRecoveryAccess for Access {
             json!(evidence.request.microphone_uid),
         );
         capture.insert(
+            "backupMicrophoneUID".into(),
+            json!(evidence.request.backup_microphone_uid),
+        );
+        capture.insert(
             "requestedSystemAudio".into(),
             json!(evidence.request.system_audio),
         );
+        if let Some((uid, name)) = events.microphone {
+            // A report can explicitly settle on no input. Only a matching event
+            // can provide the missing name for a device the report identified.
+            if !capture.contains_key("effectiveMicrophoneUID")
+                && !capture.contains_key("effectiveMicrophoneName")
+            {
+                capture.insert("effectiveMicrophoneUID".into(), uid.clone());
+            }
+            if uid.as_str().is_some_and(|uid| !uid.trim().is_empty())
+                && capture.get("effectiveMicrophoneUID") == Some(&uid)
+                && capture
+                    .get("effectiveMicrophoneName")
+                    .and_then(Value::as_str)
+                    .is_none_or(|name| name.trim().is_empty())
+                && name.as_str().is_some_and(|name| !name.trim().is_empty())
+            {
+                capture.insert("effectiveMicrophoneName".into(), name);
+            }
+        }
         if !capture.contains_key("health_events") && !events.health.is_empty() {
             capture.insert(
                 "health_events".into(),

@@ -1294,7 +1294,7 @@ The baseline supports native meetings and dictations. Each verified attributable
 
 ### Delete recording · native meetings and dictations
 
-Schema 0027 extends the existing guarded erasure flow to whole recordings. Use **Manage audio and transcript → Delete recording** in desktop or `storage delete-recording` in the CLI. Review shows the content categories and the count and size of reviewed owned audio and other files. The recording, its private content, and terminal audio and transcript receipts retire together. The terminal operation keeps only the identifiers and times needed for exact retry, and capture recovery retains a removed-ID exclusion. Cancel is available before erasure starts.
+Schema 0027 extends the existing guarded erasure flow to whole recordings. Use **Delete recording…** in the Library's Actions or row menu, or in **Manage audio and transcript**, in desktop or `storage delete-recording` in the CLI. Review shows the content categories and the count and size of reviewed owned audio and other files. The recording, its private content, and terminal audio and transcript receipts retire together. The terminal operation keeps only the identifiers and times needed for exact retry, and capture recovery retains a removed-ID exclusion. Cancel is available before erasure starts.
 
 The disposable fixtures exercise ordinary native capture removal, a populated schema-0026 desktop upgrade, both orders of individual removal before whole-record deletion, a real stale review, protection and external-audio refusal, unrelated data and profiles, exact retry and capture recovery refusal. An injected settlement failure leaves the operation discoverable after reopen, with SQLite content still readable until the same operation settles. Explicit manual audio removal can use completed transcript deletion as evidence after the transcript is gone. Saved automatic policies do not treat that as a successful transcription or delivery.
 
@@ -1319,3 +1319,256 @@ The rebuilt Swift helper passed 10 offline capture-health checks, 17 synthetic P
 The pinned locked workspace suite passed 507 tests, including 33 compiled CLI contracts. Seven opt-in cases were ignored. The diagnostics uncovered stale schema assertions and fixtures that called current review queries before upgrading. The repaired fixtures preserve the pre-upgrade evidence and verify the current schema after explicit migration. Strict workspace Clippy, scoped formatting, `git diff --check`, and all eight performance-report tests passed. Two existing formatting differences outside the edited CLI contract remain. Schema and checked SQL queries are unchanged.
 
 Hardware capture and playback output, physical Fn and modifier holds, cross-app delivery and clipboard preservation, login and permission behavior, real sleep/wake and device changes, and long-session endurance remain unverified. Synthetic test inputs stayed in disposable roots. Native scratch was retired after capturing receipts. The existing Cargo and ONNX Runtime caches were reused and retained, with 102 GB free at the start and 99 GB at the final check. Logs and sample data are in `/private/tmp/parakeet-milestone6.6bvJgs`.
+
+### AirPods microphone route change, December 30, 2026
+
+Four local capture journals reported a microphone device-readback failure. Three recorded initial 24 kHz microphone buffers. System audio continued in the two attempts where macOS had granted capture permission. The macOS unified log showed AVAudioEngine bind the AirPods input, report an audio-unit configuration change, and return to the default aggregate device on all four attempts. Core Audio logged hands-free profile changes during startup. The evidence establishes the route change that caused Jesinia to stop accepting microphone buffers.
+
+The native helper now records the initial device binding and startup failure stage, the capture backend and bridge PID, and the observed device and Core Audio status when route readback fails. Failure events carry elapsed time and captured frames. The optimized helper passed ten synthetic capture-health checks, including structured route evidence and continued system capture, and all 17 synthetic PCM and timing cases. The updated helper was exercised offline in a disposable directory. Live hardware evidence comes from the installed app's earlier attempts.
+
+A disposable signed probe then ran both production microphone backends against the same AirPods Max UID, with the AirPods also selected as the macOS output. The probe forced each backend in turn and captured microphone audio only. AVAudioEngine emitted a configuration change at 148 ms, retained zero frames, and stopped with sources unavailable. AVCaptureSession reached the eight-second time limit with 190,560 frames at 24 kHz (7.94 seconds of audio) and no terminal microphone error. This reproduces the engine failure and demonstrates direct session capture on this Mac. Combined system audio, webcam failover and a production build using the new backend selection require separate verification.
+
+A follow-up alternated capture backends on the AirPods Max 2 and AirPods Pro 3, each selected as the macOS input and output, and used the Anker PowerConf C200 as a USB control. The Pro 3's AVAudioEngine path completed one eight-second run (184,320 frames at 24 kHz) and lost the route on another (45,056 frames at 24 kHz). Native-format AVCaptureSession completed both Pro 3 runs (192,960 and 192,480 frames at 24 kHz). The Max repeated the AVAudioEngine failure (zero frames, configuration change at 148 ms). Native-format AVCaptureSession also stopped on the Max in the repeat test after 480 frames at 24 kHz because the source format changed. This qualifies the earlier successful Max run.
+
+The USB webcam completed both tests at 48 kHz. Jesinia's regular startup path received AVAudioEngine error -10868 and successfully retried through AVCaptureSession (376,332 frames). Selecting AVCaptureSession directly captured 375,808 frames. This Mac listed the built-in speakers as output only and exposed no built-in microphone.
+
+A second disposable probe requested fixed 48 kHz mono floating-point PCM from AVCaptureAudioDataOutput before starting the session. On the Pro 3, both eight-second tests completed (372,416 and 385,856 frames at 48 kHz) with no terminal microphone error. These are microphone-only tests using the existing capture writer. No production backend selection or format settings were changed.
+
+The fixed-format probe then alternated formats on the Max 2. Native-format capture reproduced the early stop once and completed once. The failing run delivered 480 frames of 24 kHz mono floating-point PCM in interleaved layout, then delivered the same rate, channel count and sample representation in non-interleaved layout. Jesinia's writer requires a stable layout within a track and stopped on that transition. Fixed 48 kHz mono PCM completed all three Max 2 runs (377,216, 386,816 and 384,896 frames). Across both AirPods models, all five fixed-format runs contained nonzero audio and reported zero timestamp gaps, zero dropped buffers, and no terminal source error. The requested and effective microphone IDs matched and the same headset was the default output at the beginning and end of each run. This supports direct AVCaptureSession with a fixed writer-compatible PCM format for the two tested Bluetooth inputs. Combined system audio and webcam failover were outside the probe.
+
+### Direct Bluetooth meeting input, December 30, 2026
+
+Meetings now open a mono Bluetooth input with AVCaptureSession directly. The choice uses the Core Audio transport (classic or Low Energy) and input-scope channel count of the device whose UID matches the selection exactly. The output route and device name are not consulted. Dictation, USB, built-in, aggregate, unreadable and multichannel inputs keep AVAudioEngine and its existing native-format session retry. The direct session requests 48 kHz mono 32-bit floating-point interleaved PCM before it starts. Each buffer must report that format and come from the selected device before it is written; otherwise the microphone track fails with `format_changed` or `disconnected`, earlier audio is kept and system capture continues. There is no fallback to the engine or another device. The microphone reports ready only after a successful write, including a silent one.
+
+`capture-health-self-test` passed its ten earlier checks and eight new ones, and all 17 `capture-self-test` cases passed, after `scripts/build-native`. The new checks use synthetic device traits, synthetic `CMSampleBuffer`s and a stand-in session: routing, silent writes, rejected rate, layout, channel and sample formats, a mid-track layout change, a foreign device UID, startup failure, wrong or missing route, two consecutive starts, loss of route, and an unaffected system track.
+
+Not exercised: the production selection has not run on hardware. The reading of real Core Audio transport and channel properties, the real session's delegate connection, the delivered layout for the requested settings (an unattached output does not report them back), real disconnect, and the AVAudioEngine -10868 retry have no automated coverage. The earlier fixed-format probes (three Max 2 and two Pro 3 runs, microphone only) did not record the delivered layout. If macOS delivers a layout other than interleaved, this path rejects the microphone and records the observed format flags. Startup still waits for `startRunning` to return.
+
+### Bounded source startup, December 30, 2026
+
+The native helper starts each source away from its capture loop, so Stop and the one-second heartbeat run while a source is still starting. `capture_started` is sent once both startups settle, or after 2 seconds; a microphone that starts later is reported by `microphone_started`. A source that has saved nothing is failed 12 seconds after capture begins: `startup_failed` if its startup has not returned, `stalled` if it has. For the microphone the 12 seconds count from the permission answer, and an unanswered prompt is allowed 60 seconds. Sleep restarts the allowance. Stop during startup records `startup_failed` with trigger `stopped_during_startup`. A startup the loop has given up on writes nothing, sends no events, and is stopped if it later succeeds. Stopping the sources is waited on for at most 3 seconds; a source that does not finish records `source_stop_failed`. Audio already written is kept in all cases. The Rust supervisor's timeouts are unchanged.
+
+`capture-health-self-test` passed 29 checks (the 18 from before and 11 new) and all 17 `capture-self-test` cases passed. The new checks run the real capture loop with stand-in sources and shortened limits, then reopen the saved audio: blocked, delayed, failed and empty microphone startup; Stop and dictation release during startup; no usable source; audio written before a startup call returned; a permission wait longer than the startup limit; blocked system startup; and a stop call that never returns, with the process exiting around it. The health test also passed six further times, and four more with all cores busy.
+
+Not exercised: no real device, permission prompt, AVAudioEngine, AVCaptureSession or ScreenCaptureKit call ran under this loop, so how those behave when abandoned or stopped while blocked is unknown. The 12, 60, 2 and 3 second production values were not timed. The heartbeat's route readback on an already started source is still a synchronous call on the loop. When a startup call has not returned, the report has no effective microphone, even if audio was saved. No configured backup microphone exists yet.
+
+### Configured backup microphone at startup, December 30, 2026
+
+A meeting request now carries the configured backup when the preferred input is the one selected. A preferred input already missing at start still selects the backup directly, with no further retry. If the preferred input fails to start for its own reasons (unavailable, start error, startup timeout, no first buffer, rejected format or lost route) before any audio is saved, the helper tries the backup once. It does not retry for permission denial or an unanswered prompt, a failed or hung device enumeration, Stop, the time limit, storage problems, dictation, or after any audio.
+
+The preferred writer is sealed, its source is stopped, and the backup starts only once no write or failure report is queued and the writer never attempted its file. The backup then uses a new writer on the normal `microphone-raw.caf` path. If the preferred source does not stop or its writer cannot be shut out in time, there is no backup. The report keeps the preferred input as `requestedMicrophoneUID`, the device that started as effective, plus `backupMicrophoneUID` and `microphoneFailover` with the preferred input's failure. A `backup_microphone` health event and a capture error mark the recording for review. The preferred input's own health events are replaced by these so that they do not show the backup as stopped. Recovery keeps the backup UID and health event.
+
+The workspace suite passed 511 tests with 7 ignored, Clippy passed with warnings denied, and `capture-health-self-test` (46 checks, 17 of them for the backup) and all 17 `capture-self-test` cases passed. Under full CPU load, repeated runs exposed a queued failure report escaping the handoff; it is fixed and covered by a check that fails without the fix. All new native checks use stand-in sources and synthetic audio.
+
+Not exercised: no physical failover, real engine or session stop during handoff, or real permission or enumeration failure. A preferred startup that is still blocked cannot be stopped, only shut out, so whether it prevents the backup device from opening is unknown. The backup waits for the preferred input's full 12-second allowance when startup hangs. A write stuck on the disk would still block the final report, as before.
+
+The backup is whichever distinct input the user configured. Neither the choice to retry nor the backup's selection depends on a device name, list position, transport or channel count, and the system default is never substituted. Each input takes the capture path its own capabilities select. The health test now covers all four direct/engine combinations in both list orders, with identical names and an unconfigured default listed first, a backup that also fails while system audio continues, and an absent backup. The engine path moved unchanged into `openEngineMicrophone` so the test can stand in for it; the real engine was not run. This brings `capture-health-self-test` to 49 checks.
+
+The AVAudioEngine path now requires the bound device to read back the selected UID as well as the selected numeric ID, before it installs the tap or starts the engine. A missing, empty or different UID fails that input's startup, so a preferred input can fall back and a backup is reported as failed. `boundInputUID` makes that decision and the health test covers it directly and through the capture loop for both selections, plus route loss on a started backup. This brings `capture-health-self-test` to 51 checks. Reading a real device's UID after the numeric ID is reused was not exercised.
+
+### Saving and processing status, December 30, 2026
+
+The status bar, Library reader, Processing tab actions and activity count now read one per-recording view of processing: running saved runs, processing this window started (transcribe, speaker detection, analysis, retry, model download or verification) and the meeting worker's active and queued meetings. A recording counts once across these. Meeting capture counts once and the dictation listener is not counted. While a recording is processing, the footer names it with its last reported stage (and a percentage only when audio progress or download bytes are known), the reader replaces "No transcript yet" and its Transcribe action with that status and the run's Cancel control, and an existing transcript stays visible under a short banner. The newest transcription attempt distinguishes failed, cancelled, interrupted and empty results. Saving shows an explanation and no empty health panel. Render and heartbeat figures appear in Details only when a diagnostics metrics file is configured.
+
+The workspace suite passed 514 tests with 7 ignored and Clippy passed with warnings denied. The headless GPUI tests use synthetic libraries, a stand-in capture helper and gated stand-in speech. They check: the Saving notice without a health panel; the reader's processing state while a meeting runs; counts of one for a run seen by the worker and two for recording during processing and for one running plus one queued meeting; and zero after completion. Unit tests cover the failed, cancelled, interrupted and empty decision and the stage text.
+
+Not exercised: no on-screen visual check, real model, download or capture. The footer and card wording are not asserted as rendered text, and the rerun banner, failed or cancelled card, download percentage and window-started tasks have no rendered test. A saved run left "running" by a process that died still shows as processing until interrupted work is checked.
+
+Review follow-up, same day: saved automatic work behind a running meeting now shows as waiting. While it works, the meeting worker lists the committed unstarted plans it will still reach (later in its current discovery pass, or all of them once a save has woken it), in order with its dispatch and outcome events. It withdraws the list when a pass ends with nothing further due. An unreadable list, a discovery failure or a stopped worker claims nothing. A waiting recording counts once, keeps its Dismiss action and offers no duplicate Resume. The diagnostics caption no longer repeats a task count, and the metrics file adds `active_work`.
+
+The workspace suite passed 515 tests with 7 ignored and Clippy passed with warnings denied. A database-backed worker test with a gated stand-in engine covers several waiting plans, a later save that sorts behind the scan, dismissal and withdrawal. The GPUI worker test covers B saved while A runs: waiting, a count of two, the Processing card, the change to processing and zero at the end. Both were repeated six times. Not exercised: the waiting reader card has no rendered test, and discovery failure while work is running has none. A recording dismissed or deleted while listed can show as waiting until the worker's next list. A plan restored from dismissal is listed only after the next save or dispatch.
+
+### Library title editing, December 30, 2026
+
+Rename now copies the title into the field, focuses it and selects all of it once. The title field sets its own selection colour (`#3a68bc`). It had none, so the input fell back to the dark palette's gray accent. Focus returns to Rename after Cancel, Escape or a successful save when it was still in the field, and the field has an accent border while editing.
+
+A headless GPUI test opens a synthetic recording and uses the real Rename, Cancel, keyboard and pointer paths: full selection on entry, replacement, caret movement, Shift and Command-A selection, a drag, Escape, a background refresh and redraw that leave the edit and selection alone, and Unicode persistence through Enter. A second test renders the focused field with the Metal headless renderer and real text shaping. The highlight pixels were `#3a68bc` with text `#eeeef2`: 3.32:1 against the field and 4.67:1 under the text. Without the style the same pixels were `#1c1d20` on `#15171c`, about 1.07:1. Both rendered images were inspected.
+
+The workspace suite passed 517 tests with 7 ignored and Clippy passed with warnings denied. Not exercised: the running app on a display, a physical keyboard or mouse, VoiceOver, an input method composing text, or an inactive window (the input paints no selection there). The app has only the dark theme. The pixel test renders the field alone, without the Library's accent border. Other text fields still use the palette's faint highlight.
+
+### Continuous transcript scrolling, December 30, 2026
+
+The current transcript is one virtualized list with no 40-row pages. GPUI already built only the rows near the viewport; the reader now gives it every matching row. Rows not yet drawn carry a 96-point height estimate, because the list adds heights to scroll and counts a missing one as zero. A width change in vendored GPUI now keeps previous heights as estimates (`vendor/gpui/PATCHES.md`). A jump to a row that is not next to the screen puts it at the top. A data refresh keeps the same segment on top; a filter and its reset start at the first row, as before. Typing in the editor remeasures only its row. Page Up, Page Down, Home and End scroll the transcript.
+
+The headless GPUI reader test uses 300 synthetic rows of differing heights: row-by-row wheel scrolling across rows 39 to 41, both ends by key, jumps including the last row, resize, refresh, filter and reset, and an editor draft and focus kept while scrolled away. It fails without the height estimate and without the GPUI change. The playback follow test now crosses the old boundary inside one list, and suspends and resumes follow. The workspace suite passed 518 tests with 8 ignored and Clippy passed with warnings denied.
+
+Measurements are in `benchmarks/results/2026-12-30-reader-scrolling.json`: the same release-build workload on the previous and new reader, three runs each, alternated. Median milliseconds per operation and frame:
+
+| Operation | 845 before | 845 after | 10,000 before | 10,000 after |
+|---|---|---|---|---|
+| Open recording (one sample per run) | 23.2 | 12.1 | 52.1 | 51.3 |
+| Redraw, nothing changed | 1.28 | 1.25 | 1.29 | 1.26 |
+| Wheel step down | 2.60 | 2.85 | 2.62 | 2.87 |
+| Jump to a row | 3.33 | 3.03 | 3.47 | 2.99 |
+| Follow to the next row | 2.96 | 2.77 | 2.99 | 2.79 |
+| Filter / reset | 3.29 / 3.33 | 3.29 / 3.28 | 3.61 / 3.32 | 3.66 / 3.65 |
+| Editor keystroke | 3.50 | 2.57 | 3.03 | 2.58 |
+| Width change | 4.09 | 3.95 | 3.43 | 3.96 |
+
+No frame built more than 13 rows at either size. Process CPU for the whole workload was about 1.6 s before and 1.5 s after at 845, and 2.0 s for both at 10,000. Peak footprint was 22 to 28 MB before and 22 MB after at 845 (the old runs varied), and 52 and 54 MB at 10,000.
+
+Reading these: the old wheel steps stopped at the end of its 40-row page, so the two wheel figures do not cover the same rows. Open times at 845 varied from 12 to 38 ms on the old reader. The 10,000-row filter reset and width change are about 0.3 and 0.5 ms slower, since they now touch every row. Frames are drawn but not presented, so GPU time, display latency and dropped frames are not measured.
+
+Not exercised: the running app on a display, trackpad momentum, a physical keyboard, VoiceOver or a real transcript. The reader has no scroll bar, so reaching a far place takes scrolling, Home or End, or search. Page keys need keyboard focus somewhere in the recording view. Scrolling into rows never drawn uses estimates, so the distance covered is approximate. The separate preview of a new transcript still has its own 40-row pages.
+
+### Disabled controls, part 7a, December 30, 2026
+
+Recording, dictation, their settings and the native status menu now take enabled state and explanation from one decision ([disabled controls](disabled-controls.md), which also lists what is left). Availability conditions are unchanged.
+
+Synthetic GPUI tests move the pointer over disabled controls and find the explanation, check that bounds do not change between states, that clicks, Enter and Space do nothing and do not reach a parent, that a changed reason replaces an open tooltip, and that the control node carries the disabled flag and description. A desktop test with the simulated helper covers missing and unavailable microphones, microphone checking, recording, saving, no shortcut, shortcuts off, shortcut recording, other work and update installation, with the same reasons in the status menu state. Row visibility and blockers for the status menu are tested as a function; the AppKit items themselves are not created in tests. One headless render confirmed the tooltip wraps and is legible. The workspace suite passed 523 tests with 8 ignored and Clippy passed with warnings denied.
+
+Not exercised: the running app, a physical pointer or keyboard, VoiceOver, or hovering a disabled item in the real status menu.
+
+### Disabled controls, part 7b, December 30, 2026
+
+Library, reader, transcript review, speaker, analysis and processing controls now explain themselves through the same `Blocker`. Cluster actions that previously refused after a click are disabled with the reason; other conditions are unchanged.
+
+Synthetic GPUI desktop tests hover and click representative controls: a line without timing, then missing, removed and unaligned audio; nothing to undo, other work, then a real correction and undo; a missing source for speaker detection; pending cancellation; cluster selection and other work; a stale preview, first and last preview pages and a loading transcript. The enabled hint on Reload saved transcript still appears and gives way to the reason while blocked. Saved-edit paging, teach voice, model pilot settings, retry and the confirmation button have no dedicated hover test. The workspace suite passed 524 tests with 8 ignored with three test threads, and Clippy passed with warnings denied. The default thread count can exhaust a 256 open-file limit across the parallel desktop tests.
+
+Not exercised: the running app, a physical pointer or keyboard, VoiceOver or a real library.
+
+### Disabled controls, part 7c, December 30, 2026
+
+Recording audio, deletion, processing scratch and content retention controls now explain themselves. Eligibility and confirmation steps are unchanged. Saving the scratch preview policy also gained the busy guard its neighbours already had.
+
+Synthetic GPUI desktop tests hover, click and re-enable: the audio panel and deletion dialog while working, an open and a playback-blocked removal review, a scratch preview that is missing or busy, saved cleanup reviews, loading content settings, an invalid age, and pending preview, reset, save, enable, disable and paging. They check that blocked clicks change nothing and that bounds or sizes hold. Busy and pending states are set directly rather than caught mid-request, and the cleanup reviews are constructed with no files, so no scratch file is moved. An existing test still moves focus by keyboard to Save and applies it. The workspace suite passed 525 tests with 8 ignored with three test threads, and Clippy passed with warnings denied.
+
+Not exercised: the running app, a physical pointer or keyboard, VoiceOver, a real library or real audio.
+
+### Disabled controls, part 7d, December 30, 2026
+
+Local model, meeting assistance and native picker controls now explain themselves, which completes the [inventory](disabled-controls.md). Three behaviors changed. A recording with removed or missing audio now shows `Play conversation` disabled with the reason instead of hiding the bar. `Check due recordings` is disabled until maintenance reports expiring rules, where it previously did nothing. The microphone picker is disabled when no listed input has an identifier, where its menu would have been empty.
+
+Synthetic GPUI desktop tests hover, click and re-enable the model pickers and cards, assistance settings, title, notes and template buttons, conversation playback and the due check. Installed models, sharing, CLI compatibility, generation in progress, an unreported maintenance state and missing sources are set directly. Nothing is downloaded, sent or played, and the assistance generator is the offline test double. Removed audio comes from the real removal workflow on a synthetic recording. The workspace suite passed 529 tests with 8 ignored with three test threads, and Clippy passed with warnings denied.
+
+Not exercised: the running app, a physical pointer or keyboard, VoiceOver, the real native menus, real models or providers, or a platform other than macOS. The missing-menu reason is tested only as a function.
+
+### Inline dictation setup, issue 8, December 30, 2026
+
+The Dictation page now leads with setup while a hold key, microphone, dictation model or permission is missing, and keeps history below it. The status in the window and menu reads `Not set up` instead of `Off` in that case. `Enable dictation` is disabled with a reason for a missing shortcut, microphone or model, where a missing microphone previously produced an error after the click and a missing model failed during listener startup.
+
+One synthetic GPUI desktop test goes from an empty library with an old dictation to ready and back: refused permissions and their System Settings links, adding, turning off and removing a shortcut, an unchosen, absent and restored microphone, a model that appears, a failed permission check, an unasked microphone permission, window reactivation, menu enable and disable, and that nothing is downloaded or listens before Enable. Existing tests that enable dictation now include a model fixture.
+
+The permission answers, microphones and model files are simulated. Choosing a microphone or model in a native menu is set directly. Not exercised: the running app, real macOS permission prompts or System Settings, a real microphone, hold key or model download, VoiceOver, or a real library. Whether window activation fires when returning from System Settings is shown only in the test platform.
+
+### Recording header and actions, issue 9, December 30, 2026
+
+The Library header now shows the recording’s local date and time, where it showed only the date. `Actions` is a bordered button of fixed size in a row of fixed height; opening it lays actions out sideways, with the rest under `More…` in a list drawn over the reader. The `Resolve Preview before restoring Original` row is gone; the disabled `Restore Original` button still gives that reason. The row about corrections a restore would leave behind is gone too, because it moved playback when actions opened; the restore confirmation still states the count and offers the affected edits.
+
+Synthetic GPUI tests compare the bounds of the toggle, the row, playback and the first tab before and after opening, at 1600×900, 1240×900, 850×900, 560×900, 1240×420 and 560×420, with a Preview waiting and after a restore. They check that inline actions don’t overlap or leave the row, the `More…` list stays inside the window, Escape closes it in steps, the keyboard reopens from the toggle, a blocked restore asks nothing and the dated header survives a rename. The new row costs reading height in a 420-point window, so short windows now use less spacing around the header and tabs.
+
+Not exercised: the running app, a physical pointer or keyboard, VoiceOver, real fonts or a real library. Action widths are fixed estimates, so label fit needs a look in the app. Clicking elsewhere does not close the `More…` list.
+
+### Recording folder resolver, issue 10a, December 30, 2026
+
+A read-only resolver for a recording's own capture folder, with [its rules and limits](recording-folder.md). No UI, CLI command or file writing was added.
+
+Seven tests in `crates/database/tests/recording_folder.rs` use real folder import into disposable SQLite libraries with synthetic capture directories and silent CAF audio. They cover two and one native sources, unchanged library contents, a stale or deleted selection, a replaced directory, a locator changed during the check, a removal fence (simulated query), imported, outside, YouTube, mixed and relinked sources, removed and missing audio, a missing folder, unexpected names, symbolic and hard links, conflicting and absent identity, and an unrecognized `.DS_Store`. A compiled-CLI test shows that such a file currently blocks recording and transcript deletion review.
+
+Not exercised: Finder, a real capture, a real library, another user's files, another volume, a case-insensitive spelling change or a moved library.
+
+### Finder metadata in capture folders, issue 10b, December 30, 2026
+
+An ordinary `.DS_Store` no longer blocks deletion or counts as unknown in capture inventory and the folder resolver, under [these conditions](recording-folder.md#finder-metadata). No snapshot name is recognized and nothing writes into capture folders.
+
+Compiled-CLI tests on disposable native captures delete a transcript and, separately, a whole recording with the file present: its identity, size, link count, modification time and bytes are unchanged, transcript deletion keeps the audio, recording deletion removes it, and an unrelated capture is untouched. The blocked cases cover case variants, `._.DS_Store`, a trailing space, another unknown name alone or beside the file, symbolic, dangling and hard links, a directory and a named pipe, with the resolver and capture inventory agreeing. Late hard link, symbolic link, unknown name and first appearance each stop confirmation; a rewritten file does not. A unit test covers the listing limit and a mismatched device number.
+
+A real second volume, another account's file, Finder itself and a real library were not used.
+
+## Transcript snapshot removal coverage (December 30, 2026)
+
+Automated, on disposable synthetic libraries. No writer or UI exists, so the tests create snapshot files from the shared header. A version 1 snapshot, longer than the sidecar read limit and cut off mid-line, was removed by transcript deletion with audio kept, by recording deletion, and by recording deletion after its sidecars were already gone. Another recording's snapshot stayed. User text, another recording's header, a newer version, zeros, a symbolic link, a hard link and a directory under either reserved name blocked both deletions unchanged. A temporary file cut off before its header was left in place. A snapshot that appeared, grew, was replaced or removed after review stopped confirmation. An interrupted transcript deletion refused a different file at the reviewed name and then completed. Automatic transcript expiry removed the meeting and dictation snapshots and kept the protected one.
+
+Not covered: a real writer, a crash or power loss during a write, another account or volume, and a concurrent change during erasure.
+
+## Transcript snapshot publication (December 30, 2026)
+
+Automated, on disposable synthetic folders and libraries. The adapter published and replaced a mode 0600 snapshot while an open reader kept the old file whole and the sidecar and audio stayed unchanged. A second writer was refused while one was staged, and an abandoned write published nothing. It recovered temporary files left after the header and mid-body. Empty and mid-header files blocked another write and were preserved. Case aliases with an otherwise valid header were also preserved. User text, a newer version, a symbolic link, a hard link and a directory under either name were refused unchanged. A destination or temporary file replaced or edited between staging and publishing, and a moved, replaced or linked folder, stopped publication. A published snapshot was then removed by transcript deletion and by recording deletion.
+
+Not covered: power loss or the durability of `fsync`, a swap that loses a race inside `publish`, a filesystem without atomic swap, another account or volume, and rendering, revisions or removal exclusion, which have no code yet.
+
+## Explicit recording folder preparation (10d2)
+
+Synthetic SQLite and native filesystem tests drive the application service directly. An explicit request writes corrected Current with an explicit Unknown speaker, title, recording time and provenance. A separate completed Preview stays out. Preparing a folder after the corrected text becomes blank replaces the earlier transcript with a metadata-only status. Audio and original sidecar bytes stay unchanged. Import discovery and read-only native capture recovery inspection return the same results before and after publication.
+
+A gate after staging checks rejection of title and correction changes and cancellation before publication. An exclusive recording-work request is refused while staging is held, including after the caller cancels. A real reviewed deletion deliberately left in its durable prepared state blocks a later snapshot request. No automatic caller was added.
+
+There is no UI or Finder test. Recovery verification covers discovery evidence, and does not run adoption. The test for concurrent removal checks the shared lease used by deletion and expiry and does not run a scheduled expiry alongside staging. A database edit that commits after the final selection read can make a published snapshot historical.
+
+## Library recording folder actions (10e)
+
+Headless GPUI uses synthetic capture folders and a platform spy for Finder and the clipboard. Drawing the reader and opening Actions leave the folder unchanged. Copy Path and Show in Finder both prepare the snapshot and pass the same checked directory to their platform branch. A corrected transcript with no readable text produces a metadata-only file and a distinct completion message. A foreign file appearing after the availability check results in a visible error and a disabled explanation, with no platform effect. The test hovers disabled controls for imported and missing-media cases. Switching recordings after staging suppresses the late effect and preserves the previous snapshot. The header regression checks unchanged playback and reader bounds at wide, narrow and short window sizes, including overflow and guarded Restore.
+
+Finder and the system clipboard were outside the test. The native Finder API queues a reveal and does not report whether Finder presented the result. No live devices or personal libraries were used.
+
+## Direct Delete recording entries (December 30, 2026)
+
+**Delete recording…** is the last Library action and the only item in a recording row's right-click menu. Both open the existing whole-recording deletion for that recording's identity, run its review and stop at one confirmation. The panel shows the title, the local start time to the second where known and the duration as the Library lists it, or says the duration is unknown. A second fixture has two recordings with one title in one minute; each row's review shows only its own start and duration. An unfinished deletion is offered for resuming instead. The row menu does not select its row. Protection, linked voice examples, shared files, recovery, active work and stale reviews are still decided by the existing review and confirmation service. A confirmation that fails with an error now drops the old review, so a new one is needed. A confirmed transcript decision now closes **More**, which otherwise returned over the recording tabs.
+
+Automated, headless GPUI on disposable synthetic recordings: Escape and outside click dismiss the menu; right-clicking an unselected row reviews that row and leaves the open one selected; cancel and close delete nothing; protection blocks the review; protection added after a review stops its confirmation; opening another recording before the check returns leaves no panel; deleting the other row keeps the selection; deleting the open recording from Actions clears it.
+
+Not covered: a real right-click or Control-click, VoiceOver, the menu in the running app, and a hover of the update or quit reason on the two new controls. Closing without **Cancel review** leaves an unstarted saved review, as the existing panel does. The row menu needs a pointer; keyboard users have Actions.
+
+## Library multiple selection (12a, December 30, 2026)
+
+Command-click toggles a row, Shift-click selects the displayed range from the last plain or Command-clicked row, a plain click returns to one recording, and Escape or **Clear** ends the selection after any menu, dialog or panel above it has been dismissed. The list footer counts the selection at a fixed height. The reader is replaced by a list of the selected titles with start time and duration, so single-recording actions are not offered for a hidden or different set. The row menu names **this recording only**. Selection holds recording identities, drops rows that leave the list through filter, search, refresh or deletion, never adds new rows, and ends on opening a recording or changing area. There is no batch action yet.
+
+Automated, headless GPUI on synthetic recordings with repeated titles: toggle, both range directions, plain click, Escape order with the row menu and deletion panel, single deletion of one selected row, filter, search with no matches, added and reordered rows, Find, narrow and wide windows, and leaving the Library. The list was reordered and extended in memory; a real background refresh that reorders was not run.
+
+Not covered: the running app, a real pointer or keyboard, VoiceOver, and selection by keyboard alone.
+
+## Bulk deletion review (12b1, December 30, 2026)
+
+`BulkDeletionReviewService` reviews each selected recording through the existing whole-recording review and reports every one, ready or blocked, in request order. It rejects an empty set, a repeated recording and reused or nil IDs. An item is blocked when its record is missing or its listed title, time, duration or source changed, when it is not a native capture, when an earlier deletion is pending or interrupted, when the recording is in use at that moment, or when the existing review blocks it. It never confirms, prepares, resumes or erases.
+
+A review receipt is inert. Cancellation, a failed item and a record that changes after its receipt is saved cancel what may have been saved; `cancel` reports any receipt it could not retire. Cancelling is checked between recordings. A dropped request or a process exit can leave unstarted, uncancelled receipts, which authorize nothing.
+
+**Deleting one recording makes the other saved reviews stale.** Confirming a second receipt after the first deletion fails with `ChangedProof` and leaves nothing pending. The execution slice must review each recording again just before its own deletion and compare it with what was shown.
+
+Automated, real SQLite, ownership and files on synthetic recordings: two recordings with one title; protected, linked voice example, hard-linked, missing audio, missing record, renamed, pending earlier deletion, held shared work, imported source and running run beside a ready one; cancellation between items; an unreadable and a late-changing record; reused cancelled IDs; and the stale-review sequence. There is no caller yet, so nothing was checked in the desktop or CLI.
+
+## Carrying bulk approval across earlier deletions (12b2a, December 30, 2026)
+
+**What stales.** A saved review's payload is equal after an earlier deletion except `file_and_alias_binding`. That digest combines the recording's own file evidence with every saved file reference in the library, so removing another recording's references changes it.
+
+**The guard.** `carry_approval` keeps both parts in memory for the life of a fully reviewed set; the saved format is unchanged. Right before one deletion it requires the approved receipt to be live and identical, the listed record unchanged, nothing pending or in use, and a new full review that passes. Payload fields (library, database stamp, impact, every name with identity, claims and treatment), the recording's own digest and the summary must be equal. Library references may only disappear, and only where a completed whole-recording deletion of this set reviewed that name or capture folder. It then saves a new exact receipt, rechecking the approved one in the same write, which the unchanged single-recording confirmation accepts. Nothing confirms or erases by itself.
+
+It refuses, and the recording must be reviewed and shown again, after any other library file change: a recording added or deleted outside the set, or another recording's files changing. References retired outside a deleted capture folder and its reviewed names are also refused. The proofs live only in memory, so restarting ends the approval.
+
+Automated, real SQLite and files on synthetic recordings: three deletions in turn; a byte-identical replacement file, changed bytes of the same size, same-count transcript, correction and notes edits, protection, a new hard link, a pending deletion, a rename, a Finder metadata file added to the folder, additions and deletions outside the set, a cancelled approval, a reused review ID and a cancelled carried receipt. Removing the recording-digest comparison made the folder test fail. No execution loop, desktop or CLI caller exists yet. Libraries with scratch or recovery records retired by deletion were not exercised.
+
+## Bulk review ownership (12b2a review fix, December 30, 2026)
+
+A save now reports whether that call inserted and committed the receipt. A request that loses a same-ID race, or reuses an ID, gets no proof and cannot carry it. Bulk cancel and failure cleanup touch only receipts the batch saved itself. Where the commit outcome is unknown, nothing is cancelled and the item is reported as left; such a receipt is unconfirmed and authorizes nothing. Single-recording replay is unchanged.
+
+Automated on synthetic recordings: a paused initial lookup while another batch saves the same ID (restoring the old proof publication made this test fail), a commit that succeeds but reports failure, and a second reused and pre-cancelled set on an approval's IDs, after which the approval still carried and deleted both recordings.
+
+## Confirmed bulk execution (12b2b, December 30, 2026)
+
+`execute` takes the approval by value, so it can be used once. The confirmation must be explicit and name the library and each recording, review ID and operation ID in the reviewed order. Before anything is reserved, every operation ID must be unused and every recording must still prove identical to its approval. Each recording is then carried to a fresh review, rechecked against its approved receipt and the cancel flag, and deleted through the unchanged single-recording path under its fixed operation ID. That up-front check reads every file once more than deleting alone would.
+
+The first refusal, error or cancellation leaves the remaining recordings untouched, even if an errored deletion reads back as complete. Items are reported as completed, failed, needs recovery or untouched. Needs recovery carries the exact selection to finish or cancel on that recording; nothing resumes by itself. Unused receipts are cancelled, including after a refusal. A deletion already dispatched runs to its end if cancellation arrives or the caller goes away; in the latter case unconfirmed receipts may remain, and they authorize nothing.
+
+Automated on synthetic recordings with real SQLite and files: a full set with unrelated files surviving; a reused operation ID; unconfirmed, wrong library, reordered, shortened, incomplete, cancelled, renamed and same-size replaced refusals; a replacement and a competing cancellation partway; cancellation before the first, after carry and between items; an injected failure before the deletion marker and at settlement, each reopened and then explicitly cancelled or finished; and a completing commit that reports failure. Process termination and dropping the call were not exercised. No desktop or CLI caller exists yet.
+
+## Bulk confirmation and cancellation (12b2b review fix, December 30, 2026)
+
+The confirmation must now also repeat each recording's listed details (source, titles, creation time and duration), compared the same way as the review's own change check. Execution takes a one-way `BulkDeletionCancellation`, so a cancellation that was seen cannot be withdrawn to skip remaining checks or restart deletion. A deletion already dispatched still runs to its end, and its recovery and cleanup are unchanged.
+
+Automated on synthetic recordings: seven confirmations each altering one listed detail with the database unchanged, and cancellation during the up-front check, after which no other recording was read and nothing was reserved or deleted.
+
+## Desktop bulk deletion review (12c1, December 30, 2026)
+
+With recordings selected, Review deletion… appears in the selection summary, or in the list footer when the window has one pane. It opens a page listing exactly the selection in list order, with each title, start time to the second, duration, owned files and sizes, kept files, the irreversible effect and what stays, and a reason and remedy for every blocked item. It has no delete control. The right-click menu still acts on its one row.
+
+The set is fixed when asked for. Any change to the selected rows or their listed details, through filter, search, refresh or navigation, closes the page. Closing, Escape or such a change stops a running review and cancels the receipts it saved; no second review starts until the first has finished. Quitting while the page is open can leave unconfirmed receipts, which authorize nothing. `review` now takes the same one-way cancellation as execution.
+
+Automated GPUI on synthetic same-title recordings at 1240 and 560 px: order and exact set, ready and protected items, Escape and Close, a renamed record arriving by refresh, and Escape, filter, cleared selection and navigation while a held database writer kept the review unfinished. No confirmation, intent or deletion was recorded and every file survived. Search was not driven in this test; it changes the listed rows as filtering does. Not checked by a person or with VoiceOver.
+
+## Desktop bulk deletion (12c2, December 30, 2026)
+
+A fully ready review offers **Delete N recordings** once. It passes the listed details as displayed, with the reviewed IDs and order, to `execute`. Before confirmation, a changed selection, filter, area or search text (including one still waiting or failed) closes the page, and Review deletion… stays off until the listed rows match the search box. After confirmation, **Stop remaining**, Escape, leaving the Library, changing the filter or search, or quitting stops the recordings not yet started. A deletion already started finishes, and quitting waits for it.
+
+The page then reports each recording as deleted, not deleted with a reason, unfinished or not started. An unfinished one offers its ordinary single-recording resume or cancel; nothing resumes by itself. Deleted recordings leave the list, dictation history and reader, and other selected rows stay selected. Closing an earlier review no longer writes over newer status text. There is no per-recording progress while the set runs.
+
+Automated GPUI on synthetic same-title recordings at 1240 and 560 px: Escape and navigation before the first deletion (held database writer), a pending search, late retirement, a partial stop from an injected database failure with explicit recovery, a successful two-recording run, and unrelated files and selection surviving. A blocked set has no delete button (12c1 test). Not driven on the desktop: stopping while a deletion is in flight (covered below the UI), a failed search, quitting mid-run, or a double click. Not checked by a person or with VoiceOver.

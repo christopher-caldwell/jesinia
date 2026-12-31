@@ -1,6 +1,7 @@
 //! AppKit requests that arrive before GPUI's irreversible shutdown callback.
 use super::{
     activity::Activity,
+    availability::Blocker,
     lifecycle::{AppEvent, Control},
 };
 use anyhow::{Context as _, Result, ensure};
@@ -21,6 +22,8 @@ use objc2_foundation::{NSData, NSObject, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::{Cell, RefCell};
 use tokio::sync::mpsc;
+
+const STATUS_ROW_HELP: &str = "Status only. It isn’t a command.";
 
 thread_local! {
     static EVENTS: RefCell<Option<mpsc::UnboundedSender<AppEvent>>> = const { RefCell::new(None) };
@@ -111,6 +114,27 @@ pub(super) fn native_window(window: &Window) -> Option<Retained<NSWindow>> {
     view.window()
 }
 
+/// Whether a command is shown and, when shown, what blocks it.
+fn command_state(activity: Activity, command: Control) -> (bool, Option<Blocker>) {
+    match command {
+        Control::Show => (true, None),
+        Control::EnableDictation => (!activity.has_listener, activity.enable_dictation),
+        Control::DisableDictation => (activity.has_listener, activity.disable_dictation),
+        Control::StartMeeting => (!activity.meeting.active(), activity.start_meeting),
+        Control::StopMeeting => (activity.meeting.active(), activity.stop_meeting),
+        Control::Quit => (true, activity.quit),
+    }
+}
+
+/// AppKit shows a menu item's tooltip while the item is disabled and offers it
+/// to accessibility clients as help.
+fn apply_command_state(row: &NSMenuItem, (visible, blocker): (bool, Option<Blocker>)) {
+    row.setHidden(!visible);
+    row.setEnabled(blocker.is_none());
+    let explanation = blocker.map(|blocker| NSString::from_str(&blocker.explanation()));
+    row.setToolTip(explanation.as_deref());
+}
+
 const COMMANDS: [(Control, &str); 6] = [
     (Control::Show, "Show Jesinia"),
     (Control::EnableDictation, "Enable dictation"),
@@ -194,6 +218,7 @@ impl StatusItem {
         ));
         for row in [&meeting, &dictation, &attention] {
             row.setEnabled(false);
+            row.setToolTip(Some(&NSString::from_str(STATUS_ROW_HELP)));
             menu.addItem(row);
         }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
@@ -240,24 +265,15 @@ impl StatusItem {
         self.button.setToolTip(Some(&NSString::from_str(&format!(
             "Jesinia. {}. {}.",
             activity.meeting.label(),
-            activity.dictation.label()
+            activity.dictation_label()
         ))));
         self.meeting
             .setTitle(&NSString::from_str(activity.meeting.label()));
         self.dictation
-            .setTitle(&NSString::from_str(activity.dictation.label()));
+            .setTitle(&NSString::from_str(activity.dictation_label()));
         self.attention.setHidden(!activity.needs_attention());
         for (&(command, _), row) in COMMANDS.iter().zip(&self.commands) {
-            let (visible, enabled) = match command {
-                Control::Show => (true, true),
-                Control::EnableDictation => (!activity.has_listener, activity.enable_dictation),
-                Control::DisableDictation => (activity.has_listener, activity.disable_dictation),
-                Control::StartMeeting => (!activity.meeting.active(), activity.start_meeting),
-                Control::StopMeeting => (activity.meeting.active(), activity.stop_meeting),
-                Control::Quit => (true, activity.quit),
-            };
-            row.setHidden(!visible);
-            row.setEnabled(enabled);
+            apply_command_state(row, command_state(activity, command));
         }
     }
 }
@@ -271,6 +287,57 @@ impl Drop for StatusItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_menu_rows_take_visibility_and_blocker_from_activity() {
+        use crate::activity::{DictationStatus, MeetingStatus};
+
+        let idle = Activity {
+            dictation_needs_setup: false,
+            meeting: MeetingStatus::Idle,
+            dictation: DictationStatus::Off,
+            has_listener: false,
+            failed: false,
+            capture_attention: false,
+            recovery_attention: false,
+            enable_dictation: Some(Blocker::NoShortcut),
+            disable_dictation: Some(Blocker::DictationOff),
+            start_meeting: Some(Blocker::NoMicrophoneFound),
+            stop_meeting: Some(Blocker::NoActiveMeeting),
+            quit: None,
+        };
+        let states = |activity| COMMANDS.map(|(command, _)| command_state(activity, command));
+        assert_eq!(
+            states(idle),
+            [
+                (true, None),
+                (true, Some(Blocker::NoShortcut)),
+                (false, Some(Blocker::DictationOff)),
+                (true, Some(Blocker::NoMicrophoneFound)),
+                (false, Some(Blocker::NoActiveMeeting)),
+                (true, None),
+            ]
+        );
+        let saving = Activity {
+            meeting: MeetingStatus::Saving,
+            has_listener: true,
+            disable_dictation: None,
+            stop_meeting: Some(Blocker::SavingMeeting),
+            quit: Some(Blocker::InstallingUpdate),
+            ..idle
+        };
+        assert_eq!(
+            states(saving),
+            [
+                (true, None),
+                (false, Some(Blocker::NoShortcut)),
+                (true, None),
+                (false, Some(Blocker::NoMicrophoneFound)),
+                (true, Some(Blocker::SavingMeeting)),
+                (true, Some(Blocker::InstallingUpdate)),
+            ]
+        );
+    }
 
     #[test]
     fn status_menu_target_registers_the_action_and_routes_every_command() {

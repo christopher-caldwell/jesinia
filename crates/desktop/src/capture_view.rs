@@ -104,11 +104,11 @@ impl Workbench {
             "Saving recording settings",
             async move {
                 Ok(Update::AudioPreferencesSaved(
-                    service
-                        .save(&preferences)
-                        .await
-                        .map(|()| preferences)
-                        .map_err(|error| error.to_string()),
+                    match service.save(&preferences).await {
+                        Ok(saved) => Ok(saved),
+                        // Show what is saved now, so the next edit starts from it.
+                        Err(error) => Err((error.to_string(), service.get().await.ok())),
+                    },
                 ))
             },
             cx,
@@ -237,6 +237,20 @@ impl Workbench {
                             ),
                     ),
             )
+            .when_some(
+                self.saved_recognition_blocker().filter(|_| !active),
+                |view, blocker| {
+                    view.child(
+                        div()
+                            .debug_selector(|| "record-recognition-blocked".into())
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(status_tag(blocker.reason(), WARNING))
+                            .child(supporting(blocker.remedy())),
+                    )
+                },
+            )
             .when(active, |view| view.child(self.current_recording(&health)))
             .when_some(
                 self.capture_setup.recording_error.as_ref(),
@@ -282,13 +296,15 @@ impl Workbench {
                             "Couldn’t load meetings",
                             format!("Saved recordings are unchanged. {error}"),
                         ))
-                        .child(
-                            button("retry-recent-meetings", "Retry")
-                                .disabled(self.capture_setup.refreshing_recent)
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.refresh_recent_meetings(cx)),
-                                ),
-                        ),
+                        .child(gated(
+                            "retry-recent-meetings",
+                            button("retry-recent-meetings", "Retry").on_click(
+                                cx.listener(|this, _, _, cx| this.refresh_recent_meetings(cx)),
+                            ),
+                            self.capture_setup
+                                .refreshing_recent
+                                .then_some(Blocker::LoadingRecentMeetings),
+                        )),
                 );
                 None
             }
@@ -378,16 +394,20 @@ impl Workbench {
                     .map(|(index, value)| {
                         let selected = sources == value;
                         let label = source_label(value);
-                        recording_radio(("recording-source", index), label, selected)
+                        let radio = recording_radio(("recording-source", index), label, selected)
                             .set_position(index + 1, source_choices.len())
-                            .disabled(active || self.capture_setup.saving)
                             .child(radio_mark(selected))
                             .child(label)
                             .on_change(radio_listener(cx, move |this, _, cx| {
                                 let mut preferences = this.audio_preferences.clone();
                                 preferences.meeting_audio_sources = value;
                                 this.save_recording_preferences(preferences, cx);
-                            }))
+                            }));
+                        gated(
+                            ("recording-source-gate", index),
+                            radio,
+                            self.recording_settings_blocker(),
+                        )
                     }),
             );
 
@@ -410,7 +430,8 @@ impl Workbench {
                     ),
                 ]),
             ))
-            .child(self.after_recording_section(active, cx))
+            .child(self.after_recording_section(cx))
+            .child(self.recognition_settings(cx))
             .child(self.meeting_model_section(cx))
             .when(self.capture_setup.saving, |view| {
                 view.child(status_tag("Saving recording settings…", ACCENT))
@@ -435,20 +456,67 @@ impl Workbench {
     ) -> Div {
         let saved_uid = self.audio_preferences.microphone_uid.as_deref();
         let refreshing = self.capture_setup.refreshing_inputs;
-        let microphone_label = selected_mic
+        let controls = self.microphone_controls(cx);
+        let feedback = (!active && !refreshing)
+            .then(|| {
+                if let Some(error) = self.capture_setup.input_error.as_ref() {
+                    Some(format!("Couldn’t check microphones. {error}"))
+                } else if devices.is_empty() {
+                    Some("Connect a microphone and refresh the list.".into())
+                } else if saved_uid.is_some()
+                    && selected_mic.is_none()
+                    && self.next_meeting_microphone().is_none()
+                {
+                    Some(
+                        "The preferred microphone is unavailable. Connect it or choose a backup."
+                            .into(),
+                    )
+                } else {
+                    None
+                }
+            })
+            .flatten();
+
+        div()
+            .flex()
+            .flex_col()
+            .child(setting_row(
+                "Preferred microphone",
+                None,
+                controls,
+                stacked(self.group_width),
+            ))
+            .child(self.backup_microphone_picker(cx))
+            .when_some(feedback, |view, message| {
+                view.child(status_tag("Microphone needs attention", WARNING))
+                    .child(supporting(message).pb_2())
+            })
+            .when(self.show_status_details, |view| {
+                view.child(
+                    caption(format!(
+                        "Selected input UID: {}",
+                        saved_uid.unwrap_or("None")
+                    ))
+                    .pb_2(),
+                )
+            })
+    }
+
+    /// The preferred microphone picker and its refresh button.
+    pub(super) fn microphone_controls(&self, cx: &mut Context<Self>) -> Div {
+        let microphone_label = self
+            .saved_microphone()
             .and_then(|device| device["name"].as_str())
             .unwrap_or("Choose microphone");
-        let can_choose =
-            !active && !refreshing && !self.capture_setup.saving && !devices.is_empty();
-
         let picker = picker(
             "microphone-picker",
             "Preferred microphone",
             microphone_label.to_owned(),
-        )
-        .disabled(!cfg!(target_os = "macos") || !can_choose);
+        );
         let picker = popup_menu(
+            "microphone-picker",
             picker,
+            self.microphone_blocker(),
             cx,
             |this, _| {
                 let devices: Vec<_> = this
@@ -479,69 +547,22 @@ impl Workbench {
                 this.save_recording_preferences(preferences, cx);
             },
         );
-        let controls = div()
+        div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap_2()
             .child(picker)
-            .child(
+            .child(gated(
+                "refresh-audio-devices",
                 quiet("refresh-audio-devices", "Refresh")
                     .accessibility_label("Refresh microphones")
-                    .disabled(active || refreshing)
                     .on_click(cx.listener(|this, _, _, cx| this.refresh_recording_inputs(cx))),
-            );
-        let feedback = (!active && !refreshing)
-            .then(|| {
-                if let Some(error) = self.capture_setup.input_error.as_ref() {
-                    Some(format!("Couldn’t check microphones. {error}"))
-                } else if devices.is_empty() {
-                    Some("Connect a microphone and refresh the list.".into())
-                } else if saved_uid.is_some()
-                    && selected_mic.is_none()
-                    && self.next_meeting_microphone().is_none()
-                {
-                    Some(
-                        "The preferred microphone is unavailable. Connect it or choose a backup."
-                            .into(),
-                    )
-                } else {
-                    None
-                }
-            })
-            .flatten();
-
-        div()
-            .flex()
-            .flex_col()
-            .child(setting_row(
-                "Preferred microphone",
-                None,
-                controls,
-                stacked(self.group_width),
+                self.microphone_refresh_blocker(),
             ))
-            .child(self.backup_microphone_picker(active, refreshing, cx))
-            .when_some(feedback, |view, message| {
-                view.child(status_tag("Microphone needs attention", WARNING))
-                    .child(supporting(message).pb_2())
-            })
-            .when(self.show_status_details, |view| {
-                view.child(
-                    caption(format!(
-                        "Selected input UID: {}",
-                        saved_uid.unwrap_or("None")
-                    ))
-                    .pb_2(),
-                )
-            })
     }
 
-    fn backup_microphone_picker(
-        &self,
-        active: bool,
-        refreshing: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn backup_microphone_picker(&self, cx: &mut Context<Self>) -> Div {
         let backup = self
             .audio_preferences
             .meeting_backup_microphone_uid
@@ -554,14 +575,13 @@ impl Workbench {
                 .unwrap_or("Backup unavailable")
         });
         let menu = popup_menu(
+            "backup-microphone-picker",
             picker(
                 "backup-microphone-picker",
                 "Backup microphone",
                 label.to_owned(),
-            )
-            .disabled(
-                !cfg!(target_os = "macos") || active || refreshing || self.capture_setup.saving,
             ),
+            self.backup_microphone_blocker(),
             cx,
             |this, _| {
                 let current = &this.audio_preferences.meeting_backup_microphone_uid;
@@ -583,13 +603,13 @@ impl Workbench {
         );
         setting_row(
             "Backup microphone",
-            Some("Used at the start of a meeting if the preferred input is unavailable.".into()),
+            Some("Used at the start of a meeting if the preferred input is unavailable or doesn’t start.".into()),
             menu,
             stacked(self.group_width),
         )
     }
 
-    fn after_recording_section(&self, active: bool, cx: &mut Context<Self>) -> Div {
+    fn after_recording_section(&self, cx: &mut Context<Self>) -> Div {
         let selected = AfterRecording::selected(&self.audio_preferences);
         let options = [
             AfterRecording::Save,
@@ -609,25 +629,30 @@ impl Workbench {
                     .children(options.into_iter().enumerate().map(|(index, value)| {
                         let label = value.label();
                         let checked = value == selected;
-                        recording_radio(("after-recording-option", index), label, checked)
-                            .set_position(index + 1, options.len())
-                            .disabled(active || self.capture_setup.saving)
-                            .child(radio_mark(checked))
-                            .child(label)
-                            .on_change(radio_listener(cx, move |this, _, cx| {
-                                let mut preferences = this.audio_preferences.clone();
-                                preferences.transcribe_meetings_after_stop =
-                                    value != AfterRecording::Save;
-                                preferences.analyze_meetings_after_stop =
-                                    value == AfterRecording::TranscribeWithSpeakers;
-                                this.save_recording_preferences(preferences, cx);
-                            }))
+                        let radio =
+                            recording_radio(("after-recording-option", index), label, checked)
+                                .set_position(index + 1, options.len())
+                                .child(radio_mark(checked))
+                                .child(label)
+                                .on_change(radio_listener(cx, move |this, _, cx| {
+                                    let mut preferences = this.audio_preferences.clone();
+                                    preferences.set_after_stop(
+                                        value != AfterRecording::Save,
+                                        value == AfterRecording::TranscribeWithSpeakers,
+                                    );
+                                    this.save_recording_preferences(preferences, cx);
+                                }));
+                        gated(
+                            ("after-recording-gate", index),
+                            radio,
+                            self.recording_settings_blocker(),
+                        )
                     })),
             )]),
         )
     }
 
-    fn meeting_input_available(&self) -> bool {
+    pub(super) fn meeting_input_available(&self) -> bool {
         !self
             .audio_preferences
             .meeting_audio_sources
@@ -644,16 +669,7 @@ impl Workbench {
     }
 
     pub(super) fn can_start_meeting(&self) -> bool {
-        self.capture_stop.is_none()
-            && !self.quit.in_progress()
-            && !self.update_installing
-            && !self.capture_setup.saving
-            && self.meeting_input_available()
-            && !(self
-                .audio_preferences
-                .meeting_audio_sources
-                .includes_microphone()
-                && self.capture_setup.refreshing_inputs)
+        self.meeting_start_blocker().is_none()
     }
 
     pub(super) fn saved_capture_action(&self, id: String, cx: &mut Context<Self>) -> Button {
@@ -674,12 +690,7 @@ impl Workbench {
     }
 
     pub(super) fn can_stop_meeting(&self) -> bool {
-        self.meeting_progress != Some(MeetingCaptureProgress::Saving)
-            && !capture_health::native_finishing(&self.meeting_health())
-            && self
-                .capture_stop
-                .as_ref()
-                .is_some_and(|stop| !stop.load(Ordering::SeqCst))
+        self.meeting_stop_blocker().is_none()
     }
 
     pub(super) fn stop_capture(&mut self, cx: &mut Context<Self>) {
@@ -692,16 +703,23 @@ impl Workbench {
         }
     }
 
-    fn recording_action(&self, cx: &mut Context<Self>) -> Button {
+    fn recording_action(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         if self.capture_stop.is_some() {
-            return danger("stop-recording", "Stop & save")
-                .disabled(!self.can_stop_meeting())
-                .on_click(cx.listener(|this, _, _, cx| Control::StopMeeting.dispatch(this, cx)));
+            return gated(
+                "stop-recording",
+                danger("stop-recording", "Stop & save").on_click(
+                    cx.listener(|this, _, _, cx| Control::StopMeeting.dispatch(this, cx)),
+                ),
+                self.meeting_stop_blocker(),
+            );
         }
 
-        primary("start-recording", "Start recording")
-            .disabled(!self.can_start_meeting())
-            .on_click(cx.listener(|this, _, _, cx| Control::StartMeeting.dispatch(this, cx)))
+        gated(
+            "start-recording",
+            primary("start-recording", "Start recording")
+                .on_click(cx.listener(|this, _, _, cx| Control::StartMeeting.dispatch(this, cx))),
+            self.meeting_start_blocker(),
+        )
     }
 
     fn current_recording(&self, health: &Value) -> Div {
@@ -741,83 +759,92 @@ impl Workbench {
                     .into_iter()
                     .map(|warning| supporting(warning).text_color(rgb(WARNING))),
             )
-            // Nothing to report yet means no empty surface.
-            .when(!health.is_null(), |view| {
-                view.child(settings_panel().child(self.recording_health(health)))
+            .when(self.meeting_status() == MeetingStatus::Saving, |view| {
+                view.child(
+                    div()
+                        .debug_selector(|| "saving-notice".into())
+                        .child(supporting(
+                            "Saving the recorded audio. The recording opens in Library when it is saved.",
+                        )),
+                )
+            })
+            // Nothing to report means no empty surface.
+            .when_some(self.recording_health(health), |view, rows| {
+                view.child(
+                    div()
+                        .debug_selector(|| "recording-health".into())
+                        .child(settings_panel().child(rows)),
+                )
             })
     }
 
-    fn recording_health(&self, health: &Value) -> Div {
+    fn recording_health(&self, health: &Value) -> Option<Div> {
         let complete = capture_health::native_finishing(health);
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .when(self.show_status_details, |view| {
-                view.when_some(health["effective_microphone_uid"].as_str(), |view, uid| {
-                    view.child(caption(format!("Actual input UID: {uid}")))
-                })
+        let uid = health["effective_microphone_uid"]
+            .as_str()
+            .filter(|_| self.show_status_details)
+            .map(|uid| caption(format!("Actual input UID: {uid}")));
+        let rows: Vec<_> = [("microphone", "Microphone"), ("system", "System audio")]
+            .into_iter()
+            .filter_map(|(source, label)| {
+                let h = &health[source];
+                let requested = if source == "microphone" {
+                    !health["requested_microphone_uid"].is_null()
+                } else {
+                    health["requested_system_audio"] == true
+                };
+                let stopped = capture_health::terminal_code(health, source).is_some();
+                if !requested || (complete && !self.show_status_details) {
+                    return None;
+                }
+                let (status, color) = if complete {
+                    ("Finished", MUTED)
+                } else if stopped {
+                    ("Source stopped", WARNING)
+                } else if h["is_receiving"] == true {
+                    ("Recording audio", SUCCESS)
+                } else if h["first_buffer_ready"] == true {
+                    ("Audio interrupted", WARNING)
+                } else {
+                    ("Waiting for audio", MUTED)
+                };
+                let name = if source == "microphone" {
+                    health["effective_microphone_name"].as_str().or_else(|| {
+                        let uid = health["requested_microphone_uid"].as_str()?;
+                        self.recording_devices()
+                            .iter()
+                            .find(|device| device["uid"].as_str() == Some(uid))?["name"]
+                            .as_str()
+                    })
+                } else {
+                    None
+                };
+                let label =
+                    name.map_or_else(|| label.to_owned(), |name| format!("{label} ({name})"));
+                let seconds = h["written_frames"]
+                    .as_f64()
+                    .zip(h["sample_rate"].as_f64())
+                    .filter(|(frames, rate)| *frames > 0. && *rate > 0.)
+                    .map(|(frames, rate)| frames / rate);
+                let summary = seconds.map_or_else(
+                    || format!("{label} · {status}"),
+                    |seconds| format!("{label} · {status} · {seconds:.0}s captured"),
+                );
+                Some(div().child(caption(summary).text_color(rgb(color))).when(
+                    self.show_status_details,
+                    |view| {
+                        view.child(caption(format!(
+                            "{} frames · {} Hz · peak {:.3}",
+                            h["written_frames"],
+                            h["sample_rate"],
+                            h["peak_amplitude"].as_f64().unwrap_or(0.),
+                        )))
+                    },
+                ))
             })
-            .children(
-                [("microphone", "Microphone"), ("system", "System audio")]
-                    .into_iter()
-                    .filter_map(|(source, label)| {
-                        let h = &health[source];
-                        let requested = if source == "microphone" {
-                            !health["requested_microphone_uid"].is_null()
-                        } else {
-                            health["requested_system_audio"] == true
-                        };
-                        let stopped = capture_health::terminal_code(health, source).is_some();
-                        if !requested || (complete && !self.show_status_details) {
-                            return None;
-                        }
-                        let (status, color) = if complete {
-                            ("Finished", MUTED)
-                        } else if stopped {
-                            ("Source stopped", WARNING)
-                        } else if h["is_receiving"] == true {
-                            ("Recording audio", SUCCESS)
-                        } else if h["first_buffer_ready"] == true {
-                            ("Audio interrupted", WARNING)
-                        } else {
-                            ("Waiting for audio", MUTED)
-                        };
-                        let name = if source == "microphone" {
-                            health["effective_microphone_name"].as_str().or_else(|| {
-                                let uid = health["requested_microphone_uid"].as_str()?;
-                                self.recording_devices()
-                                    .iter()
-                                    .find(|device| device["uid"].as_str() == Some(uid))?["name"]
-                                    .as_str()
-                            })
-                        } else {
-                            None
-                        };
-                        let label = name
-                            .map_or_else(|| label.to_owned(), |name| format!("{label} ({name})"));
-                        let seconds = h["written_frames"]
-                            .as_f64()
-                            .zip(h["sample_rate"].as_f64())
-                            .filter(|(frames, rate)| *frames > 0. && *rate > 0.)
-                            .map(|(frames, rate)| frames / rate);
-                        let summary = seconds.map_or_else(
-                            || format!("{label} · {status}"),
-                            |seconds| format!("{label} · {status} · {seconds:.0}s captured"),
-                        );
-                        Some(div().child(caption(summary).text_color(rgb(color))).when(
-                            self.show_status_details,
-                            |view| {
-                                view.child(caption(format!(
-                                    "{} frames · {} Hz · peak {:.3}",
-                                    h["written_frames"],
-                                    h["sample_rate"],
-                                    h["peak_amplitude"].as_f64().unwrap_or(0.),
-                                )))
-                            },
-                        ))
-                    }),
-            )
+            .collect();
+        (uid.is_some() || !rows.is_empty())
+            .then(|| div().flex().flex_col().gap_1().children(uid).children(rows))
     }
 }
 

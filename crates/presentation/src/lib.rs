@@ -10,6 +10,7 @@ use jesinia_domain::{AudioPreferences, Recording, ValidationError};
 use std::{collections::HashMap, ops::Deref, rc::Rc};
 
 pub mod capture_health;
+mod speaker_evidence;
 
 pub struct Document {
     detail: RecordingDetail,
@@ -154,6 +155,7 @@ impl Document {
                 ReaderSpeaker::ManualProfile { profile_id }
             }
             Some(SpeakerOverride::Unknown) => ReaderSpeaker::ManualUnknown,
+            Some(SpeakerOverride::Group(label)) => ReaderSpeaker::ManualGroup { label },
             None => {
                 let segment = &self.segments[index];
                 let imported = segment.run_id.starts_with("import:");
@@ -251,9 +253,16 @@ pub fn saved_meeting(
     } else {
         None
     };
+    // Only the preferred input has a backup; a backup chosen because it was missing does not.
+    let backup_microphone_uid = microphone_uid
+        .as_ref()
+        .filter(|uid| preferences.microphone_uid.as_ref() == Some(*uid))
+        .and(preferences.meeting_backup_microphone_uid.clone())
+        .filter(|backup| microphone_uid.as_ref() != Some(backup));
     Ok(RecordMeetingInput {
         capture: CaptureRecordingInput {
             microphone_uid,
+            backup_microphone_uid,
             system_audio: sources.includes_system(),
             title,
             duration,
@@ -263,6 +272,7 @@ pub fn saved_meeting(
         },
         transcribe_after_stop: preferences.transcribe_meetings_after_stop,
         analyze_speakers: preferences.analyze_meetings_after_stop,
+        recognition: preferences.meeting_recognition.clone(),
     })
 }
 
@@ -273,8 +283,8 @@ mod tests {
     #[test]
     fn saved_meeting_resolves_only_the_configured_available_input() {
         let mut saved = AudioPreferences {
-            microphone_uid: Some("airpods".into()),
-            meeting_backup_microphone_uid: Some("webcam".into()),
+            microphone_uid: Some("input-z".into()),
+            meeting_backup_microphone_uid: Some("input-a".into()),
             ..Default::default()
         };
         let request = |saved: &AudioPreferences, devices| {
@@ -283,25 +293,78 @@ mod tests {
         let both = request(
             &saved,
             serde_json::json!({
-                "devices":[{"uid":"webcam","is_default":true},{"uid":"airpods","is_default":false}]
+                "devices":[{"uid":"unconfigured","is_default":true},{"uid":"input-a"},{"uid":"input-z"}]
             }),
         )
         .unwrap();
-        assert_eq!(both.capture.microphone_uid.as_deref(), Some("airpods"));
-        let backup = request(&saved, serde_json::json!({"devices":[{"uid":"webcam"}]})).unwrap();
-        assert_eq!(backup.capture.microphone_uid.as_deref(), Some("webcam"));
+        assert_eq!(both.capture.microphone_uid.as_deref(), Some("input-z"));
+        assert_eq!(
+            both.capture.backup_microphone_uid.as_deref(),
+            Some("input-a")
+        );
+        both.capture.validate().unwrap();
+        let backup = request(&saved, serde_json::json!({"devices":[{"uid":"input-a"}]})).unwrap();
+        assert_eq!(backup.capture.microphone_uid.as_deref(), Some("input-a"));
+        assert!(backup.capture.backup_microphone_uid.is_none());
         assert!(backup.capture.system_audio);
         assert!(
             request(
                 &saved,
-                serde_json::json!({"devices":[{"uid":"other","is_default":true}]})
+                serde_json::json!({"devices":[{"uid":"unconfigured","is_default":true}]})
             )
             .is_err()
+        );
+        let unplugged =
+            request(&saved, serde_json::json!({"devices":[{"uid":"input-z"}]})).unwrap();
+        assert_eq!(
+            unplugged.capture.backup_microphone_uid.as_deref(),
+            Some("input-a")
         );
         saved.meeting_audio_sources = jesinia_domain::MeetingAudioSources::System;
         let system = request(&saved, serde_json::Value::Null).unwrap();
         assert!(system.capture.microphone_uid.is_none());
         assert!(system.capture.system_audio);
+    }
+
+    #[test]
+    fn saved_meeting_carries_only_an_opted_in_recognition_setup() {
+        use jesinia_domain::recognition::{
+            AnalysisModel, MatchPolicy, RecognitionConfig, ReferenceScoring,
+        };
+        let mut saved = AudioPreferences {
+            meeting_audio_sources: jesinia_domain::MeetingAudioSources::System,
+            transcribe_meetings_after_stop: true,
+            analyze_meetings_after_stop: true,
+            ..Default::default()
+        };
+        let request = |saved: &AudioPreferences| {
+            saved_meeting(
+                saved,
+                &serde_json::Value::Null,
+                "Test".into(),
+                CaptureDuration::UserStopped,
+            )
+            .unwrap()
+        };
+        assert_eq!(request(&saved).recognition, None);
+        saved.meeting_recognition = Some(RecognitionConfig {
+            version: 1,
+            embedding: AnalysisModel {
+                id: "model".into(),
+                revision: "1".into(),
+            },
+            scoring: ReferenceScoring::Mean,
+            policy: MatchPolicy {
+                minimum_score: 0.5,
+                minimum_margin: 0.1,
+                minimum_examples: 2,
+            },
+            single_candidate_minimum_score: None,
+        });
+        assert_eq!(request(&saved).recognition, saved.meeting_recognition);
+        saved.set_after_stop(true, false);
+        saved.set_after_stop(true, true);
+        assert_eq!(request(&saved).recognition, None);
     }
 
     #[test]

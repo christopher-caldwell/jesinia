@@ -169,15 +169,16 @@ impl<'a> AliasTargets<'a> {
         snapshot: &mut dyn ExactFileInputs,
         access: &dyn ExactOwnedFileAccess,
         recording: &str,
-    ) -> Result<(ExactAliasReport, [u8; 32]), InspectExactFilesError> {
+    ) -> Result<(ExactAliasReport, [u8; 32], ReferenceEvidence), InspectExactFilesError> {
         let mut report = ExactAliasReport {
             names: self.names.len(),
             target_limit_reached: self.capped,
             ..Default::default()
         };
         let mut stamp = Sha256::new();
+        let mut seen = ReferenceEvidence::new();
         if self.capped || self.names.is_empty() {
-            return Ok((report, stamp.finalize().into()));
+            return Ok((report, stamp.finalize().into(), seen));
         }
         report.unattributed_scratch_claims = snapshot.scratch_binding_uncertain();
         stamp.update([u8::from(report.unattributed_scratch_claims)]);
@@ -197,6 +198,10 @@ impl<'a> AliasTargets<'a> {
                     }
                     for (claim, observation) in page.items.into_iter().zip(observations) {
                         report.references += 1;
+                        seen.insert(
+                            (kind as u8, claim.owner.clone(), claim.path.clone()),
+                            observation.as_ref().map(|found| found.metadata_stamp),
+                        );
                         frame(&mut stamp, claim.owner.as_bytes());
                         frame(
                             &mut stamp,
@@ -218,7 +223,7 @@ impl<'a> AliasTargets<'a> {
                 after = Some(next);
             }
         }
-        Ok((report, stamp.finalize().into()))
+        Ok((report, stamp.finalize().into(), seen))
     }
 
     fn conflicts(

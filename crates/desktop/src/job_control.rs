@@ -1,5 +1,6 @@
 use super::*;
-use crate::library::time_label;
+use crate::activity::MeetingStatus;
+use crate::{library::time_label, processing_activity::WAITING};
 impl Workbench {
     pub(super) fn monitor_jobs(&mut self, cx: &mut Context<Self>) {
         if self.job_monitor_running {
@@ -122,20 +123,45 @@ impl Workbench {
             .gap_3()
             .child(page_header("Processing", actions))
             .child(self.interrupted_captures(cx));
-        if !self.pending_jobs.is_empty() {
-            view = view.child(status_tag(
-                format!("{} in progress", self.pending_jobs.len()),
-                ACCENT,
-            ));
-            for run in &self.pending_jobs {
-                view = view.child(self.processing_job(run, cx));
+        let recordings = self.processing_recordings();
+        if !recordings.is_empty() {
+            let count = recordings.len();
+            view = view.child(
+                div()
+                    .debug_selector(move || format!("processing-count:{count}"))
+                    .child(status_tag(format!("{count} in progress"), ACCENT)),
+            );
+        }
+        for run in &self.pending_jobs {
+            view = view.child(self.processing_job(run, cx));
+        }
+        // Work with neither a saved run nor a meeting card still shows its stage.
+        for id in &recordings {
+            if self.meeting_plans.iter().any(|(row, _)| row.id == *id) {
+                continue;
             }
-        } else if self.meeting_work.active.is_some() {
-            view = view.child(supporting("Preparing meeting transcription…"));
-        } else if self.meeting_plans.is_empty() {
-            view = view.child(supporting(
-                "No work in progress. You can retry a transcript from its recording.",
-            ));
+            if let Some(work) = self.recording_work(id).filter(|work| work.runs.is_empty()) {
+                view = view.child(self.pending_work_card(id, work.stage, cx));
+            }
+        }
+        // A capture being saved has no recording to name yet.
+        if self.meeting_status() == MeetingStatus::Saving {
+            view = view.child(
+                div()
+                    .debug_selector(|| "processing-saving".into())
+                    .child(supporting("Saving the meeting recording…")),
+            );
+        } else if recordings.is_empty()
+            && self.pending_jobs.is_empty()
+            && self.meeting_plans.is_empty()
+        {
+            view = view.child(
+                div()
+                    .debug_selector(|| "processing-idle".into())
+                    .child(supporting(
+                        "No work in progress. You can retry a transcript from its recording.",
+                    )),
+            );
         }
         if !self.meeting_plans.is_empty() {
             view = view.child(section_heading("Unfinished meeting transcripts").pt_3());
@@ -145,13 +171,32 @@ impl Workbench {
         }
         view
     }
+    fn pending_work_card(&self, id: &str, stage: String, cx: &mut Context<Self>) -> Div {
+        let selector = format!("processing-stage:{id}:{stage}");
+        let target = id.to_owned();
+        settings_panel()
+            .gap_2()
+            .child(label(self.recording_title(id)).min_w_0())
+            .child(
+                div()
+                    .debug_selector(move || selector)
+                    .child(status_tag(stage, ACCENT)),
+            )
+            .child(
+                quiet(format!("open-work-{id}"), "Open recording")
+                    .self_start()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open(target.clone(), window, cx)
+                    })),
+            )
+    }
     pub(super) fn processing_job(&self, run: &ProcessingRun, cx: &mut Context<Self>) -> Div {
         let p = &run.result["progress"];
         let requested = run.configuration["cancellation_requested_at"].is_string();
         let stage = if requested {
-            "Cancellation requested · waiting for the worker to stop"
+            "Cancellation requested · waiting for the worker to stop".to_owned()
         } else {
-            p["stage"].as_str().unwrap_or("preparing")
+            display::label(p["stage"].as_str().unwrap_or("preparing"))
         };
         let id = run.id.clone();
         let recording_id = run.recording_id.clone();
@@ -162,18 +207,21 @@ impl Workbench {
             .find(|r| r.id == run.recording_id)
             .map(display::title)
             .unwrap_or_else(|| "Recording".into());
-        let cancel = button(
+        let cancel = gated(
             format!("cancel-job-{}", run.id),
-            if requested {
-                "Cancellation requested"
-            } else {
-                "Cancel processing"
-            },
-        )
-        .disabled(requested)
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.cancel_processing_run(id.clone(), recording_id.clone(), plan.clone(), cx);
-        }));
+            button(
+                format!("cancel-job-{}", run.id),
+                if requested {
+                    "Cancellation requested"
+                } else {
+                    "Cancel processing"
+                },
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.cancel_processing_run(id.clone(), recording_id.clone(), plan.clone(), cx);
+            })),
+            requested.then_some(Blocker::CancellationPending),
+        );
         settings_panel()
             .gap_2()
             .child(
@@ -187,7 +235,7 @@ impl Workbench {
                     .child(cancel),
             )
             .child(status_tag(
-                format!("{} · {}", display::label(stage), model_name(&run.model)),
+                format!("{stage} · {}", model_name(&run.model)),
                 if requested { WARNING } else { ACCENT },
             ))
             .child(supporting(format!(
@@ -305,16 +353,6 @@ impl Workbench {
         );
     }
 
-    pub(super) fn meeting_running(&self, recording_id: &str, plan_id: Option<&str>) -> bool {
-        self.meeting_work.active.as_deref() == Some(recording_id)
-            || self.pending_jobs.iter().any(|run| {
-                run.recording_id == recording_id
-                    && run.status == "running"
-                    && plan_id.is_some()
-                    && run.configuration["meeting_finalization_id"].as_str() == plan_id
-            })
-    }
-
     pub(super) fn meeting_card(
         &self,
         recording: &Recording,
@@ -325,7 +363,11 @@ impl Workbench {
         let id = &recording.id;
         let dismissed = plan.dismissed_at.is_some();
         let unfinished = plan.needs_attention(recording);
-        let running = self.meeting_running(id, Some(&plan.id));
+        let work = self.recording_work(id);
+        // Saved work that has not started can still be dismissed.
+        let waiting = work.as_ref().is_some_and(|work| work.stage == WAITING)
+            && self.meeting_work.waiting.contains(id);
+        let running = work.is_some();
         let missing = missing_capture(recording, plan);
         let mut card = settings_panel()
             .gap_2()
@@ -348,29 +390,49 @@ impl Workbench {
                 plan.track_ids.len(),
                 model_name(&plan.model)
             )));
-        let note = if !unfinished {
-            "Transcription complete."
+        // Without a saved run yet, the card is where the actual stage shows.
+        let stage = work
+            .as_ref()
+            .filter(|work| work.runs.is_empty())
+            .map(|work| work.stage.clone());
+        let note: String = if !unfinished {
+            "Transcription complete.".into()
+        } else if waiting {
+            "Waiting to start…".into()
+        } else if let Some(stage) = stage {
+            stage
         } else if running {
-            "Processing this recording…"
+            "Processing this recording…".into()
         } else if let Some(reason) = missing {
-            reason
+            reason.into()
         } else if plan.status == "completed" {
-            "Transcription finished. Speaker analysis is unfinished."
+            "Transcription finished. Speaker analysis is unfinished.".into()
         } else if plan.status == "failed" {
-            "Transcription stopped. Retrying keeps completed work."
+            "Transcription stopped. Retrying keeps completed work.".into()
         } else {
-            "Continue from the last saved step."
+            "Continue from the last saved step.".into()
         };
-        card = card.child(status_tag(
-            note,
-            if !unfinished {
-                SUCCESS
-            } else if running {
-                ACCENT
-            } else {
-                WARNING
-            },
-        ));
+        let selector = format!("meeting-stage:{id}:{note}");
+        card = card.child(
+            div()
+                .debug_selector(move || {
+                    if waiting {
+                        "meeting-waiting".into()
+                    } else {
+                        selector
+                    }
+                })
+                .child(status_tag(
+                    note,
+                    if !unfinished {
+                        SUCCESS
+                    } else if running {
+                        ACCENT
+                    } else {
+                        WARNING
+                    },
+                )),
+        );
         for failure in &plan.failures {
             if self.show_status_details {
                 card = card.child(caption(failure.message.clone()));
@@ -404,21 +466,21 @@ impl Workbench {
                 )),
             );
         }
-        if unfinished && !running {
-            if missing.is_none() {
+        if unfinished && (!running || waiting) {
+            if missing.is_none() && !waiting {
                 let target = id.clone();
                 let label = match plan.status.as_str() {
                     "completed" => "Continue speaker analysis",
                     "failed" => "Retry transcription",
                     _ => "Resume transcription",
                 };
-                actions = actions.child(
-                    primary(format!("resume-{}", plan.id), label)
-                        .disabled(self.quit.in_progress())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.resume_meeting(target.clone(), cx)
-                        })),
-                );
+                actions = actions.child(gated(
+                    format!("resume-{}", plan.id),
+                    primary(format!("resume-{}", plan.id), label).on_click(
+                        cx.listener(move |this, _, _, cx| this.resume_meeting(target.clone(), cx)),
+                    ),
+                    self.shutdown_blocker(),
+                ));
             }
             let target = id.clone();
             let (label, action) = if dismissed {
@@ -426,13 +488,13 @@ impl Workbench {
             } else {
                 ("Dismiss", MeetingAction::Dismiss)
             };
-            actions = actions.child(
-                quiet(format!("dismiss-{}", plan.id), label)
-                    .disabled(self.busy())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.meeting_action(target.clone(), action, cx)
-                    })),
-            );
+            actions = actions.child(gated(
+                format!("dismiss-{}", plan.id),
+                quiet(format!("dismiss-{}", plan.id), label).on_click(cx.listener(
+                    move |this, _, _, cx| this.meeting_action(target.clone(), action, cx),
+                )),
+                self.busy_blocker(),
+            ));
             card = card.child(actions).child(caption(if dismissed {
                 "Dismissed from Processing. The recording and any saved text stay in Library."
             } else { "Dismiss removes this reminder only. Restore it from the recording’s Processing tab in Library." }));

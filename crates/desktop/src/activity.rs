@@ -29,11 +29,13 @@ impl Workbench {
                     }
                     // Idle dictation updates its overlay independently. The catalog
                     // only needs periodic repaints while a download is progressing.
-                    let refresh = if this.area == Area::Settings(SettingsTab::Models) {
-                        this.models.download_progress().is_some()
-                    } else {
-                        this.dictation_stop.is_some()
-                    };
+                    // Dictation setup shows a download too.
+                    let models = this.area == Area::Settings(SettingsTab::Models);
+                    let downloads = models
+                        || this.area == Area::Dictation
+                        || !this.window_processing.is_empty();
+                    let refresh = (downloads && this.models.download_progress().is_some())
+                        || (!models && this.dictation_stop.is_some());
                     if this.capture_stop.is_some() || refresh {
                         cx.notify();
                     }
@@ -45,6 +47,7 @@ impl Workbench {
                                 "render_construction_peak_ms":this.render_peak_ms,
                                 "render_count":this.render_count,
                                 "background_jobs":this.pending,
+                                "active_work":this.activity_count(),
                                 "activity_refresh_ticks":this.heartbeat_ticks,
                             }),
                         )
@@ -124,17 +127,28 @@ pub(super) struct Activity {
     pub(super) meeting: MeetingStatus,
     pub(super) dictation: DictationStatus,
     pub(super) has_listener: bool,
+    /// Off because something is missing, not only switched off.
+    pub(super) dictation_needs_setup: bool,
     pub(super) failed: bool,
     pub(super) capture_attention: bool,
     pub(super) recovery_attention: bool,
-    pub(super) enable_dictation: bool,
-    pub(super) disable_dictation: bool,
-    pub(super) start_meeting: bool,
-    pub(super) stop_meeting: bool,
-    pub(super) quit: bool,
+    /// Each command carries what blocks it, so menus can say why.
+    pub(super) enable_dictation: Option<Blocker>,
+    pub(super) disable_dictation: Option<Blocker>,
+    pub(super) start_meeting: Option<Blocker>,
+    pub(super) stop_meeting: Option<Blocker>,
+    pub(super) quit: Option<Blocker>,
 }
 
 impl Activity {
+    pub(super) fn dictation_label(self) -> &'static str {
+        if self.dictation == DictationStatus::Off && self.dictation_needs_setup {
+            "Dictation: Not set up"
+        } else {
+            self.dictation.label()
+        }
+    }
+
     pub(super) fn needs_attention(self) -> bool {
         self.capture_attention
             || self.recovery_attention
@@ -195,16 +209,17 @@ impl Workbench {
             meeting: self.meeting_status(),
             dictation,
             has_listener,
+            dictation_needs_setup: self.dictation_needs_setup(),
             failed: self.last_error.is_some(),
             recovery_attention: self.capture_recovery.needs_attention(),
             capture_attention: self.capture_setup.saved_warning.is_some()
                 || !jesinia_presentation::capture_health::live_warnings(&self.meeting_health())
                     .is_empty(),
-            enable_dictation: self.can_enable_dictation(),
-            disable_dictation: self.can_disable_dictation(),
-            start_meeting: self.can_start_meeting(),
-            stop_meeting: self.can_stop_meeting(),
-            quit: !self.quit.in_progress() && !self.update_installing,
+            enable_dictation: self.dictation_enable_blocker(),
+            disable_dictation: self.dictation_disable_blocker(),
+            start_meeting: self.meeting_start_blocker(),
+            stop_meeting: self.meeting_stop_blocker(),
+            quit: self.shutdown_blocker(),
         }
     }
 }

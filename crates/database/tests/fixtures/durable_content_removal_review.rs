@@ -19,7 +19,7 @@ use jesinia_application::storage::content::{
 };
 use sha2::{Digest, Sha256};
 use sqlx::migrate::Migrator;
-use std::{borrow::Cow, sync::Mutex, time::Instant};
+use std::{borrow::Cow, future::Future, pin::Pin, sync::Mutex, time::Instant};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -383,6 +383,8 @@ async fn blocked_review_and_evidence_write_failure_leave_no_receipt() {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PauseAt {
+    /// After finding no saved review under the ID, before planning.
+    AfterLookup,
     BeforeWriter,
     AfterInsert,
 }
@@ -393,9 +395,23 @@ struct Pause {
     resume: oneshot::Receiver<()>,
 }
 
+/// One injected fault or interleaving at the deletion's writes.
+pub(super) enum Fault {
+    FailStart,
+    FailSettle,
+    /// The completing commit happens but reports failure.
+    LoseSettleCommit,
+    /// Runs once the first completing commit is done.
+    AfterSettle(Pin<Box<dyn Future<Output = ()> + Send>>),
+}
+
 pub(super) struct PausedStore {
+    pub(super) fault: Mutex<Option<Fault>>,
+    settling: std::sync::atomic::AtomicBool,
     pub(super) inner: Arc<SqliteStore>,
     pause: Mutex<Option<Pause>>,
+    /// Report the next commit as failed although it happened.
+    pub(super) lose_commit: std::sync::atomic::AtomicBool,
 }
 
 impl PausedStore {
@@ -413,10 +429,17 @@ impl PausedStore {
                     entered,
                     resume,
                 })),
+                lose_commit: Default::default(),
+                fault: Mutex::new(None),
+                settling: Default::default(),
             }),
             observed,
             release,
         )
+    }
+
+    pub(super) fn disarm(&self) {
+        self.pause.lock().unwrap().take();
     }
 
     pub(super) async fn pause(&self, at: PauseAt) {
@@ -464,7 +487,9 @@ impl ContentRemovalReviewQueries for PausedStore {
         &self,
         id: Uuid,
     ) -> Result<Option<StoredContentRemovalReview>, PersistenceError> {
-        self.inner.saved_content_removal_review(id).await
+        let saved = self.inner.saved_content_removal_review(id).await;
+        self.pause(PauseAt::AfterLookup).await;
+        saved
     }
 }
 
@@ -478,7 +503,27 @@ impl ContentRemovalReviewStore for PausedStore {
     }
 
     async fn commit_content_review_write(&self, unit: Unit) -> Result<(), PersistenceError> {
-        self.inner.commit_content_review_write(unit).await
+        self.inner.commit_content_review_write(unit).await?;
+        if self
+            .settling
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            let fault = self.fault.lock().unwrap().take();
+            match fault {
+                Some(Fault::AfterSettle(then)) => then.await,
+                Some(Fault::LoseSettleCommit) => {
+                    return Err(PersistenceError::new(std::io::Error::other("synthetic")));
+                }
+                other => *self.fault.lock().unwrap() = other,
+            }
+        }
+        if self
+            .lose_commit
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(PersistenceError::new(std::io::Error::other("synthetic")));
+        }
+        Ok(())
     }
 
     async fn content_removal_review_in(
@@ -515,6 +560,65 @@ impl ContentRemovalReviewStore for PausedStore {
         self.inner
             .cancel_content_removal_review(unit, id, revision, at_ms)
             .await
+    }
+}
+
+#[async_trait::async_trait]
+impl TranscriptDeletionStore for PausedStore {
+    async fn check_transcript_approval(
+        &self,
+        unit: &mut Unit,
+        operation: Uuid,
+    ) -> Result<bool, PersistenceError> {
+        self.inner.check_transcript_approval(unit, operation).await
+    }
+
+    async fn transcript_deletion_in(
+        &self,
+        unit: &mut Unit,
+        operation: Uuid,
+    ) -> Result<Option<TranscriptDeletionReceipt>, PersistenceError> {
+        self.inner.transcript_deletion_in(unit, operation).await
+    }
+
+    async fn start_transcript_deletion(
+        &self,
+        unit: &mut Unit,
+        operation: Uuid,
+        at_ms: i64,
+        library_identity: &str,
+    ) -> Result<bool, PersistenceError> {
+        if matches!(*self.fault.lock().unwrap(), Some(Fault::FailStart)) {
+            return Err(PersistenceError::new(std::io::Error::other("synthetic")));
+        }
+        self.inner
+            .start_transcript_deletion(unit, operation, at_ms, library_identity)
+            .await
+    }
+
+    async fn settle_transcript_deletion(
+        &self,
+        unit: &mut Unit,
+        operation: Uuid,
+        cleanup: &std::collections::BTreeSet<String>,
+        at_ms: i64,
+    ) -> Result<bool, PersistenceError> {
+        if matches!(*self.fault.lock().unwrap(), Some(Fault::FailSettle)) {
+            return Err(PersistenceError::new(std::io::Error::other("synthetic")));
+        }
+        self.settling
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.inner
+            .settle_transcript_deletion(unit, operation, cleanup, at_ms)
+            .await
+    }
+
+    async fn live_transcript_deletion(
+        &self,
+        recording: &str,
+        scope: ContentInventoryScope,
+    ) -> Result<Option<LiveTranscriptDeletion>, PersistenceError> {
+        self.inner.live_transcript_deletion(recording, scope).await
     }
 }
 

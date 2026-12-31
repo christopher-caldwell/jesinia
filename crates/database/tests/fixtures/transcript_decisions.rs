@@ -54,6 +54,7 @@ async fn correction(
                     replacement_text: text.map(str::to_owned),
                     action: action.into(),
                     created_at: "fixture".into(),
+                    batch: None,
                 },
                 revision
             )

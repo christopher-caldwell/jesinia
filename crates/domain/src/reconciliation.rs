@@ -1,10 +1,41 @@
 use crate::{SpeakerInterval, TranscriptSegment};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+/// Why a span has, or lacks, an anonymous speaker. This describes model evidence
+/// only: it never names a person and never overrides a human decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeakerEvidence {
+    /// No source or no reliable time to compare with speaker intervals.
+    Untimed,
+    /// No completed speaker detection covers this whole source.
+    NotAnalyzed,
+    /// Speaker detection covered the source and found no voice at this time.
+    NoSpeech,
+    /// One voice, over too little of the span.
+    PartialCoverage,
+    /// Several voices whose intervals never coincide within the span.
+    SpeakerTurns,
+    /// At least two voices are active at the same time within the span.
+    OverlappingVoices,
+    /// One voice over enough of the span for an anonymous attribution.
+    OneVoice,
+    /// The recognized speech itself is uncertain, so no voice is attributed.
+    UncertainSpeech,
+}
+impl SegmentAttribution {
+    /// Silence cannot be claimed for a source that was never fully analyzed.
+    pub fn mark_unanalyzed(&mut self) {
+        if self.speaker_evidence == SpeakerEvidence::NoSpeech {
+            self.speaker_evidence = SpeakerEvidence::NotAnalyzed;
+        }
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SegmentAttribution {
     pub segment_id: String,
     pub state: String,
+    pub speaker_evidence: SpeakerEvidence,
     pub anonymous_speakers: Vec<String>,
     pub speech_coverage: f64,
     pub overlapping_speech: bool,
@@ -23,6 +54,7 @@ pub fn reconcile(
             let mut result = SegmentAttribution {
                 segment_id: s.id.clone(),
                 state: "unknown".into(),
+                speaker_evidence: SpeakerEvidence::Untimed,
                 anonymous_speakers: vec![],
                 speech_coverage: 0.,
                 overlapping_speech: false,
@@ -93,11 +125,19 @@ pub fn reconcile(
                         && a.start_ms.max(b.start_ms).max(start) < a.end_ms.min(b.end_ms).min(end)
                 })
             });
-            if by_speaker.len() == 1 && result.speech_coverage >= 0.8 {
-                result.state = "anonymous_model_attribution".into();
-            } else if !by_speaker.is_empty() {
-                result.state = "ambiguous".into();
+            result.speaker_evidence = match by_speaker.len() {
+                0 => SpeakerEvidence::NoSpeech,
+                1 if result.speech_coverage >= 0.8 => SpeakerEvidence::OneVoice,
+                1 => SpeakerEvidence::PartialCoverage,
+                _ if result.overlapping_speech => SpeakerEvidence::OverlappingVoices,
+                _ => SpeakerEvidence::SpeakerTurns,
+            };
+            result.state = match result.speaker_evidence {
+                SpeakerEvidence::OneVoice => "anonymous_model_attribution",
+                SpeakerEvidence::NoSpeech => "unknown",
+                _ => "ambiguous",
             }
+            .into();
             result
         })
         .collect()
@@ -173,6 +213,90 @@ mod tests {
             .state,
             "ambiguous"
         );
+    }
+    fn evidence(intervals: &[SpeakerInterval]) -> (SpeakerEvidence, String, bool) {
+        let a = reconcile(&[seg(Some("mic"))], intervals).remove(0);
+        (a.speaker_evidence, a.state, a.overlapping_speech)
+    }
+    #[test]
+    fn gaps_turns_and_overlaps_have_separate_evidence() {
+        use SpeakerEvidence::*;
+        let of = |e, state: &str, overlap| (e, state.to_owned(), overlap);
+        let ambiguous = "ambiguous";
+        let strong = "anonymous_model_attribution";
+        assert_eq!(evidence(&[]), of(NoSpeech, "unknown", false));
+        assert_eq!(
+            evidence(&[interval(1000, 2000, "a", "mic")]),
+            of(NoSpeech, "unknown", false)
+        );
+        assert_eq!(
+            evidence(&[interval(0, 799, "a", "mic")]),
+            of(PartialCoverage, ambiguous, false)
+        );
+        assert_eq!(
+            evidence(&[interval(0, 800, "a", "mic")]),
+            of(OneVoice, strong, false)
+        );
+        // A gap inside one voice is not a turn.
+        assert_eq!(
+            evidence(&[
+                interval(0, 400, "a", "mic"),
+                interval(600, 1000, "a", "mic")
+            ]),
+            of(OneVoice, strong, false)
+        );
+        // One voice's own coinciding intervals are not two voices.
+        assert_eq!(
+            evidence(&[
+                interval(0, 900, "a", "mic"),
+                interval(100, 1000, "a", "mic")
+            ]),
+            of(OneVoice, strong, false)
+        );
+        for turns in [
+            [
+                interval(0, 500, "a", "mic"),
+                interval(500, 1000, "b", "mic"),
+            ],
+            [
+                interval(0, 200, "a", "mic"),
+                interval(800, 1000, "b", "mic"),
+            ],
+        ] {
+            assert_eq!(evidence(&turns), of(SpeakerTurns, ambiguous, false));
+        }
+        assert_eq!(
+            evidence(&[
+                interval(0, 600, "a", "mic"),
+                interval(599, 1000, "b", "mic")
+            ]),
+            of(OverlappingVoices, ambiguous, true)
+        );
+        // Voices that coincide only before this span do not overlap inside it.
+        assert_eq!(
+            evidence(&[
+                interval(-500, 500, "a", "mic"),
+                interval(-400, 0, "b", "mic")
+            ]),
+            of(PartialCoverage, ambiguous, false)
+        );
+    }
+    #[test]
+    fn untimed_spans_stay_unresolved_and_only_silence_can_be_unanalyzed() {
+        let mut untimed = seg(Some("mic"));
+        untimed.end_ms = None;
+        for segment in [untimed, seg(None)] {
+            let mut a = reconcile(&[segment], &[interval(0, 1000, "a", "mic")]).remove(0);
+            a.mark_unanalyzed();
+            assert_eq!(a.speaker_evidence, SpeakerEvidence::Untimed);
+            assert_eq!(a.state, "unknown");
+        }
+        let mut silent = reconcile(&[seg(Some("mic"))], &[]).remove(0);
+        silent.mark_unanalyzed();
+        assert_eq!(silent.speaker_evidence, SpeakerEvidence::NotAnalyzed);
+        let mut voiced = reconcile(&[seg(Some("mic"))], &[interval(0, 1000, "a", "mic")]).remove(0);
+        voiced.mark_unanalyzed();
+        assert_eq!(voiced.speaker_evidence, SpeakerEvidence::OneVoice);
     }
     #[test]
     fn anonymous_evidence_does_not_create_named_speaker() {

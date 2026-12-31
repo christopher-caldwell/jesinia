@@ -43,16 +43,26 @@ pub(super) struct View {
 struct Panel {
     recording: String,
     title: String,
+    /// Start and duration, so equal titles can't be confused.
+    target: Option<String>,
+    /// Opened by Delete recording…, which goes straight to the review.
+    review_deletion: bool,
     snapshot: Option<RecordingAudioStatus>,
     review: Option<RecordingAudioReview>,
     transcript_review: Option<(ContentRemovalIntentSelection, ContentRemovalManifestSummary)>,
     transcript_live: Option<LiveTranscriptDeletion>,
     deletion_scope: Option<ContentInventoryScope>,
+    unsupported: bool,
     busy: bool,
     message: Option<String>,
 }
 
 impl View {
+    #[cfg(test)]
+    pub(super) fn message(&self) -> Option<&str> {
+        self.panel.as_ref()?.message.as_deref()
+    }
+
     pub(super) fn new(
         service: Arc<Service>,
         store: Arc<SqliteStore>,
@@ -77,6 +87,19 @@ impl View {
 
     pub(super) fn is_open(&self) -> bool {
         self.panel.is_some()
+    }
+
+    /// Holds the panel in its working state without running anything.
+    #[cfg(test)]
+    pub(super) fn set_busy(&mut self, busy: bool) {
+        if let Some(panel) = self.panel.as_mut() {
+            panel.busy = busy;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_for(&self) -> Option<&str> {
+        self.panel.as_ref().map(|panel| panel.recording.as_str())
     }
 
     pub(super) fn close(&mut self) -> bool {
@@ -117,6 +140,8 @@ enum ResultData {
     TranscriptStatus(Option<LiveTranscriptDeletion>, Option<String>),
     TranscriptReview(ContentRemovalIntentSelection, ContentRemovalManifestSummary),
     TranscriptMessage(String),
+    /// Confirmation would refuse, so no review is offered.
+    TranscriptUnsupported,
     ContentDeleted(ContentInventoryScope),
 }
 
@@ -135,20 +160,76 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_recording_audio(recording, title, window, cx);
+        self.request_recording_audio(Request::Read, cx);
+    }
+
+    /// The reviewed whole-recording deletion, without the management panel
+    /// first. Nothing is removed until its confirmation is chosen.
+    pub(super) fn open_recording_deletion(
+        &mut self,
+        recording: String,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.deletion_entry_blocker().is_some() {
+            return;
+        }
+        self.show_recording_audio(recording, title, window, cx);
+        if let Some(panel) = self.recording_audio.panel.as_mut() {
+            panel.review_deletion = true;
+        }
+        // An unfinished deletion is offered for resuming instead of a new review.
+        self.request_recording_audio(
+            Request::DeleteContent(
+                TranscriptRequest::Status,
+                ContentInventoryScope::WholeRecording,
+            ),
+            cx,
+        );
+    }
+
+    pub(super) fn deletion_entry_blocker(&self) -> Option<Blocker> {
+        if self.update_installing {
+            Some(Blocker::InstallingUpdate)
+        } else if self.quit.in_progress() {
+            Some(Blocker::Quitting)
+        } else {
+            None
+        }
+    }
+
+    fn show_recording_audio(
+        &mut self,
+        recording: String,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.recording_menu = None;
         self.recording_audio.close();
+        let target = self
+            .records
+            .iter()
+            .chain(self.detail.as_ref().map(|detail| &detail.recording))
+            .find(|known| known.id == recording)
+            .map(|known| display::deletion_target(&known.created_at, known.duration_ms));
         self.recording_audio.panel = Some(Panel {
             recording,
             title,
+            target,
+            review_deletion: false,
             snapshot: None,
             review: None,
             transcript_review: None,
             transcript_live: None,
             deletion_scope: None,
+            unsupported: false,
             busy: false,
             message: None,
         });
         self.recording_audio.close_focus.focus(window, cx);
-        self.request_recording_audio(Request::Read, cx);
     }
 
     pub(super) fn close_recording_audio(
@@ -180,6 +261,7 @@ impl Workbench {
         panel.busy = true;
         panel.message = None;
         if let Request::DeleteContent(_, scope) = request {
+            panel.unsupported = false;
             panel.deletion_scope = Some(scope);
         }
         let transcript_selection = panel
@@ -300,6 +382,7 @@ impl Workbench {
                 attributions: vec![],
                 word_attributions: vec![],
                 unmapped_corrected_segments: vec![],
+                transcript_revision: 0,
             };
             self.editing_segment = None;
             self.assistance.change_recording();
@@ -328,6 +411,33 @@ impl Workbench {
         );
     }
 
+    pub(super) fn close_reader_of(&mut self, id: &str) {
+        if self.requested_recording.as_deref() != Some(id) {
+            return;
+        }
+        self.requested_recording = None;
+        self.source_label.close();
+        self.source_label_history.close();
+        self.voice_samples.close();
+        self.detail = None;
+        self.editing_segment = None;
+        self.editing_title = false;
+        self.transcript_review.change_recording();
+        self.assistance.change_recording();
+        self.advance_navigation();
+        self.library_list_only = true;
+        self.refresh_reader_matches();
+    }
+
+    /// Drops a wholly deleted recording from what is shown.
+    pub(super) fn forget_deleted_recording(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.clear_dictation_notice(id, cx);
+        self.records.retain(|recording| recording.id != id);
+        self.dictations.retain(|receipt| receipt.recording_id != id);
+        self.close_reader_of(id);
+        self.meeting_recording_changed(id.to_owned(), cx);
+    }
+
     pub(super) fn apply_recording_audio(&mut self, change: Change, cx: &mut Context<Self>) {
         if matches!(
             change.result,
@@ -344,23 +454,7 @@ impl Workbench {
                 ContentInventoryScope::WholeRecording
             ))
         ) {
-            self.clear_dictation_notice(&change.recording, cx);
-            self.records
-                .retain(|recording| recording.id != change.recording);
-            self.dictations
-                .retain(|receipt| receipt.recording_id != change.recording);
-            if self.requested_recording.as_deref() == Some(&change.recording) {
-                self.requested_recording = None;
-                self.detail = None;
-                self.editing_segment = None;
-                self.editing_title = false;
-                self.transcript_review.change_recording();
-                self.assistance.change_recording();
-                self.navigation_generation += 1;
-                self.library_list_only = true;
-                self.refresh_reader_matches();
-            }
-            self.meeting_recording_changed(change.recording.clone(), cx);
+            self.forget_deleted_recording(&change.recording, cx);
             self.reload(cx);
             if change.generation == self.recording_audio.generation {
                 self.recording_audio.close();
@@ -392,7 +486,8 @@ impl Workbench {
                 }
             }
             Ok(ResultData::TranscriptStatus(status, message)) => {
-                if status.is_some() {
+                // A failed confirmation needs a fresh review.
+                if status.is_some() || message.is_some() {
                     panel.transcript_review = None;
                 }
                 panel.transcript_live = status;
@@ -405,6 +500,12 @@ impl Workbench {
                 panel.transcript_review = None;
                 panel.transcript_live = None;
                 panel.message = Some(message);
+            }
+            Ok(ResultData::TranscriptUnsupported) => {
+                panel.unsupported = true;
+                panel.transcript_review = None;
+                panel.transcript_live = None;
+                panel.message = Some(Blocker::NotVerifiedOwned.explanation());
             }
             Ok(ResultData::ContentDeleted(scope)) => {
                 panel.transcript_review = None;
@@ -423,6 +524,18 @@ impl Workbench {
                 panel.message = Some(message);
             }
         }
+        let review = std::mem::take(&mut panel.review_deletion)
+            && panel.transcript_live.is_none()
+            && panel.message.is_none();
+        if review {
+            self.request_recording_audio(
+                Request::DeleteContent(
+                    TranscriptRequest::Review,
+                    ContentInventoryScope::WholeRecording,
+                ),
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -433,6 +546,13 @@ impl Workbench {
         if let Some(scope) = panel.deletion_scope {
             return self.transcript_deletion_panel(panel, scope, cx);
         }
+        let blocked = panel.busy.then_some(Blocker::RecordingAudioBusy);
+        // Deleting waits for an open audio removal review to be settled.
+        let deletion_blocked = blocked.or(match panel.review {
+            Some(RecordingAudioReview::Reviewed(_)) => Some(Blocker::AudioReviewOpen),
+            Some(RecordingAudioReview::Blocked { .. }) => Some(Blocker::AudioReviewBlocked),
+            None => None,
+        });
         let mut toolbar = div()
             .flex()
             .flex_wrap()
@@ -480,7 +600,7 @@ impl Workbench {
                 "Uses saved retention rules."
             }));
             if panel.review.is_none() && panel.message.is_none() && (!live || protected) {
-                toolbar = toolbar.child(control(
+                toolbar = toolbar.child(gated(
                     "protect-recording-audio",
                     quiet(
                         "protect-recording-audio",
@@ -490,7 +610,6 @@ impl Workbench {
                             "Keep indefinitely"
                         },
                     )
-                    .disabled(panel.busy)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.request_recording_audio(
                             Request::Protect {
@@ -500,17 +619,17 @@ impl Workbench {
                             cx,
                         );
                     })),
+                    blocked,
                 ));
             }
             if panel.review.is_none() && !live && !removed && !protected && panel.message.is_none()
             {
-                toolbar = toolbar.child(control(
+                toolbar = toolbar.child(gated(
                     "review-recording-audio",
-                    button("review-recording-audio", "Review removal…")
-                        .disabled(panel.busy)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.request_recording_audio(Request::Review, cx)
-                        })),
+                    button("review-recording-audio", "Review removal…").on_click(cx.listener(
+                        |this, _, _, cx| this.request_recording_audio(Request::Review, cx),
+                    )),
+                    blocked,
                 ));
             }
             if let Some(operation) = operation {
@@ -536,27 +655,29 @@ impl Workbench {
                 }
                 if operation.can_restore {
                     let selection = operation.review.selection.clone();
-                    toolbar = toolbar.child(control(
+                    toolbar = toolbar.child(gated(
                         "restore-recording-audio",
-                        button("restore-recording-audio", "Restore audio")
-                            .disabled(panel.busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                        button("restore-recording-audio", "Restore audio").on_click(cx.listener(
+                            move |this, _, _, cx| {
                                 this.request_recording_audio(
                                     Request::Restore(selection.clone()),
                                     cx,
                                 )
-                            })),
+                            },
+                        )),
+                        blocked,
                     ));
                 }
                 if operation.can_resume {
                     let selection = operation.review.selection.clone();
-                    toolbar = toolbar.child(control(
+                    toolbar = toolbar.child(gated(
                         "resume-recording-audio",
-                        danger("resume-recording-audio", "Resume removal")
-                            .disabled(panel.busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                        danger("resume-recording-audio", "Resume removal").on_click(cx.listener(
+                            move |this, _, _, cx| {
                                 this.request_recording_audio(Request::Resume(selection.clone()), cx)
-                            })),
+                            },
+                        )),
+                        blocked,
                     ));
                 }
             }
@@ -581,21 +702,23 @@ impl Workbench {
                     )));
                 }
                 toolbar = toolbar
-                    .child(control(
+                    .child(gated(
                         "cancel-recording-audio-review",
-                        quiet("cancel-recording-audio-review", "Cancel review")
-                            .disabled(panel.busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                        quiet("cancel-recording-audio-review", "Cancel review").on_click(
+                            cx.listener(move |this, _, _, cx| {
                                 this.request_recording_audio(Request::Cancel(cancel.clone()), cx)
-                            })),
+                            }),
+                        ),
+                        blocked,
                     ))
-                    .child(control(
+                    .child(gated(
                         "confirm-recording-audio",
-                        danger("confirm-recording-audio", "Remove audio")
-                            .disabled(panel.busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                        danger("confirm-recording-audio", "Remove audio").on_click(cx.listener(
+                            move |this, _, _, cx| {
                                 this.request_recording_audio(Request::Confirm(confirm.clone()), cx)
-                            })),
+                            },
+                        )),
+                        blocked,
                     ));
             }
             Some(RecordingAudioReview::Blocked {
@@ -624,11 +747,10 @@ impl Workbench {
             }
             None => {}
         }
-        toolbar = toolbar.child(control(
+        toolbar = toolbar.child(gated(
             "open-transcript-deletion",
-            quiet("open-transcript-deletion", "Delete transcript…")
-                .disabled(panel.busy || panel.review.is_some())
-                .on_click(cx.listener(|this, _, _, cx| {
+            quiet("open-transcript-deletion", "Delete transcript…").on_click(cx.listener(
+                |this, _, _, cx| {
                     this.request_recording_audio(
                         Request::DeleteContent(
                             TranscriptRequest::Status,
@@ -636,13 +758,14 @@ impl Workbench {
                         ),
                         cx,
                     )
-                })),
+                },
+            )),
+            deletion_blocked,
         ));
-        toolbar = toolbar.child(control(
+        toolbar = toolbar.child(gated(
             "open-recording-deletion",
-            quiet("open-recording-deletion", "Delete recording…")
-                .disabled(panel.busy || panel.review.is_some())
-                .on_click(cx.listener(|this, _, _, cx| {
+            quiet("open-recording-deletion", "Delete recording…").on_click(cx.listener(
+                |this, _, _, cx| {
                     this.request_recording_audio(
                         Request::DeleteContent(
                             TranscriptRequest::Status,
@@ -650,15 +773,16 @@ impl Workbench {
                         ),
                         cx,
                     );
-                })),
+                },
+            )),
+            deletion_blocked,
         ));
-        toolbar = toolbar.child(control(
+        toolbar = toolbar.child(gated(
             "refresh-recording-audio",
-            quiet("refresh-recording-audio", "Refresh")
-                .disabled(panel.busy)
-                .on_click(
-                    cx.listener(|this, _, _, cx| this.request_recording_audio(Request::Read, cx)),
-                ),
+            quiet("refresh-recording-audio", "Refresh").on_click(
+                cx.listener(|this, _, _, cx| this.request_recording_audio(Request::Read, cx)),
+            ),
+            blocked,
         ));
         div()
             .min_w_0()
@@ -680,7 +804,8 @@ impl Workbench {
     }
 }
 
-fn control(id: &'static str, button: Button) -> Div {
+/// Wraps a control that is never disabled.
+pub(super) fn control(id: &'static str, button: Button) -> Div {
     div().debug_selector(move || id.into()).child(button)
 }
 
@@ -775,11 +900,22 @@ impl TranscriptActions {
         let planner = ContentRemovalReviewPlanner::new(self.store.clone(), inspection.clone());
         let service = ContentRemovalReviewService::new(self.store.clone(), planner, inspection);
         match request {
-            TranscriptRequest::Status => service
-                .live_content_deletion(recording, &scope, kind)
-                .await
-                .map(|status| ResultData::TranscriptStatus(status, None))
-                .map_err(|error| error.to_string()),
+            TranscriptRequest::Status => {
+                let live = service
+                    .live_content_deletion(recording, &scope, kind)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                // An unfinished deletion stays resumable.
+                if live.is_none()
+                    && service
+                        .cannot_delete(recording)
+                        .await
+                        .map_err(|error| error.to_string())?
+                {
+                    return Ok(ResultData::TranscriptUnsupported);
+                }
+                Ok(ResultData::TranscriptStatus(live, None))
+            }
             TranscriptRequest::Review => {
                 let selection = content_deletion_selection(
                     recording.into(),
@@ -867,6 +1003,7 @@ impl Workbench {
         } else {
             "Delete transcript"
         };
+        let blocked = panel.busy.then_some(Blocker::RecordingAudioBusy);
         let mut actions = div()
             .flex()
             .flex_wrap()
@@ -883,6 +1020,12 @@ impl Workbench {
         let mut details = div().flex().flex_col().gap_2()
             .child(section_heading(label_text))
             .child(label(panel.title.clone()).whitespace_normal())
+            .children(panel.target.clone().map(|target| {
+                let selector = format!("deletion-target:{target}");
+                div()
+                    .debug_selector(move || selector)
+                    .child(supporting(target))
+            }))
             .child(body(if whole {
                 "Permanently delete this recording, its owned audio, Original, Current, Preview, saved edits, notes, title and local receipts. Shared profiles, unrelated recordings and external originals stay."
             } else {
@@ -911,7 +1054,7 @@ impl Workbench {
             }));
         }
         if panel.transcript_review.is_some() || panel.transcript_live.is_some() {
-            actions = actions.child(control(
+            actions = actions.child(gated(
                 "confirm-transcript-deletion",
                 danger(
                     "confirm-transcript-deletion",
@@ -921,42 +1064,44 @@ impl Workbench {
                         label_text
                     },
                 )
-                .disabled(panel.busy)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.request_recording_audio(
                         Request::DeleteContent(TranscriptRequest::Confirm, scope),
                         cx,
                     )
                 })),
+                blocked,
             ));
             if !panel
                 .transcript_live
                 .as_ref()
                 .is_some_and(|live| live.started_at_ms.is_some())
             {
-                actions = actions.child(control(
+                actions = actions.child(gated(
                     "cancel-transcript-deletion",
-                    quiet("cancel-transcript-deletion", "Cancel review")
-                        .disabled(panel.busy)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    quiet("cancel-transcript-deletion", "Cancel review").on_click(cx.listener(
+                        move |this, _, _, cx| {
                             this.request_recording_audio(
                                 Request::DeleteContent(TranscriptRequest::Cancel, scope),
                                 cx,
                             )
-                        })),
+                        },
+                    )),
+                    blocked,
                 ));
             }
         } else {
-            actions = actions.child(control(
+            actions = actions.child(gated(
                 "review-transcript-deletion",
-                button("review-transcript-deletion", "Review deletion…")
-                    .disabled(panel.busy)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                button("review-transcript-deletion", "Review deletion…").on_click(cx.listener(
+                    move |this, _, _, cx| {
                         this.request_recording_audio(
                             Request::DeleteContent(TranscriptRequest::Review, scope),
                             cx,
                         )
-                    })),
+                    },
+                )),
+                blocked.or(panel.unsupported.then_some(Blocker::NotVerifiedOwned)),
             ));
         }
         if panel.busy {
@@ -984,14 +1129,32 @@ impl Workbench {
 }
 
 fn transcript_blockers(report: &ContentRemovalReviewReport) -> String {
-    use ContentRemovalReviewBlocker::*;
-    let reason = report.blockers.first().map(|blocker| match blocker {
-        OwnershipBusy => "Stop playback and wait for recording work to finish.",
-        AliasedFiles | ConflictingNames | IncompleteAliasProof => "Some local copies are shared or could not be attributed safely.",
-        Dependency(InventoryDependency::RecordingProtection) => "This recording is set to Keep indefinitely. Change its protection before reviewing deletion.",
-        Dependency(_) => "Check recording protection, linked voice examples, recovery and unfinished work.",
-        ScopeChanged | StaleDatabase | ChangedFilesOrReferences => "The library or reviewed files changed. Review again.",
-        _ => "Check that the native recording and its local copies are available and safe to remove.",
-    }).unwrap_or("The review is no longer available.");
+    let reason = report
+        .blockers
+        .first()
+        .map(blocker_text)
+        .unwrap_or("The review is no longer available.");
     format!("Deletion is blocked. {reason}")
+}
+
+pub(super) fn blocker_text(blocker: &ContentRemovalReviewBlocker) -> &'static str {
+    use ContentRemovalReviewBlocker::*;
+    match blocker {
+        OwnershipBusy => "Stop playback and wait for recording work to finish.",
+        AliasedFiles | ConflictingNames | IncompleteAliasProof => {
+            "Some local copies are shared or could not be attributed safely."
+        }
+        Dependency(InventoryDependency::RecordingProtection) => {
+            "This recording is set to Keep indefinitely. Choose Manage audio and transcript… and turn protection off, then review again."
+        }
+        Dependency(_) => {
+            "Check recording protection, linked voice examples, recovery and unfinished work."
+        }
+        ScopeChanged | StaleDatabase | ChangedFilesOrReferences => {
+            "The library or reviewed files changed. Review again."
+        }
+        _ => {
+            "Check that the native recording and its local copies are available and safe to remove."
+        }
+    }
 }

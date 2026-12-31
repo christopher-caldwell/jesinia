@@ -101,6 +101,71 @@ impl LocalModels for Probe {
 struct EnrollmentWrites {
     store: Arc<SqliteStore>,
     hold: Option<Arc<Probe>>,
+    /// Pauses after the writer has read its evidence and before it saves.
+    hold_checked: Option<Arc<Probe>>,
+    /// Pauses before each correction a decision saves.
+    hold_correction: Option<Arc<Probe>>,
+}
+
+#[async_trait::async_trait]
+impl jesinia_application::source_labels::LabeledSegmentQueries for EnrollmentWrites {
+    async fn batch_labeled_segments(
+        &self,
+        recording_id: &str,
+    ) -> Result<Vec<jesinia_domain::TranscriptSegment>, PersistenceError> {
+        self.store.batch_labeled_segments(recording_id).await
+    }
+}
+
+#[async_trait::async_trait]
+impl ReviewedCorrectionStore<Unit> for EnrollmentWrites {
+    async fn held_profiles(
+        &self,
+        unit: &mut Unit,
+    ) -> Result<Vec<SpeakerProfile>, PersistenceError> {
+        self.store.held_profiles(unit).await
+    }
+
+    async fn insert_held_correction(
+        &self,
+        unit: &mut Unit,
+        correction: &Correction,
+        expected_revision: usize,
+    ) -> Result<bool, PersistenceError> {
+        if let Some(barrier) = &self.hold_correction {
+            barrier.entered.notify_one();
+            barrier.resume.notified().await;
+        }
+        self.store
+            .insert_held_correction(unit, correction, expected_revision)
+            .await
+    }
+}
+
+#[async_trait::async_trait]
+impl SuggestionDecisionStore<Unit> for EnrollmentWrites {
+    async fn held_suggestion(
+        &self,
+        unit: &mut Unit,
+        id: &str,
+    ) -> Result<Option<SpeakerSuggestion>, PersistenceError> {
+        self.store.held_suggestion(unit, id).await
+    }
+
+    async fn insert_resolution(
+        &self,
+        unit: &mut Unit,
+        resolution: &SuggestionResolution,
+        expected_revision: usize,
+    ) -> Result<bool, PersistenceError> {
+        if let Some(barrier) = &self.hold_checked {
+            barrier.entered.notify_one();
+            barrier.resume.notified().await;
+        }
+        self.store
+            .insert_resolution(unit, resolution, expected_revision)
+            .await
+    }
 }
 
 #[async_trait::async_trait]
@@ -110,8 +175,23 @@ impl RecordingWorkQueries for EnrollmentWrites {
     }
 }
 
+type Unit = <SqliteStore as EnrollmentTransactions>::Unit;
+
 #[async_trait::async_trait]
-impl RecordingEnrollmentStore for EnrollmentWrites {
+impl EnrollmentTransactions for EnrollmentWrites {
+    type Unit = Unit;
+
+    async fn begin_enrollment(&self) -> Result<Unit, PersistenceError> {
+        if let Some(barrier) = &self.hold {
+            barrier.entered.notify_one();
+            barrier.resume.notified().await;
+        }
+        self.store.begin_enrollment().await
+    }
+}
+
+#[async_trait::async_trait]
+impl RecordingEnrollmentStore<Unit> for EnrollmentWrites {
     async fn enrollment_track(
         &self,
         recording: &str,
@@ -120,18 +200,49 @@ impl RecordingEnrollmentStore for EnrollmentWrites {
         self.store.enrollment_track(recording, track).await
     }
 
-    async fn save_recording_example(
+    async fn held_track(
         &self,
+        unit: &mut Unit,
+        recording: &str,
+        track: &str,
+    ) -> Result<Option<AudioTrack>, PersistenceError> {
+        self.store.held_track(unit, recording, track).await
+    }
+
+    async fn held_detail(
+        &self,
+        unit: &mut Unit,
+        recording: &str,
+    ) -> Result<Option<jesinia_application::RecordingDetail>, PersistenceError> {
+        self.store.held_detail(unit, recording).await
+    }
+
+    async fn held_labeled_segments(
+        &self,
+        unit: &mut Unit,
+        recording: &str,
+    ) -> Result<Vec<jesinia_domain::TranscriptSegment>, PersistenceError> {
+        self.store.held_labeled_segments(unit, recording).await
+    }
+
+    async fn held_examples(&self, unit: &mut Unit) -> Result<Vec<VoiceExample>, PersistenceError> {
+        self.store.held_examples(unit).await
+    }
+
+    async fn insert_recording_example(
+        &self,
+        unit: &mut Unit,
         example: &VoiceExample,
-        expected: &AudioTrack,
-    ) -> Result<bool, PersistenceError> {
-        if let Some(barrier) = &self.hold {
-            barrier.entered.notify_one();
-            barrier.resume.notified().await;
-        }
-        self.store.save_recording_example(example, expected).await
+    ) -> Result<VoiceExample, PersistenceError> {
+        self.store.insert_recording_example(unit, example).await
     }
 }
+
+#[path = "source_label_preview.rs"]
+mod source_label_preview;
+
+#[path = "suggestion_admission.rs"]
+mod suggestion_admission;
 
 fn speakers(
     library: &Library,
@@ -148,8 +259,11 @@ fn speakers(
         Arc::new(EnrollmentWrites {
             store,
             hold: hold_save,
+            hold_checked: None,
+            hold_correction: None,
         }),
         Arc::new(LocalRecordingWorkOwnership::new(&library.database)),
+        Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity),
     )
 }
 
@@ -424,4 +538,229 @@ async fn a_changed_track_cannot_be_enrolled_after_work_or_write_dispatch() {
         Err(TeachSpeakerTurnError::Conflict(_))
     ));
     assert_eq!(probe.embeddings.load(Ordering::SeqCst), 1);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TeachingChange {
+    SpeakerRestored,
+    TranscriptRestored,
+    NewSpeakerRun,
+    Overlap,
+    MissingAudio,
+    Timing,
+    AudioBytes,
+}
+
+async fn change_teaching_evidence(
+    library: &Library,
+    seed: &Seed,
+    profile: &SpeakerProfile,
+    speaker: &SpeakerService,
+    change: TeachingChange,
+) {
+    use jesinia_application::processing::RunWrites;
+
+    let detail = library.store.detail(&seed.id).await.unwrap().unwrap();
+    let original = &detail.segments[0];
+    match change {
+        TeachingChange::SpeakerRestored => {
+            for profile_id in [None, Some(profile.id.clone())] {
+                speaker
+                    .correct(CorrectSegmentInput {
+                        segment_id: original.id.clone(),
+                        profile_id,
+                        text: None,
+                        action: "assign".into(),
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+        TeachingChange::TranscriptRestored => {
+            let candidate = library
+                .store
+                .create_transcript_candidate(&CreateTranscriptCandidate {
+                    recording_id: seed.id.clone(),
+                    expected_revision: detail.transcript_revision,
+                    track_ids: vec![seed.track.clone()],
+                    model: "fixture".into(),
+                    model_revision: "1".into(),
+                })
+                .await
+                .unwrap();
+            let owner = CandidateRunOwner {
+                candidate_id: candidate.id.clone(),
+                track_id: seed.track.clone(),
+            };
+            let mut run = library
+                .store
+                .start_candidate_run(
+                    &owner,
+                    &ProcessingRun {
+                        id: format!("{}-replacement", seed.run),
+                        recording_id: seed.id.clone(),
+                        kind: "transcription".into(),
+                        model: "fixture".into(),
+                        model_revision: "1".into(),
+                        started_at: THEN.into(),
+                        completed_at: None,
+                        status: "running".into(),
+                        result: json!({}),
+                        error: None,
+                        configuration: json!({
+                            "track":{"id":seed.track},
+                            "request":{
+                                "recording_id":seed.id,
+                                "track_id":seed.track,
+                                "model":"fixture",
+                                "start_ms":0,
+                                "duration_ms":null
+                            },
+                            "ownership_protocol":OWNERSHIP_PROTOCOL,
+                            "control_protocol":CONTROL_PROTOCOL
+                        }),
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            run.status = "completed".into();
+            run.completed_at = Some(THEN.into());
+            let replacement = TranscriptSegment {
+                id: format!("{}-0", run.id),
+                run_id: run.id.clone(),
+                ..original.clone()
+            };
+            library
+                .store
+                .finish_candidate_run(&owner, &run, &[replacement])
+                .await
+                .unwrap();
+            let accepted = library
+                .store
+                .decide_candidate(&DecideCandidateInput {
+                    recording_id: seed.id.clone(),
+                    candidate_id: candidate.id,
+                    expected_revision: detail.transcript_revision,
+                    decision: CandidateDecision::Accept,
+                })
+                .await
+                .unwrap();
+            let changed = library.store.detail(&seed.id).await.unwrap().unwrap();
+            assert_ne!(changed.segments[0].id, original.id);
+            let restored = library
+                .store
+                .restore_original(&RestoreOriginalInput {
+                    recording_id: seed.id.clone(),
+                    expected_revision: accepted.resulting_revision,
+                })
+                .await
+                .unwrap();
+            assert!(restored.changed);
+            let restored = library.store.detail(&seed.id).await.unwrap().unwrap();
+            assert_eq!(restored.segments[0], *original);
+        }
+        TeachingChange::NewSpeakerRun | TeachingChange::Overlap => {
+            let mut run = ProcessingRun {
+                id: format!("{}-speaker-run", seed.run),
+                recording_id: seed.id.clone(),
+                kind: "diarization".into(),
+                model: "fixture".into(),
+                model_revision: "1".into(),
+                started_at: THEN.into(),
+                completed_at: None,
+                status: "running".into(),
+                result: json!({}),
+                error: None,
+                configuration: json!({"track":{"id":seed.track},"request":{}}),
+            };
+            library.store.start(&run).await.unwrap();
+            run.status = "completed".into();
+            run.completed_at = Some(THEN.into());
+            run.result = json!({"intervals":[{"start_ms":0,"end_ms":4000,"speaker":"a","track_id":seed.track}]});
+            if matches!(change, TeachingChange::Overlap) {
+                run.result["intervals"].as_array_mut().unwrap().push(
+                    json!({"start_ms":1000,"end_ms":2000,"speaker":"b","track_id":seed.track}),
+                );
+            }
+            library.store.finish(&run, &[]).await.unwrap();
+        }
+        TeachingChange::Timing => {
+            sqlx::query("UPDATE segments SET data=json_set(data,'$.end_ms',3900) WHERE id=?1")
+                .bind(&original.id)
+                .execute(&library.pool)
+                .await
+                .unwrap();
+        }
+        TeachingChange::MissingAudio => fs::remove_file(&seed.path).unwrap(),
+        TeachingChange::AudioBytes => {
+            fs::write(
+                &seed.path,
+                b"synthetic owned audio replaced during embedding",
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn teaching_rejects_review_changes_during_embedding_and_at_the_writer() {
+    use TeachingChange::*;
+
+    for (change, before_write) in [
+        (SpeakerRestored, false),
+        (SpeakerRestored, true),
+        (TranscriptRestored, true),
+        (NewSpeakerRun, true),
+        (Overlap, true),
+        (MissingAudio, true),
+        (Timing, true),
+        (AudioBytes, false),
+    ] {
+        let library = Library::new().await;
+        let (a, _, profile) = setup(&library).await;
+        let (input, _) = teaching(&library, &a, &profile).await;
+        let gate = Arc::new(Probe {
+            hold: !before_write,
+            ..Default::default()
+        });
+        let speaker = speakers(
+            &library,
+            library.store.clone(),
+            gate.clone(),
+            before_write.then(|| gate.clone()),
+        );
+        let writer = tokio::spawn({
+            let speaker = speaker.clone();
+            async move { speaker.teach_turn(input).await }
+        });
+        tokio::time::timeout(WAIT, gate.entered.notified())
+            .await
+            .unwrap();
+        change_teaching_evidence(&library, &a, &profile, &speaker, change).await;
+        gate.resume.notify_one();
+        let result = tokio::time::timeout(WAIT, writer).await.unwrap().unwrap();
+        assert!(
+            if matches!(change, Overlap) {
+                matches!(result, Err(TeachSpeakerTurnError::Invalid(_)))
+            } else {
+                matches!(result, Err(TeachSpeakerTurnError::Conflict(_)))
+            },
+            "{change:?} before write {before_write}: {result:?}"
+        );
+        assert_eq!(gate.embeddings.load(Ordering::SeqCst), 1);
+        assert!(speaker.examples(None).await.unwrap().is_empty());
+    }
+
+    let library = Library::new().await;
+    let (a, _, profile) = setup(&library).await;
+    let (input, _) = teaching(&library, &a, &profile).await;
+    let speaker = speakers(
+        &library,
+        library.store.clone(),
+        Arc::new(Probe::default()),
+        None,
+    );
+    speaker.teach_turn(input).await.unwrap();
+    assert_eq!(speaker.examples(None).await.unwrap().len(), 1);
 }
