@@ -2000,7 +2000,8 @@ impl Workbench {
                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
                 }),
             )
-            .child(
+            .child(gated(
+                format!("edit-segment-{}", segment.id),
                 quiet(
                     format!("edit-segment-{}", segment.id),
                     if editing { "Close" } else { "Edit" },
@@ -2008,17 +2009,15 @@ impl Workbench {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if this.editing_segment.as_deref() == Some(segment_id.as_str()) {
                         this.editing_segment = None;
+                        this.edit_blocked = None;
+                        this.reset_reader_rows(false);
+                        cx.notify();
                     } else {
-                        this.editing_segment = Some(segment_id.clone());
-                        this.edit_text.update(cx, |input, cx| {
-                            input.set_value(edit_text.clone(), window, cx)
-                        });
-                        this.edit_text.focus_handle(cx).focus(window, cx);
+                        this.open_segment_editor(&segment_id, &edit_text, window, cx);
                     }
-                    this.reset_reader_rows(false);
-                    cx.notify();
                 })),
-            );
+                None,
+            ));
         let text = div()
             .id(format!("segment-accessibility-{}", segment.id))
             .role(Role::Label)
@@ -2057,10 +2056,11 @@ impl Workbench {
         };
         if let Some(a) = attribution {
             let uncertain = segment.evidence["uncertain_speech"] == true;
-            let explanation = detail.speaker_explanation(index);
+            let notice = detail.speaker_notice(index);
             let timing_overlap = self.show_timing_details && a.overlapping_source_audio;
             let mut evidence = div().flex().flex_wrap().gap_2();
-            if a.overlapping_speech {
+            // An unresolved row's notice already says voices may overlap.
+            if a.overlapping_speech && notice.is_none() {
                 evidence = evidence.child(pill("Possible overlapping voices", WARNING));
             }
             if a.possible_cross_source_duplicate {
@@ -2069,10 +2069,10 @@ impl Workbench {
             if uncertain {
                 evidence = evidence.child(pill("Uncertain speech", WARNING));
             }
-            let explained = explanation.is_some();
-            if let Some(explanation) = explanation {
+            if let Some(notice) = notice {
                 evidence = evidence.child(
-                    caption(explanation)
+                    caption(notice)
+                        .w_full()
                         .min_w_0()
                         .debug_selector(move || format!("speaker-explanation-{index}")),
                 );
@@ -2083,11 +2083,26 @@ impl Workbench {
             if a.overlapping_speech
                 || a.possible_cross_source_duplicate
                 || uncertain
-                || explained
+                || notice.is_some()
                 || timing_overlap
             {
                 body = body.child(evidence);
             }
+            if notice.is_some() {
+                body = body.child(self.speaker_review_actions(detail, segment, index, cx));
+            }
+        }
+        if self.edit_blocked.as_deref() == Some(segment.id.as_str())
+            && let Some(draft) = self.draft_elsewhere(&segment.id, cx)
+        {
+            body = body.child(
+                caption(format!(
+                    "You have unsaved text on the segment at {}. Save it, or choose Close there, then try again.",
+                    time_label(draft.start_ms)
+                ))
+                .text_color(rgb(WARNING))
+                .debug_selector(move || format!("edit-blocked-{index}")),
+            );
         }
         if editing {
             body = body.child(self.segment_editor(detail, segment, correction, cx));
@@ -2150,6 +2165,131 @@ impl Workbench {
             .child(body)
             .when_some(trailing, |row, actions| row.child(actions))
     }
+    /// The other segment whose unsaved words opening `target` would replace.
+    fn draft_elsewhere(&self, target: &str, cx: &App) -> Option<&TranscriptSegment> {
+        let editing = self.editing_segment.as_deref().filter(|id| *id != target)?;
+        if *self.edit_text.read(cx).value() == *self.edit_baseline {
+            return None;
+        }
+        self.detail
+            .as_ref()?
+            .segments
+            .iter()
+            .find(|segment| segment.id == editing)
+    }
+
+    /// Opens a segment's editor with its current words. An editor already open
+    /// on this segment keeps its draft, and a draft on another segment stays
+    /// open until it is saved or closed.
+    fn open_segment_editor(
+        &mut self,
+        segment_id: &str,
+        words: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.draft_elsewhere(segment_id, cx).is_some() {
+            self.edit_blocked = Some(segment_id.to_owned());
+            self.reset_reader_rows(false);
+            cx.notify();
+            return;
+        }
+        self.edit_blocked = None;
+        if self.editing_segment.as_deref() != Some(segment_id) {
+            self.editing_segment = Some(segment_id.to_owned());
+            let words = words.to_owned();
+            self.edit_text
+                .update(cx, |input, cx| input.set_value(words, window, cx));
+            self.edit_baseline = self.edit_text.read(cx).value().to_string();
+            self.reset_reader_rows(false);
+        }
+        self.edit_text.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// What a listener can do about an unresolved speaker: hear the segment on
+    /// its own, name it in the editor, or disclose the evidence.
+    fn speaker_review_actions(
+        &self,
+        detail: &reader::Document,
+        segment: &TranscriptSegment,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let id = segment.id.clone();
+        let editing = self.editing_segment.as_deref() == Some(id.as_str());
+        let disclosed = self.speaker_details.as_deref() == Some(id.as_str());
+        let words = detail.text(index).to_owned();
+        let identify_id = id.clone();
+        let details_id = id.clone();
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            // The open editor has its own playback control.
+            .when(!editing, |actions| {
+                actions.child(self.segment_playback_control(
+                    detail,
+                    segment,
+                    format!("hear-segment-{id}"),
+                    cx,
+                ))
+            })
+            .child(gated(
+                format!("identify-segment-{id}"),
+                quiet(format!("identify-segment-{id}"), "Identify speaker")
+                    .accessibility_label("Identify this segment's speaker in the editor")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_segment_editor(&identify_id, &words, window, cx)
+                    })),
+                None,
+            ))
+            .child(gated(
+                format!("speaker-details-{id}"),
+                quiet(
+                    format!("speaker-details-{id}"),
+                    if disclosed { "Hide details" } else { "Details" },
+                )
+                .accessibility_label(if disclosed {
+                    "Hide speaker evidence"
+                } else {
+                    "Show speaker evidence"
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.speaker_details = (this.speaker_details.as_deref()
+                        != Some(details_id.as_str()))
+                    .then(|| details_id.clone());
+                    this.reset_reader_rows(false);
+                    cx.notify();
+                })),
+                None,
+            ));
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(actions)
+            .when(disclosed, |column| {
+                column.child(
+                    div()
+                        .debug_selector(move || format!("speaker-evidence-{index}"))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_3()
+                        .bg(rgb(PANEL))
+                        .rounded_md()
+                        .children(
+                            detail
+                                .speaker_evidence_details(index)
+                                .into_iter()
+                                .map(caption),
+                        ),
+                )
+            })
+    }
+
     fn segment_editor(
         &self,
         detail: &reader::Document,
