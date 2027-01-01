@@ -181,7 +181,8 @@ impl Workbench {
         } else {
             None
         };
-        let id = self.prompt_id.clone();
+        let id = self.prompt_id.clone().unwrap_or_else(new_id);
+        self.prompt_id = Some(id.clone());
         let service = self.settings.clone();
         self.task(
             "Saving writing assistance",
