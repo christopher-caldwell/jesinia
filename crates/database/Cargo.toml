@@ -16,6 +16,7 @@ async-trait.workspace = true
 tokio.workspace = true
 futures-util = { version = "0.3", default-features = false }
 sha2 = "0.10"
+chrono.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

@@ -1,0 +1,86 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id, recording_id, status, attempts, claim_owner, claim_token, claimed_at,\n       claim_expires_at, cancelled_at, settled_at, outcome, data\nFROM speaker_decision_queue\nWHERE id = ?1\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "recording_id",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "status",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "attempts",
+        "ordinal": 3,
+        "type_info": "Integer"
+      },
+      {
+        "name": "claim_owner",
+        "ordinal": 4,
+        "type_info": "Text"
+      },
+      {
+        "name": "claim_token",
+        "ordinal": 5,
+        "type_info": "Text"
+      },
+      {
+        "name": "claimed_at",
+        "ordinal": 6,
+        "type_info": "Text"
+      },
+      {
+        "name": "claim_expires_at",
+        "ordinal": 7,
+        "type_info": "Text"
+      },
+      {
+        "name": "cancelled_at",
+        "ordinal": 8,
+        "type_info": "Text"
+      },
+      {
+        "name": "settled_at",
+        "ordinal": 9,
+        "type_info": "Text"
+      },
+      {
+        "name": "outcome",
+        "ordinal": 10,
+        "type_info": "Text"
+      },
+      {
+        "name": "data",
+        "ordinal": 11,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "56f4109e26809d731e671c4ceff406a3d756ed7da2a1b9f498f9e417ad3dd8ad"
+}

@@ -146,7 +146,7 @@ fn decision_item(
             let target = candidate.segment_id.clone();
             (
                 SpeakerDecisionKind::Suggestion {
-                    candidate,
+                    candidate: Box::new(candidate),
                     action: SuggestionQueueAction::Accept,
                     replacement_profile_id: None,
                 },
@@ -567,7 +567,7 @@ async fn mixed_speaker_decisions_queue_orders_dedupes_recovers_and_guards_settle
     assert_eq!(cancelled.status, SpeakerDecisionQueueStatus::Cancelled);
     assert_eq!(
         cancelled.cancelled_at.as_deref(),
-        Some("2026-01-01T00:05:00Z")
+        Some("2026-01-01T00:05:00.000000000Z")
     );
     assert!(matches!(
         reopened
@@ -889,6 +889,140 @@ async fn mixed_speaker_decisions_queue_orders_dedupes_recovers_and_guards_settle
                 })
     ));
     suggestion_unit.commit().await.unwrap();
+
+    // Expiry checks compare canonical UTC instants, not raw offset or
+    // fractional-second strings.
+    let offset_claim = reopened
+        .claim_next_speaker_decision(
+            "worker-f",
+            "2026-01-01T02:00:00.500+01:00",
+            "2026-01-01T01:02:00.123456789Z",
+        )
+        .await
+        .unwrap()
+        .expect("decision-06 claims next");
+    assert_eq!(offset_claim.id, "decision-06");
+    let offset_claim = offset_claim.claim.as_ref().unwrap();
+    assert_eq!(offset_claim.claimed_at, "2026-01-01T01:00:00.500000000Z");
+    assert_eq!(offset_claim.expires_at, "2026-01-01T01:02:00.123456789Z");
+    assert_eq!(
+        reopened
+            .recover_claimed_speaker_decisions("2026-01-01T01:02:00.123456788Z")
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        reopened
+            .recover_claimed_speaker_decisions("2026-01-01T02:02:00.123456789+01:00")
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        reopened
+            .speaker_decision_entry("decision-06")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        SpeakerDecisionQueueStatus::Queued
+    );
+}
+
+#[tokio::test]
+async fn suggestion_rejection_queue_completion_requires_actual_reject_correction() {
+    let (_tmp, _path, store) = queue_scene().await;
+    let detail = store.detail("r").await.unwrap().unwrap();
+    let mut item = decision_item(&detail, 2, "reject-suggestion", "2026-01-01T00:00:00Z");
+    item.decision = SpeakerDecisionKind::Suggestion {
+        candidate: Box::new(suggestion_candidate(2)),
+        action: SuggestionQueueAction::Reject,
+        replacement_profile_id: None,
+    };
+    store.enqueue_speaker_decision(&item).await.unwrap();
+    let claimed = store
+        .claim_next_speaker_decision("worker-r", "2026-01-01T00:01:00Z", "2026-01-01T01:00:00Z")
+        .await
+        .unwrap()
+        .expect("reject decision claimed");
+    let token = claimed.claim.as_ref().unwrap().token.clone();
+
+    // An assignment correction is not a linked rejection.
+    let mut wrong_unit = store.begin_enrollment().await.unwrap();
+    assert!(matches!(
+        store
+            .preflight_speaker_decision(&mut wrong_unit, "reject-suggestion", &token)
+            .await
+            .unwrap(),
+        SpeakerDecisionPreflight::Ready(_)
+    ));
+    write_correction(
+        &store,
+        &mut wrong_unit,
+        "wrong-reject",
+        "row-02-a",
+        Some("person"),
+        "assign",
+        0,
+    )
+    .await;
+    assert_eq!(
+        store
+            .complete_speaker_decision(
+                &mut wrong_unit,
+                &CompleteSpeakerDecisionInput {
+                    id: "reject-suggestion".into(),
+                    claim_token: token.clone(),
+                    settled_at: "2026-01-01T00:02:00Z".into(),
+                    correction_ids: vec!["wrong-reject".into()],
+                }
+            )
+            .await
+            .unwrap(),
+        CompleteSpeakerDecisionOutcome::UnlinkedResult
+    );
+    drop(wrong_unit);
+
+    let mut unit = store.begin_enrollment().await.unwrap();
+    assert!(matches!(
+        store
+            .preflight_speaker_decision(&mut unit, "reject-suggestion", &token)
+            .await
+            .unwrap(),
+        SpeakerDecisionPreflight::Ready(_)
+    ));
+    write_correction(
+        &store,
+        &mut unit,
+        "actual-reject",
+        "row-02-a",
+        None,
+        "reject",
+        0,
+    )
+    .await;
+    let settled = store
+        .complete_speaker_decision(
+            &mut unit,
+            &CompleteSpeakerDecisionInput {
+                id: "reject-suggestion".into(),
+                claim_token: token,
+                settled_at: "2026-01-01T00:02:30Z".into(),
+                correction_ids: vec!["actual-reject".into()],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        settled,
+        CompleteSpeakerDecisionOutcome::Settled(entry)
+            if entry.outcome
+                == Some(SpeakerDecisionOutcome::Applied {
+                    correction_ids: vec!["actual-reject".into()]
+                })
+    ));
+    unit.commit().await.unwrap();
 }
 
 #[tokio::test]

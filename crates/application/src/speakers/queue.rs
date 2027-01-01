@@ -88,7 +88,7 @@ pub enum SpeakerDecisionKind {
         segment_ids: Vec<String>,
     },
     Suggestion {
-        candidate: QueuedRematchCandidate,
+        candidate: Box<QueuedRematchCandidate>,
         action: SuggestionQueueAction,
         /// Only a Replace action names a person different from the proposal.
         replacement_profile_id: Option<String>,
@@ -291,7 +291,7 @@ impl EnqueueSpeakerDecision {
             id,
             recording_id,
             decision: SpeakerDecisionKind::Suggestion {
-                candidate: QueuedRematchCandidate::from_reviewed(candidate),
+                candidate: Box::new(QueuedRematchCandidate::from_reviewed(candidate)),
                 action,
                 replacement_profile_id,
             },
@@ -519,7 +519,7 @@ pub struct SettleSpeakerDecisionInput {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettleSpeakerDecisionOutcome {
-    Settled(SpeakerDecisionQueueEntry),
+    Settled(Box<SpeakerDecisionQueueEntry>),
     ClaimLost,
     Cancelled,
     AlreadySettled,
@@ -529,7 +529,7 @@ pub enum SettleSpeakerDecisionOutcome {
 /// Pre-write claim and freshness result under the caller's write transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpeakerDecisionPreflight {
-    Ready(SpeakerDecisionQueueEntry),
+    Ready(Box<SpeakerDecisionQueueEntry>),
     ClaimLost,
     Cancelled,
     AlreadySettled,
@@ -548,7 +548,7 @@ pub struct CompleteSpeakerDecisionInput {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompleteSpeakerDecisionOutcome {
-    Settled(SpeakerDecisionQueueEntry),
+    Settled(Box<SpeakerDecisionQueueEntry>),
     ClaimLost,
     Cancelled,
     AlreadySettled,

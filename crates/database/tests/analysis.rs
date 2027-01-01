@@ -4359,7 +4359,10 @@ async fn rematch_candidate_queue_keeps_candidate_identity_and_rejects_replaced_p
     else {
         panic!("candidate kind did not persist");
     };
-    assert_eq!(queued, &QueuedRematchCandidate::from_reviewed(&candidate));
+    assert_eq!(
+        queued.as_ref(),
+        &QueuedRematchCandidate::from_reviewed(&candidate)
+    );
     assert_eq!(queued.pass_id, candidate.pass_id);
     assert_eq!(queued.proposed_profile_id, "fixture-person");
     assert_eq!(queued.evidence, candidate.evidence);
@@ -4378,7 +4381,7 @@ async fn rematch_candidate_queue_keeps_candidate_identity_and_rejects_replaced_p
     let mut missing_replacement = item.clone();
     missing_replacement.id = "rematch-queue-missing-replacement".into();
     missing_replacement.decision = SpeakerDecisionKind::Suggestion {
-        candidate: queued.clone(),
+        candidate: Box::new(queued.as_ref().clone()),
         action: SuggestionQueueAction::Replace,
         replacement_profile_id: None,
     };
@@ -4391,7 +4394,7 @@ async fn rematch_candidate_queue_keeps_candidate_identity_and_rejects_replaced_p
     let mut same_replacement = missing_replacement;
     same_replacement.id = "rematch-queue-same-replacement".into();
     same_replacement.decision = SpeakerDecisionKind::Suggestion {
-        candidate: queued.clone(),
+        candidate: Box::new(queued.as_ref().clone()),
         action: SuggestionQueueAction::Replace,
         replacement_profile_id: Some(queued.proposed_profile_id.clone()),
     };

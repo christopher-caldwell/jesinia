@@ -20,6 +20,18 @@ struct QueuePayload {
     enqueued_at: String,
 }
 
+/// Normalize an RFC 3339 timestamp to fixed-width UTC nanoseconds so lexical
+/// expiry checks agree with real time across offsets and fractional seconds.
+fn canonical_time(value: &str) -> Result<String, PersistenceError> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .map(|time| {
+            time.with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+        })
+        .map_err(PersistenceError::new)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_entry(
     id: String,
     recording_id: String,
@@ -233,7 +245,7 @@ fn expected_correction(decision: &SpeakerDecisionKind) -> Option<(&'static str, 
             Some(_) => None,
         },
         SpeakerDecisionKind::SelectedGroup { profile_id, .. } if !profile_id.is_empty() => {
-            Some(("assign", Some(profile)))
+            Some(("assign", Some(profile_id)))
         }
         SpeakerDecisionKind::SelectedGroup { .. } => None,
         SpeakerDecisionKind::Suggestion {
@@ -324,7 +336,7 @@ async fn verify_completion_corrections(
 }
 
 enum CurrentClaim {
-    Ready(SpeakerDecisionQueueEntry),
+    Ready(Box<SpeakerDecisionQueueEntry>),
     ClaimLost,
     Cancelled,
     AlreadySettled,
@@ -345,7 +357,7 @@ fn require_claim(entry: Option<SpeakerDecisionQueueEntry>, claim_token: &str) ->
                 .as_ref()
                 .is_some_and(|claim| claim.token == claim_token)
             {
-                CurrentClaim::Ready(entry)
+                CurrentClaim::Ready(Box::new(entry))
             } else {
                 CurrentClaim::ClaimLost
             }
@@ -435,7 +447,7 @@ impl SpeakerDecisionQueueWrites for SqliteStore {
         let payload = QueuePayload {
             decision: item.decision.clone(),
             evidence: item.evidence.clone(),
-            enqueued_at: item.enqueued_at.clone(),
+            enqueued_at: canonical_time(&item.enqueued_at)?,
         };
         let data = encode(&payload)?;
         sqlx::query_file!(
@@ -449,7 +461,7 @@ impl SpeakerDecisionQueueWrites for SqliteStore {
         .execute(&mut *tx)
         .await
         .map_err(PersistenceError::new)?;
-        let inserted = load_entry(&mut *tx, &item.id).await?.ok_or_else(|| {
+        let inserted = load_entry(&mut tx, &item.id).await?.ok_or_else(|| {
             PersistenceError::new(std::io::Error::other(
                 "queued speaker decision is missing after insert",
             ))
@@ -465,6 +477,13 @@ impl SpeakerDecisionQueueWrites for SqliteStore {
         expires_at: &str,
     ) -> Result<Option<SpeakerDecisionQueueEntry>, PersistenceError> {
         let token = new_id();
+        let claimed_at = canonical_time(claimed_at)?;
+        let expires_at = canonical_time(expires_at)?;
+        if expires_at <= claimed_at {
+            return Err(PersistenceError::new(std::io::Error::other(
+                "speaker decision claim expiry must be after its claim time",
+            )));
+        }
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -506,6 +525,7 @@ impl SpeakerDecisionQueueWrites for SqliteStore {
         &self,
         now: &str,
     ) -> Result<usize, PersistenceError> {
+        let now = canonical_time(now)?;
         let count = sqlx::query_file!("src/speakers/queue_recover_claimed.sql", now)
             .execute(&self.pool)
             .await
@@ -524,7 +544,7 @@ impl SpeakerDecisionQueueWrites for SqliteStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(PersistenceError::new)?;
-        let Some(entry) = load_entry(&mut *tx, id).await? else {
+        let Some(entry) = load_entry(&mut tx, id).await? else {
             tx.rollback().await.map_err(PersistenceError::new)?;
             return Ok(CancelSpeakerDecisionOutcome::NotFound);
         };
@@ -539,6 +559,7 @@ impl SpeakerDecisionQueueWrites for SqliteStore {
             }
             SpeakerDecisionQueueStatus::Queued | SpeakerDecisionQueueStatus::Claimed => {}
         }
+        let cancelled_at = canonical_time(cancelled_at)?;
         let changed = sqlx::query_file!("src/speakers/queue_cancel.sql", id, cancelled_at)
             .execute(&mut *tx)
             .await
@@ -548,7 +569,7 @@ impl SpeakerDecisionQueueWrites for SqliteStore {
             tx.rollback().await.map_err(PersistenceError::new)?;
             return Ok(CancelSpeakerDecisionOutcome::NotFound);
         }
-        let updated = load_entry(&mut *tx, id).await?.ok_or_else(|| {
+        let updated = load_entry(&mut tx, id).await?.ok_or_else(|| {
             PersistenceError::new(std::io::Error::other(
                 "cancelled speaker decision is missing",
             ))
@@ -567,7 +588,7 @@ impl SpeakerDecisionQueueWrites for SqliteStore {
             .await
             .map_err(PersistenceError::new)?;
         match require_claim(
-            load_entry(&mut *tx, &settlement.id).await?,
+            load_entry(&mut tx, &settlement.id).await?,
             &settlement.claim_token,
         ) {
             CurrentClaim::Ready(_) => {}
@@ -588,13 +609,14 @@ impl SpeakerDecisionQueueWrites for SqliteStore {
                 return Ok(SettleSpeakerDecisionOutcome::AlreadySettled);
             }
         }
+        let settled_at = canonical_time(&settlement.settled_at)?;
         let outcome: SpeakerDecisionOutcome = settlement.outcome.clone().into();
         let outcome_json = encode(&outcome)?;
         let changed = sqlx::query_file!(
             "src/speakers/queue_settle.sql",
             settlement.id,
             settlement.claim_token,
-            settlement.settled_at,
+            settled_at,
             outcome_json
         )
         .execute(&mut *tx)
@@ -605,11 +627,11 @@ impl SpeakerDecisionQueueWrites for SqliteStore {
             tx.rollback().await.map_err(PersistenceError::new)?;
             return Ok(SettleSpeakerDecisionOutcome::ClaimLost);
         }
-        let updated = load_entry(&mut *tx, &settlement.id).await?.ok_or_else(|| {
+        let updated = load_entry(&mut tx, &settlement.id).await?.ok_or_else(|| {
             PersistenceError::new(std::io::Error::other("settled speaker decision is missing"))
         })?;
         tx.commit().await.map_err(PersistenceError::new)?;
-        Ok(SettleSpeakerDecisionOutcome::Settled(updated))
+        Ok(SettleSpeakerDecisionOutcome::Settled(Box::new(updated)))
     }
 }
 
@@ -658,7 +680,7 @@ impl SpeakerDecisionQueueStore<SqliteEnrollmentUnit> for SqliteStore {
             CurrentClaim::AlreadySettled => {
                 return Ok(CompleteSpeakerDecisionOutcome::AlreadySettled);
             }
-            CurrentClaim::Ready(entry) => entry,
+            CurrentClaim::Ready(entry) => *entry,
         };
         let correction_ids = match verify_completion_corrections(
             &mut unit.transaction,
@@ -675,16 +697,17 @@ impl SpeakerDecisionQueueStore<SqliteEnrollmentUnit> for SqliteStore {
                 return Ok(CompleteSpeakerDecisionOutcome::UnlinkedResult);
             }
         };
+        let settled_at = canonical_time(&completion.settled_at)?;
         let outcome = SpeakerDecisionOutcome::Applied { correction_ids };
         let outcome_json = encode(&outcome)?;
         let changed = sqlx::query_file!(
             "src/speakers/queue_settle.sql",
             completion.id,
             completion.claim_token,
-            completion.settled_at,
+            settled_at,
             outcome_json
         )
-        .execute(&mut unit.transaction)
+        .execute(&mut *unit.transaction)
         .await
         .map_err(PersistenceError::new)?
         .rows_affected();
@@ -696,6 +719,6 @@ impl SpeakerDecisionQueueStore<SqliteEnrollmentUnit> for SqliteStore {
             .ok_or_else(|| {
                 PersistenceError::new(std::io::Error::other("settled speaker decision is missing"))
             })?;
-        Ok(CompleteSpeakerDecisionOutcome::Settled(updated))
+        Ok(CompleteSpeakerDecisionOutcome::Settled(Box::new(updated)))
     }
 }
