@@ -1050,7 +1050,7 @@ mod tests {
     #[tokio::test]
     async fn cleanup_consent_saves_atomically_at_its_revision() {
         let store = fixture();
-        let model = model(&store, Behavior::Output(clean_output()));
+        let model = fake_model(&store, Behavior::Output(clean_output()));
         let service = TranscriptCleanupService::new(store.clone(), store.clone(), model);
         let consent = service.consent().await.unwrap();
         assert_eq!(consent.revision, 1);
