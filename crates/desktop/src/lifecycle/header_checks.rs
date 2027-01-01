@@ -68,8 +68,23 @@ pub(super) fn actions_hold_still(visual: &mut VisualTestContext) {
             "{case} {trigger:?} {export:?}"
         );
 
+        let title = bounds(visual, "recording-title");
+        hover_explains(visual, "recording-title", "text-tooltip");
         click(visual, "recording-actions");
         assert_eq!(fixed(visual), closed, "{case} open");
+        assert!(
+            visual.debug_bounds("text-tooltip").is_none(),
+            "{case} title tooltip remained visible under Actions"
+        );
+        visual.simulate_mouse_move(title.center(), None, gpui::Modifiers::none());
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        visual.run_until_parked();
+        assert!(
+            !shown(visual, "text-tooltip"),
+            "{case} hovering the title obscured the menu"
+        );
         let menu = bounds(visual, "recording-actions-menu");
         assert!(
             menu.left() >= px(0.) && menu.right() <= px(width),
@@ -96,8 +111,10 @@ pub(super) fn actions_hold_still(visual: &mut VisualTestContext) {
                 "{case} missing {required}: {listed:?}"
             );
         }
+        let leading = bounds(visual, "show-recording-folder").left();
         for action in listed {
             let rect = bounds(visual, action);
+            assert_eq!(rect.left(), leading, "{case} {action} left edge");
             assert!(
                 rect.left() >= menu.left()
                     && rect.right() <= menu.right()
@@ -106,7 +123,6 @@ pub(super) fn actions_hold_still(visual: &mut VisualTestContext) {
                 "{case} {action} is outside the menu: {rect:?} in {menu:?}"
             );
         }
-
         // Escape closes the menu and returns focus to the trigger, so the
         // keyboard reopens it.
         press(visual, "escape");

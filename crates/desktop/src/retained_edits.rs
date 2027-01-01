@@ -90,42 +90,48 @@ impl Workbench {
             RetainedCorrectionScope::OutsideCurrent => "Review saved edits",
             _ => "Review affected edits",
         };
-        Some(gated(
-            control,
-            quiet(control, title).on_click(cx.listener(move |this, _, window, cx| {
-                let state = &mut this.transcript_review;
-                if this.navigation_generation != navigation
-                    || this.requested_recording.as_ref() != Some(&id)
-                    || state.loading
-                    || state.writing
-                    || !state.inspection.as_ref().is_some_and(|latest| {
-                        selection == latest.selection
-                            && targets(latest, &scope).is_some_and(|ids| !ids.is_empty())
-                    })
-                {
-                    return;
-                }
-                state.actions_open = false;
-                state.retained.close();
-                state.retained.panel = Some(RetainedPanel {
-                    scope: scope.clone(),
-                    selection,
-                    target_offset: 0,
-                    selected_id: None,
-                    loading: false,
-                    history: None,
-                    error: None,
-                });
-                state.review_origin = state
-                    .confirmation_origin
-                    .take()
-                    .or_else(|| window.focused(cx));
-                state.review_close_focus.focus(window, cx);
-                this.clear_transcript_confirmation();
-                cx.notify();
-            })),
-            self.transcript_io_blocker(),
-        ))
+        let in_menu = matches!(control, "review-restore-edits" | "review-retained-edits");
+        Some(
+            gated(
+                control,
+                quiet(control, title)
+                    .when(in_menu, |button| button.w_full().justify_start())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let state = &mut this.transcript_review;
+                        if this.navigation_generation != navigation
+                            || this.requested_recording.as_ref() != Some(&id)
+                            || state.loading
+                            || state.writing
+                            || !state.inspection.as_ref().is_some_and(|latest| {
+                                selection == latest.selection
+                                    && targets(latest, &scope).is_some_and(|ids| !ids.is_empty())
+                            })
+                        {
+                            return;
+                        }
+                        state.actions_open = false;
+                        state.retained.close();
+                        state.retained.panel = Some(RetainedPanel {
+                            scope: scope.clone(),
+                            selection,
+                            target_offset: 0,
+                            selected_id: None,
+                            loading: false,
+                            history: None,
+                            error: None,
+                        });
+                        state.review_origin = state
+                            .confirmation_origin
+                            .take()
+                            .or_else(|| window.focused(cx));
+                        state.review_close_focus.focus(window, cx);
+                        this.clear_transcript_confirmation();
+                        cx.notify();
+                    })),
+                self.transcript_io_blocker(),
+            )
+            .when(in_menu, |row| row.w_full()),
+        )
     }
 
     pub(super) fn read_retained_history(
