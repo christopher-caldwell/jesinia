@@ -1,7 +1,8 @@
 //! One claimed individual named-speaker decision over synthetic audio.
 use super::*;
+use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
 use jesinia_application::{
-    CapabilityError, LocalModels, ModelInfo, ModelSelection,
+    CapabilityError, LocalModels, ModelInfo, ModelSelection, PlayAudioInput,
     audio_locations::{AudioFileIdentity, AudioFileIdentityReader, AudioFileWitness},
     processing::{EmbeddingOutput, EmbeddingRequest, RunWrites, VoiceEmbeddings},
     recording_work::RecordingWorkOwnership,
@@ -14,7 +15,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, broadcast};
 
 const WAIT: Duration = Duration::from_secs(10);
 const SELECTED_VOICE_MODEL: &str = "speakrs-community-1-cpu";
@@ -529,6 +530,166 @@ async fn assert_group_not_applied(scene: &Scene, segments: &[&str]) {
             .unwrap()
             .is_empty()
     );
+}
+
+async fn individual_item(
+    scene: &Scene,
+    id: &str,
+    segment: &str,
+    profile: &str,
+) -> EnqueueSpeakerDecision {
+    let detail = scene.store.detail("r").await.unwrap().unwrap();
+    EnqueueSpeakerDecision::from_individual(
+        id.into(),
+        "r".into(),
+        segment.into(),
+        profile.into(),
+        &detail,
+        "2026-01-01T00:00:00Z".into(),
+    )
+    .unwrap()
+}
+
+async fn unknown_item(scene: &Scene, id: &str, segment: &str) -> EnqueueSpeakerDecision {
+    let detail = scene.store.detail("r").await.unwrap().unwrap();
+    EnqueueSpeakerDecision {
+        id: id.into(),
+        recording_id: "r".into(),
+        decision: SpeakerDecisionKind::Individual {
+            segment_id: segment.into(),
+            profile_id: None,
+        },
+        evidence: SpeakerDecisionEvidence::review(&detail, &[segment.into()]).unwrap(),
+        enqueued_at: "2026-01-01T00:00:00Z".into(),
+    }
+}
+
+fn queue_runner(
+    scene: &Scene,
+    config: SpeakerDecisionQueueRunnerConfig,
+) -> SpeakerDecisionQueueRunner<SqliteStore> {
+    SpeakerDecisionQueueRunner::new(scene.store.clone(), scene.executor.clone(), config).unwrap()
+}
+
+async fn wait_for_runner_event(
+    receiver: &mut broadcast::Receiver<SpeakerDecisionQueueRunnerEvent>,
+    matches: impl Fn(&SpeakerDecisionQueueRunnerEvent) -> bool,
+) -> SpeakerDecisionQueueRunnerEvent {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match receiver.recv().await {
+                Ok(event) if matches(&event) => return event,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => {
+                    panic!("queue runner event stream closed")
+                }
+            }
+        }
+    })
+    .await
+    .expect("queue runner event timed out")
+}
+
+fn runner_stamp(time: chrono::DateTime<Utc>) -> String {
+    time.to_rfc3339_opts(SecondsFormat::Nanos, true)
+}
+
+async fn mixed_extra_items(scene: &Scene, prefix: &str) -> Vec<EnqueueSpeakerDecision> {
+    let detail = scene.store.detail("r").await.unwrap().unwrap();
+    let segments = ["long", "short-a", "short-b"];
+    let mut items = Vec::new();
+    for segment in segments {
+        for (label, profile) in [
+            ("unknown", None),
+            ("person", Some("person")),
+            ("other", Some("other")),
+        ] {
+            if segment == "long" && profile == Some("person") {
+                continue;
+            }
+            let segment_id = segment.to_owned();
+            items.push(EnqueueSpeakerDecision {
+                id: format!("{prefix}-ind-{segment}-{label}"),
+                recording_id: "r".into(),
+                decision: SpeakerDecisionKind::Individual {
+                    segment_id: segment_id.clone(),
+                    profile_id: profile.map(str::to_owned),
+                },
+                evidence: SpeakerDecisionEvidence::review(&detail, &[segment_id]).unwrap(),
+                enqueued_at: "2026-01-01T00:00:00Z".into(),
+            });
+        }
+    }
+    for profile in ["person", "other"] {
+        for mask in 1_u8..8 {
+            let segment_ids: Vec<String> = segments
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| mask & (1 << index) != 0)
+                .map(|(_, segment)| (*segment).to_owned())
+                .collect();
+            items.push(EnqueueSpeakerDecision {
+                id: format!("{prefix}-group-{profile}-{mask}"),
+                recording_id: "r".into(),
+                decision: SpeakerDecisionKind::SelectedGroup {
+                    profile_id: profile.into(),
+                    segment_ids: segment_ids.clone(),
+                },
+                evidence: SpeakerDecisionEvidence::review(&detail, &segment_ids).unwrap(),
+                enqueued_at: "2026-01-01T00:00:00Z".into(),
+            });
+        }
+    }
+    let mut suggestion = 0_u8;
+    while items.len() < 49 {
+        let segment = segments[usize::from(suggestion) % segments.len()].to_owned();
+        let action = match suggestion % 3 {
+            0 => SuggestionQueueAction::Accept,
+            1 => SuggestionQueueAction::Replace,
+            _ => SuggestionQueueAction::Reject,
+        };
+        let replacement_profile_id =
+            matches!(action, SuggestionQueueAction::Replace).then(|| "other".to_owned());
+        let candidate = QueuedRematchCandidate {
+            pass_id: format!("{prefix}-pass-{suggestion}"),
+            segment_id: segment.clone(),
+            proposed_profile_id: "person".into(),
+            evidence: RematchEvidence {
+                id: format!("{prefix}-evidence-{suggestion}"),
+                recording_id: "r".into(),
+                track_id: "track".into(),
+                start_ms: 1_200,
+                end_ms: 5_600,
+                source_sha256: "synthetic-source".into(),
+                transcription_run_id: "import:r".into(),
+                speaker_run_id: "speakers-track".into(),
+                model: "wespeaker-voxceleb-resnet34".into(),
+                revision: "1:speakrs-0.7.0:masked-window-v1:cpu".into(),
+                reference_fingerprint: "synthetic-references".into(),
+            },
+            interval: PlayAudioInput {
+                recording_id: "r".into(),
+                track_id: "track".into(),
+                start_ms: 1_200,
+                duration_ms: 4_400,
+            },
+            decisions: 0,
+        };
+        items.push(EnqueueSpeakerDecision {
+            id: format!("{prefix}-suggestion-{suggestion}"),
+            recording_id: "r".into(),
+            decision: SpeakerDecisionKind::Suggestion {
+                candidate: Box::new(candidate),
+                action,
+                replacement_profile_id,
+            },
+            evidence: SpeakerDecisionEvidence::review(&detail, &[segment]).unwrap(),
+            enqueued_at: "2026-01-01T00:00:00Z".into(),
+        });
+        suggestion += 1;
+    }
+    assert_eq!(items.len(), 49);
+    items
 }
 
 #[tokio::test]
@@ -1652,4 +1813,537 @@ async fn queued_selected_group_lost_claim_during_first_clip_stops_further_infere
     assert_eq!(entry.status, SpeakerDecisionQueueStatus::Claimed);
     assert_eq!(entry.claim.as_ref().unwrap().token, token_2);
     assert!(entry.outcome.is_none());
+}
+
+#[tokio::test]
+async fn runner_holds_first_execution_while_49_mixed_decisions_enqueue_without_waiting() {
+    let scene = group_scene().await;
+    let runner = queue_runner(&scene, SpeakerDecisionQueueRunnerConfig::new("runner-bulk"));
+    let mut events = runner.subscribe();
+    scene.embeddings.hold.store(true, Ordering::SeqCst);
+    runner.start().unwrap();
+    let first = individual_item(&scene, "runner-first", "long", "person").await;
+    runner.enqueue(&first).await.unwrap();
+    wait_entered(&scene).await;
+    assert_eq!(scene.embeddings.calls.load(Ordering::SeqCst), 1);
+
+    let extras = mixed_extra_items(&scene, "bulk").await;
+    tokio::time::timeout(WAIT, async {
+        for item in &extras {
+            assert!(matches!(
+                runner.enqueue(item).await.unwrap(),
+                EnqueueSpeakerDecisionOutcome::Enqueued(_)
+            ));
+        }
+    })
+    .await
+    .expect("enqueues must not wait for held execution");
+
+    let queue = scene.store.speaker_decision_queue("r").await.unwrap();
+    assert_eq!(queue.len(), 50);
+    assert!(queue.iter().any(|entry| {
+        entry.id == "runner-first" && entry.status == SpeakerDecisionQueueStatus::Claimed
+    }));
+    assert_eq!(
+        queue
+            .iter()
+            .filter(|entry| entry.status == SpeakerDecisionQueueStatus::Queued)
+            .count(),
+        49
+    );
+
+    tokio::time::timeout(WAIT, async {
+        for item in &extras {
+            assert!(matches!(
+                scene
+                    .store
+                    .cancel_speaker_decision(&item.id, "2026-01-01T00:00:01Z")
+                    .await
+                    .unwrap(),
+                CancelSpeakerDecisionOutcome::Cancelled(_)
+            ));
+        }
+    })
+    .await
+    .unwrap();
+    scene.embeddings.resume.notify_one();
+    wait_for_runner_event(&mut events, |event| {
+        matches!(
+            event,
+            SpeakerDecisionQueueRunnerEvent::Settled {
+                decision_id,
+                outcome: SpeakerDecisionExecution::Applied { .. },
+                ..
+            } if decision_id == "runner-first"
+        )
+    })
+    .await;
+    runner.shutdown().await.unwrap();
+
+    let detail = scene.store.detail("r").await.unwrap().unwrap();
+    assert_eq!(detail.corrections.len(), 1);
+    assert_eq!(detail.corrections[0].segment_id, "long");
+    assert_eq!(detail.corrections[0].action, "assign");
+    assert_eq!(scene.store.examples(Some("person")).await.unwrap().len(), 1);
+    let queue = scene.store.speaker_decision_queue("r").await.unwrap();
+    assert_eq!(queue.len(), 50);
+    assert_eq!(
+        queue
+            .iter()
+            .filter(|entry| entry.status == SpeakerDecisionQueueStatus::Settled)
+            .count(),
+        1
+    );
+    assert_eq!(
+        queue
+            .iter()
+            .filter(|entry| entry.status == SpeakerDecisionQueueStatus::Cancelled)
+            .count(),
+        49
+    );
+}
+
+#[tokio::test]
+async fn runner_starts_queued_work_and_wakes_when_idle_on_enqueue() {
+    let scene = scene().await;
+    let runner = queue_runner(&scene, SpeakerDecisionQueueRunnerConfig::new("runner-wake"));
+    let mut events = runner.subscribe();
+    let first = unknown_item(&scene, "runner-start", "first").await;
+    scene.store.enqueue_speaker_decision(&first).await.unwrap();
+    runner.start().unwrap();
+    assert!(matches!(
+        runner.start(),
+        Err(SpeakerDecisionQueueRunnerError::AlreadyRunning)
+    ));
+    wait_for_runner_event(&mut events, |event| {
+        matches!(
+            event,
+            SpeakerDecisionQueueRunnerEvent::Settled {
+                decision_id,
+                outcome: SpeakerDecisionExecution::AppliedWithoutTeaching { .. },
+                ..
+            } if decision_id == "runner-start"
+        )
+    })
+    .await;
+    wait_for_runner_event(&mut events, |event| {
+        matches!(event, SpeakerDecisionQueueRunnerEvent::Idle)
+    })
+    .await;
+
+    let second = unknown_item(&scene, "runner-wake", "second").await;
+    runner.enqueue(&second).await.unwrap();
+    wait_for_runner_event(&mut events, |event| {
+        matches!(
+            event,
+            SpeakerDecisionQueueRunnerEvent::Claimed { decision_id, .. }
+                if decision_id == "runner-wake"
+        )
+    })
+    .await;
+    wait_for_runner_event(&mut events, |event| {
+        matches!(
+            event,
+            SpeakerDecisionQueueRunnerEvent::Settled {
+                decision_id,
+                outcome: SpeakerDecisionExecution::AppliedWithoutTeaching { .. },
+                ..
+            } if decision_id == "runner-wake"
+        )
+    })
+    .await;
+    runner.shutdown().await.unwrap();
+    let detail = scene.store.detail("r").await.unwrap().unwrap();
+    assert_eq!(detail.corrections.len(), 2);
+    assert!(detail.corrections.iter().all(|correction| {
+        correction.action == "unknown"
+            && correction.profile_id.is_none()
+            && (correction.segment_id == "first" || correction.segment_id == "second")
+    }));
+}
+
+#[tokio::test]
+async fn runner_cancellation_settles_cancelled_without_writes() {
+    let scene = scene().await;
+    let runner = queue_runner(
+        &scene,
+        SpeakerDecisionQueueRunnerConfig::new("runner-cancel"),
+    );
+    let mut events = runner.subscribe();
+    scene.embeddings.hold.store(true, Ordering::SeqCst);
+    runner.start().unwrap();
+    let item = individual_item(&scene, "runner-cancel-work", "first", "person").await;
+    runner.enqueue(&item).await.unwrap();
+    wait_entered(&scene).await;
+    assert!(matches!(
+        scene
+            .store
+            .cancel_speaker_decision("runner-cancel-work", "2026-01-01T00:00:01Z")
+            .await
+            .unwrap(),
+        CancelSpeakerDecisionOutcome::Cancelled(_)
+    ));
+    scene.embeddings.resume.notify_one();
+    wait_for_runner_event(&mut events, |event| {
+        matches!(
+            event,
+            SpeakerDecisionQueueRunnerEvent::Settled {
+                decision_id,
+                outcome: SpeakerDecisionExecution::Cancelled,
+                ..
+            } if decision_id == "runner-cancel-work"
+        )
+    })
+    .await;
+    runner.shutdown().await.unwrap();
+    assert_no_applied_evidence(&scene, "first").await;
+    let entry = scene
+        .store
+        .speaker_decision_entry("runner-cancel-work")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.status, SpeakerDecisionQueueStatus::Cancelled);
+    assert!(entry.outcome.is_none());
+}
+
+#[tokio::test]
+async fn runner_failure_isolation_continues_without_hot_retrying_failed_work() {
+    let scene = scene().await;
+    let first = individual_item(&scene, "runner-fail", "first", "person").await;
+    let second = unknown_item(&scene, "runner-after", "second").await;
+    scene.store.enqueue_speaker_decision(&first).await.unwrap();
+    scene.store.enqueue_speaker_decision(&second).await.unwrap();
+    scene.embeddings.fail_on_call.store(1, Ordering::SeqCst);
+    let runner = queue_runner(
+        &scene,
+        SpeakerDecisionQueueRunnerConfig::new("runner-failures"),
+    );
+    let mut events = runner.subscribe();
+    runner.start().unwrap();
+    wait_for_runner_event(&mut events, |event| {
+        matches!(
+            event,
+            SpeakerDecisionQueueRunnerEvent::Settled {
+                decision_id,
+                outcome: SpeakerDecisionExecution::Failed { .. },
+                ..
+            } if decision_id == "runner-fail"
+        )
+    })
+    .await;
+    wait_for_runner_event(&mut events, |event| {
+        matches!(
+            event,
+            SpeakerDecisionQueueRunnerEvent::Settled {
+                decision_id,
+                outcome: SpeakerDecisionExecution::AppliedWithoutTeaching { .. },
+                ..
+            } if decision_id == "runner-after"
+        )
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(scene.embeddings.calls.load(Ordering::SeqCst), 1);
+    runner.shutdown().await.unwrap();
+
+    let detail = scene.store.detail("r").await.unwrap().unwrap();
+    assert_eq!(detail.corrections.len(), 1);
+    assert_eq!(detail.corrections[0].segment_id, "second");
+    assert_eq!(detail.corrections[0].action, "unknown");
+    assert!(scene.store.examples(None).await.unwrap().is_empty());
+    assert!(matches!(
+        scene
+            .store
+            .speaker_decision_entry("runner-fail")
+            .await
+            .unwrap()
+            .unwrap()
+            .outcome,
+        Some(SpeakerDecisionOutcome::Failed { .. })
+    ));
+}
+
+#[tokio::test]
+async fn runner_renews_live_claim_while_slow_work_runs() {
+    let scene = scene().await;
+    let mut config = SpeakerDecisionQueueRunnerConfig::new("runner-renew");
+    config.claim_duration = Duration::from_millis(250);
+    config.renew_every = Duration::from_millis(50);
+    let runner = queue_runner(&scene, config);
+    let mut events = runner.subscribe();
+    scene.embeddings.pause_on_call.store(1, Ordering::SeqCst);
+    runner.start().unwrap();
+    let item = individual_item(&scene, "runner-renew-work", "first", "person").await;
+    runner.enqueue(&item).await.unwrap();
+    wait_entered(&scene).await;
+    let initial = scene
+        .store
+        .speaker_decision_entry("runner-renew-work")
+        .await
+        .unwrap()
+        .unwrap();
+    let token = initial.claim.as_ref().unwrap().token.clone();
+    let initial_expiry = initial.claim.as_ref().unwrap().expires_at.clone();
+
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let renewed = scene
+        .store
+        .speaker_decision_entry("runner-renew-work")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(renewed.status, SpeakerDecisionQueueStatus::Claimed);
+    assert_eq!(renewed.claim.as_ref().unwrap().token, token);
+    let renewed_expiry = renewed.claim.as_ref().unwrap().expires_at.clone();
+    assert!(renewed_expiry > initial_expiry);
+    assert_eq!(
+        scene
+            .store
+            .recover_claimed_speaker_decisions(&initial_expiry)
+            .await
+            .unwrap(),
+        0
+    );
+    scene.embeddings.resume.notify_one();
+    wait_for_runner_event(&mut events, |event| {
+        matches!(
+            event,
+            SpeakerDecisionQueueRunnerEvent::Settled {
+                decision_id,
+                outcome: SpeakerDecisionExecution::Applied { .. },
+                ..
+            } if decision_id == "runner-renew-work"
+        )
+    })
+    .await;
+    runner.shutdown().await.unwrap();
+    let detail = scene.store.detail("r").await.unwrap().unwrap();
+    assert_eq!(detail.corrections.len(), 1);
+    assert_eq!(detail.corrections[0].action, "assign");
+}
+
+#[tokio::test]
+async fn runner_relaunch_recovers_already_expired_work() {
+    let scene = scene().await;
+    let item = unknown_item(&scene, "runner-restart-expired", "first").await;
+    scene.store.enqueue_speaker_decision(&item).await.unwrap();
+    let now = Utc::now();
+    let claimed = scene
+        .store
+        .claim_next_speaker_decision(
+            "old-runner",
+            &runner_stamp(now - ChronoDuration::seconds(10)),
+            &runner_stamp(now - ChronoDuration::seconds(5)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.id, "runner-restart-expired");
+    let runner = queue_runner(
+        &scene,
+        SpeakerDecisionQueueRunnerConfig::new("runner-restart"),
+    );
+    let mut events = runner.subscribe();
+    runner.start().unwrap();
+    wait_for_runner_event(&mut events, |event| {
+        matches!(
+            event,
+            SpeakerDecisionQueueRunnerEvent::Recovered { count } if *count >= 1
+        )
+    })
+    .await;
+    wait_for_runner_event(&mut events, |event| {
+        matches!(
+            event,
+            SpeakerDecisionQueueRunnerEvent::Settled {
+                decision_id,
+                outcome: SpeakerDecisionExecution::AppliedWithoutTeaching { .. },
+                ..
+            } if decision_id == "runner-restart-expired"
+        )
+    })
+    .await;
+    runner.shutdown().await.unwrap();
+    let detail = scene.store.detail("r").await.unwrap().unwrap();
+    assert_eq!(detail.corrections.len(), 1);
+    assert_eq!(detail.corrections[0].action, "unknown");
+    let entry = scene
+        .store
+        .speaker_decision_entry("runner-restart-expired")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.status, SpeakerDecisionQueueStatus::Settled);
+    assert!(entry.claim.is_none());
+}
+
+#[tokio::test]
+async fn runner_relaunch_recovers_a_claim_that_expires_later() {
+    let scene = scene().await;
+    let item = unknown_item(&scene, "runner-restart-later", "first").await;
+    scene.store.enqueue_speaker_decision(&item).await.unwrap();
+    let now = Utc::now();
+    let claimed = scene
+        .store
+        .claim_next_speaker_decision(
+            "old-runner",
+            &runner_stamp(now),
+            &runner_stamp(now + ChronoDuration::milliseconds(350)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let old_token = claimed.claim.as_ref().unwrap().token.clone();
+    let runner = queue_runner(
+        &scene,
+        SpeakerDecisionQueueRunnerConfig::new("runner-later"),
+    );
+    let mut events = runner.subscribe();
+    runner.start().unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let live = scene
+        .store
+        .speaker_decision_entry("runner-restart-later")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(live.status, SpeakerDecisionQueueStatus::Claimed);
+    assert_eq!(live.claim.as_ref().unwrap().token, old_token);
+    assert!(
+        scene
+            .store
+            .detail("r")
+            .await
+            .unwrap()
+            .unwrap()
+            .corrections
+            .is_empty()
+    );
+    wait_for_runner_event(&mut events, |event| {
+        matches!(
+            event,
+            SpeakerDecisionQueueRunnerEvent::Settled {
+                decision_id,
+                outcome: SpeakerDecisionExecution::AppliedWithoutTeaching { .. },
+                ..
+            } if decision_id == "runner-restart-later"
+        )
+    })
+    .await;
+    runner.shutdown().await.unwrap();
+    let detail = scene.store.detail("r").await.unwrap().unwrap();
+    assert_eq!(detail.corrections.len(), 1);
+    assert_eq!(detail.corrections[0].segment_id, "first");
+}
+
+#[tokio::test]
+async fn claim_renewal_requires_the_exact_owner_token() {
+    let scene = scene().await;
+    let item = unknown_item(&scene, "renew-token", "first").await;
+    scene.store.enqueue_speaker_decision(&item).await.unwrap();
+    let claimed = scene
+        .store
+        .claim_next_speaker_decision("owner-a", "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z")
+        .await
+        .unwrap()
+        .unwrap();
+    let token = claimed.claim.as_ref().unwrap().token.clone();
+    let first_expiry = claimed.claim.as_ref().unwrap().expires_at.clone();
+    assert!(
+        !scene
+            .store
+            .renew_speaker_decision_claim(
+                "renew-token",
+                "wrong-owner-token",
+                "2026-01-01T00:02:00Z",
+            )
+            .await
+            .unwrap()
+    );
+    let unchanged = scene
+        .store
+        .speaker_decision_entry("renew-token")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged.claim.as_ref().unwrap().owner, "owner-a");
+    assert_eq!(unchanged.claim.as_ref().unwrap().token, token);
+    assert_eq!(unchanged.claim.as_ref().unwrap().expires_at, first_expiry);
+    assert!(
+        scene
+            .store
+            .renew_speaker_decision_claim("renew-token", &token, "2026-01-01T00:02:00Z",)
+            .await
+            .unwrap()
+    );
+    let renewed = scene
+        .store
+        .speaker_decision_entry("renew-token")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(renewed.claim.as_ref().unwrap().owner, "owner-a");
+    assert_eq!(renewed.claim.as_ref().unwrap().token, token);
+    assert_eq!(
+        renewed.claim.as_ref().unwrap().expires_at,
+        "2026-01-01T00:02:00.000000000Z"
+    );
+}
+
+#[tokio::test]
+async fn runner_shutdown_finishes_current_work_and_leaves_next_queued() {
+    let scene = scene().await;
+    let runner = Arc::new(queue_runner(
+        &scene,
+        SpeakerDecisionQueueRunnerConfig::new("runner-shutdown"),
+    ));
+    let mut events = runner.subscribe();
+    scene.embeddings.hold.store(true, Ordering::SeqCst);
+    runner.start().unwrap();
+    let first = individual_item(&scene, "runner-shutdown-first", "first", "person").await;
+    runner.enqueue(&first).await.unwrap();
+    wait_entered(&scene).await;
+    let second = unknown_item(&scene, "runner-shutdown-second", "second").await;
+    runner.enqueue(&second).await.unwrap();
+    let shutdown_runner = runner.clone();
+    let shutdown = tokio::spawn(async move { shutdown_runner.shutdown().await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!shutdown.is_finished());
+    scene.embeddings.resume.notify_one();
+    shutdown.await.unwrap().unwrap();
+    wait_for_runner_event(&mut events, |event| {
+        matches!(
+            event,
+            SpeakerDecisionQueueRunnerEvent::Settled {
+                decision_id,
+                outcome: SpeakerDecisionExecution::Applied { .. },
+                ..
+            } if decision_id == "runner-shutdown-first"
+        )
+    })
+    .await;
+    wait_for_runner_event(&mut events, |event| {
+        matches!(event, SpeakerDecisionQueueRunnerEvent::Stopped)
+    })
+    .await;
+    let first = scene
+        .store
+        .speaker_decision_entry("runner-shutdown-first")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.status, SpeakerDecisionQueueStatus::Settled);
+    assert!(matches!(
+        first.outcome,
+        Some(SpeakerDecisionOutcome::Applied { .. })
+    ));
+    let second = scene
+        .store
+        .speaker_decision_entry("runner-shutdown-second")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.status, SpeakerDecisionQueueStatus::Queued);
+    assert!(second.claim.is_none());
 }

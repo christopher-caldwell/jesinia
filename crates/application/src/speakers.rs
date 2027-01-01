@@ -24,6 +24,7 @@ mod eligibility;
 mod join_teach;
 mod queue;
 mod queue_execution;
+mod queue_runner;
 mod suggestion_decision;
 pub use assign_teach::*;
 pub use batch_teach::*;
@@ -31,6 +32,7 @@ pub use eligibility::*;
 pub use join_teach::JoinedTurns;
 pub use queue::*;
 pub use queue_execution::*;
+pub use queue_runner::*;
 pub use suggestion_decision::{ReviewedCorrectionStore, SuggestionDecisionStore};
 
 pub use jesinia_domain::recognition::REDIMNET2_B2;

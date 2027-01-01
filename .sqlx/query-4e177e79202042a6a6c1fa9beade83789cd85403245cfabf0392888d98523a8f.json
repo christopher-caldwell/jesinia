@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT MIN(claim_expires_at) AS \"expires_at?: String\"\nFROM speaker_decision_queue\nWHERE status = 'claimed'\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "expires_at?: String",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "4e177e79202042a6a6c1fa9beade83789cd85403245cfabf0392888d98523a8f"
+}

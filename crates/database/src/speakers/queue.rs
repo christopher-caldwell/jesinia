@@ -422,6 +422,14 @@ impl SpeakerDecisionQueueQueries for SqliteStore {
         })
         .transpose()
     }
+
+    async fn speaker_decision_next_claim_expiry(&self) -> Result<Option<String>, PersistenceError> {
+        let row = sqlx::query_file!("src/speakers/queue_next_claim_expiry.sql")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(PersistenceError::new)?;
+        Ok(row.expires_at)
+    }
 }
 
 #[async_trait]
@@ -552,6 +560,26 @@ impl SpeakerDecisionQueueWrites for SqliteStore {
             .map_err(PersistenceError::new)?
             .rows_affected();
         usize::try_from(count).map_err(PersistenceError::new)
+    }
+
+    async fn renew_speaker_decision_claim(
+        &self,
+        id: &str,
+        claim_token: &str,
+        expires_at: &str,
+    ) -> Result<bool, PersistenceError> {
+        let expires_at = canonical_time(expires_at)?;
+        let changed = sqlx::query_file!(
+            "src/speakers/queue_renew_claim.sql",
+            id,
+            claim_token,
+            expires_at
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(PersistenceError::new)?
+        .rows_affected();
+        Ok(changed == 1)
     }
 
     async fn cancel_speaker_decision(

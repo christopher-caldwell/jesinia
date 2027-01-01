@@ -763,6 +763,10 @@ pub trait SpeakerDecisionQueueQueries: Send + Sync {
         &self,
         id: &str,
     ) -> Result<Option<SpeakerDecisionClaimState>, PersistenceError>;
+
+    /// Earliest current claim expiry, for scheduling recovery of work that
+    /// expires later rather than polling continuously.
+    async fn speaker_decision_next_claim_expiry(&self) -> Result<Option<String>, PersistenceError>;
 }
 
 #[async_trait]
@@ -787,6 +791,14 @@ pub trait SpeakerDecisionQueueWrites: Send + Sync {
     /// left untouched; its old token cannot settle after takeover.
     async fn recover_claimed_speaker_decisions(&self, now: &str)
     -> Result<usize, PersistenceError>;
+
+    /// Extend a live claim only while the exact token still owns it.
+    async fn renew_speaker_decision_claim(
+        &self,
+        id: &str,
+        claim_token: &str,
+        expires_at: &str,
+    ) -> Result<bool, PersistenceError>;
 
     async fn cancel_speaker_decision(
         &self,
