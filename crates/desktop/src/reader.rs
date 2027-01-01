@@ -29,6 +29,7 @@ pub(super) enum TranscriptMode {
 
 impl Workbench {
     pub(super) fn refresh_reader_matches(&mut self) {
+        self.invalidate_review_range_anchor();
         self.reader_matches = self
             .detail
             .as_ref()
