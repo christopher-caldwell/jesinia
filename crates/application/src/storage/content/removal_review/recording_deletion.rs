@@ -85,6 +85,15 @@ pub struct RecordingDeletionReview {
     confirmed_files: ConfirmedFileBinding,
 }
 
+impl RecordingDeletionReview {
+    /// The exact pending candidate this confirmation was allowed to discard.
+    pub fn planned_preview_id(&self) -> Option<&str> {
+        self.planned_preview
+            .as_ref()
+            .map(|preview| preview.id.as_str())
+    }
+}
+
 pub enum RecordingDeletionReviewOutcome {
     Ready(Box<RecordingDeletionReview>),
     Blocked {

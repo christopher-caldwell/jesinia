@@ -10,13 +10,19 @@ use jesinia_application::{
         removal::{OwnedAudioBlocker, OwnedAudioScope, OwnedAudioScopeInspection},
         removal_review::*,
     },
-    transcripts::TranscriptCandidateQueries,
+    transcripts::{CandidateDecision, TranscriptCandidateQueries, TranscriptDecisionQueries},
 };
 use jesinia_infrastructure::storage::{
     LocalAudioPayloadRelease, LocalAudioRemovalLocking, LocalContentActivity,
     LocalExactOwnedFileInspection, LocalStorageInspection,
 };
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+
+const RECORDING_DELETION_STOP_TIMEOUT: Duration = Duration::from_secs(4);
 
 pub(super) type Service = RecordingAudioWorkflow<SqliteStore>;
 
@@ -57,6 +63,8 @@ struct Panel {
     transcript_live: Option<LiveTranscriptDeletion>,
     /// The exact whole-recording review that the one red confirmation accepts.
     deletion_review: Option<Box<RecordingDeletionReview>>,
+    /// Set when this panel closes so an automatic deletion wait stops.
+    deletion_cancel: Arc<AtomicBool>,
     deletion_scope: Option<ContentInventoryScope>,
     unsupported: bool,
     busy: bool,
@@ -113,7 +121,12 @@ impl View {
 
     pub(super) fn close(&mut self) -> bool {
         self.generation += 1;
-        self.panel.take().is_some()
+        if let Some(panel) = self.panel.take() {
+            panel.deletion_cancel.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -130,6 +143,13 @@ enum TranscriptRequest {
     Review,
     Confirm,
     Cancel,
+}
+
+struct TranscriptActionState {
+    review: Option<ContentRemovalIntentSelection>,
+    live: Option<(uuid::Uuid, uuid::Uuid, i64)>,
+    deletion_review: Option<Box<RecordingDeletionReview>>,
+    cancel: Arc<AtomicBool>,
 }
 
 enum Request {
@@ -154,6 +174,7 @@ enum ResultData {
         message: String,
         live: Option<LiveTranscriptDeletion>,
     },
+    RecordingDeletionAbandoned,
     TranscriptMessage(String),
     RecordingCancelled,
     /// Confirmation would refuse, so no review is offered.
@@ -238,6 +259,7 @@ impl Workbench {
             transcript_review: None,
             transcript_live: None,
             deletion_review: None,
+            deletion_cancel: Arc::new(AtomicBool::new(false)),
             deletion_scope: None,
             unsupported: false,
             busy: false,
@@ -312,6 +334,7 @@ impl Workbench {
         let transcript = self.recording_audio.transcript.clone();
         let recording = panel.recording.clone();
         let service = self.recording_audio.service.clone();
+        let cancel = panel.deletion_cancel.clone();
         let generation = self.recording_audio.generation;
         let refresh_reader = matches!(
             request,
@@ -326,9 +349,12 @@ impl Workbench {
                         .request(
                             &recording,
                             (request, scope),
-                            transcript_selection,
-                            transcript_live,
-                            confirm_review,
+                            TranscriptActionState {
+                                review: transcript_selection,
+                                live: transcript_live,
+                                deletion_review: confirm_review,
+                                cancel,
+                            },
                             at,
                         )
                         .await;
@@ -550,6 +576,12 @@ impl Workbench {
                 panel.transcript_live = live;
                 panel.message = Some(message);
                 panel.unsupported = false;
+            }
+            Ok(ResultData::RecordingDeletionAbandoned) => {
+                panel.deletion_review = None;
+                panel.transcript_review = None;
+                panel.transcript_live = None;
+                panel.message = Some("Deletion stopped because the panel closed.".into());
             }
             Ok(ResultData::RecordingCancelled) => {
                 self.recording_audio.close();
@@ -948,11 +980,15 @@ impl TranscriptActions {
         &self,
         recording: &str,
         (request, kind): (TranscriptRequest, ContentInventoryScope),
-        review: Option<ContentRemovalIntentSelection>,
-        live: Option<(uuid::Uuid, uuid::Uuid, i64)>,
-        deletion_review: Option<Box<RecordingDeletionReview>>,
+        state: TranscriptActionState,
         at_ms: i64,
     ) -> Result<ResultData, String> {
+        let TranscriptActionState {
+            review,
+            live,
+            deletion_review,
+            cancel,
+        } = state;
         let scope = self
             .scope
             .owned_audio_scope()
@@ -1048,21 +1084,43 @@ impl TranscriptActions {
                 let Some(reviewed) = deletion_review else {
                     return Err("Review this deletion before confirming.".into());
                 };
-                let preview_planned = reviewed.discards_preview;
+                let preview_candidate = reviewed.planned_preview_id().map(str::to_owned);
                 let deletion = RecordingDeletionService::new(
                     ContentRemovalReviewService::new(self.store.clone(), planner, inspection),
                     self.processing.clone(),
                 );
-                let mut delay = std::time::Duration::from_millis(100);
+                let started = Instant::now();
+                let mut delay = Duration::from_millis(100);
                 loop {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Ok(ResultData::RecordingDeletionAbandoned);
+                    }
                     let at = chrono::Utc::now().timestamp_millis();
                     match deletion.confirm(&reviewed, at).await {
                         Ok(RecordingDeletionOutcome::Deleted(_)) => {
                             return Ok(ResultData::ContentDeleted(kind));
                         }
                         Ok(RecordingDeletionOutcome::Stopping(_)) => {
-                            tokio::time::sleep(delay).await;
-                            delay = (delay * 2).min(std::time::Duration::from_millis(1000));
+                            if cancel.load(Ordering::SeqCst) {
+                                return Ok(ResultData::RecordingDeletionAbandoned);
+                            }
+                            if started.elapsed() >= RECORDING_DELETION_STOP_TIMEOUT {
+                                return Ok(self
+                                    .recording_deletion_timed_out(
+                                        recording,
+                                        &scope,
+                                        &service,
+                                        preview_candidate.as_deref(),
+                                    )
+                                    .await);
+                            }
+                            let remaining =
+                                RECORDING_DELETION_STOP_TIMEOUT.saturating_sub(started.elapsed());
+                            tokio::time::sleep(delay.min(remaining)).await;
+                            if cancel.load(Ordering::SeqCst) {
+                                return Ok(ResultData::RecordingDeletionAbandoned);
+                            }
+                            delay = (delay * 2).min(Duration::from_millis(1000));
                         }
                         Ok(RecordingDeletionOutcome::Blocked { report }) => {
                             return Ok(self
@@ -1071,7 +1129,7 @@ impl TranscriptActions {
                                     &scope,
                                     &service,
                                     report,
-                                    preview_planned,
+                                    preview_candidate.as_deref(),
                                 )
                                 .await);
                         }
@@ -1081,7 +1139,7 @@ impl TranscriptActions {
                                     recording,
                                     &scope,
                                     &service,
-                                    preview_planned,
+                                    preview_candidate.as_deref(),
                                     error,
                                 )
                                 .await);
@@ -1148,20 +1206,18 @@ impl TranscriptActions {
         scope: &OwnedAudioScope,
         service: &ContentRemovalReviewService<SqliteStore>,
         report: Box<ContentRemovalReviewReport>,
-        preview_planned: bool,
+        preview_candidate: Option<&str>,
     ) -> ResultData {
-        let preview_discarded =
-            preview_planned && matches!(self.store.transcript_candidate(recording).await, Ok(None));
+        let (preview_note, _) = self.preview_change_note(recording, preview_candidate).await;
         let live = service
             .live_content_deletion(recording, scope, ContentInventoryScope::WholeRecording)
             .await
             .ok()
             .flatten();
         let blockers = transcript_blockers(&report);
-        let message = if preview_discarded {
-            format!("The pending transcript preview was already discarded. {blockers}")
-        } else {
-            blockers
+        let message = match preview_note {
+            Some(note) => format!("{note} {blockers}"),
+            None => blockers,
         };
         ResultData::RecordingDeletionMessage { message, live }
     }
@@ -1171,32 +1227,37 @@ impl TranscriptActions {
         recording: &str,
         scope: &OwnedAudioScope,
         service: &ContentRemovalReviewService<SqliteStore>,
-        preview_planned: bool,
+        preview_candidate: Option<&str>,
         error: RecordingDeletionError,
     ) -> ResultData {
-        let preview_discarded =
-            preview_planned && matches!(self.store.transcript_candidate(recording).await, Ok(None));
+        let (preview_note, preview_discarded) =
+            self.preview_change_note(recording, preview_candidate).await;
         let live = service
             .live_content_deletion(recording, scope, ContentInventoryScope::WholeRecording)
             .await
             .ok()
             .flatten();
         let mut message = String::new();
-        if preview_discarded {
-            message.push_str("The pending transcript preview was already discarded. ");
+        if let Some(note) = preview_note {
+            message.push_str(note);
+            message.push(' ');
         }
         match error {
             RecordingDeletionError::StaleConfirmation => {
                 message.push_str(if live.is_some() {
                     "The recording or its related work changed after review. Resume the reviewed deletion or cancel it."
-                } else {
+                } else if preview_discarded {
                     "The recording or its related work changed after review. Nothing else was deleted. Check again to review the current recording."
+                } else {
+                    "The recording or its related work changed after review. Nothing was deleted. Check again to review the current recording."
                 });
             }
             RecordingDeletionError::ActiveWorkNotStoppable => {
-                message.push_str(
-                    "Related processing is active and couldn’t be stopped safely. Nothing was deleted.",
-                );
+                message.push_str(if preview_discarded {
+                    "Related processing is active and couldn’t be stopped safely. Nothing else was deleted."
+                } else {
+                    "Related processing is active and couldn’t be stopped safely. Nothing was deleted."
+                });
             }
             RecordingDeletionError::NotFound => {
                 message.push_str("The recording is no longer in the library.");
@@ -1213,6 +1274,86 @@ impl TranscriptActions {
             }
         }
         ResultData::RecordingDeletionMessage { message, live }
+    }
+
+    async fn recording_deletion_timed_out(
+        &self,
+        recording: &str,
+        scope: &OwnedAudioScope,
+        service: &ContentRemovalReviewService<SqliteStore>,
+        preview_candidate: Option<&str>,
+    ) -> ResultData {
+        let (preview_note, preview_discarded) =
+            self.preview_change_note(recording, preview_candidate).await;
+        let live = service
+            .live_content_deletion(recording, scope, ContentInventoryScope::WholeRecording)
+            .await
+            .ok()
+            .flatten();
+        let mut message = String::new();
+        if let Some(note) = preview_note {
+            message.push_str(note);
+            message.push(' ');
+        }
+        if live.is_some() {
+            message.push_str(
+                "Deletion is waiting for other recording work. Resume the reviewed deletion to finish it, or cancel it.",
+            );
+        } else if preview_discarded {
+            message.push_str(
+                "Related work didn’t stop in time. Nothing else was deleted. Check again after it finishes.",
+            );
+        } else {
+            message.push_str(
+                "Related work didn’t stop in time. Nothing was deleted. Check again after it finishes.",
+            );
+        }
+        ResultData::RecordingDeletionMessage { message, live }
+    }
+
+    /// Evidence only: a missing candidate could have been accepted elsewhere.
+    async fn preview_change_note(
+        &self,
+        recording: &str,
+        planned_candidate: Option<&str>,
+    ) -> (Option<&'static str>, bool) {
+        let Some(planned_candidate) = planned_candidate else {
+            return (None, false);
+        };
+        if let Ok(Some(receipt)) = TranscriptDecisionQueries::candidate_decision(
+            &*self.store,
+            recording,
+            planned_candidate,
+        )
+        .await
+        {
+            return if receipt.decision == CandidateDecision::Discard {
+                (
+                    Some("The pending transcript preview was already discarded."),
+                    true,
+                )
+            } else {
+                (
+                    Some("The pending transcript preview is no longer pending."),
+                    false,
+                )
+            };
+        }
+        match self.store.transcript_candidate(recording).await {
+            Ok(Some(candidate)) if candidate.id == planned_candidate => (None, false),
+            Ok(Some(_)) => (
+                Some("The pending transcript preview changed during deletion."),
+                false,
+            ),
+            Ok(None) => (
+                Some("The pending transcript preview is no longer pending."),
+                false,
+            ),
+            Err(_) => (
+                Some("The pending transcript preview may have changed during deletion."),
+                false,
+            ),
+        }
     }
 }
 
@@ -1309,13 +1450,6 @@ impl Workbench {
                 summary.proposed_files,
                 crate::storage::size_label(summary.proposed_logical_bytes)
             )));
-            if whole && summary.proposed_audio_files != summary.proposed_files {
-                details = details.child(supporting(format!(
-                    "Audio files included: {} · {}",
-                    summary.proposed_audio_files,
-                    crate::storage::size_label(summary.proposed_audio_logical_bytes)
-                )));
-            }
         }
         if let Some(review) = &panel.deletion_review {
             let jobs = review.stops_running_runs;
