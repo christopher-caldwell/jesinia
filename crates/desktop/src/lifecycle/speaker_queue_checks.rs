@@ -3546,6 +3546,337 @@ fn coalesced_reidentify_waits_for_enqueue_ack_and_uses_updated_profile_evidence(
 }
 
 #[test]
+fn cross_recording_reidentify_waits_for_shared_queue_and_coalesces_clicks() {
+    let mut desk = launch_desk(false, false);
+    open_first_review(&mut desk);
+    desk.voices.hold_next();
+    click(&mut desk, "review-identify-first-0");
+    click(&mut desk, "assign-first-0-person");
+    desk.runtime
+        .block_on(async { tokio::time::timeout(WAIT, desk.voices.entered.notified()).await })
+        .expect("first recording extraction was not held");
+    wait_ui(&mut desk, "first recording choice held", |desk| {
+        desk.cx.update(|cx| {
+            desk.view.read(cx).queue_progress_text(FIRST).as_deref() == Some("1 working")
+        })
+    });
+
+    // Move to another meeting whose own queue is empty, and click Re-identify
+    // twice while the first meeting's shared model work is still held.
+    open_second_ui(&mut desk);
+    click(&mut desk, "speaker-review-view");
+    wait_ui(&mut desk, "second review ready", |desk| {
+        desk.visual.debug_bounds("rematch-start").is_some()
+    });
+    click(&mut desk, "rematch-start");
+    click(&mut desk, "rematch-start");
+    wait_ui(&mut desk, "second comparison requested once", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.rematch.running.is_none()
+                && view.rematch.requested.len() == 1
+                && view.rematch.requested.contains(SECOND)
+        })
+    });
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("rematch-requested").is_some());
+    assert!(desk.visual.debug_bounds("rematch-cancel").is_some());
+    assert!(saved_passes(&desk, SECOND).is_empty());
+    assert!(saved_passes(&desk, FIRST).is_empty());
+    assert_eq!(
+        desk.runtime
+            .block_on(desk.store.speaker_decision_queue(FIRST))
+            .unwrap()[0]
+            .status,
+        SpeakerDecisionQueueStatus::Claimed
+    );
+
+    // Navigating back does not retarget the requested comparison to the first
+    // meeting; it remains bound to the second recording.
+    open_first_review_while_queue_pending(&mut desk);
+    assert!(desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        view.rematch.requested.contains(SECOND)
+            && !view.rematch.requested.contains(FIRST)
+            && view.rematch.running.is_none()
+    }));
+
+    desk.voices.release();
+    wait_ui(
+        &mut desk,
+        "second comparison saves once after shared queue settles",
+        |desk| {
+            desk.cx.update(|cx| {
+                let view = desk.view.read(cx);
+                view.rematch.running.is_none()
+                    && view.rematch.requested.is_empty()
+                    && view.speaker_queue_view.settled()
+            }) && saved_passes(desk, SECOND).len() == 1
+        },
+    );
+    assert!(saved_passes(&desk, FIRST).is_empty());
+    let first_rows = desk
+        .runtime
+        .block_on(desk.store.speaker_decision_queue(FIRST))
+        .unwrap();
+    assert_eq!(first_rows.len(), 1);
+    assert_eq!(first_rows[0].status, SpeakerDecisionQueueStatus::Settled);
+    assert!(matches!(
+        first_rows[0].outcome,
+        Some(SpeakerDecisionOutcome::Applied { .. })
+    ));
+    let first_detail = desk
+        .runtime
+        .block_on(desk.store.detail(FIRST))
+        .unwrap()
+        .unwrap();
+    assert!(first_detail.corrections.iter().any(|correction| {
+        correction.segment_id == "first-0" && correction.profile_id.as_deref() == Some(PERSON)
+    }));
+    let saved = saved_passes(&desk, SECOND).pop().expect("one pass");
+    assert_eq!(saved.recording_id, SECOND);
+    assert!(saved.voice.is_some());
+    desk.runtime.block_on(controller(&desk).shutdown()).unwrap();
+}
+
+#[test]
+fn cancelled_pending_rematch_check_does_not_resurrect_the_request() {
+    let mut desk = launch_desk(false, false);
+    open_first_review(&mut desk);
+    desk.voices.hold_next();
+    click(&mut desk, "review-identify-first-0");
+    click(&mut desk, "assign-first-0-person");
+    desk.runtime
+        .block_on(async { tokio::time::timeout(WAIT, desk.voices.entered.notified()).await })
+        .expect("first recording extraction was not held");
+    wait_ui(&mut desk, "first recording choice held", |desk| {
+        desk.cx.update(|cx| {
+            desk.view.read(cx).queue_progress_text(FIRST).as_deref() == Some("1 working")
+        })
+    });
+    open_second_ui(&mut desk);
+    click(&mut desk, "speaker-review-view");
+    wait_ui(&mut desk, "second review ready", |desk| {
+        desk.visual.debug_bounds("rematch-start").is_some()
+    });
+    let check_hold = Arc::new(tokio::sync::Semaphore::new(0));
+    desk.cx.update(|cx| {
+        desk.view.update(cx, |view, _| {
+            view.rematch.check_hold = Some(check_hold.clone());
+            view.rematch.check_held.store(false, Ordering::SeqCst);
+        })
+    });
+    click(&mut desk, "rematch-start");
+    click(&mut desk, "rematch-start");
+    wait_ui(&mut desk, "second request waiting for check", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.rematch.running.is_none()
+                && view.rematch.requested.contains(SECOND)
+                && view.rematch.request_checking.is_some()
+                && view.rematch.check_held.load(Ordering::SeqCst)
+        })
+    });
+    click(&mut desk, "rematch-cancel");
+    assert!(desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        view.rematch.requested.is_empty() && view.rematch.running.is_none()
+    }));
+
+    desk.voices.release();
+    wait_for(&desk, "first recording work settles", || {
+        let rows = desk
+            .runtime
+            .block_on(desk.store.speaker_decision_queue(FIRST))
+            .unwrap();
+        rows.len() == 1 && rows[0].status == SpeakerDecisionQueueStatus::Settled
+    });
+    check_hold.add_permits(1);
+    wait_ui(
+        &mut desk,
+        "stale check completes without reviving request",
+        |desk| {
+            desk.cx.update(|cx| {
+                let view = desk.view.read(cx);
+                view.rematch.request_checking.is_none()
+                    && view.rematch.requested.is_empty()
+                    && view.rematch.running.is_none()
+            })
+        },
+    );
+    draw(&mut desk);
+    assert!(saved_passes(&desk, SECOND).is_empty());
+    assert!(saved_passes(&desk, FIRST).is_empty());
+    desk.cx.update(|cx| {
+        desk.view
+            .update(cx, |view, _| view.rematch.check_hold = None)
+    });
+    desk.runtime.block_on(controller(&desk).shutdown()).unwrap();
+}
+
+#[test]
+fn quit_during_pending_rematch_check_does_not_resurrect_the_request() {
+    let mut desk = launch_desk(false, false);
+    open_first_review(&mut desk);
+    desk.voices.hold_next();
+    click(&mut desk, "review-identify-first-0");
+    click(&mut desk, "assign-first-0-person");
+    desk.runtime
+        .block_on(async { tokio::time::timeout(WAIT, desk.voices.entered.notified()).await })
+        .expect("first recording extraction was not held");
+    wait_ui(&mut desk, "first recording choice held", |desk| {
+        desk.cx.update(|cx| {
+            desk.view.read(cx).queue_progress_text(FIRST).as_deref() == Some("1 working")
+        })
+    });
+    open_second_ui(&mut desk);
+    click(&mut desk, "speaker-review-view");
+    wait_ui(&mut desk, "second review ready", |desk| {
+        desk.visual.debug_bounds("rematch-start").is_some()
+    });
+    let check_hold = Arc::new(tokio::sync::Semaphore::new(0));
+    desk.cx.update(|cx| {
+        desk.view.update(cx, |view, _| {
+            view.rematch.check_hold = Some(check_hold.clone());
+            view.rematch.check_held.store(false, Ordering::SeqCst);
+        })
+    });
+    click(&mut desk, "rematch-start");
+    click(&mut desk, "rematch-start");
+    wait_ui(&mut desk, "second request waiting for check", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.rematch.running.is_none()
+                && view.rematch.requested.contains(SECOND)
+                && view.rematch.request_checking.is_some()
+                && view.rematch.check_held.load(Ordering::SeqCst)
+        })
+    });
+    window_action(&desk.cx, Control::Quit);
+    desk.cx.run_until_parked();
+    assert!(desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        view.quit.draining() && view.rematch.requested.is_empty() && view.rematch.running.is_none()
+    }));
+    check_hold.add_permits(1);
+    wait_ui(&mut desk, "pending check clears after quit", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.rematch.request_checking.is_none()
+                && view.rematch.requested.is_empty()
+                && view.rematch.running.is_none()
+        })
+    });
+    desk.voices.release();
+    wait_for(&desk, "desktop shutdown completes", || {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.queue_shutdown_complete && view.quit.phase == QuitPhase::Exiting
+        })
+    });
+    draw(&mut desk);
+    assert!(saved_passes(&desk, SECOND).is_empty());
+}
+
+#[test]
+fn comparison_pass_holds_shared_queue_claims_until_it_finishes() {
+    let mut desk = launch_desk(false, false);
+    open_second_ui(&mut desk);
+    click(&mut desk, "speaker-review-view");
+    wait_ui(&mut desk, "second review ready", |desk| {
+        desk.visual.debug_bounds("rematch-start").is_some()
+    });
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    desk.cx.update(|cx| {
+        desk.view.update(cx, |view, _| {
+            view.rematch.hold = Some(hold.clone());
+            view.rematch.held.store(false, Ordering::SeqCst);
+        })
+    });
+    click(&mut desk, "rematch-start");
+    wait_ui(&mut desk, "comparison held before save", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.rematch
+                .running
+                .as_ref()
+                .is_some_and(|running| running.recording == SECOND)
+                && view.rematch.held.load(Ordering::SeqCst)
+        })
+    });
+
+    // Queue new work on another recording while the comparison owns the
+    // shared model turn. It stays durably queued until the pass finishes.
+    let first_detail = desk
+        .runtime
+        .block_on(desk.store.detail(FIRST))
+        .unwrap()
+        .unwrap();
+    let outcome = enqueue_individual(
+        &desk,
+        &controller(&desk),
+        &first_detail,
+        "first-0",
+        Some(PERSON),
+    )
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        EnqueueSpeakerDecisionOutcome::Enqueued(_)
+    ));
+    desk.cx.run_until_parked();
+    let queued = desk
+        .runtime
+        .block_on(desk.store.speaker_decision_queue(FIRST))
+        .unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].status, SpeakerDecisionQueueStatus::Queued);
+    assert_eq!(queued[0].attempts, 0);
+    assert!(queued[0].claim.is_none());
+    let before_release = desk
+        .runtime
+        .block_on(desk.store.detail(FIRST))
+        .unwrap()
+        .unwrap();
+    assert!(before_release.corrections.is_empty());
+
+    hold.add_permits(1);
+    wait_ui(
+        &mut desk,
+        "comparison and queued work finish in sequence",
+        |desk| {
+            let rows = desk
+                .runtime
+                .block_on(desk.store.speaker_decision_queue(FIRST))
+                .unwrap();
+            let saved = saved_passes(desk, SECOND);
+            desk.cx.update(|cx| {
+                let view = desk.view.read(cx);
+                view.rematch.running.is_none() && view.rematch.requested.is_empty()
+            }) && rows.len() == 1
+                && rows[0].status == SpeakerDecisionQueueStatus::Settled
+                && matches!(
+                    rows[0].outcome,
+                    Some(SpeakerDecisionOutcome::Applied { .. })
+                )
+                && saved.len() == 1
+        },
+    );
+    assert!(saved_passes(&desk, FIRST).is_empty());
+    let detail = desk
+        .runtime
+        .block_on(desk.store.detail(FIRST))
+        .unwrap()
+        .unwrap();
+    assert!(detail.corrections.iter().any(|correction| {
+        correction.segment_id == "first-0" && correction.profile_id.as_deref() == Some(PERSON)
+    }));
+    desk.cx
+        .update(|cx| desk.view.update(cx, |view, _| view.rematch.hold = None));
+    desk.runtime.block_on(controller(&desk).shutdown()).unwrap();
+}
+
+#[test]
 fn deferred_reidentify_request_can_be_cancelled_before_the_queue_settles() {
     let mut desk = launch_desk(false, false);
     open_first_review(&mut desk);

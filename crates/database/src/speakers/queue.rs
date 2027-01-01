@@ -430,6 +430,13 @@ impl SpeakerDecisionQueueQueries for SqliteStore {
             .map_err(PersistenceError::new)?;
         Ok(row.expires_at)
     }
+
+    async fn speaker_decision_queue_has_pending(&self) -> Result<bool, PersistenceError> {
+        sqlx::query_file_scalar!("src/speakers/queue_has_pending.sql")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(PersistenceError::new)
+    }
 }
 
 #[async_trait]

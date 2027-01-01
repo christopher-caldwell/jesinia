@@ -1,14 +1,15 @@
 //! One sequential background consumer for durable speaker decisions.
 //!
 //! Claims are bounded leases renewed by exact token while slow work runs. The
-//! loop sleeps when idle, wakes on enqueue/start, and recovers expired claims
-//! immediately on startup or when their existing lease expires later.
+//! loop sleeps when idle, wakes on enqueue/start, recovers expired claims
+//! immediately on startup or when their existing lease expires later, and can
+//! pause new claims while another shared-model pass runs.
 use super::*;
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
 
 #[derive(Debug, Clone)]
 pub struct SpeakerDecisionQueueRunnerConfig {
@@ -82,7 +83,11 @@ struct RunnerInner<E> {
     claim_duration: ChronoDuration,
     wake: Notify,
     stop_signal: Notify,
+    resume: Notify,
     stopped: AtomicBool,
+    pause_depth: AtomicUsize,
+    executing: AtomicBool,
+    claim_gate: AsyncMutex<()>,
     events: broadcast::Sender<SpeakerDecisionQueueRunnerEvent>,
 }
 
@@ -155,7 +160,11 @@ where
                 claim_duration,
                 wake: Notify::new(),
                 stop_signal: Notify::new(),
+                resume: Notify::new(),
                 stopped: AtomicBool::new(false),
+                pause_depth: AtomicUsize::new(0),
+                executing: AtomicBool::new(false),
+                claim_gate: AsyncMutex::new(()),
                 events,
             }),
             task: Mutex::new(None),
@@ -182,6 +191,36 @@ where
     /// Wake the idle consumer, for example after an external queue write.
     pub fn wake(&self) {
         self.inner.wake.notify_one();
+    }
+
+    /// Stop claiming or recovering new decisions while a dependent model pass
+    /// runs. Any in-progress claim step finishes first, and active execution is
+    /// left to finish rather than interrupted. Each call must be paired with
+    /// `resume_claims`, so overlapping guards cannot release each other's pause.
+    pub async fn pause_claims(&self) {
+        let _gate = self.inner.claim_gate.lock().await;
+        self.inner.pause_depth.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Release one pause and wake an idle consumer when no pauses remain. An
+    /// unmatched release is ignored rather than resuming another guard's pause.
+    pub fn resume_claims(&self) {
+        if let Ok(previous) =
+            self.inner
+                .pause_depth
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |depth| {
+                    depth.checked_sub(1)
+                })
+            && previous == 1
+        {
+            self.inner.resume.notify_one();
+            self.inner.wake.notify_one();
+        }
+    }
+
+    /// Whether a claimed decision is currently executing.
+    pub fn is_executing(&self) -> bool {
+        self.inner.executing.load(Ordering::SeqCst)
     }
 
     /// Enqueue through the durable queue and wake this consumer immediately.
@@ -217,6 +256,94 @@ where
     }
 }
 
+enum ClaimStep {
+    Stopped,
+    Paused,
+    Retry,
+    Empty,
+    Ready(Box<SpeakerDecisionQueueEntry>, String),
+}
+
+async fn claim_step<E>(inner: &Arc<RunnerInner<E>>, idle: &mut bool) -> ClaimStep
+where
+    E: EnrollmentTransactions
+        + RecordingEnrollmentStore<E::Unit>
+        + ReviewedCorrectionStore<E::Unit>
+        + SpeakerDecisionQueueStore<E::Unit>
+        + SpeakerDecisionQueueQueries
+        + SpeakerDecisionQueueWrites
+        + RematchHistoryQueries
+        + RematchHistoryStore<E::Unit>
+        + 'static,
+{
+    let _gate = inner.claim_gate.lock().await;
+    if inner.stopped.load(Ordering::Acquire) {
+        return ClaimStep::Stopped;
+    }
+    if inner.pause_depth.load(Ordering::Acquire) > 0 {
+        return ClaimStep::Paused;
+    }
+    let now = Utc::now();
+    match inner
+        .store
+        .recover_claimed_speaker_decisions(&stamp(now))
+        .await
+    {
+        Ok(count) if count > 0 => {
+            *idle = false;
+            let _ = inner
+                .events
+                .send(SpeakerDecisionQueueRunnerEvent::Recovered { count });
+        }
+        Ok(_) => {}
+        Err(error) => {
+            let _ = inner.events.send(SpeakerDecisionQueueRunnerEvent::Error {
+                message: error.to_string(),
+            });
+            return ClaimStep::Retry;
+        }
+    }
+    if inner.stopped.load(Ordering::Acquire) {
+        return ClaimStep::Stopped;
+    }
+    let claimed_at = Utc::now();
+    let Some(expires_at) = claimed_at.checked_add_signed(inner.claim_duration) else {
+        let _ = inner.events.send(SpeakerDecisionQueueRunnerEvent::Error {
+            message: "claim expiry timestamp overflowed".into(),
+        });
+        return ClaimStep::Retry;
+    };
+    match inner
+        .store
+        .claim_next_speaker_decision(&inner.config.owner, &stamp(claimed_at), &stamp(expires_at))
+        .await
+    {
+        Ok(Some(entry)) => {
+            let Some(token) = entry.claim.as_ref().map(|claim| claim.token.clone()) else {
+                let _ = inner.events.send(SpeakerDecisionQueueRunnerEvent::Error {
+                    message: "claimed speaker decision is missing its claim token".into(),
+                });
+                return ClaimStep::Retry;
+            };
+            *idle = false;
+            inner.executing.store(true, Ordering::SeqCst);
+            let _ = inner.events.send(SpeakerDecisionQueueRunnerEvent::Claimed {
+                decision_id: entry.id.clone(),
+                recording_id: entry.recording_id.clone(),
+                attempt: entry.attempts,
+            });
+            ClaimStep::Ready(Box::new(entry), token)
+        }
+        Ok(None) => ClaimStep::Empty,
+        Err(error) => {
+            let _ = inner.events.send(SpeakerDecisionQueueRunnerEvent::Error {
+                message: error.to_string(),
+            });
+            ClaimStep::Retry
+        }
+    }
+}
+
 async fn run_queue<E>(inner: Arc<RunnerInner<E>>)
 where
     E: EnrollmentTransactions
@@ -234,62 +361,26 @@ where
         if inner.stopped.load(Ordering::Acquire) {
             break;
         }
-        let now = Utc::now();
-        match inner
-            .store
-            .recover_claimed_speaker_decisions(&stamp(now))
-            .await
-        {
-            Ok(count) if count > 0 => {
-                idle = false;
-                let _ = inner
-                    .events
-                    .send(SpeakerDecisionQueueRunnerEvent::Recovered { count });
+        if inner.pause_depth.load(Ordering::Acquire) > 0 {
+            wait_until_resumed(&inner).await;
+            continue;
+        }
+        match claim_step(&inner, &mut idle).await {
+            ClaimStep::Stopped => break,
+            ClaimStep::Paused => {
+                wait_until_resumed(&inner).await;
+                continue;
             }
-            Ok(_) => {}
-            Err(error) => {
-                let _ = inner.events.send(SpeakerDecisionQueueRunnerEvent::Error {
-                    message: error.to_string(),
-                });
+            ClaimStep::Retry => {
                 wait_for_work(&inner, Some(Duration::from_secs(1))).await;
                 continue;
             }
-        }
-        if inner.stopped.load(Ordering::Acquire) {
-            break;
-        }
-        let claimed_at = Utc::now();
-        let Some(expires_at) = claimed_at.checked_add_signed(inner.claim_duration) else {
-            let _ = inner.events.send(SpeakerDecisionQueueRunnerEvent::Error {
-                message: "claim expiry timestamp overflowed".into(),
-            });
-            wait_for_work(&inner, Some(Duration::from_secs(1))).await;
-            continue;
-        };
-        match inner
-            .store
-            .claim_next_speaker_decision(
-                &inner.config.owner,
-                &stamp(claimed_at),
-                &stamp(expires_at),
-            )
-            .await
-        {
-            Ok(Some(entry)) => {
-                idle = false;
-                let Some(token) = entry.claim.as_ref().map(|claim| claim.token.clone()) else {
-                    let _ = inner.events.send(SpeakerDecisionQueueRunnerEvent::Error {
-                        message: "claimed speaker decision is missing its claim token".into(),
-                    });
-                    wait_for_work(&inner, Some(Duration::from_secs(1))).await;
-                    continue;
-                };
-                let _ = inner.events.send(SpeakerDecisionQueueRunnerEvent::Claimed {
-                    decision_id: entry.id.clone(),
-                    recording_id: entry.recording_id.clone(),
-                    attempt: entry.attempts,
-                });
-                match execute_with_renewal(&inner, &entry.id, &token).await {
+            ClaimStep::Empty => {}
+            ClaimStep::Ready(entry, token) => {
+                let entry = *entry;
+                let result = execute_with_renewal(&inner, &entry.id, &token).await;
+                inner.executing.store(false, Ordering::SeqCst);
+                match result {
                     Ok(outcome) => {
                         let _ = inner.events.send(SpeakerDecisionQueueRunnerEvent::Settled {
                             decision_id: entry.id,
@@ -325,14 +416,6 @@ where
                                 });
                     }
                 }
-                continue;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                let _ = inner.events.send(SpeakerDecisionQueueRunnerEvent::Error {
-                    message: error.to_string(),
-                });
-                wait_for_work(&inner, Some(Duration::from_secs(1))).await;
                 continue;
             }
         }
@@ -378,6 +461,18 @@ where
         }
     }
     let _ = inner.events.send(SpeakerDecisionQueueRunnerEvent::Stopped);
+}
+
+async fn wait_until_resumed<E>(inner: &RunnerInner<E>) {
+    loop {
+        if inner.stopped.load(Ordering::Acquire) || inner.pause_depth.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        tokio::select! {
+            _ = inner.resume.notified() => {}
+            _ = inner.stop_signal.notified() => return,
+        }
+    }
 }
 
 async fn execute_with_renewal<E>(

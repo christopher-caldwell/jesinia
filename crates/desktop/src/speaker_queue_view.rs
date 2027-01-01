@@ -269,17 +269,13 @@ impl Workbench {
                 *count -= 1;
             }
         }
-        if self.rematch.requested.contains(recording) {
+        if !self.rematch.requested.is_empty() {
             self.wake_deferred_rematch(cx);
         }
     }
 
     pub(super) fn queue_needs_deferred_rematch(&self, recording: &str) -> bool {
-        self.speaker_queue_enqueues
-            .get(recording)
-            .copied()
-            .unwrap_or(0)
-            > 0
+        !self.speaker_queue_enqueues.is_empty()
             || self.speaker_queue_view.needs_deferred_rematch(recording)
     }
 

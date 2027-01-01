@@ -5,7 +5,8 @@
 //! of the workbench's busy state and navigation does not stop it. The workbench
 //! drives individual choices and cancellation through this controller. Only the
 //! recording currently shown is watched, so old snapshots are evicted and idle
-//! queue events never reread every prior meeting.
+//! queue events never reread every prior meeting. Shared-model comparisons wait
+//! for the whole library queue to be idle and pause new claims during the pass.
 use super::*;
 use chrono::{SecondsFormat, Utc};
 use jesinia_application::LibraryQueries;
@@ -87,6 +88,18 @@ pub(super) enum QueueRefresh {
 pub(super) enum RetrySpeakerDecisionOutcome {
     Enqueued,
     Stale,
+}
+
+/// Holds the shared speaker queue from claiming new work during one
+/// comparison pass. Dropping it resumes the runner.
+pub(super) struct QueueClaimPause {
+    runner: Arc<SpeakerDecisionQueueRunner<SqliteStore>>,
+}
+
+impl Drop for QueueClaimPause {
+    fn drop(&mut self) {
+        self.runner.resume_claims();
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -447,24 +460,28 @@ impl SpeakerQueueController {
         self.queue.runner.subscribe()
     }
 
-    /// Whether every durable speaker decision for one recording is terminal,
-    /// across every decision kind. Used before a coalesced Re-identify starts.
-    pub(super) async fn recording_queue_settled(
+    /// Pause new claims from the shared queue only when every recording is
+    /// idle and no claimed execution is still returning. Returns None when
+    /// work is pending or running; the queue resumes immediately in that case.
+    /// A returned guard keeps the runner paused for the whole comparison pass.
+    pub(super) async fn pause_claims_for_rematch_if_idle(
         &self,
-        recording_id: &str,
-    ) -> Result<bool, DecisionQueueError> {
+    ) -> Result<Option<QueueClaimPause>, DecisionQueueError> {
         self.ensure_open()?;
-        let entries = self
-            .queue
-            .store
-            .speaker_decision_queue(recording_id)
-            .await?;
-        Ok(entries.iter().all(|entry| {
-            !matches!(
-                entry.status,
-                SpeakerDecisionQueueStatus::Queued | SpeakerDecisionQueueStatus::Claimed
-            )
-        }))
+        self.queue.runner.pause_claims().await;
+        let pause = QueueClaimPause {
+            runner: self.queue.runner.clone(),
+        };
+        if self.queue.runner.is_executing()
+            || self
+                .queue
+                .store
+                .speaker_decision_queue_has_pending()
+                .await?
+        {
+            return Ok(None);
+        }
+        Ok(Some(pause))
     }
 
     /// Build one exact individual assignment, or Unknown when `profile_id` is
