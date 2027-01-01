@@ -54,7 +54,20 @@ impl Workbench {
                 }
             }
         };
-        self.queue_speaker_decision(item, cx);
+        let navigation = self.navigation_generation;
+        let admitted_recording = recording.clone();
+        let admitted_segment = segment.clone();
+        self.queue_speaker_decision_with(item, cx, move |this, result, cx| {
+            if result.is_ok() {
+                this.advance_review_after_choice(
+                    &admitted_recording,
+                    &admitted_segment,
+                    navigation,
+                    true,
+                    cx,
+                );
+            }
+        });
     }
 
     /// Counts and examples follow any change to who is on a turn.
