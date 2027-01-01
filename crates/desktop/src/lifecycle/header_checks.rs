@@ -68,8 +68,18 @@ pub(super) fn actions_hold_still(visual: &mut VisualTestContext) {
             "{case} {trigger:?} {export:?}"
         );
 
+        let title = bounds(visual, "recording-title");
+        visual.simulate_mouse_move(title.center(), None, gpui::Modifiers::none());
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        visual.run_until_parked();
         click(visual, "recording-actions");
         assert_eq!(fixed(visual), closed, "{case} open");
+        assert!(
+            visual.debug_bounds("text-tooltip").is_none(),
+            "{case} title tooltip remained visible under Actions"
+        );
         let menu = bounds(visual, "recording-actions-menu");
         assert!(
             menu.left() >= px(0.) && menu.right() <= px(width),
@@ -105,6 +115,28 @@ pub(super) fn actions_hold_still(visual: &mut VisualTestContext) {
                     && rect.bottom() <= menu.bottom(),
                 "{case} {action} is outside the menu: {rect:?} in {menu:?}"
             );
+        }
+        let aligned = [
+            "show-recording-folder",
+            "copy-recording-path",
+            "restore-original",
+            "recording-audio-actions",
+            "refresh-transcript-options",
+            "review-restore-edits",
+            "review-retained-edits",
+            "delete-recording",
+        ]
+        .into_iter()
+        .filter(|action| shown(visual, action))
+        .map(|action| (action, bounds(visual, action).left()))
+        .collect::<Vec<_>>();
+        if let Some((first, leading)) = aligned.first().copied() {
+            for (action, actual) in aligned.iter().copied().skip(1) {
+                assert_eq!(
+                    actual, leading,
+                    "{case} {action} is not aligned with {first}"
+                );
+            }
         }
 
         // Escape closes the menu and returns focus to the trigger, so the

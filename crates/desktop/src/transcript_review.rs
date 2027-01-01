@@ -544,7 +544,9 @@ impl Workbench {
             ),
             Decision::Restore => (
                 "restore-original",
-                quiet("restore-original", action.label()),
+                quiet("restore-original", action.label())
+                    .w_full()
+                    .justify_start(),
                 2,
             ),
         };
@@ -564,7 +566,12 @@ impl Workbench {
                         cx.notify();
                     }
                 }));
-        gated(id, button, blocker)
+        let control = gated(id, button, blocker);
+        if action == Decision::Restore {
+            control.w_full()
+        } else {
+            control
+        }
     }
 
     /// Escape closes the actions menu and returns to its trigger.

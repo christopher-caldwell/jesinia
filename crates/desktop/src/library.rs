@@ -1403,7 +1403,9 @@ impl Workbench {
                             .text_size(px(if short { 16. } else { 23. }))
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .tooltip(text_tooltip(title.clone()))
+                            .when(!self.transcript_review.actions_open, |title_view| {
+                                title_view.tooltip(text_tooltip(title.clone()))
+                            })
                             .child(title),
                     )
                     .child(
