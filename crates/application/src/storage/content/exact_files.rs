@@ -439,7 +439,33 @@ impl ExactOwnedFileReviewService {
         &self,
         expected: &ContentReviewStamp,
         library: &OwnedAudioScope,
+        observer: Option<&mut dyn ExactAliasObserver>,
+    ) -> Result<HeldExactFileReview, InspectExactFilesError> {
+        self.inspect_guarded_mode(expected, library, observer, None)
+            .await
+    }
+
+    /// Stable original audio and references for a deletion review while
+    /// planned processing runs may still own changing scratch files. Those
+    /// runs are counted for coverage but their scratch names are deferred to
+    /// the final guarded review after they stop.
+    pub(super) async fn inspect_deletion_stable(
+        &self,
+        expected: &ContentReviewStamp,
+        library: &OwnedAudioScope,
+        observer: Option<&mut dyn ExactAliasObserver>,
+        planned_runs: &BTreeSet<String>,
+    ) -> Result<HeldExactFileReview, InspectExactFilesError> {
+        self.inspect_guarded_mode(expected, library, observer, Some(planned_runs))
+            .await
+    }
+
+    async fn inspect_guarded_mode(
+        &self,
+        expected: &ContentReviewStamp,
+        library: &OwnedAudioScope,
         mut observer: Option<&mut dyn ExactAliasObserver>,
+        planned_runs: Option<&BTreeSet<String>>,
     ) -> Result<HeldExactFileReview, InspectExactFilesError> {
         use InspectExactFilesError::*;
         if !self.queries.matches_audio_removal_library(library).await? {
@@ -451,7 +477,7 @@ impl ExactOwnedFileReviewService {
             .exact_file_inputs(expected)
             .await?
             .ok_or(Stale)?;
-        if snapshot.active_processing() {
+        if planned_runs.is_none() && snapshot.active_processing() {
             return Err(ActiveProcessing);
         }
         let input = snapshot.capture();
@@ -460,19 +486,22 @@ impl ExactOwnedFileReviewService {
         let mut reference_pass = None;
         let mut first = PassEvidence::new(scope, expected, library)?;
         let mut second = PassEvidence::new(scope, expected, library)?;
+        let stable_active = planned_runs.is_some();
         for (pass, observed) in [
             (ExactFilePass::VerifyContent, &mut first),
             (ExactFilePass::RecheckNames, &mut second),
         ] {
             if pass == ExactFilePass::RecheckNames {
-                if snapshot.finish().await?.is_none() {
-                    return Err(Stale);
+                if !stable_active {
+                    if snapshot.finish().await?.is_none() {
+                        return Err(Stale);
+                    }
+                    snapshot = self
+                        .queries
+                        .exact_file_inputs(expected)
+                        .await?
+                        .ok_or(Stale)?;
                 }
-                snapshot = self
-                    .queries
-                    .exact_file_inputs(expected)
-                    .await?
-                    .ok_or(Stale)?;
                 let references = targets
                     .scan(snapshot.as_mut(), access.as_ref(), expected.recording_id())
                     .await?;
@@ -526,6 +555,15 @@ impl ExactOwnedFileReviewService {
             loop {
                 let page = snapshot.processing(after.as_deref()).await?;
                 for run in page.items {
+                    if planned_runs.is_some_and(|planned| planned.contains(&run.run.id)) {
+                        if pass == ExactFilePass::VerifyContent {
+                            observed.skipped_processing();
+                        }
+                        continue;
+                    }
+                    if run.run.active {
+                        return Err(ActiveProcessing);
+                    }
                     observed.frame_id(&run.run.id);
                     let work = access.processing(run, pass).await.map_err(|_| Files)?;
                     visit_names(
@@ -582,7 +620,10 @@ impl ExactOwnedFileReviewService {
                 );
             }
         }
-        let freshness = snapshot.finish().await?.ok_or(Stale)?;
+        let freshness = snapshot.finish().await?;
+        if !stable_active && freshness.is_none() {
+            return Err(Stale);
+        }
         if first.names.finalize() != second.names.finalize()
             || !access.verify_scope_held().await.map_err(|_| Files)?
             || !self.queries.matches_audio_removal_library(library).await?
@@ -681,6 +722,10 @@ impl PassEvidence {
     fn frame_id(&mut self, id: &str) {
         frame(&mut self.names, id.as_bytes());
         frame(&mut self.content, id.as_bytes());
+    }
+
+    fn skipped_processing(&mut self) {
+        self.report.processing.runs += 1;
     }
 
     fn processing(&mut self, observed: ExactProcessingObservation) {

@@ -3,9 +3,15 @@ use jesinia_application::{
     LibraryQueries,
     jobs::{ProcessingLease, ProcessingOwnership, ProcessingQueries},
     processing::RunWrites,
+    recording_work::{
+        RecordingWorkAccess, RecordingWorkError, RecordingWorkLease, RecordingWorkOwnership,
+    },
     storage::content::{
-        ContentRetentionQueries, ContentRetentionWrites, inventory::InventoryDependency,
-        removal::OwnedAudioScopeInspection, removal_review::*,
+        ContentRetentionQueries, ContentRetentionWrites,
+        exact_files::*,
+        inventory::InventoryDependency,
+        removal::{AudioRemovalJournal, OwnedAudioScopeInspection},
+        removal_review::*,
     },
     transcripts::{
         TranscriptCandidateError, TranscriptCandidateQueries, TranscriptCandidateWrites,
@@ -16,15 +22,26 @@ use jesinia_infrastructure::{
     jobs::FileProcessingOwnership,
     storage::{LocalExactOwnedFileInspection, LocalStorageInspection},
 };
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 async fn deletion_service(library: &Library) -> RecordingDeletionService<SqliteStore> {
-    let read = Arc::new(SqliteStore::new(
-        open_read_only(&library.database).await.unwrap(),
-    ));
     let inspection = Arc::new(LocalExactOwnedFileInspection {
         root: library.root.clone(),
         database: library.database.clone(),
     });
+    deletion_service_with_inspection(library, inspection).await
+}
+
+async fn deletion_service_with_inspection<I>(
+    library: &Library,
+    inspection: Arc<I>,
+) -> RecordingDeletionService<SqliteStore>
+where
+    I: ExactOwnedFileInspection + ContentRemovalReviewOwnership + 'static,
+{
+    let read = Arc::new(SqliteStore::new(
+        open_read_only(&library.database).await.unwrap(),
+    ));
     let removal = ContentRemovalReviewService::new(
         library.store.clone(),
         ContentRemovalReviewPlanner::new(read, inspection.clone()),
@@ -33,6 +50,125 @@ async fn deletion_service(library: &Library) -> RecordingDeletionService<SqliteS
     let processing: Arc<dyn ProcessingOwnership> =
         Arc::new(FileProcessingOwnership::for_database(&library.database).unwrap());
     RecordingDeletionService::new(removal, processing)
+}
+
+struct HandoffReplacement {
+    inner: LocalExactOwnedFileInspection,
+    path: PathBuf,
+    replacement: Vec<u8>,
+    replace_on_acquire: AtomicUsize,
+    acquires: AtomicUsize,
+}
+
+struct HandoffReplacementAccess {
+    inner: Box<dyn ExactOwnedFileAccess>,
+    path: PathBuf,
+    replacement: Vec<u8>,
+    replace: bool,
+    replaced: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl RecordingWorkOwnership for HandoffReplacement {
+    async fn try_acquire(
+        &self,
+        recording_id: &str,
+        access: RecordingWorkAccess,
+    ) -> Result<Option<Box<dyn RecordingWorkLease>>, RecordingWorkError> {
+        self.inner.try_acquire(recording_id, access).await
+    }
+}
+
+#[async_trait::async_trait]
+impl ContentRemovalReviewOwnership for HandoffReplacement {
+    async fn current_library(
+        &self,
+        library: &jesinia_application::storage::content::removal::OwnedAudioScope,
+    ) -> Result<bool, ExactFileGuardError> {
+        self.inner.current_library(library).await
+    }
+
+    async fn provision_storage_marker(
+        &self,
+        library: &jesinia_application::storage::content::removal::OwnedAudioScope,
+    ) -> Result<(), ExactFileGuardError> {
+        self.inner.provision_storage_marker(library).await
+    }
+}
+
+#[async_trait::async_trait]
+impl ExactOwnedFileInspection for HandoffReplacement {
+    async fn acquire(
+        &self,
+        expected: &jesinia_application::storage::content::removal::OwnedAudioScope,
+    ) -> Result<Box<dyn ExactOwnedFileAccess>, ExactFileGuardError> {
+        let count = self.acquires.fetch_add(1, Ordering::SeqCst) + 1;
+        let inner = self.inner.acquire(expected).await?;
+        Ok(Box::new(HandoffReplacementAccess {
+            inner,
+            path: self.path.clone(),
+            replacement: self.replacement.clone(),
+            replace: count == self.replace_on_acquire.load(Ordering::SeqCst),
+            replaced: AtomicBool::new(false),
+        }))
+    }
+}
+
+#[async_trait::async_trait]
+impl ExactOwnedFileAccess for HandoffReplacementAccess {
+    async fn capture(
+        &self,
+        input: Arc<ExactCaptureInput>,
+        scope: ContentInventoryScope,
+        pass: ExactFilePass,
+    ) -> Result<ExactCaptureObservation, CapabilityError> {
+        let observed = self.inner.capture(input, scope, pass).await?;
+        if self.replace
+            && pass == ExactFilePass::VerifyContent
+            && !self.replaced.swap(true, Ordering::SeqCst)
+        {
+            fs::remove_file(&self.path).map_err(CapabilityError::new)?;
+            fs::write(&self.path, &self.replacement).map_err(CapabilityError::new)?;
+        }
+        Ok(observed)
+    }
+
+    async fn journal(
+        &self,
+        journal: AudioRemovalJournal,
+        input: Arc<ExactCaptureInput>,
+        pass: ExactFilePass,
+    ) -> Result<Vec<ExactRecoveryObservation>, CapabilityError> {
+        self.inner.journal(journal, input, pass).await
+    }
+
+    async fn processing(
+        &self,
+        input: ExactProcessingInput,
+        pass: ExactFilePass,
+    ) -> Result<ExactProcessingObservation, CapabilityError> {
+        self.inner.processing(input, pass).await
+    }
+
+    async fn scratch(
+        &self,
+        input: ExactScratchInput,
+        pass: ExactFilePass,
+    ) -> Result<ExactScratchObservation, CapabilityError> {
+        self.inner.scratch(input, pass).await
+    }
+
+    async fn verify_scope_held(&self) -> Result<bool, CapabilityError> {
+        self.inner.verify_scope_held().await
+    }
+
+    async fn reference_names(
+        &self,
+        kind: ExactReferenceKind,
+        references: &[ExactSavedReference],
+    ) -> Result<Vec<Option<ExactReferenceName>>, CapabilityError> {
+        self.inner.reference_names(kind, references).await
+    }
 }
 
 async fn review_input(library: &Library, recording: &str) -> ReviewRecordingDeletionInput {
@@ -367,11 +503,236 @@ async fn stale_confirmation_keeps_recording_preview_and_audio() {
 }
 
 #[tokio::test]
+async fn same_path_replacement_between_review_and_confirm_keeps_replacement_and_preview() {
+    let library = Library::new().await;
+    let seed = library.seed(A, None, &TEXT).await;
+    captured_sidecars(&library, &seed, A);
+    gate(&library).await;
+    let preview = pending_preview(&library, &seed).await;
+    let service = deletion_service(&library).await;
+    let review = ready(
+        service
+            .review(review_input(&library, &seed.id).await)
+            .await
+            .unwrap(),
+    );
+    let replacement = b"synthetic replacement audio at the same path";
+    fs::remove_file(&seed.path).unwrap();
+    fs::write(&seed.path, replacement).unwrap();
+    assert!(matches!(
+        service.confirm(&review, NOW + 1).await,
+        Err(RecordingDeletionError::StaleConfirmation)
+    ));
+    assert_eq!(fs::read(&seed.path).unwrap(), replacement);
+    assert!(library.store.detail(&seed.id).await.unwrap().is_some());
+    assert_eq!(
+        library
+            .store
+            .transcript_candidate(&seed.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        preview.id
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM transcript_deletions")
+            .fetch_one(&library.pool)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn stale_change_at_final_handoff_is_not_authorized() {
+    let library = Library::new().await;
+    let seed = library.seed(A, None, &TEXT).await;
+    captured_sidecars(&library, &seed, A);
+    gate(&library).await;
+    pending_preview(&library, &seed).await;
+    let service = deletion_service(&library).await;
+    let review = ready(
+        service
+            .review(review_input(&library, &seed.id).await)
+            .await
+            .unwrap(),
+    );
+    sqlx::query(
+        "CREATE TRIGGER fixture_change_at_handoff
+         AFTER DELETE ON transcript_candidates
+         BEGIN
+             UPDATE recordings SET title_override='changed at final handoff'
+             WHERE id=OLD.recording_id;
+         END",
+    )
+    .execute(&library.pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        service.confirm(&review, NOW + 1).await,
+        Err(RecordingDeletionError::StaleConfirmation)
+    ));
+    let detail = library.store.detail(&seed.id).await.unwrap().unwrap();
+    assert_eq!(
+        detail.recording.title_override.as_deref(),
+        Some("changed at final handoff")
+    );
+    assert!(seed.path.is_file());
+    for table in [
+        "content_removal_reviews",
+        "content_removal_intents",
+        "transcript_deletions",
+    ] {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) FROM {table}"))
+                .fetch_one(&library.pool)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn same_path_replacement_at_final_handoff_is_not_authorized() {
+    let library = Library::new().await;
+    let seed = library.seed(A, None, &TEXT).await;
+    captured_sidecars(&library, &seed, A);
+    gate(&library).await;
+    pending_preview(&library, &seed).await;
+    let replacement = b"synthetic final-handoff replacement audio".to_vec();
+    let inspection = Arc::new(HandoffReplacement {
+        inner: LocalExactOwnedFileInspection {
+            root: library.root.clone(),
+            database: library.database.clone(),
+        },
+        path: seed.path.clone(),
+        replacement: replacement.clone(),
+        replace_on_acquire: AtomicUsize::new(0),
+        acquires: AtomicUsize::new(0),
+    });
+    let service = deletion_service_with_inspection(&library, inspection.clone()).await;
+    let review = ready(
+        service
+            .review(review_input(&library, &seed.id).await)
+            .await
+            .unwrap(),
+    );
+    inspection.replace_on_acquire.store(
+        inspection.acquires.load(Ordering::SeqCst) + 3,
+        Ordering::SeqCst,
+    );
+    assert!(matches!(
+        service.confirm(&review, NOW + 1).await,
+        Err(RecordingDeletionError::StaleConfirmation)
+    ));
+    assert_eq!(fs::read(&seed.path).unwrap(), replacement);
+    assert!(library.store.detail(&seed.id).await.unwrap().is_some());
+    for table in [
+        "content_removal_reviews",
+        "content_removal_intents",
+        "transcript_deletions",
+    ] {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) FROM {table}"))
+                .fetch_one(&library.pool)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn new_processing_and_preview_at_handoff_are_not_silently_included() {
+    let library = Library::new().await;
+    let seed = library.seed(A, None, &TEXT).await;
+    captured_sidecars(&library, &seed, A);
+    gate(&library).await;
+    pending_preview(&library, &seed).await;
+    let service = deletion_service(&library).await;
+    let review = ready(
+        service
+            .review(review_input(&library, &seed.id).await)
+            .await
+            .unwrap(),
+    );
+    let new_run = uuid::Uuid::new_v4().to_string();
+    let trigger = format!(
+        "CREATE TRIGGER fixture_new_work_at_handoff
+         AFTER DELETE ON transcript_candidates
+         BEGIN
+             INSERT INTO transcript_candidates
+                 (recording_id, id, base_revision, model, model_revision, whole_recording)
+             VALUES
+                 (OLD.recording_id, 'new-handoff-preview', OLD.base_revision,
+                  'fixture', '2', OLD.whole_recording);
+             INSERT INTO transcript_candidate_sources
+                 (recording_id, candidate_id, track_id, usable_full_source)
+             VALUES
+                 (OLD.recording_id, 'new-handoff-preview', '{}', 0);
+             INSERT INTO runs(id, recording_id, kind, status, data)
+             VALUES
+                 ('{}', OLD.recording_id, 'transcription', 'running',
+                  json_object(
+                      'id', '{}',
+                      'recording_id', OLD.recording_id,
+                      'kind', 'transcription',
+                      'model', 'fixture',
+                      'model_revision', '1',
+                      'started_at', '2026-01-01T00:00:00Z',
+                      'completed_at', NULL,
+                      'status', 'running',
+                      'result', json('{{}}'),
+                      'error', NULL,
+                      'configuration', json('{{}}')));
+         END",
+        seed.track, new_run, new_run
+    );
+    sqlx::query(&trigger).execute(&library.pool).await.unwrap();
+    assert!(matches!(
+        service.confirm(&review, NOW + 1).await,
+        Ok(RecordingDeletionOutcome::Blocked { .. })
+    ));
+    assert!(library.store.detail(&seed.id).await.unwrap().is_some());
+    assert!(seed.path.is_file());
+    assert_eq!(
+        library
+            .store
+            .transcript_candidate(&seed.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        "new-handoff-preview"
+    );
+    assert_eq!(
+        library.store.run(&new_run).await.unwrap().unwrap().status,
+        "running"
+    );
+    for table in [
+        "content_removal_reviews",
+        "content_removal_intents",
+        "transcript_deletions",
+    ] {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) FROM {table}"))
+                .fetch_one(&library.pool)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+}
+
+#[tokio::test]
 async fn protected_and_linked_recording_remains_blocked() {
     let library = Library::new().await;
     let seed = library.seed(A, None, &TEXT).await;
     captured_sidecars(&library, &seed, A);
     gate(&library).await;
+    let preview = pending_preview(&library, &seed).await;
     library.profile().await;
     library.enroll(&seed).await;
     library
@@ -407,6 +768,16 @@ async fn protected_and_linked_recording_remains_blocked() {
     );
     assert!(library.store.detail(&seed.id).await.unwrap().is_some());
     assert!(seed.path.is_file());
+    assert_eq!(
+        library
+            .store
+            .transcript_candidate(&seed.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        preview.id
+    );
     assert!(
         library
             .store

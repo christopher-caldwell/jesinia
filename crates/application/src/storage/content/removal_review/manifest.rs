@@ -15,6 +15,7 @@ pub struct ContentReviewManifest {
     /// The payload's combined file digest, split. Never persisted.
     target: [u8; 32],
     references: Arc<ReferenceEvidence>,
+    stable_names: BTreeMap<String, ManifestName>,
 }
 
 impl ContentReviewManifest {
@@ -44,6 +45,69 @@ impl ContentReviewManifest {
             references: self.references.clone(),
         }
     }
+
+    pub(super) fn stable_names(&self) -> &BTreeMap<String, ManifestName> {
+        &self.stable_names
+    }
+
+    pub(super) fn references(&self) -> Arc<ReferenceEvidence> {
+        self.references.clone()
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ConfirmedFileBinding {
+    names: BTreeMap<String, ManifestName>,
+    references: Arc<ReferenceEvidence>,
+}
+
+impl ConfirmedFileBinding {
+    pub(super) fn new(
+        names: BTreeMap<String, ManifestName>,
+        references: Arc<ReferenceEvidence>,
+    ) -> Self {
+        Self { names, references }
+    }
+
+    pub(super) fn matches(
+        &self,
+        manifest: &ContentReviewManifest,
+        planned_run_ids: &BTreeSet<String>,
+    ) -> bool {
+        self.matches_parts(
+            manifest.stable_names(),
+            &manifest.references(),
+            planned_run_ids,
+        )
+    }
+
+    pub(super) fn matches_binding(
+        &self,
+        other: &ConfirmedFileBinding,
+        planned_run_ids: &BTreeSet<String>,
+    ) -> bool {
+        self.matches_parts(&other.names, &other.references, planned_run_ids)
+    }
+
+    fn matches_parts(
+        &self,
+        names: &BTreeMap<String, ManifestName>,
+        references: &Arc<ReferenceEvidence>,
+        planned_run_ids: &BTreeSet<String>,
+    ) -> bool {
+        let stable_names: BTreeMap<_, _> = names
+            .iter()
+            .filter(|(path, _)| !is_planned_scratch(path, planned_run_ids))
+            .map(|(path, name)| (path.clone(), name.clone()))
+            .collect();
+        stable_names == self.names && references.as_ref() == self.references.as_ref()
+    }
+}
+
+fn is_planned_scratch(path: &str, planned_run_ids: &BTreeSet<String>) -> bool {
+    planned_run_ids
+        .iter()
+        .any(|id| path.starts_with(&format!("models/work/{id}/")))
 }
 
 /// What a saved review proved, held only for the life of a bulk approval.
@@ -64,14 +128,14 @@ struct ManifestPayload<'a> {
     names: BTreeMap<String, ManifestName>,
 }
 
-#[derive(Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub(super) struct ManifestName {
     pub(super) evidence: ManifestNameEvidence,
     pub(super) preserved: bool,
     pub(super) claims: BTreeSet<ManifestClaim>,
 }
 
-#[derive(PartialEq, Eq, Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(super) enum ManifestNameEvidence {
     Verified {
@@ -90,7 +154,7 @@ pub(super) enum ManifestNameEvidence {
     },
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize)]
 pub(super) struct ManifestClaim {
     pub(super) role: ExactAliasRole,
     pub(super) ledger_id: Option<String>,
@@ -119,6 +183,10 @@ impl ManifestNames {
 
     pub(super) fn blocker(&self) -> Option<ContentRemovalReviewBlocker> {
         self.blocker
+    }
+
+    pub(super) fn names_snapshot(&self) -> BTreeMap<String, ManifestName> {
+        self.names.clone()
     }
 
     pub(super) fn bind(
@@ -154,6 +222,7 @@ impl ManifestNames {
                 ManifestNameEvidence::Absent { .. } => summary.anchored_absences += 1,
             }
         }
+        let stable_names = self.names.clone();
         let payload = serde_json::to_vec(&ManifestPayload {
             format: "parakeet:content-removal-review:v1",
             stamp: &stamp,
@@ -171,6 +240,7 @@ impl ManifestNames {
                 digest,
                 target: *binding.target(),
                 references: binding.references(),
+                stable_names,
             },
             summary,
         ))

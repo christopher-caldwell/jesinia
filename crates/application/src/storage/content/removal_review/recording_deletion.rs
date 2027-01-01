@@ -1,13 +1,21 @@
 //! One confirmed whole-recording deletion, including its related processing
 //! and pending transcript preview. Execution still uses the exact review,
 //! authorization, prepared fence and native file erasure beneath it.
-use super::*;
+use super::{
+    manifest::ConfirmedFileBinding,
+    persistence::{TraceSink, match_request, validate_selection, validate_time},
+    *,
+};
 use crate::{
     LibraryQueries,
     jobs::{OWNERSHIP_PROTOCOL, ProcessingOwnership, ProcessingQueries, RecoveryWrites},
     processing_control::{CONTROL_PROTOCOL, RunControlWrites},
-    storage::content::inventory::{
-        ContentInventoryDepth, ContentInventoryQueries, InventoryDependency,
+    storage::content::{
+        evidence::ContentFactsRevision,
+        inventory::{
+            ContentInventoryDepth, ContentInventoryQueries, ContentInventorySnapshot,
+            InventoryDependency,
+        },
     },
     transcripts::{
         CandidateDecision, CandidateState, DecideCandidateError, DecideCandidateInput,
@@ -41,18 +49,14 @@ impl From<&TranscriptCandidate> for PreviewFingerprint {
 #[derive(Serialize)]
 struct StableTarget<'a> {
     detail: &'a crate::RecordingDetail,
-    protected: bool,
-    linked_enrollment: bool,
-    unresolved_enrollment: bool,
+    inventory: &'a ContentInventorySnapshot,
 }
 
 struct DeletionObservation {
     detail: crate::RecordingDetail,
     running: Vec<ProcessingRun>,
     preview: Option<TranscriptCandidate>,
-    protected: bool,
-    linked_enrollment: bool,
-    unresolved_enrollment: bool,
+    inventory: ContentInventorySnapshot,
 }
 
 pub struct ReviewRecordingDeletionInput {
@@ -77,6 +81,8 @@ pub struct RecordingDeletionReview {
     planned_preview: Option<PreviewFingerprint>,
     #[serde(skip)]
     target_signature: [u8; 32],
+    #[serde(skip)]
+    confirmed_files: ConfirmedFileBinding,
 }
 
 pub enum RecordingDeletionReviewOutcome {
@@ -136,7 +142,10 @@ enum StopWait {
 }
 
 enum DeletionPreflight {
-    Ready(Box<ContentRemovalReviewReport>),
+    Ready {
+        report: Box<ContentRemovalReviewReport>,
+        files: Option<ConfirmedFileBinding>,
+    },
     Blocked(Box<ContentRemovalReviewReport>),
 }
 
@@ -180,11 +189,22 @@ where
         if self.removal.cannot_delete(&input.recording_id).await? {
             return Err(RecordingDeletionError::Unsupported);
         }
-        let report = match self
-            .preflight(&input.recording_id, &input.library, true, true)
+        let planned_run_ids: BTreeSet<String> =
+            observed.running.iter().map(|run| run.id.clone()).collect();
+        let (report, confirmed_files) = match self
+            .preflight(
+                &input.recording_id,
+                &input.library,
+                true,
+                true,
+                &planned_run_ids,
+            )
             .await?
         {
-            DeletionPreflight::Ready(report) => report,
+            DeletionPreflight::Ready { report, files } => (
+                report,
+                files.ok_or(RecordingDeletionError::StaleConfirmation)?,
+            ),
             DeletionPreflight::Blocked(report) => {
                 return Ok(RecordingDeletionReviewOutcome::Blocked { report });
             }
@@ -201,10 +221,9 @@ where
             }
             return Ok(RecordingDeletionReviewOutcome::Blocked { report });
         }
-        let planned_run_ids: BTreeSet<String> =
-            observed.running.iter().map(|run| run.id.clone()).collect();
         let planned_preview = observed.preview.as_ref().map(PreviewFingerprint::from);
-        let target_signature = self.signature(&observed, &planned_run_ids)?;
+        let target_signature =
+            self.signature(&observed, &planned_run_ids, planned_preview.is_some());
         let selection = ContentRemovalReviewSelection {
             key: ContentRemovalReviewKey {
                 id: Uuid::new_v4(),
@@ -225,6 +244,7 @@ where
                 planned_run_ids,
                 planned_preview,
                 target_signature,
+                confirmed_files,
             },
         ))
     }
@@ -283,12 +303,24 @@ where
                 &reviewed.recording_id,
                 &reviewed.selection.library,
                 false,
-                false,
+                true,
+                &reviewed.planned_run_ids,
             )
             .await?
         {
-            DeletionPreflight::Ready(_) => {}
+            DeletionPreflight::Ready { files, .. } => {
+                let files = files.ok_or(RecordingDeletionError::StaleConfirmation)?;
+                if !reviewed
+                    .confirmed_files
+                    .matches_binding(&files, &reviewed.planned_run_ids)
+                {
+                    return Err(RecordingDeletionError::StaleConfirmation);
+                }
+            }
             DeletionPreflight::Blocked(report) => {
+                if confirmation_is_stale(&report) {
+                    return Err(RecordingDeletionError::StaleConfirmation);
+                }
                 return Ok(RecordingDeletionOutcome::Blocked { report });
             }
         }
@@ -313,31 +345,37 @@ where
         }
 
         // Recheck files and all other blockers only after active work is idle.
+        // Planned run scratch may now be present, but stable original files and
+        // references must still match the reviewed binding.
         match self
             .preflight(
                 &reviewed.recording_id,
                 &reviewed.selection.library,
                 true,
                 true,
+                &BTreeSet::new(),
             )
             .await?
         {
-            DeletionPreflight::Ready(_) => {}
+            DeletionPreflight::Ready { files, .. } => {
+                let files = files.ok_or(RecordingDeletionError::StaleConfirmation)?;
+                if !reviewed
+                    .confirmed_files
+                    .matches_binding(&files, &reviewed.planned_run_ids)
+                {
+                    return Err(RecordingDeletionError::StaleConfirmation);
+                }
+            }
             DeletionPreflight::Blocked(report) => {
+                if confirmation_is_stale(&report) {
+                    return Err(RecordingDeletionError::StaleConfirmation);
+                }
                 return Ok(RecordingDeletionOutcome::Blocked { report });
             }
         }
         self.discard_preview(reviewed).await?;
 
-        let receipt = match self
-            .removal
-            .save(SaveContentRemovalReviewInput {
-                selection: reviewed.selection.clone(),
-                markers: ReviewMarkerProvision::ProvisionStorageMarker,
-                at_ms,
-            })
-            .await?
-        {
+        let receipt = match self.save_confirmed(reviewed, at_ms).await? {
             SaveContentRemovalReviewOutcome::Saved(receipt) => receipt,
             SaveContentRemovalReviewOutcome::Blocked(report) => {
                 return Ok(RecordingDeletionOutcome::Blocked { report });
@@ -358,6 +396,7 @@ where
         library: &OwnedAudioScope,
         provision_marker: bool,
         inspect_files: bool,
+        planned_runs: &BTreeSet<String>,
     ) -> Result<DeletionPreflight, RecordingDeletionError> {
         let planning = ReviewContentRemovalInput {
             recording_id: recording_id.to_owned(),
@@ -367,7 +406,7 @@ where
         let mut outcome = self
             .removal
             .planner
-            .inspect_deletion_preflight(planning.clone(), inspect_files)
+            .inspect_deletion_preflight(planning.clone(), inspect_files, planned_runs)
             .await?;
         if provision_marker
             && matches!(
@@ -384,13 +423,17 @@ where
             outcome = self
                 .removal
                 .planner
-                .inspect_deletion_preflight(planning, inspect_files)
+                .inspect_deletion_preflight(planning, inspect_files, planned_runs)
                 .await?;
         }
         Ok(match outcome {
-            ContentRemovalReviewOutcome::Reviewed { report, .. } => {
-                DeletionPreflight::Ready(Box::new(report))
-            }
+            ContentRemovalReviewOutcome::Reviewed {
+                report,
+                continuation,
+            } => DeletionPreflight::Ready {
+                report: Box::new(report),
+                files: continuation,
+            },
             ContentRemovalReviewOutcome::Blocked(report) => {
                 DeletionPreflight::Blocked(Box::new(report))
             }
@@ -401,49 +444,18 @@ where
         &self,
         recording_id: &str,
     ) -> Result<DeletionObservation, RecordingDeletionError> {
-        let detail = LibraryQueries::detail(&*self.removal.store, recording_id)
+        observe_store(&*self.removal.store, recording_id)
             .await?
-            .ok_or(RecordingDeletionError::NotFound)?;
-        let running = ProcessingQueries::pending_runs(&*self.removal.store)
-            .await?
-            .into_iter()
-            .filter(|run| run.recording_id == recording_id)
-            .collect();
-        let preview =
-            TranscriptCandidateQueries::transcript_candidate(&*self.removal.store, recording_id)
-                .await?;
-        let inventory = ContentInventoryQueries::recording_content_inventory(
-            &*self.removal.store,
-            recording_id,
-            ContentInventoryDepth::Quick,
-        )
-        .await?
-        .ok_or(RecordingDeletionError::NotFound)?;
-        Ok(DeletionObservation {
-            detail,
-            running,
-            preview,
-            protected: inventory.protected,
-            linked_enrollment: inventory.linked_enrollment,
-            unresolved_enrollment: inventory.unresolved_enrollment,
-        })
+            .ok_or(RecordingDeletionError::NotFound)
     }
 
     fn signature(
         &self,
         observed: &DeletionObservation,
         planned_run_ids: &BTreeSet<String>,
-    ) -> Result<[u8; 32], RecordingDeletionError> {
-        let mut detail = observed.detail.clone();
-        detail.runs.retain(|run| !planned_run_ids.contains(&run.id));
-        let bytes = serde_json::to_vec(&StableTarget {
-            detail: &detail,
-            protected: observed.protected,
-            linked_enrollment: observed.linked_enrollment,
-            unresolved_enrollment: observed.unresolved_enrollment,
-        })
-        .map_err(PersistenceError::new)?;
-        Ok(Sha256::digest(bytes).into())
+        preview_planned: bool,
+    ) -> [u8; 32] {
+        stable_signature(observed, planned_run_ids, preview_planned)
     }
 
     async fn validate_confirmation(
@@ -472,7 +484,12 @@ where
         {
             return Err(RecordingDeletionError::StaleConfirmation);
         }
-        if self.signature(&observed, &reviewed.planned_run_ids)? != reviewed.target_signature {
+        if self.signature(
+            &observed,
+            &reviewed.planned_run_ids,
+            reviewed.planned_preview.is_some(),
+        ) != reviewed.target_signature
+        {
             return Err(RecordingDeletionError::StaleConfirmation);
         }
         Ok(observed)
@@ -562,7 +579,7 @@ where
         .ok_or(RecordingDeletionError::StaleConfirmation)?;
         match TranscriptDecisionWrites::decide_candidate(
             &*self.removal.store,
-            DecideCandidateInput {
+            &DecideCandidateInput {
                 recording_id: reviewed.recording_id.clone(),
                 candidate_id: planned.id.clone(),
                 expected_revision: selection.revision,
@@ -580,6 +597,106 @@ where
                 | DecideCandidateError::Ineligible(_),
             ) => Err(RecordingDeletionError::StaleConfirmation),
             Err(DecideCandidateError::Persistence(error)) => Err(error.into()),
+        }
+    }
+
+    async fn save_confirmed(
+        &self,
+        reviewed: &RecordingDeletionReview,
+        at_ms: i64,
+    ) -> Result<SaveContentRemovalReviewOutcome, RecordingDeletionError> {
+        let input = SaveContentRemovalReviewInput {
+            selection: reviewed.selection.clone(),
+            markers: ReviewMarkerProvision::ProvisionStorageMarker,
+            at_ms,
+        };
+        validate_selection(&input.selection)?;
+        validate_time(at_ms)?;
+        self.removal
+            .verify_library(&input.selection.library)
+            .await?;
+        if let Some(saved) = self
+            .removal
+            .store
+            .saved_content_removal_review(input.selection.key.id)
+            .await?
+        {
+            return Ok(SaveContentRemovalReviewOutcome::Saved(match_request(
+                saved,
+                &input.selection,
+            )?));
+        }
+        let planning = ReviewContentRemovalInput {
+            recording_id: input.selection.key.recording_id.clone(),
+            scope: ContentInventoryScope::WholeRecording,
+            library: input.selection.library.clone(),
+        };
+        let selection = input.selection.clone();
+        let confirmed = reviewed.confirmed_files.clone();
+        let expected_signature = reviewed.target_signature;
+        let preview_planned = reviewed.planned_preview.is_some();
+        let planned = reviewed.planned_run_ids.clone();
+        let store = self.removal.store.clone();
+        let worker = ContentRemovalReviewService::new(
+            store.clone(),
+            self.removal.planner.clone(),
+            self.removal.ownership.clone(),
+        );
+        let trace_worker = TraceSink::default();
+        let outcome = self
+            .removal
+            .planner
+            .with_review(planning, move |held| {
+                Box::pin(async move {
+                    if !confirmed.matches(held.manifest(), &planned) {
+                        return Err(ContentRemovalReviewPersistenceError::StaleEvidence);
+                    }
+                    let Some(observed) = observe_store(&*store, &selection.key.recording_id)
+                        .await
+                        .map_err(ContentRemovalReviewPersistenceError::Persistence)?
+                    else {
+                        return Err(ContentRemovalReviewPersistenceError::StaleEvidence);
+                    };
+                    if !observed.running.is_empty()
+                        || observed.preview.is_some()
+                        || stable_signature(&observed, &planned, preview_planned)
+                            != expected_signature
+                    {
+                        return Err(ContentRemovalReviewPersistenceError::StaleEvidence);
+                    }
+                    worker
+                        .save_held(held, &selection, at_ms, &trace_worker)
+                        .await
+                })
+            })
+            .await;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(ReviewContentRemovalError::NotFound) => {
+                return Err(ContentRemovalReviewPersistenceError::NotFound.into());
+            }
+            Err(ReviewContentRemovalError::ScopeChanged) => {
+                return Err(ContentRemovalReviewPersistenceError::ScopeChanged.into());
+            }
+            Err(ReviewContentRemovalError::Persistence(error)) => return Err(error.into()),
+            Err(ReviewContentRemovalError::Invalid(error)) => return Err(error.into()),
+            Err(error) => return Err(ContentRemovalReviewPersistenceError::Planning(error).into()),
+        };
+        match outcome {
+            ContentRemovalReviewOutcome::Blocked(report) => {
+                if confirmation_is_stale(&report) {
+                    Err(RecordingDeletionError::StaleConfirmation)
+                } else {
+                    Ok(SaveContentRemovalReviewOutcome::Blocked(report))
+                }
+            }
+            ContentRemovalReviewOutcome::Reviewed { continuation, .. } => match continuation {
+                Ok(receipt) => Ok(SaveContentRemovalReviewOutcome::Saved(receipt)),
+                Err(ContentRemovalReviewPersistenceError::StaleEvidence) => {
+                    Err(RecordingDeletionError::StaleConfirmation)
+                }
+                Err(error) => Err(error.into()),
+            },
         }
     }
 
@@ -611,6 +728,81 @@ where
             Err(error) => Err(error.into()),
         }
     }
+}
+
+async fn observe_store<S>(
+    store: &S,
+    recording_id: &str,
+) -> Result<Option<DeletionObservation>, PersistenceError>
+where
+    S: LibraryQueries + ProcessingQueries + TranscriptCandidateQueries + ContentInventoryQueries,
+{
+    let Some(detail) = LibraryQueries::detail(store, recording_id).await? else {
+        return Ok(None);
+    };
+    let running = ProcessingQueries::pending_runs(store)
+        .await?
+        .into_iter()
+        .filter(|run| run.recording_id == recording_id)
+        .collect();
+    let preview = TranscriptCandidateQueries::transcript_candidate(store, recording_id).await?;
+    let Some(inventory) = ContentInventoryQueries::recording_content_inventory(
+        store,
+        recording_id,
+        ContentInventoryDepth::Complete,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(DeletionObservation {
+        detail,
+        running,
+        preview,
+        inventory,
+    }))
+}
+
+fn stable_signature(
+    observed: &DeletionObservation,
+    planned_run_ids: &BTreeSet<String>,
+    preview_planned: bool,
+) -> [u8; 32] {
+    let mut detail = observed.detail.clone();
+    detail.runs.retain(|run| !planned_run_ids.contains(&run.id));
+    let mut inventory = observed.inventory.clone();
+    inventory.observed_revision = ContentFactsRevision {
+        policy: 0,
+        evidence: 0,
+    };
+    inventory.runs.activity_recorded = false;
+    inventory.runs.failed_or_interrupted = 0;
+    if preview_planned && observed.preview.is_some() {
+        // Confirm only the planned discard: a pending candidate becomes one
+        // recorded discard decision and its source rows disappear.
+        inventory.transcript.candidate_reserved = false;
+        inventory.transcript.candidate_sources = 0;
+        inventory.transcript.candidate_attempt_slots = 0;
+        inventory.transcript.candidate_decisions =
+            inventory.transcript.candidate_decisions.saturating_add(1);
+    }
+    let bytes = serde_json::to_vec(&StableTarget {
+        detail: &detail,
+        inventory: &inventory,
+    })
+    .expect("stable deletion scope is serializable");
+    Sha256::digest(bytes).into()
+}
+
+fn confirmation_is_stale(report: &ContentRemovalReviewReport) -> bool {
+    report.blockers.iter().any(|blocker| {
+        matches!(
+            blocker,
+            ContentRemovalReviewBlocker::SourceCoverage(CaptureInventoryStatus::Observed)
+                | ContentRemovalReviewBlocker::ChangedFilesOrReferences
+                | ContentRemovalReviewBlocker::StaleDatabase
+        )
+    })
 }
 
 fn timestamp(at_ms: i64) -> Result<String, RecordingDeletionError> {
