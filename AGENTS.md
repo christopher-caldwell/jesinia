@@ -12,6 +12,10 @@ Use `scripts/cargo` (the pinned Rust toolchain), `scripts/build-app`, and `scrip
 
 The original MacParakeet database and recording folders are read-only source evidence. Never rename, repair, modify or delete them. Use the source snapshot importer, never migrate a source database. Keep all audio, transcripts, embeddings, names, local databases and model weights out of Git. The `.local` directory holds current private verification receipts and enrollment clips; `.references` contains inspected upstream repositories.
 
+## UI changes
+
+For every UI change, follow the [Jesinia UI review skill](.agents/skills/jesinia-ui-review/SKILL.md). Inspect actual rendered screenshots at representative narrow (560 × 420) and wide widths and affected states, record the results privately, fix wasted horizontal space (for example four short 30–40%-width lines stacked on a wide card), check readable grouping and plain language, and protect private data. Keep screenshots, transcripts, names and personal paths out of Git.
+
 Never invoke a remote AI route without the user's explicit configuration/authorization. Do not infer that an arbitrary CLI is local. Predictions and suggested speaker names are not verified training examples. Reprocessing must retain original results, title overrides and corrections; unresolved timing stays unresolved.
 
 Run relevant tests and `scripts/cargo clippy --workspace --all-targets -- -D warnings`. Distinguish simulated logic, real models, real recordings, hardware and human verification. Update measured results and limitations honestly. Microphone approval, physical keyboard behavior, M3 testing and personal voice identity have not been established merely by the existing automated tests.

@@ -1,7 +1,7 @@
 use super::*;
 use async_trait::async_trait;
 use jesinia_application::settings::{SettingsQueries, SettingsWrites};
-use jesinia_domain::gestures::Shortcut;
+use jesinia_domain::{gestures::Shortcut, meeting_assistance::MeetingRoute};
 #[async_trait]
 impl SettingsQueries for SqliteStore {
     async fn prompts(&self) -> Result<Vec<PromptProfile>, PersistenceError> {
@@ -21,6 +21,19 @@ impl SettingsQueries for SqliteStore {
             .iter()
             .map(|r| decode(&r.data))
             .collect()
+    }
+    async fn read_audio_preferences(&self) -> Result<AudioPreferences, PersistenceError> {
+        <Self as jesinia_application::settings::AudioPreferencesQueries>::audio_preferences(self)
+            .await
+    }
+    async fn configured_rewrite_route(&self) -> Result<Option<MeetingRoute>, PersistenceError> {
+        let preferences = <Self as jesinia_application::meeting_assistance::MeetingAssistanceQueries>::assistance_preferences(self)
+            .await?;
+        Ok(if preferences.authorized {
+            preferences.route
+        } else {
+            None
+        })
     }
 }
 #[async_trait]

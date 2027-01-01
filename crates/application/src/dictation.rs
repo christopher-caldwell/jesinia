@@ -148,13 +148,60 @@ impl DictationService {
     pub fn capture_status(&self) -> Value {
         self.capture.status()
     }
+    /// Dictate using the current saved primary and backup as one consistent
+    /// selection, re-read for each hold so settings changes and a reconnected
+    /// primary apply next session. A missing primary UID uses the backup.
+    pub async fn dictate_saved(
+        &self,
+        target: InsertionTarget,
+        control: DictationControl,
+    ) -> Result<DictationReceipt, DictateSpeechError> {
+        let preferences = self.settings.audio_preferences().await.map_err(|error| {
+            crate::capture::CaptureRecordingError::Source(CapabilityError::new(error))
+        })?;
+        let Some((microphone_uid, backup_microphone_uid)) =
+            preferences.dictation_capture_microphones()
+        else {
+            return Err(
+                crate::capture::CaptureRecordingError::Source(CapabilityError::message(
+                    "Choose a microphone in Settings → Recording",
+                ))
+                .into(),
+            );
+        };
+        self.dictate_resolved(microphone_uid, backup_microphone_uid, target, control)
+            .await
+    }
+
     pub async fn dictate(
         &self,
         input: DictateSpeechInput,
         control: DictationControl,
     ) -> Result<DictationReceipt, DictateSpeechError> {
         let microphone_uid = input.microphone_uid;
-        let target = input.target;
+        // Read for each hold so a reconnected preferred input is tried again,
+        // while a configured backup is offered only when the preferred fails.
+        let backup_microphone_uid =
+            self.settings
+                .audio_preferences()
+                .await
+                .ok()
+                .and_then(|preferences| {
+                    preferences
+                        .dictation_backup_microphone(&microphone_uid)
+                        .map(str::to_owned)
+                });
+        self.dictate_resolved(microphone_uid, backup_microphone_uid, input.target, control)
+            .await
+    }
+
+    async fn dictate_resolved(
+        &self,
+        microphone_uid: String,
+        backup_microphone_uid: Option<String>,
+        target: InsertionTarget,
+        control: DictationControl,
+    ) -> Result<DictationReceipt, DictateSpeechError> {
         // Held until transcription ends. Without it dictation still records and
         // waits for the engine; only its priority over meeting work is lost.
         let mut reservation = self.reservation.reserve().await.ok();
@@ -163,7 +210,7 @@ impl DictationService {
             .record(
                 CaptureRecordingInput {
                     microphone_uid: Some(microphone_uid),
-                    backup_microphone_uid: None,
+                    backup_microphone_uid,
                     system_audio: false,
                     title: format!("Dictation {}", now()),
                     duration: crate::capture::CaptureDuration::Dictation,
@@ -344,6 +391,7 @@ pub trait GlobalShortcuts: Send + Sync {
         &self,
         _bindings: &[gestures::Shortcut],
         _microphone_uid: &str,
+        _backup_microphone_uid: Option<&str>,
     ) -> Result<Box<dyn ShortcutStream>, CapabilityError> {
         Err(CapabilityError::message(
             "Silent shortcut startup is unavailable",
@@ -373,6 +421,13 @@ impl ActiveDictation {
     }
 }
 operation_error!(ListenForDictationError,sources{Settings:crate::settings::ListShortcutsError=>"nested",Source:CapabilityError=>"source"},values{NoBindings=>"invalid_input"});
+#[derive(Clone, Debug)]
+enum ListenerMicrophoneMode {
+    /// An explicitly supplied microphone UID (CLI override or legacy caller).
+    Explicit(String),
+    /// Read the current saved primary/backup pair for each hold.
+    Saved,
+}
 pub struct DictationListener {
     shortcuts: Arc<dyn GlobalShortcuts>,
     settings: Arc<SettingsService>,
@@ -419,6 +474,21 @@ impl DictationListener {
             .await
     }
 
+    /// Listen using the saved primary/backup pair, re-read for each hold.
+    pub async fn run_saved(&self, stop: Arc<AtomicBool>) -> Result<(), ListenForDictationError> {
+        self.run_saved_until_shutdown(stop, &AtomicBool::new(false))
+            .await
+    }
+
+    pub async fn run_saved_until_shutdown(
+        &self,
+        stop: Arc<AtomicBool>,
+        shutdown: &AtomicBool,
+    ) -> Result<(), ListenForDictationError> {
+        self.run_listener(ListenerMicrophoneMode::Saved, stop, shutdown, false)
+            .await
+    }
+
     /// On application quit, finish an accepted hold and refuse new holds.
     /// Explicitly disabling the listener still cancels its current hold.
     pub async fn run_until_shutdown(
@@ -427,8 +497,13 @@ impl DictationListener {
         stop: Arc<AtomicBool>,
         shutdown: &AtomicBool,
     ) -> Result<(), ListenForDictationError> {
-        self.run_listener(microphone_uid, stop, shutdown, false)
-            .await
+        self.run_listener(
+            ListenerMicrophoneMode::Explicit(microphone_uid),
+            stop,
+            shutdown,
+            false,
+        )
+        .await
     }
 
     pub async fn restore_until_shutdown(
@@ -437,13 +512,28 @@ impl DictationListener {
         stop: Arc<AtomicBool>,
         shutdown: &AtomicBool,
     ) -> Result<(), ListenForDictationError> {
-        self.run_listener(microphone_uid, stop, shutdown, true)
+        self.run_listener(
+            ListenerMicrophoneMode::Explicit(microphone_uid),
+            stop,
+            shutdown,
+            true,
+        )
+        .await
+    }
+
+    /// Silent restart using the saved primary/backup pair, including backup-only.
+    pub async fn restore_saved_until_shutdown(
+        &self,
+        stop: Arc<AtomicBool>,
+        shutdown: &AtomicBool,
+    ) -> Result<(), ListenForDictationError> {
+        self.run_listener(ListenerMicrophoneMode::Saved, stop, shutdown, true)
             .await
     }
 
     async fn run_listener(
         &self,
-        microphone_uid: String,
+        microphone_mode: ListenerMicrophoneMode,
         stop: Arc<AtomicBool>,
         shutdown: &AtomicBool,
         silent: bool,
@@ -466,8 +556,42 @@ impl DictationListener {
         let mut events = if silent {
             bindings.retain(|binding| binding.enabled);
             SettingsService::validate_shortcuts(&bindings).map_err(CapabilityError::new)?;
+            let (preferred_microphone, backup_microphone_uid) = match &microphone_mode {
+                ListenerMicrophoneMode::Explicit(microphone_uid) => {
+                    let backup =
+                        self.settings
+                            .audio_preferences()
+                            .await
+                            .ok()
+                            .and_then(|preferences| {
+                                preferences
+                                    .dictation_backup_microphone(microphone_uid)
+                                    .map(str::to_owned)
+                            });
+                    (microphone_uid.clone(), backup)
+                }
+                ListenerMicrophoneMode::Saved => {
+                    let preferences = self
+                        .settings
+                        .audio_preferences()
+                        .await
+                        .map_err(CapabilityError::new)?;
+                    let Some((preferred, backup)) = preferences.dictation_capture_microphones()
+                    else {
+                        return Err(CapabilityError::message(
+                            "Choose a microphone in Settings → Recording.",
+                        )
+                        .into());
+                    };
+                    (preferred, backup)
+                }
+            };
             self.shortcuts
-                .listen_without_prompt(&bindings, &microphone_uid)
+                .listen_without_prompt(
+                    &bindings,
+                    &preferred_microphone,
+                    backup_microphone_uid.as_deref(),
+                )
                 .await?
         } else {
             self.shortcuts.listen(&bindings).await?
@@ -513,7 +637,7 @@ impl DictationListener {
              event=events.next_event()=>{let event=match event {Ok(Some(event))=>event,other=>{if let Some(active)=current.take(){active.cancel_and_wait().await;}return Err(other.err().unwrap_or_else(||CapabilityError::message("native shortcut stream ended")).into());}};
               match event{
                ShortcutEvent::Down { .. } if shutdown.load(Ordering::SeqCst) => {},
-               ShortcutEvent::Down{binding,target}=>{if Self::busy(&current){self.still_working();}else if current.is_none()&& let gestures::GestureEffect::Start(target)=gesture.down(&binding,target,began.elapsed().as_millis() as u64){let control=DictationControl{preload_at_press:*preload.borrow(),..Default::default()};let job_control=control.clone();let service=self.dictation.clone();let uid=microphone_uid.clone();let task=tokio::spawn(async move{service.dictate(DictateSpeechInput{microphone_uid:uid,target},job_control).await});current=Some(ActiveDictation {control,task});self.observer.event(json!({"state":"starting","owner":binding}));}},
+               ShortcutEvent::Down{binding,target}=>{if Self::busy(&current){self.still_working();}else if current.is_none()&& let gestures::GestureEffect::Start(target)=gesture.down(&binding,target,began.elapsed().as_millis() as u64){let control=DictationControl{preload_at_press:*preload.borrow(),..Default::default()};let job_control=control.clone();let service=self.dictation.clone();let mode=microphone_mode.clone();let task=tokio::spawn(async move{match mode{ListenerMicrophoneMode::Explicit(uid)=>service.dictate(DictateSpeechInput{microphone_uid:uid,target},job_control).await,ListenerMicrophoneMode::Saved=>service.dictate_saved(target,job_control).await}});current=Some(ActiveDictation {control,task});self.observer.event(json!({"state":"starting","owner":binding}));}},
                ShortcutEvent::Up{binding,released_at,released_continuous}=>{if matches!(gesture.up(&binding),gestures::GestureEffect::Finish(_))&& let Some(ActiveDictation {control,..})=&current{
                let _=control.release_observed.set(Instant::now());
                if let Some(at)=released_at{let _=control.release.set(at);}

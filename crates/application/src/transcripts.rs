@@ -52,6 +52,9 @@ pub trait TranscriptSelectionQueries: Send + Sync {
 mod candidates;
 pub use candidates::*;
 
+mod cleanup;
+pub use cleanup::*;
+
 mod decisions;
 pub use decisions::*;
 

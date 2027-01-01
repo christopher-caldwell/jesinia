@@ -15,6 +15,11 @@ impl TextTransformation for AuthorizedCli {
         if !p.enabled || !p.authorized {
             return Err(CapabilityError::message("AI route is not authorized"));
         }
+        if p.uses_configured_provider() {
+            return Err(CapabilityError::message(
+                "This app uses the configured provider; legacy CLI rewriting cannot run it",
+            ));
+        }
         if raw.len() > 1024 * 1024 || p.prompt.len() > 1024 * 1024 {
             return Err(CapabilityError::message("AI text or prompt exceeds 1 MiB"));
         }
@@ -79,6 +84,39 @@ impl TextTransformation for AuthorizedCli {
         result.map_err(CapabilityError::new)?
     }
 }
+/// Unified transformer for dictation settings: legacy per-app CLI profiles keep
+/// their isolated executable path, while new app profiles reuse the configured
+/// provider/model with their explicit per-app consent.
+pub struct AuthorizedDictation {
+    provider: crate::meeting_cli::InstalledMeetingCli,
+}
+
+impl AuthorizedDictation {
+    pub fn new(library: &std::path::Path) -> Self {
+        Self {
+            provider: crate::meeting_cli::InstalledMeetingCli::new(library),
+        }
+    }
+}
+
+#[async_trait]
+impl TextTransformation for AuthorizedDictation {
+    async fn transform(&self, p: &PromptProfile, raw: &str) -> Result<String, CapabilityError> {
+        AuthorizedCli.transform(p, raw).await
+    }
+
+    async fn transform_configured(
+        &self,
+        route: &jesinia_domain::meeting_assistance::MeetingRoute,
+        instructions: &str,
+        raw: &str,
+    ) -> Result<String, CapabilityError> {
+        self.provider
+            .rewrite_dictation(route, instructions, raw)
+            .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,6 +133,16 @@ mod tests {
             authorized: false,
             timeout_seconds: 2,
         }
+    }
+    #[tokio::test]
+    async fn legacy_cli_adapter_refuses_configured_provider_profiles() {
+        let mut p = profile();
+        p.authorized = true;
+        p.executable.clear();
+        p.prompt = "Keep it short.".into();
+        p.route = PromptProfile::CONFIGURED_PROVIDER_ROUTE.into();
+        let error = AuthorizedCli.transform(&p, "raw").await.unwrap_err();
+        assert!(error.to_string().contains("configured provider"), "{error}");
     }
     #[tokio::test]
     async fn rejects_unapproved_and_executes_only_explicitly_authorized() {
