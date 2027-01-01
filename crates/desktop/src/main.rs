@@ -1427,6 +1427,9 @@ impl Render for Workbench {
             .on_action(cx.listener(|this, _: &PreviousFocus, window, cx| {
                 this.focus_step(false, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &SelectReviewRange, window, cx| {
+                this.select_focused_review_range(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &SearchLibrary, window, cx| {
                 this.focus_library_search(window, cx);
             }))
@@ -1617,6 +1620,7 @@ actions!(
     [
         NextFocus,
         PreviousFocus,
+        SelectReviewRange,
         SearchLibrary,
         FindText,
         OpenAudio,
@@ -2627,6 +2631,8 @@ fn prepare_desktop(
             cx.bind_keys([
                 KeyBinding::new("tab", NextFocus, None),
                 KeyBinding::new("shift-tab", PreviousFocus, None),
+                KeyBinding::new("shift-enter", SelectReviewRange, Some("ReviewSelect")),
+                KeyBinding::new("shift-space", SelectReviewRange, Some("ReviewSelect")),
                 KeyBinding::new(
                     "cmd-enter",
                     SaveSegmentText,

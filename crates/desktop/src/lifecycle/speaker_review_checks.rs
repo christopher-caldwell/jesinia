@@ -3299,3 +3299,312 @@ fn keyboard_focus_handles_prune_when_controls_leave_or_recording_changes() {
         0
     );
 }
+
+#[test]
+fn shift_click_selects_inclusive_filtered_range_across_virtualized_rows() {
+    let mut app = open(tempfile::tempdir().unwrap(), transcript(ID, 300));
+    app.visual.simulate_resize(gpui::size(px(1100.), px(900.)));
+    app.click("speaker-review-view");
+    let selected = |app: &Opened| {
+        app.cx.update(|cx| {
+            let mut ids: Vec<String> = app
+                .view
+                .read(cx)
+                .selected_segments()
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
+            ids.sort();
+            ids
+        })
+    };
+    let reveal = |app: &mut Opened, row: usize| {
+        app.cx.update(|cx| {
+            app.view.update(cx, |view, cx| {
+                view.speaker_review.list.scroll_to(gpui::ListOffset {
+                    item_ix: row,
+                    offset_in_item: px(0.),
+                });
+                cx.notify();
+            })
+        });
+        app.visual.run_until_parked();
+        app.visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let shift_click = |app: &mut Opened, selector: &'static str| {
+        let rect = bounds(&mut app.visual, selector);
+        app.visual.simulate_click(rect.center(), Modifiers::shift());
+        app.visual.run_until_parked();
+    };
+
+    reveal(&mut app, 280);
+    app.click("review-select-row-280");
+    reveal(&mut app, 10);
+    app.click("review-select-row-10");
+    assert_eq!(selected(&app), ["row-10", "row-280"]);
+
+    // The far end of the range is rendered; the rows between are not.
+    reveal(&mut app, 150);
+    app.visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(app.visual.debug_bounds("review-select-row-100").is_none());
+    shift_click(&mut app, "review-select-row-150");
+    let picked = selected(&app);
+    assert_eq!(picked.len(), 142, "rows 10..=150 plus the earlier row 280");
+    for id in ["row-10", "row-100", "row-150", "row-280"] {
+        assert!(picked.contains(&id.to_owned()), "missing {id}");
+    }
+    for id in ["row-0", "row-9", "row-151"] {
+        assert!(!picked.contains(&id.to_owned()), "unexpected {id}");
+    }
+
+    // Shift from the same anchor extends backwards inclusively.
+    reveal(&mut app, 5);
+    shift_click(&mut app, "review-select-row-5");
+    let picked = selected(&app);
+    assert_eq!(picked.len(), 147);
+    assert!(picked.contains(&"row-5".to_owned()));
+    assert!(picked.contains(&"row-9".to_owned()));
+    assert!(!picked.contains(&"row-4".to_owned()));
+
+    // Clear ends the range; a Shift-click without an anchor adds only itself.
+    app.click("review-clear-selection");
+    assert!(selected(&app).is_empty());
+    reveal(&mut app, 20);
+    shift_click(&mut app, "review-select-row-20");
+    assert_eq!(selected(&app), ["row-20"]);
+    assert!(!app.shown("batch-disclosure"));
+}
+
+#[test]
+fn range_anchor_invalidates_on_queue_changes_and_stale_clicks_are_ignored() {
+    use jesinia_domain::{AudioTrack, TrackKind, TranscriptSegment};
+    let fixture = tempfile::tempdir().unwrap();
+    let audio = |name: &str| fixture.path().join(name);
+    let (first, second) = (audio("voice.wav"), audio("voice-2.wav"));
+    let track = |id: &str, path: &Path| AudioTrack {
+        id: id.into(),
+        recording_id: ID.into(),
+        kind: TrackKind::System,
+        path: path.display().to_string(),
+        start_offset_ms: Some(0),
+        sample_rate: Some(16000),
+        duration_ms: Some(1000),
+        available: true,
+        size_bytes: None,
+        modified_unix_ms: None,
+        provenance: serde_json::json!({}),
+    };
+    let mut bundle = transcript(ID, 6);
+    bundle.tracks = vec![track("voice", &first), track("voice-2", &second)];
+    bundle.segments = bundle
+        .segments
+        .into_iter()
+        .enumerate()
+        .map(|(row, segment)| TranscriptSegment {
+            track_id: Some(if row % 2 == 0 { "voice" } else { "voice-2" }.into()),
+            speaker_claim: None,
+            start_ms: Some(row as i64 * 150),
+            end_ms: Some(row as i64 * 150 + 150),
+            evidence: serde_json::json!({}),
+            ..segment
+        })
+        .collect();
+    let ids: Vec<String> = bundle.segments.iter().map(|s| s.id.clone()).collect();
+    let mut app = open(fixture, bundle);
+    std::fs::copy(app.fixture.path().join("fixture.wav"), &second).unwrap();
+    app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
+    app.click("speaker-review-view");
+    let selector = |row: usize| leak(format!("review-select-{}", ids[row]));
+    let selected = |app: &Opened| {
+        app.cx.update(|cx| {
+            let mut ids: Vec<String> = app
+                .view
+                .read(cx)
+                .selected_segments()
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
+            ids.sort();
+            ids
+        })
+    };
+    let shift_click = |app: &mut Opened, row: usize| {
+        let selector = selector(row);
+        let rect = bounds(&mut app.visual, selector);
+        app.visual.simulate_click(rect.center(), Modifiers::shift());
+        app.visual.run_until_parked();
+    };
+    let search = |app: &Opened, query: &str| {
+        app.cx.update(|cx| {
+            app.view.update(cx, |view, cx| {
+                view.transcript_query = query.into();
+                view.refresh_reader_matches();
+                cx.notify();
+            })
+        });
+        app.cx.run_until_parked();
+    };
+
+    // A filter change clears the anchor even if the queue returns to the same rows.
+    app.click(selector(0));
+    app.click("review-filter-confirmed");
+    assert!(app.queue().is_empty());
+    app.click("review-filter-open");
+    shift_click(&mut app, 2);
+    assert_eq!(selected(&app), [ids[0].clone(), ids[2].clone()]);
+    assert!(!selected(&app).contains(&ids[1]));
+
+    // Search also clears the anchor.
+    search(&app, "row 5.");
+    assert_eq!(app.queue(), [5]);
+    search(&app, "");
+    shift_click(&mut app, 4);
+    assert_eq!(
+        selected(&app),
+        [ids[0].clone(), ids[2].clone(), ids[4].clone()]
+    );
+    assert!(!selected(&app).contains(&ids[3]));
+
+    // Source filtering clears the anchor, preserving picks outside the new range.
+    app.click("review-clear-selection");
+    app.click(selector(1));
+    app.click("review-source-2");
+    assert_eq!(app.queue(), [1, 3, 5]);
+    shift_click(&mut app, 5);
+    assert_eq!(selected(&app), [ids[1].clone(), ids[5].clone()]);
+    assert!(!selected(&app).contains(&ids[3]));
+    app.click("review-source-0");
+    app.click("review-clear-selection");
+
+    // Another recording clears the anchor while each recording keeps its picks.
+    app.click(selector(0));
+    let (runtime, library) = app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        (view.runtime.clone(), view.library.clone())
+    });
+    let mut other = transcript("other-recording", 2);
+    for segment in &mut other.segments {
+        segment.id = format!("other-{}", segment.id);
+    }
+    import_recording(&app, &other);
+    let visit = |app: &Opened, id: &str| {
+        app.cx.update(|cx| {
+            app.view
+                .update(cx, |view, cx| view.open_recording(id.into(), cx))
+        });
+        app.settle();
+    };
+    visit(&app, "other-recording");
+    visit(&app, ID);
+    shift_click(&mut app, 3);
+    assert_eq!(selected(&app), [ids[0].clone(), ids[3].clone()]);
+    assert!(!selected(&app).contains(&ids[1]));
+    assert!(!selected(&app).contains(&ids[2]));
+    app.click("review-clear-selection");
+
+    // A membership change in the transcript clears the anchor too.
+    app.click(selector(0));
+    let detail = runtime.block_on(library.show(ID)).unwrap();
+    let mut detail = detail.clone();
+    detail.segments.remove(1);
+    app.cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.receive_detail(crate::reader::Document::new(detail));
+            cx.notify();
+        })
+    });
+    app.cx.run_until_parked();
+    assert_eq!(app.queue(), [0, 1, 2, 3, 4]);
+    shift_click(&mut app, 3);
+    assert_eq!(selected(&app), [ids[0].clone(), ids[3].clone()]);
+    assert!(!selected(&app).contains(&ids[2]));
+
+    // A click from a removed row or another recording does nothing.
+    let before = selected(&app);
+    app.cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.select_review_segment(&ids[1], ID, true, cx);
+            view.select_review_segment(&ids[2], "different-recording", true, cx);
+            cx.notify();
+        })
+    });
+    app.cx.run_until_parked();
+    assert_eq!(selected(&app), before);
+}
+
+#[test]
+fn keyboard_shift_enter_and_space_select_ranges_without_toggling() {
+    let mut app = open(tempfile::tempdir().unwrap(), transcript(ID, 8));
+    app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
+    app.click("speaker-review-view");
+    let selected = |app: &Opened| {
+        app.cx.update(|cx| {
+            let mut ids: Vec<String> = app
+                .view
+                .read(cx)
+                .selected_segments()
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
+            ids.sort();
+            ids
+        })
+    };
+    let focus_select = |app: &mut Opened, row: usize| {
+        let id = format!("row-{row}");
+        let selector = format!("review-select-{id}");
+        let focus = app.cx.update(|cx| {
+            let view = app.view.read(cx);
+            let controls = view.speaker_review.row_controls.borrow();
+            controls
+                .get(&id)
+                .and_then(|controls| {
+                    controls
+                        .iter()
+                        .find(|control| control.selector == selector)
+                        .map(|control| control.focus.clone())
+                })
+                .unwrap_or_else(|| panic!("missing {selector}"))
+        });
+        app.visual.update(|window, cx| focus.focus(window, cx));
+        app.visual.run_until_parked();
+        app.visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+
+    app.click("review-select-row-1");
+    focus_select(&mut app, 5);
+    press(&mut app.visual, "shift-enter");
+    app.visual.run_until_parked();
+    assert_eq!(
+        selected(&app),
+        (1..=5).map(|row| format!("row-{row}")).collect::<Vec<_>>()
+    );
+    assert!(!selected(&app).contains(&"row-6".to_owned()));
+
+    // Shift-Space extends from the same anchor in the other direction.
+    focus_select(&mut app, 0);
+    press(&mut app.visual, "shift-space");
+    app.visual.run_until_parked();
+    assert_eq!(
+        selected(&app),
+        (0..=5).map(|row| format!("row-{row}")).collect::<Vec<_>>()
+    );
+
+    // Plain Enter still toggles one row and moves the anchor to it.
+    focus_select(&mut app, 7);
+    press(&mut app.visual, "enter");
+    app.visual.run_until_parked();
+    assert!(selected(&app).contains(&"row-7".to_owned()));
+    assert!(!selected(&app).contains(&"row-6".to_owned()));
+    focus_select(&mut app, 6);
+    press(&mut app.visual, "shift-enter");
+    app.visual.run_until_parked();
+    assert_eq!(
+        selected(&app),
+        (0..=7).map(|row| format!("row-{row}")).collect::<Vec<_>>()
+    );
+    assert!(!app.shown("batch-disclosure"));
+}

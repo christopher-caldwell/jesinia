@@ -104,6 +104,13 @@ pub(super) struct ReviewAnchor {
     offset: Pixels,
 }
 
+/// Where a Shift range starts in the displayed review queue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReviewRangeAnchor {
+    recording: String,
+    segment: String,
+}
+
 /// One focusable control in a review row, with the bounds last painted.
 #[derive(Clone)]
 pub(super) struct ReviewControl {
@@ -141,6 +148,8 @@ pub(super) struct SpeakerReview {
     /// Segments picked one at a time, by recording and segment ID. Kept in
     /// memory only; it assigns nothing.
     selections: HashMap<String, HashSet<String>>,
+    /// The segment a Shift range starts from, in the current queue.
+    range_anchor: Option<ReviewRangeAnchor>,
     /// The queue shows only the selection.
     pub(super) selected_only: bool,
     /// Where the queue was when the selection was opened on its own.
@@ -171,6 +180,7 @@ impl SpeakerReview {
             kept: None,
             entry: None,
             selections: Default::default(),
+            range_anchor: None,
             selected_only: false,
             queue_place: None,
             selected_hidden: 0,
@@ -193,6 +203,7 @@ impl SpeakerReview {
         self.kept = None;
         self.entry = None;
         // Each recording keeps its own selection.
+        self.range_anchor = None;
         self.selected_only = false;
         self.queue_place = None;
         self.selected_hidden = 0;
@@ -242,11 +253,19 @@ impl Workbench {
 
     /// Takes saved segments out of a recording's selection.
     pub(super) fn deselect_segments(&mut self, recording: &str, segments: &[String]) {
+        let mut removed = false;
         if let Some(selected) = self.speaker_review.selections.get_mut(recording) {
             for segment in segments {
-                selected.remove(segment);
+                removed |= selected.remove(segment);
             }
         }
+        if removed {
+            self.speaker_review.range_anchor = None;
+        }
+    }
+
+    pub(super) fn invalidate_review_range_anchor(&mut self) {
+        self.speaker_review.range_anchor = None;
     }
 
     /// Forgets selected segments the transcript no longer has. Nothing else
@@ -264,7 +283,11 @@ impl Workbench {
         let present: HashSet<&str> = detail.segments.iter().map(|s| s.id.as_str()).collect();
         let before = selected.len();
         selected.retain(|id| present.contains(id.as_str()));
-        self.speaker_review.selected_dropped += before - selected.len();
+        let dropped = before - selected.len();
+        self.speaker_review.selected_dropped += dropped;
+        if dropped > 0 {
+            self.speaker_review.range_anchor = None;
+        }
     }
 
     /// A row that left takes its Stop control with it, so its playback stops.
@@ -277,23 +300,116 @@ impl Workbench {
         }
     }
 
-    fn toggle_selected(&mut self, segment_id: &str, cx: &mut Context<Self>) {
-        let Some(recording) = self.detail.as_ref().map(|d| d.recording.id.clone()) else {
+    pub(super) fn select_review_segment(
+        &mut self,
+        segment_id: &str,
+        recording: &str,
+        range: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(current_recording) = self.detail.as_ref().map(|d| d.recording.id.clone()) else {
             return;
         };
-        let anchor = self.review_anchor();
-        let selected = self.speaker_review.selections.entry(recording).or_default();
-        if !selected.remove(segment_id) {
-            selected.insert(segment_id.to_owned());
+        // A click can outlive the row or recording that built it.
+        if current_recording != recording || self.review_row(segment_id).is_none() {
+            return;
+        }
+        let scroll_anchor = self.review_anchor();
+        let valid_anchor = self.speaker_review.range_anchor.clone().filter(|anchor| {
+            anchor.recording == recording && self.review_row(&anchor.segment).is_some()
+        });
+        if self.speaker_review.range_anchor.is_some() && valid_anchor.is_none() {
+            self.speaker_review.range_anchor = None;
+        }
+        if range {
+            if let Some(anchor) = valid_anchor {
+                let Some(detail) = self.detail.as_ref() else {
+                    return;
+                };
+                let position = |id: &str| {
+                    self.speaker_review.rows.iter().position(|&index| {
+                        detail
+                            .segments
+                            .get(index)
+                            .is_some_and(|segment| segment.id == id)
+                    })
+                };
+                let (Some(start), Some(end)) = (position(&anchor.segment), position(segment_id))
+                else {
+                    return;
+                };
+                let range_ids: Vec<String> = self.speaker_review.rows
+                    [start.min(end)..=start.max(end)]
+                    .iter()
+                    .filter_map(|&index| {
+                        detail.segments.get(index).map(|segment| segment.id.clone())
+                    })
+                    .collect();
+                let selected = self
+                    .speaker_review
+                    .selections
+                    .entry(recording.to_owned())
+                    .or_default();
+                selected.extend(range_ids);
+            } else {
+                self.speaker_review
+                    .selections
+                    .entry(recording.to_owned())
+                    .or_default()
+                    .insert(segment_id.to_owned());
+                self.speaker_review.range_anchor = Some(ReviewRangeAnchor {
+                    recording: recording.to_owned(),
+                    segment: segment_id.to_owned(),
+                });
+            }
+        } else {
+            let selected = self
+                .speaker_review
+                .selections
+                .entry(recording.to_owned())
+                .or_default();
+            if !selected.remove(segment_id) {
+                selected.insert(segment_id.to_owned());
+            }
+            self.speaker_review.range_anchor = Some(ReviewRangeAnchor {
+                recording: recording.to_owned(),
+                segment: segment_id.to_owned(),
+            });
         }
         self.batch_naming.disarm();
         self.speaker_review.selected_dropped = 0;
-        self.refresh_review_rows(anchor);
+        self.refresh_review_rows(scroll_anchor);
         self.stop_hidden_row_playback(cx);
         cx.notify();
     }
 
+    pub(super) fn select_focused_review_range(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(recording) = self.detail.as_ref().map(|d| d.recording.id.clone()) else {
+            return;
+        };
+        let Some(focused) = window.focused(cx) else {
+            return;
+        };
+        let segment = {
+            let controls = self.speaker_review.row_controls.borrow();
+            controls.iter().find_map(|(segment, controls)| {
+                controls
+                    .iter()
+                    .any(|control| {
+                        control.focus == focused
+                            && control.selector == format!("review-select-{segment}")
+                    })
+                    .then(|| segment.clone())
+            })
+        };
+        let Some(segment) = segment else {
+            return;
+        };
+        self.select_review_segment(&segment, &recording, true, cx);
+    }
+
     fn review_selection(&mut self, cx: &mut Context<Self>) {
+        self.speaker_review.range_anchor = None;
         self.speaker_review.queue_place = self.review_anchor();
         self.batch_naming.reset();
         self.speaker_review.selected_only = true;
@@ -305,6 +421,7 @@ impl Workbench {
     }
 
     fn leave_selection(&mut self, cx: &mut Context<Self>) {
+        self.speaker_review.range_anchor = None;
         self.batch_naming.reset();
         self.speaker_review.selected_only = false;
         self.speaker_review.current = None;
@@ -316,6 +433,7 @@ impl Workbench {
 
     fn clear_selected(&mut self, cx: &mut Context<Self>) {
         let anchor = self.review_anchor();
+        self.speaker_review.range_anchor = None;
         if let Some(detail) = &self.detail {
             self.speaker_review.selections.remove(&detail.recording.id);
         }
@@ -447,7 +565,11 @@ impl Workbench {
         });
         self.speaker_review.selected_hidden = selected.len() - shown;
         self.speaker_review.counts = counts;
-        self.speaker_review.rows = Rc::new(rows);
+        let rows = Rc::new(rows);
+        if rows.as_slice() != self.speaker_review.rows.as_slice() {
+            self.speaker_review.range_anchor = None;
+        }
+        self.speaker_review.rows = rows;
         self.reset_review_list(true);
         let Some((anchor, detail)) = anchor.zip(self.detail.as_ref()) else {
             return;
@@ -525,6 +647,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let anchor = self.review_anchor();
+        self.speaker_review.range_anchor = None;
         self.speaker_review.filter = filter;
         self.speaker_review.source = source;
         self.speaker_review.current = None;
@@ -1007,6 +1130,7 @@ impl Workbench {
         let identify_words = words.clone();
         let next_id = id.clone();
         let select_id = id.clone();
+        let select_recording = detail.recording.id.clone();
         let selected = self.is_selected(&id);
         let selected_only = self.speaker_review.selected_only;
         let identify = if editing {
@@ -1072,12 +1196,17 @@ impl Workbench {
         } else {
             "Add this segment to the selection"
         })
-        .on_click(cx.listener(move |this, _, _, cx| this.toggle_selected(&select_id, cx)));
-        actions = actions.child(gated(
-            select_selector,
-            Self::tracked_review_control(&select_control, select_action),
-            None,
-        ));
+        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+            this.select_review_segment(&select_id, &select_recording, event.modifiers().shift, cx);
+        }));
+        actions = actions.child(
+            gated(
+                select_selector,
+                Self::tracked_review_control(&select_control, select_action),
+                None,
+            )
+            .key_context("ReviewSelect"),
+        );
         // The open editor has its own playback control.
         if !editing {
             let play_selector = format!("review-play-{id}");
