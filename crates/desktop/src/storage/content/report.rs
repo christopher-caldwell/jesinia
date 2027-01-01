@@ -241,6 +241,7 @@ fn blocker_line(blockers: &BTreeSet<ContentPreviewBlocker>) -> Div {
                 StorageEvidenceUnknown => "Storage activity could not be verified",
                 SavedCorrections => "Saved corrections",
                 SavedNotes => "Saved notes",
+                SavedCleanup => "Saved AI transcript cleanup",
                 DictationReceipt => "Saved dictation receipt",
                 UnsupportedTranscriptSource => {
                     "Automatic transcript removal requires a native recording"

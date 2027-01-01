@@ -52,6 +52,8 @@ pub enum TranscriptCleanupError {
         "The cleanup model returned invalid output. Nothing was saved; try again or choose another model."
     )]
     InvalidOutput,
+    #[error("Transcript cleanup settings changed. Reload them and try again.")]
+    ConsentStale,
 }
 
 impl TranscriptCleanupError {
@@ -67,14 +69,23 @@ impl TranscriptCleanupError {
             Self::TooLong => "transcript_too_long",
             Self::InvalidSource => "invalid_input",
             Self::InvalidOutput => "invalid_output",
+            Self::ConsentStale => "conflict",
         }
     }
 }
 
 /// Explicit opt-in for sending the current corrected transcript to a provider
 /// for cleanup. It is separate from meeting title/notes consent.
+fn is_unsaved_revision(revision: &u64) -> bool {
+    *revision == 0
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptCleanupConsent {
+    /// The saved version these values were read from. A save made from an
+    /// older version is refused.
+    #[serde(default, skip_serializing_if = "is_unsaved_revision")]
+    pub revision: u64,
     pub authorized: bool,
     pub route: Option<MeetingRoute>,
 }
@@ -82,6 +93,8 @@ pub struct TranscriptCleanupConsent {
 pub struct TranscriptCleanupRecording {
     pub detail: RecordingDetail,
     pub profiles: Vec<SpeakerProfile>,
+    /// Recording-wide correction watermark from the same snapshot as `detail`.
+    pub correction_sequence: i64,
 }
 
 #[async_trait]
@@ -106,11 +119,17 @@ pub trait TranscriptCleanupQueries: Send + Sync {
 
 #[async_trait]
 pub trait TranscriptCleanupWrites: Send + Sync {
-    /// Append only if the recording still has the version's base revision and
-    /// row fingerprint. Returns false when the transcript changed first.
+    /// Append only if consent is still authorized for the route and the
+    /// recording still has the version's base revision, correction watermark
+    /// and row fingerprint. Returns false when anything changed first.
     async fn append_cleanup_version(
         &self,
         version: &CleanupVersion,
+    ) -> Result<bool, PersistenceError>;
+    /// Atomically replace the singleton consent only at the supplied revision.
+    async fn save_cleanup_consent(
+        &self,
+        consent: &TranscriptCleanupConsent,
     ) -> Result<bool, PersistenceError>;
 }
 
@@ -129,6 +148,7 @@ pub trait TranscriptCleanupGeneration: Send + Sync {
 pub struct TranscriptCleanupSource {
     pub recording_id: String,
     pub revision: i64,
+    pub correction_sequence: i64,
     pub fingerprint: String,
     pub rows: Vec<CleanupSourceRow>,
 }
@@ -294,6 +314,7 @@ pub fn build_cleanup_source(recording: &TranscriptCleanupRecording) -> Transcrip
     TranscriptCleanupSource {
         recording_id: detail.recording.id.clone(),
         revision: detail.transcript_revision,
+        correction_sequence: recording.correction_sequence,
         fingerprint: cleanup_fingerprint(&rows),
         rows,
     }
@@ -361,6 +382,29 @@ impl TranscriptCleanupService {
         Ok(self.queries.cleanup_versions(recording_id).await?)
     }
 
+    pub async fn consent(&self) -> Result<TranscriptCleanupConsent, TranscriptCleanupError> {
+        Ok(self.queries.cleanup_consent().await?)
+    }
+
+    pub async fn save_consent(
+        &self,
+        mut consent: TranscriptCleanupConsent,
+    ) -> Result<TranscriptCleanupConsent, TranscriptCleanupError> {
+        if let Some(route) = &consent.route {
+            route.validate()?;
+        } else if consent.authorized {
+            return Err(ValidationError(
+                "Choose a provider and model before enabling AI transcript cleanup.".into(),
+            )
+            .into());
+        }
+        if !self.writes.save_cleanup_consent(&consent).await? {
+            return Err(TranscriptCleanupError::ConsentStale);
+        }
+        consent.revision += 1;
+        Ok(consent)
+    }
+
     async fn authorized_route(&self) -> Result<MeetingRoute, TranscriptCleanupError> {
         let consent = self.queries.cleanup_consent().await?;
         if !consent.authorized {
@@ -414,7 +458,10 @@ impl TranscriptCleanupService {
         }
         // Edits while the model was working make this result stale. Nothing is saved.
         let latest = self.source_from_queries(&input.recording_id).await?;
-        if latest.revision != source.revision || latest.fingerprint != source.fingerprint {
+        if latest.revision != source.revision
+            || latest.correction_sequence != source.correction_sequence
+            || latest.fingerprint != source.fingerprint
+        {
             return Err(TranscriptCleanupError::Stale {
                 actual: latest.revision,
             });
@@ -426,6 +473,7 @@ impl TranscriptCleanupService {
             recording_id: input.recording_id,
             created_at: now(),
             base_revision: source.revision,
+            base_correction_sequence: source.correction_sequence,
             base_fingerprint: source.fingerprint,
             route,
             prompt_version: TRANSCRIPT_CLEANUP_PROMPT_VERSION.into(),
@@ -466,7 +514,11 @@ impl TranscriptCleanupService {
             .ok_or_else(|| TranscriptCleanupError::NotFound(version_id.to_owned()))?;
         let current = self.source_from_queries(recording_id).await?;
         Ok(CleanupComparison {
-            stale: !version.is_based_on(current.revision, &current.fingerprint),
+            stale: !version.is_based_on(
+                current.revision,
+                current.correction_sequence,
+                &current.fingerprint,
+            ),
             current_revision: current.revision,
             changed_count: version.changed_count(),
             removed_count: version.removed_count(),
@@ -527,6 +579,7 @@ mod tests {
                 (state.detail.recording.id == recording_id).then(|| TranscriptCleanupRecording {
                     detail: state.detail.clone(),
                     profiles: state.profiles.clone(),
+                    correction_sequence: 4,
                 }),
             )
         }
@@ -575,6 +628,20 @@ mod tests {
                 return Ok(false);
             }
             state.versions.push(version.clone());
+            Ok(true)
+        }
+        async fn save_cleanup_consent(
+            &self,
+            consent: &TranscriptCleanupConsent,
+        ) -> Result<bool, PersistenceError> {
+            let mut state = self.state.lock().unwrap();
+            if state.consent.revision != consent.revision {
+                return Ok(false);
+            }
+            state.consent = TranscriptCleanupConsent {
+                revision: consent.revision + 1,
+                ..consent.clone()
+            };
             Ok(true)
         }
     }
@@ -729,6 +796,7 @@ mod tests {
                     },
                 ],
                 consent: TranscriptCleanupConsent {
+                    revision: 1,
                     authorized: true,
                     route: Some(MeetingRoute {
                         provider: MeetingProvider::Claude,
@@ -775,6 +843,7 @@ mod tests {
         assert!(store.state.lock().unwrap().versions.is_empty());
 
         store.state.lock().unwrap().consent = TranscriptCleanupConsent {
+            revision: 1,
             authorized: true,
             route: None,
         };
@@ -976,6 +1045,43 @@ mod tests {
             .unwrap_err();
         assert_eq!(missing.kind(), "not_found");
         assert_eq!(model.calls.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cleanup_consent_saves_atomically_at_its_revision() {
+        let store = fixture();
+        let model = model(&store, Behavior::Output(clean_output()));
+        let service = TranscriptCleanupService::new(store.clone(), store.clone(), model);
+        let consent = service.consent().await.unwrap();
+        assert_eq!(consent.revision, 1);
+        let saved = service
+            .save_consent(TranscriptCleanupConsent {
+                revision: 1,
+                authorized: false,
+                route: consent.route,
+            })
+            .await
+            .unwrap();
+        assert_eq!(saved.revision, 2);
+        assert!(!saved.authorized);
+        let stale = service
+            .save_consent(TranscriptCleanupConsent {
+                revision: 1,
+                authorized: true,
+                route: saved.route,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(stale.kind(), "conflict");
+        let missing_route = service
+            .save_consent(TranscriptCleanupConsent {
+                revision: 2,
+                authorized: true,
+                route: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(missing_route.kind(), "invalid_input");
     }
 
     #[tokio::test]

@@ -101,7 +101,6 @@ pub struct RunCopies {
     pub failed_or_interrupted: u64,
     pub activity_recorded: bool,
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DerivedCopies {
     pub speaker_suggestions: u64,
@@ -114,6 +113,9 @@ pub struct DerivedCopies {
     pub dictation_receipts: u64,
     pub dictation_raw_copies: u64,
     pub dictation_enhanced_copies: u64,
+    /// Saved AI cleanup versions carrying transcript text.
+    #[serde(default)]
+    pub cleanup_versions: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -335,6 +337,7 @@ fn dependencies(
         derived.suggestion_resolutions,
         derived.note_revisions,
         derived.assistance_claims,
+        derived.cleanup_versions,
         derived.dictation_receipts,
         observed.tracks.tracks,
         journals.reviewed_plans,

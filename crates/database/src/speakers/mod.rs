@@ -212,7 +212,7 @@ async fn example_records(
         .collect()
 }
 
-async fn profile_records(
+pub(crate) async fn profile_records(
     db: &mut sqlx::SqliteConnection,
 ) -> Result<Vec<SpeakerProfile>, PersistenceError> {
     Ok(sqlx::query_file!("src/speakers/list.sql")

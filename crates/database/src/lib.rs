@@ -13,6 +13,7 @@ mod meetings;
 mod runs;
 mod settings;
 mod speakers;
+mod transcript_cleanup;
 
 #[derive(Clone)]
 pub struct SqliteStore {
