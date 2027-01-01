@@ -547,7 +547,7 @@ impl Workbench {
         }
         settings_group(
             "Speaker name suggestions",
-            "For new meetings, Jesinia can compare each speaker with voices you verified and suggest a name for you to review. It never assigns a name. Meetings already recorded keep the choice they were recorded with.",
+            "Jesinia can suggest names in new meetings. You decide which names to confirm.",
             panel,
         )
     }
@@ -569,7 +569,7 @@ impl Workbench {
         panel
             .child(supporting(format!(
                 "Voice model: {}",
-                model_label(&saved.embedding.id, &saved.embedding.revision)
+                ui::model_name(&saved.embedding.id)
             )))
             .child(label(name))
             .child(supporting(consequence))
@@ -616,12 +616,12 @@ impl Workbench {
         if !self.audio_preferences.analyze_meetings_after_stop {
             return panel
                 .child(supporting(
-                    "Suggestions need speakers to be identified. Choose Transcribe and identify speakers under After recording.",
+                    "Under After recording, choose Transcribe with speakers.",
                 ))
                 .child(self.enable_recognition_button(cx));
         }
         if let Some(status) = status {
-            let shown = model_label(&status.selected.model.id, &status.selected.model.revision);
+            let shown = ui::model_name(&status.selected.model.id);
             panel = panel.child(supporting(format!("Voice model: {shown}")));
             if !status.selected.ready {
                 panel = panel
@@ -639,7 +639,7 @@ impl Workbench {
             }
         }
         panel = panel.child(supporting(
-            "A name can be suggested only for someone whose voice you verified in Speakers, usually in two or more separate recordings. Only clips of 3 seconds or more from the same kind of source (microphone or system audio) count, never from the meeting being analyzed.",
+            "Suggestions use clear clips of at least 3 seconds from earlier meetings. Microphone and system audio are matched separately.",
         ));
         let Some(model) = model else {
             return panel.child(self.enable_recognition_button(cx));
@@ -749,12 +749,6 @@ impl Workbench {
         )
         .self_start()
     }
-}
-
-/// Enough of the pinned revision to tell two apart.
-fn model_label(id: &str, revision: &str) -> String {
-    let short: String = revision.chars().take(12).collect();
-    format!("{id} · revision {short}")
 }
 
 #[cfg(test)]

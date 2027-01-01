@@ -272,7 +272,7 @@ impl Blocker {
             Self::FinderUnavailable => "Use Copy Path to copy the recording directory.",
             Self::Quitting => "Wait for it to close, or cancel the quit prompt.",
             Self::RecognitionNeedsSpeakers => {
-                "Choose Transcribe and identify speakers under After recording."
+                "Choose Transcribe with speakers under After recording."
             }
             Self::CheckingVoiceModel => "Wait for the check to finish.",
             Self::VoiceModelCheckFailed => "Use Check again.",
