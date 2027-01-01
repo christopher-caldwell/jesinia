@@ -2,7 +2,7 @@
 //! reads no persistence, filesystem, model or queue and returns the same policy
 //! for naming, reassignment, suggestion confirmation and selected groups.
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Why an action cannot safely name and teach its selected turns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,22 +301,25 @@ impl<'a> EligibilitySnapshot<'a> {
         self.single(profile_id, segment_id)
     }
 
-    /// Eligibility for all picked turns as one action. Every selected turn must
-    /// be teachable individually or as a valid joined run of short turns; a
-    /// blocked selection reports a reason and names nothing.
-    pub fn selected_group(&self, profile_id: &str, segment_ids: &[String]) -> SpeakerEligibility {
+    /// Exact teaching clips for one selected group, in transcript order. Each
+    /// item is either one individually teachable turn or a joined short run.
+    pub(super) fn selected_group_items(
+        &self,
+        profile_id: &str,
+        segment_ids: &[String],
+    ) -> Result<Vec<SelectedGroupClip>, EligibilityReason> {
         if !self.setup.voice_model_ready {
-            return blocked(EligibilityReason::MissingSetup);
+            return Err(EligibilityReason::MissingSetup);
         }
         if !self.has_profile(profile_id) {
-            return blocked(EligibilityReason::MissingProfile);
+            return Err(EligibilityReason::MissingProfile);
         }
         if segment_ids.is_empty() {
-            return blocked(EligibilityReason::EmptySelection);
+            return Err(EligibilityReason::EmptySelection);
         }
         let unique: BTreeSet<&str> = segment_ids.iter().map(String::as_str).collect();
         if unique.len() != segment_ids.len() {
-            return blocked(EligibilityReason::DuplicateTurn);
+            return Err(EligibilityReason::DuplicateTurn);
         }
         let mut positions = Vec::with_capacity(segment_ids.len());
         for id in segment_ids {
@@ -326,17 +329,39 @@ impl<'a> EligibilitySnapshot<'a> {
                 .iter()
                 .position(|segment| &segment.id == id)
             else {
-                return blocked(EligibilityReason::NotCurrent);
+                return Err(EligibilityReason::NotCurrent);
             };
             positions.push(position);
         }
         positions.sort_unstable();
+        let mut items: BTreeMap<usize, SelectedGroupClip> = BTreeMap::new();
         let mut short = vec![];
         for &position in &positions {
-            match self.single(profile_id, &self.detail.segments[position].id) {
-                SpeakerEligibility::Allowed => {}
+            let segment = &self.detail.segments[position];
+            match self.single(profile_id, &segment.id) {
+                SpeakerEligibility::Allowed => {
+                    let clip = self
+                        .detail
+                        .voice_clip(segment)
+                        .map_err(|refusal| EligibilityReason::from(TeachingSkip::from(refusal)))?;
+                    let end_ms = clip
+                        .interval
+                        .start_ms
+                        .checked_add(clip.interval.duration_ms)
+                        .ok_or(EligibilityReason::UnreliableTiming)?;
+                    items.insert(
+                        position,
+                        SelectedGroupClip {
+                            segment_ids: vec![segment.id.clone()],
+                            track_id: clip.interval.track_id,
+                            start_ms: clip.interval.start_ms,
+                            end_ms,
+                            joined: false,
+                        },
+                    );
+                }
                 SpeakerEligibility::Blocked(EligibilityReason::TooShort) => short.push(position),
-                SpeakerEligibility::Blocked(reason) => return blocked(reason),
+                SpeakerEligibility::Blocked(reason) => return Err(reason),
             }
         }
         let groups = super::join_teach::partition_short_groups(
@@ -352,9 +377,10 @@ impl<'a> EligibilitySnapshot<'a> {
                 .map(|_| ())
             },
         );
-        let covered: BTreeSet<usize> = groups.into_iter().flatten().collect();
+        let covered: BTreeSet<usize> = groups.iter().flatten().copied().collect();
         let uncovered: Vec<usize> = short
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|position| !covered.contains(position))
             .collect();
         if !uncovered.is_empty() {
@@ -367,10 +393,57 @@ impl<'a> EligibilitySnapshot<'a> {
             .err()
             .map(EligibilityReason::from)
             .unwrap_or(EligibilityReason::TooShort);
-            return blocked(reason);
+            return Err(reason);
         }
-        SpeakerEligibility::Allowed
+        for group in groups {
+            let (start_ms, end_ms) = super::join_teach::joined_interval_for_positions(
+                self.detail,
+                &group,
+                profile_id,
+                self.examples,
+            )
+            .map_err(EligibilityReason::from)?;
+            let first = &self.detail.segments[group[0]];
+            let track_id = first
+                .track_id
+                .clone()
+                .ok_or(EligibilityReason::MissingAudio)?;
+            let segment_ids = group
+                .iter()
+                .map(|position| self.detail.segments[*position].id.clone())
+                .collect();
+            items.insert(
+                group[0],
+                SelectedGroupClip {
+                    segment_ids,
+                    track_id,
+                    start_ms,
+                    end_ms,
+                    joined: true,
+                },
+            );
+        }
+        Ok(items.into_values().collect())
     }
+
+    /// Eligibility for all picked turns as one action. Every selected turn must
+    /// be teachable individually or as a valid joined run of short turns; a
+    /// blocked selection reports a reason and names nothing.
+    pub fn selected_group(&self, profile_id: &str, segment_ids: &[String]) -> SpeakerEligibility {
+        match self.selected_group_items(profile_id, segment_ids) {
+            Ok(_) => SpeakerEligibility::Allowed,
+            Err(reason) => blocked(reason),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SelectedGroupClip {
+    pub segment_ids: Vec<String>,
+    pub track_id: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub joined: bool,
 }
 
 #[cfg(test)]

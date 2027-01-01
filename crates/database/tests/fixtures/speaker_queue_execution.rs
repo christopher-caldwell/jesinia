@@ -3,7 +3,7 @@ use super::*;
 use jesinia_application::{
     CapabilityError, LocalModels, ModelInfo, ModelSelection,
     audio_locations::{AudioFileIdentity, AudioFileIdentityReader, AudioFileWitness},
-    processing::{EmbeddingOutput, EmbeddingRequest, VoiceEmbeddings},
+    processing::{EmbeddingOutput, EmbeddingRequest, RunWrites, VoiceEmbeddings},
     recording_work::RecordingWorkOwnership,
     speakers::*,
 };
@@ -80,6 +80,8 @@ impl LocalModels for Models {
 struct Embeddings {
     hold: AtomicBool,
     fail: AtomicBool,
+    pause_on_call: AtomicUsize,
+    fail_on_call: AtomicUsize,
     calls: AtomicUsize,
     entered: Notify,
     resume: Notify,
@@ -94,10 +96,19 @@ impl VoiceEmbeddings for Embeddings {
             request.yields_to_dictation,
             "queued voice work must yield to dictation"
         );
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        if self.hold.swap(false, Ordering::SeqCst) {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.hold.swap(false, Ordering::SeqCst)
+            || self.pause_on_call.load(Ordering::SeqCst) == call
+        {
+            if self.pause_on_call.load(Ordering::SeqCst) == call {
+                self.pause_on_call.store(0, Ordering::SeqCst);
+            }
             self.entered.notify_one();
             self.resume.notified().await;
+        }
+        if self.fail_on_call.load(Ordering::SeqCst) == call {
+            self.fail_on_call.store(0, Ordering::SeqCst);
+            return Err(CapabilityError::message("fixture embedding failure"));
         }
         if self.fail.swap(false, Ordering::SeqCst) {
             return Err(CapabilityError::message("fixture embedding failure"));
@@ -239,10 +250,46 @@ fn scene_bundle(tmp: &tempfile::TempDir) -> ImportBundle {
     fixture
 }
 
-async fn scene() -> Scene {
-    let (tmp, store) = database().await;
+fn group_bundle(tmp: &tempfile::TempDir) -> ImportBundle {
+    let mut fixture = bundle();
+    let audio = tmp.path().join("synthetic.group.audio");
+    std::fs::write(&audio, b"synthetic owned audio").unwrap();
+    fixture.tracks[0].available = true;
+    fixture.tracks[0].path = audio.to_string_lossy().into_owned();
+    fixture.tracks[0].duration_ms = Some(60_000);
+    fixture.recording.duration_ms = Some(60_000);
+    let template = fixture.segments[0].clone();
+    fixture.segments = vec![
+        TranscriptSegment {
+            id: "long".into(),
+            track_id: Some("track".into()),
+            ordinal: 0,
+            start_ms: Some(4_000),
+            end_ms: Some(8_400),
+            ..template.clone()
+        },
+        TranscriptSegment {
+            id: "short-a".into(),
+            track_id: Some("track".into()),
+            ordinal: 1,
+            start_ms: Some(9_800),
+            end_ms: Some(11_800),
+            ..template.clone()
+        },
+        TranscriptSegment {
+            id: "short-b".into(),
+            track_id: Some("track".into()),
+            ordinal: 2,
+            start_ms: Some(12_200),
+            end_ms: Some(14_200),
+            ..template
+        },
+    ];
+    fixture
+}
+
+async fn build_scene(tmp: tempfile::TempDir, store: SqliteStore, fixture: ImportBundle) -> Scene {
     let path = tmp.path().join("test.db");
-    let fixture = scene_bundle(&tmp);
     let audio = std::path::PathBuf::from(&fixture.tracks[0].path);
     let store = Arc::new(store);
     store.import(&fixture).await.unwrap();
@@ -292,6 +339,48 @@ async fn scene() -> Scene {
         models,
         reader,
     }
+}
+
+async fn scene() -> Scene {
+    let (tmp, store) = database().await;
+    let fixture = scene_bundle(&tmp);
+    build_scene(tmp, store, fixture).await
+}
+
+async fn publish_group_detection(scene: &Scene) {
+    let mut run = ProcessingRun {
+        id: "speakers-track".into(),
+        recording_id: "r".into(),
+        kind: "diarization".into(),
+        model: "synthetic".into(),
+        model_revision: "1".into(),
+        status: "running".into(),
+        started_at: "2026-01-01T00:00:00Z".into(),
+        completed_at: None,
+        configuration: json!({"track":{"id":"track"},"request":{}}),
+        result: json!({}),
+        error: None,
+    };
+    scene.store.start(&run).await.unwrap();
+    run.status = "completed".into();
+    run.completed_at = Some("2026-01-01T00:00:00Z".into());
+    run.result = json!({
+        "intervals": [SpeakerInterval {
+            start_ms: 2_800,
+            end_ms: 20_000,
+            speaker: "anonymous-0".into(),
+            track_id: Some("track".into()),
+        }]
+    });
+    scene.store.finish(&run, &[]).await.unwrap();
+}
+
+async fn group_scene() -> Scene {
+    let (tmp, store) = database().await;
+    let fixture = group_bundle(&tmp);
+    let scene = build_scene(tmp, store, fixture).await;
+    publish_group_detection(&scene).await;
+    scene
 }
 
 async fn enqueue(scene: &Scene, id: &str, segment: &str, profile: &str) {
@@ -378,6 +467,67 @@ async fn assert_no_applied_evidence(scene: &Scene, segment: &str) {
         )
         .await,
         0
+    );
+}
+
+async fn enqueue_group(scene: &Scene, id: &str, profile: &str, segments: &[&str]) {
+    let detail = scene.store.detail("r").await.unwrap().unwrap();
+    let segment_ids: Vec<String> = segments.iter().map(|id| (*id).into()).collect();
+    let evidence = SpeakerDecisionEvidence::review(&detail, &segment_ids).unwrap();
+    let item = EnqueueSpeakerDecision {
+        id: id.into(),
+        recording_id: "r".into(),
+        decision: SpeakerDecisionKind::SelectedGroup {
+            profile_id: profile.into(),
+            segment_ids,
+        },
+        evidence,
+        enqueued_at: "2026-01-01T00:00:00Z".into(),
+    };
+    assert!(matches!(
+        scene.store.enqueue_speaker_decision(&item).await.unwrap(),
+        EnqueueSpeakerDecisionOutcome::Enqueued(_)
+    ));
+}
+
+async fn group_links(scene: &Scene) -> Vec<(String, String, String)> {
+    let pool = open_existing(&scene.path).await.unwrap();
+    let links = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT example_id, segment_id, decision_id
+         FROM voice_example_sources ORDER BY segment_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    links
+}
+
+async fn assert_group_not_applied(scene: &Scene, segments: &[&str]) {
+    let detail = scene.store.detail("r").await.unwrap().unwrap();
+    for segment in segments {
+        assert!(!detail.corrections.iter().any(|correction| {
+            correction.segment_id == *segment
+                && correction.action == "assign"
+                && correction.profile_id.as_deref() == Some("person")
+        }));
+        assert_eq!(
+            query_count(
+                scene,
+                "SELECT COUNT(*) FROM voice_example_sources WHERE segment_id = ?1",
+                segment
+            )
+            .await,
+            0
+        );
+    }
+    assert!(
+        scene
+            .store
+            .examples(Some("person"))
+            .await
+            .unwrap()
+            .is_empty()
     );
 }
 
@@ -1141,4 +1291,365 @@ async fn queued_unknown_decision_is_fast_and_teaches_nothing() {
             correction_ids: vec![correction_id],
         })
     );
+}
+
+#[tokio::test]
+async fn queued_selected_group_mixes_single_and_joined_clips_atomically() {
+    let scene = group_scene().await;
+    let segments = ["short-b", "long", "short-a"];
+    enqueue_group(&scene, "group-mixed", "person", &segments).await;
+    let token = claim(&scene, "group-mixed").await;
+    let outcome = scene
+        .executor
+        .execute_claimed(ExecuteSpeakerDecisionInput {
+            decision_id: "group-mixed".into(),
+            claim_token: token,
+        })
+        .await
+        .unwrap();
+    let SpeakerDecisionExecution::AppliedGroup {
+        correction_ids,
+        examples,
+    } = outcome
+    else {
+        panic!("expected applied selected group");
+    };
+    assert_eq!(correction_ids.len(), 3);
+    assert_eq!(examples.len(), 2);
+    assert_eq!(scene.embeddings.calls.load(Ordering::SeqCst), 2);
+
+    let detail = scene.store.detail("r").await.unwrap().unwrap();
+    let mut by_segment = std::collections::BTreeMap::new();
+    for segment in ["long", "short-a", "short-b"] {
+        let correction = detail
+            .corrections
+            .iter()
+            .find(|correction| correction.segment_id == segment)
+            .unwrap();
+        assert_eq!(correction.action, "assign");
+        assert_eq!(correction.profile_id.as_deref(), Some("person"));
+        by_segment.insert(segment, correction.id.clone());
+    }
+    let saved = scene.store.examples(Some("person")).await.unwrap();
+    assert_eq!(saved.len(), 2);
+    let mut spans: Vec<_> = saved
+        .iter()
+        .map(|example| (example.start_ms, example.end_ms))
+        .collect();
+    spans.sort();
+    assert_eq!(spans, [(1_200, 5_600), (7_000, 11_400)]);
+
+    let links = group_links(&scene).await;
+    assert_eq!(links.len(), 3);
+    let long = links
+        .iter()
+        .find(|(_, segment, _)| segment == "long")
+        .unwrap();
+    let short_a = links
+        .iter()
+        .find(|(_, segment, _)| segment == "short-a")
+        .unwrap();
+    let short_b = links
+        .iter()
+        .find(|(_, segment, _)| segment == "short-b")
+        .unwrap();
+    assert_ne!(long.0, short_a.0);
+    assert_eq!(short_a.0, short_b.0);
+    for (_, segment, decision) in &links {
+        assert_eq!(by_segment[segment.as_str()], *decision);
+    }
+    assert_eq!(correction_ids.len(), by_segment.len());
+
+    let entry = scene
+        .store
+        .speaker_decision_entry("group-mixed")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.status, SpeakerDecisionQueueStatus::Settled);
+    assert_eq!(
+        entry.outcome,
+        Some(SpeakerDecisionOutcome::Applied {
+            correction_ids: correction_ids.clone(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn queued_selected_group_cancellation_on_later_clip_leaves_no_writes() {
+    let scene = group_scene().await;
+    let segments = ["long", "short-a", "short-b"];
+    enqueue_group(&scene, "group-cancel", "person", &segments).await;
+    let token = claim(&scene, "group-cancel").await;
+    scene.embeddings.pause_on_call.store(2, Ordering::SeqCst);
+    let task = spawn_execute(&scene, "group-cancel", &token);
+    wait_entered(&scene).await;
+    assert_eq!(scene.embeddings.calls.load(Ordering::SeqCst), 2);
+    assert!(matches!(
+        scene
+            .store
+            .cancel_speaker_decision("group-cancel", "2026-01-01T00:00:01Z")
+            .await
+            .unwrap(),
+        CancelSpeakerDecisionOutcome::Cancelled(_)
+    ));
+    scene.embeddings.resume.notify_one();
+    assert!(matches!(
+        task.await.unwrap().unwrap(),
+        SpeakerDecisionExecution::Cancelled
+    ));
+    assert_group_not_applied(&scene, &segments).await;
+    let entry = scene
+        .store
+        .speaker_decision_entry("group-cancel")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.status, SpeakerDecisionQueueStatus::Cancelled);
+    assert!(entry.outcome.is_none());
+}
+
+#[tokio::test]
+async fn queued_selected_group_staleness_on_later_member_leaves_no_writes() {
+    let scene = group_scene().await;
+    let segments = ["long", "short-a", "short-b"];
+    enqueue_group(&scene, "group-stale", "person", &segments).await;
+    let token = claim(&scene, "group-stale").await;
+    scene.embeddings.pause_on_call.store(2, Ordering::SeqCst);
+    let task = spawn_execute(&scene, "group-stale", &token);
+    wait_entered(&scene).await;
+    scene
+        .speakers
+        .correct(CorrectSegmentInput {
+            segment_id: "short-b".into(),
+            profile_id: None,
+            text: Some("Changed while the group was processing".into()),
+            action: "text".into(),
+        })
+        .await
+        .unwrap();
+    scene.embeddings.resume.notify_one();
+    assert!(matches!(
+        task.await.unwrap().unwrap(),
+        SpeakerDecisionExecution::Conflict { .. }
+    ));
+    assert_group_not_applied(&scene, &segments).await;
+    let entry = scene
+        .store
+        .speaker_decision_entry("group-stale")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.status, SpeakerDecisionQueueStatus::Settled);
+    assert!(matches!(
+        entry.outcome,
+        Some(SpeakerDecisionOutcome::Conflict { .. })
+    ));
+}
+
+#[tokio::test]
+async fn queued_selected_group_blocked_member_leaves_no_writes() {
+    let scene = group_scene().await;
+    let segments = ["long", "short-a", "short-b"];
+    enqueue_group(&scene, "group-blocked", "person", &segments).await;
+    let token = claim(&scene, "group-blocked").await;
+    scene
+        .speakers
+        .enroll(EnrollSpeakerInput {
+            profile_id: "other".into(),
+            recording_id: "r".into(),
+            track_id: "track".into(),
+            start_ms: 7_000,
+            end_ms: 11_400,
+            confirmed: true,
+        })
+        .await
+        .unwrap();
+    let outcome = scene
+        .executor
+        .execute_claimed(ExecuteSpeakerDecisionInput {
+            decision_id: "group-blocked".into(),
+            claim_token: token,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SpeakerDecisionExecution::Skipped { .. }));
+    assert_eq!(scene.embeddings.calls.load(Ordering::SeqCst), 0);
+    assert_group_not_applied(&scene, &segments).await;
+    assert_eq!(scene.store.examples(Some("other")).await.unwrap().len(), 1);
+    let entry = scene
+        .store
+        .speaker_decision_entry("group-blocked")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.status, SpeakerDecisionQueueStatus::Settled);
+    assert!(matches!(
+        entry.outcome,
+        Some(SpeakerDecisionOutcome::Skipped { .. })
+    ));
+}
+
+#[tokio::test]
+async fn queued_selected_group_failure_on_later_clip_retries_atomically() {
+    let scene = group_scene().await;
+    let segments = ["long", "short-a", "short-b"];
+    enqueue_group(&scene, "group-retry-failed", "person", &segments).await;
+    let token = claim(&scene, "group-retry-failed").await;
+    scene.embeddings.fail_on_call.store(2, Ordering::SeqCst);
+    let failed = scene
+        .executor
+        .execute_claimed(ExecuteSpeakerDecisionInput {
+            decision_id: "group-retry-failed".into(),
+            claim_token: token,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(failed, SpeakerDecisionExecution::Failed { .. }));
+    assert_group_not_applied(&scene, &segments).await;
+    let entry = scene
+        .store
+        .speaker_decision_entry("group-retry-failed")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.status, SpeakerDecisionQueueStatus::Settled);
+    assert!(matches!(
+        entry.outcome,
+        Some(SpeakerDecisionOutcome::Failed { .. })
+    ));
+
+    enqueue_group(&scene, "group-retry", "person", &segments).await;
+    let token = claim(&scene, "group-retry").await;
+    let outcome = scene
+        .executor
+        .execute_claimed(ExecuteSpeakerDecisionInput {
+            decision_id: "group-retry".into(),
+            claim_token: token,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        SpeakerDecisionExecution::AppliedGroup {
+            correction_ids,
+            examples,
+        } if correction_ids.len() == 3 && examples.len() == 2
+    ));
+    assert_eq!(scene.store.examples(Some("person")).await.unwrap().len(), 2);
+    assert_eq!(group_links(&scene).await.len(), 3);
+}
+
+#[tokio::test]
+async fn queued_selected_group_undo_retires_the_joined_example_only() {
+    let scene = group_scene().await;
+    let segments = ["long", "short-a", "short-b"];
+    enqueue_group(&scene, "group-undo", "person", &segments).await;
+    let token = claim(&scene, "group-undo").await;
+    let outcome = scene
+        .executor
+        .execute_claimed(ExecuteSpeakerDecisionInput {
+            decision_id: "group-undo".into(),
+            claim_token: token,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        SpeakerDecisionExecution::AppliedGroup { .. }
+    ));
+    assert_eq!(scene.store.examples(Some("person")).await.unwrap().len(), 2);
+
+    scene.speakers.undo("short-a").await.unwrap();
+    let saved = scene.store.examples(Some("person")).await.unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!((saved[0].start_ms, saved[0].end_ms), (1_200, 5_600));
+    let links = group_links(&scene).await;
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].1, "long");
+    let detail = scene.store.detail("r").await.unwrap().unwrap();
+    assert!(
+        detail
+            .corrections
+            .iter()
+            .any(|correction| correction.segment_id == "short-a" && correction.action == "undo")
+    );
+}
+
+#[tokio::test]
+async fn queued_selected_group_cancellation_during_first_clip_stops_further_inference() {
+    let scene = group_scene().await;
+    let segments = ["long", "short-a", "short-b"];
+    enqueue_group(&scene, "group-cancel-first", "person", &segments).await;
+    let token = claim(&scene, "group-cancel-first").await;
+    scene.embeddings.pause_on_call.store(1, Ordering::SeqCst);
+    let task = spawn_execute(&scene, "group-cancel-first", &token);
+    wait_entered(&scene).await;
+    assert_eq!(scene.embeddings.calls.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        scene
+            .store
+            .cancel_speaker_decision("group-cancel-first", "2026-01-01T00:00:01Z")
+            .await
+            .unwrap(),
+        CancelSpeakerDecisionOutcome::Cancelled(_)
+    ));
+    scene.embeddings.resume.notify_one();
+    assert!(matches!(
+        task.await.unwrap().unwrap(),
+        SpeakerDecisionExecution::Cancelled
+    ));
+    assert_eq!(scene.embeddings.calls.load(Ordering::SeqCst), 1);
+    assert_group_not_applied(&scene, &segments).await;
+    let entry = scene
+        .store
+        .speaker_decision_entry("group-cancel-first")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.status, SpeakerDecisionQueueStatus::Cancelled);
+    assert!(entry.outcome.is_none());
+}
+
+#[tokio::test]
+async fn queued_selected_group_lost_claim_during_first_clip_stops_further_inference() {
+    let scene = group_scene().await;
+    let segments = ["long", "short-a", "short-b"];
+    enqueue_group(&scene, "group-lost-first", "person", &segments).await;
+    let token_1 = claim(&scene, "group-lost-first").await;
+    scene.embeddings.pause_on_call.store(1, Ordering::SeqCst);
+    let task = spawn_execute(&scene, "group-lost-first", &token_1);
+    wait_entered(&scene).await;
+    assert_eq!(
+        scene
+            .store
+            .recover_claimed_speaker_decisions("2026-01-01T00:02:00Z")
+            .await
+            .unwrap(),
+        1
+    );
+    let reclaimed = scene
+        .store
+        .claim_next_speaker_decision("worker-2", "2026-01-01T00:03:00Z", "2026-01-01T00:04:00Z")
+        .await
+        .unwrap()
+        .unwrap();
+    let token_2 = reclaimed.claim.as_ref().unwrap().token.clone();
+    assert_ne!(token_2, token_1);
+    scene.embeddings.resume.notify_one();
+    assert!(matches!(
+        task.await.unwrap().unwrap(),
+        SpeakerDecisionExecution::ClaimLost
+    ));
+    assert_eq!(scene.embeddings.calls.load(Ordering::SeqCst), 1);
+    assert_group_not_applied(&scene, &segments).await;
+    let entry = scene
+        .store
+        .speaker_decision_entry("group-lost-first")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.status, SpeakerDecisionQueueStatus::Claimed);
+    assert_eq!(entry.claim.as_ref().unwrap().token, token_2);
+    assert!(entry.outcome.is_none());
 }
