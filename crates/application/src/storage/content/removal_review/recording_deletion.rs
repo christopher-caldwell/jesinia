@@ -86,7 +86,7 @@ pub struct RecordingDeletionReview {
 }
 
 pub enum RecordingDeletionReviewOutcome {
-    Ready(RecordingDeletionReview),
+    Ready(Box<RecordingDeletionReview>),
     Blocked {
         report: Box<ContentRemovalReviewReport>,
     },
@@ -232,7 +232,7 @@ where
             },
             library: input.library,
         };
-        Ok(RecordingDeletionReviewOutcome::Ready(
+        Ok(RecordingDeletionReviewOutcome::Ready(Box::new(
             RecordingDeletionReview {
                 recording_id: input.recording_id,
                 review_id: selection.key.id,
@@ -246,7 +246,7 @@ where
                 target_signature,
                 confirmed_files,
             },
-        ))
+        )))
     }
 
     pub async fn confirm(
@@ -687,7 +687,7 @@ where
                 if confirmation_is_stale(&report) {
                     Err(RecordingDeletionError::StaleConfirmation)
                 } else {
-                    Ok(SaveContentRemovalReviewOutcome::Blocked(report))
+                    Ok(SaveContentRemovalReviewOutcome::Blocked(Box::new(report)))
                 }
             }
             ContentRemovalReviewOutcome::Reviewed { continuation, .. } => match continuation {

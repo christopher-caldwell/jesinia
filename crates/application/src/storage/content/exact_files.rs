@@ -620,10 +620,7 @@ impl ExactOwnedFileReviewService {
                 );
             }
         }
-        let freshness = snapshot.finish().await?;
-        if !stable_active && freshness.is_none() {
-            return Err(Stale);
-        }
+        let freshness = snapshot.finish().await?.ok_or(Stale)?;
         if first.names.finalize() != second.names.finalize()
             || !access.verify_scope_held().await.map_err(|_| Files)?
             || !self.queries.matches_audio_removal_library(library).await?

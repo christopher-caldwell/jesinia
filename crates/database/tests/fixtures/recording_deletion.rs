@@ -9,7 +9,7 @@ use jesinia_application::{
     storage::content::{
         ContentRetentionQueries, ContentRetentionWrites,
         exact_files::*,
-        inventory::InventoryDependency,
+        inventory::{ContentInventoryScope, InventoryDependency},
         removal::{AudioRemovalJournal, OwnedAudioScopeInspection},
         removal_review::*,
     },
@@ -246,7 +246,7 @@ async fn hold_run_lease(library: &Library, run_id: &str) -> Box<dyn ProcessingLe
 
 fn ready(outcome: RecordingDeletionReviewOutcome) -> RecordingDeletionReview {
     match outcome {
-        RecordingDeletionReviewOutcome::Ready(review) => review,
+        RecordingDeletionReviewOutcome::Ready(review) => *review,
         RecordingDeletionReviewOutcome::Blocked { report } => {
             panic!("review blocked: {:?}", report.blockers)
         }

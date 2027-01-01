@@ -56,7 +56,7 @@ impl ContentReviewManifest {
 }
 
 #[derive(Clone)]
-pub(super) struct ConfirmedFileBinding {
+pub(in crate::storage::content) struct ConfirmedFileBinding {
     names: BTreeMap<String, ManifestName>,
     references: Arc<ReferenceEvidence>,
 }
