@@ -77,43 +77,16 @@ fn next_steps(pass: &SavedRematchPass) -> Vec<(&'static str, &'static str)> {
     if counts.suggested > 0 {
         return steps;
     }
-    let not_enough_recordings = pass
-        .outcomes
-        .iter()
-        .filter(|outcome| {
-            matches!(
-                outcome.result,
-                SavedRematchResult::Unresolved {
-                    reason: ReviewUnresolved::NotEnoughRecordings,
-                    ..
-                }
-            )
-        })
-        .count();
-    let all_not_enough = not_enough_recordings > 0
-        && not_enough_recordings
-            + pass
-                .outcomes
-                .iter()
-                .filter(|outcome| {
-                    !matches!(
-                        outcome.result,
-                        SavedRematchResult::Unresolved {
-                            reason: ReviewUnresolved::NotEnoughRecordings,
-                            ..
-                        }
-                    )
-                })
-                .count()
-            == pass.outcomes.len();
-    let redimnet = pass.outcomes.iter().any(|outcome| {
-        matches!(&outcome.result, SavedRematchResult::Unresolved { evidence, .. }
-            if evidence.model == jesinia_application::speakers::REDIMNET2_B2)
-    });
-    if all_not_enough && redimnet {
+    if pass.outcomes.iter().any(|outcome| {
+        matches!(&outcome.result, SavedRematchResult::Unresolved {
+            reason: ReviewUnresolved::NotEnoughRecordings,
+            evidence,
+            ..
+        } if evidence.model == jesinia_application::speakers::REDIMNET2_B2)
+    }) {
         steps.push((
             "rematch-next-recordings",
-            "ReDimNet2 needs voice examples from two other recordings before it can suggest a speaker. You can enable WeSpeaker in speaker suggestion settings to review a first-meeting match.",
+            "ReDimNet2 needs examples of the same person from two other recordings.",
         ));
     }
     if pass.outcomes.iter().any(|outcome| {
@@ -145,6 +118,104 @@ fn next_steps(pass: &SavedRematchPass) -> Vec<(&'static str, &'static str)> {
         ));
     }
     steps
+}
+
+#[cfg(test)]
+mod guidance_tests {
+    use super::*;
+    use jesinia_application::speakers::{RematchEvidence, SavedRematchOutcome};
+
+    fn evidence(model: &str) -> RematchEvidence {
+        RematchEvidence {
+            id: "evidence".into(),
+            recording_id: "recording".into(),
+            track_id: "track".into(),
+            start_ms: 0,
+            end_ms: 1_000,
+            source_sha256: "hash".into(),
+            transcription_run_id: "transcript".into(),
+            speaker_run_id: "speakers".into(),
+            model: model.into(),
+            revision: "1".into(),
+            reference_fingerprint: "refs".into(),
+        }
+    }
+
+    fn unresolved(reason: ReviewUnresolved, model: &str) -> SavedRematchOutcome {
+        SavedRematchOutcome {
+            segment_id: "turn".into(),
+            profile_id: None,
+            result: SavedRematchResult::Unresolved {
+                reason,
+                evidence: evidence(model),
+                score: None,
+                margin: None,
+            },
+        }
+    }
+
+    fn pass(outcomes: Vec<SavedRematchOutcome>) -> SavedRematchPass {
+        SavedRematchPass {
+            pass_id: "pass".into(),
+            recording_id: "recording".into(),
+            completed_at: "now".into(),
+            transcript_revision: 1,
+            voice: None,
+            unplaced_human_decisions: vec![],
+            outcomes,
+        }
+    }
+
+    #[test]
+    fn recording_guidance_requires_matching_reason_and_redimnet_model_without_suggestions() {
+        let guidance = (
+            "rematch-next-recordings",
+            "ReDimNet2 needs examples of the same person from two other recordings.",
+        );
+        assert_eq!(
+            next_steps(&pass(vec![unresolved(
+                ReviewUnresolved::NotEnoughRecordings,
+                "redimnet2-b2"
+            )])),
+            [guidance]
+        );
+        assert!(
+            next_steps(&pass(vec![
+                unresolved(ReviewUnresolved::NotEnoughRecordings, "redimnet2-b2"),
+                unresolved(ReviewUnresolved::Ambiguous, "redimnet2-b2"),
+            ]))
+            .contains(&guidance)
+        );
+        assert!(
+            !next_steps(&pass(vec![unresolved(
+                ReviewUnresolved::NotEnoughRecordings,
+                "wespeaker-voxceleb-resnet34"
+            )]))
+            .contains(&guidance)
+        );
+        assert!(
+            !next_steps(&pass(vec![unresolved(
+                ReviewUnresolved::Ambiguous,
+                "redimnet2-b2"
+            )]))
+            .contains(&guidance)
+        );
+        let mut suggested = pass(vec![unresolved(
+            ReviewUnresolved::NotEnoughRecordings,
+            "redimnet2-b2",
+        )]);
+        suggested.outcomes.push(SavedRematchOutcome {
+            segment_id: "other".into(),
+            profile_id: Some("person".into()),
+            result: SavedRematchResult::Suggested {
+                newly: true,
+                evidence: evidence("redimnet2-b2"),
+                score: Some(0.9),
+                margin: Some(0.2),
+            },
+        });
+        assert!(next_steps(&suggested).is_empty());
+    }
 }
 
 impl Workbench {
