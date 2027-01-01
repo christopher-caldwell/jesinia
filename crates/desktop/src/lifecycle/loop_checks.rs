@@ -341,7 +341,9 @@ fn a_named_voice_is_confirmed_then_recognized_in_another_recording() {
     desk.click("review-identify-first-clean");
     desk.click("assign-first-clean-person");
     desk.settle();
-    desk.click("review-identify-first-clean");
+    // The saved turn leaves To review. Close the automatically opened next turn.
+    assert!(desk.shown("assign-first-again-person"));
+    desk.click("review-identify-first-again");
     assert_eq!(desk.taught_from(), [(FIRST.to_owned(), 0)]);
 
     let pass = desk.reidentify(FIRST);

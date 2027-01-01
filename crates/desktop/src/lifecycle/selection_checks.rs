@@ -252,7 +252,9 @@ fn selection_scenario(media_at: usize) {
             );
         });
         assert!(!shown(visual, "confirm-transcript-deletion"));
-        assert!(shown(visual, "blocked:review-transcript-deletion"));
+        assert!(!shown(visual, "blocked:review-transcript-deletion"));
+        assert!(!shown(visual, "review-transcript-deletion"));
+        assert!(shown(visual, "close-transcript-deletion"));
         assert_eq!(listed(), records);
         assert_eq!(retained(&media), (1, true));
         assert_eq!(stored(&media), kept_rows);

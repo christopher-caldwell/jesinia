@@ -1708,7 +1708,7 @@ impl Workbench {
                 },
             );
         let mut details = div().flex().flex_col().gap_2()
-            .child(section_heading(label_text))
+            .child(section_heading(if whole && panel.unsupported { "Can’t delete this recording" } else { label_text }))
             .child(label(panel.title.clone()).whitespace_normal())
             .children(panel.target.clone().map(|target| {
                 let selector = format!("deletion-target:{target}");
@@ -1716,11 +1716,11 @@ impl Workbench {
                     .debug_selector(move || selector)
                     .child(supporting(target))
             }))
-            .child(body(if whole {
+            .when(!(whole && panel.unsupported), |details| details.child(body(if whole {
                 "This permanently deletes the recording, local audio, transcripts, edits and notes. External originals and shared voice profiles stay."
             } else {
                 "This permanently deletes all transcript versions, edits and notes. Your audio and recording title stay."
-            }));
+            })));
         if let Some(message) = &panel.message {
             details = details.child(body(message.clone()));
         }
@@ -1827,7 +1827,7 @@ impl Workbench {
                 ));
             }
             actions = actions.child(confirm);
-        } else if !panel.busy || !whole {
+        } else if !whole || (!panel.busy && !panel.unsupported) {
             actions = actions.child(gated(
                 "review-transcript-deletion",
                 button(
