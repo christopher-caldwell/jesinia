@@ -334,6 +334,8 @@ struct Workbench {
     speaker_review: speaker_review::SpeakerReview,
     paragraph_matches: std::rc::Rc<Vec<usize>>,
     reader_editor_focus: FocusHandle,
+    editor_focus: std::cell::RefCell<std::collections::HashMap<String, FocusHandle>>,
+    editor_scroll_request: std::rc::Rc<std::cell::RefCell<Option<String>>>,
     /// Transcript rows constructed, for virtualization checks.
     #[cfg(test)]
     rows_built: std::cell::Cell<usize>,
@@ -1116,6 +1118,8 @@ impl Workbench {
         self.batch_naming.disarm();
         self.speaker_eligibility.reset();
         self.eligibility_focus.clear();
+        self.editor_focus.borrow_mut().clear();
+        self.editor_scroll_request.replace(None);
         self.edit_blocked = None;
         self.conversation.reset_selection();
         self.selection = Default::default();
@@ -2857,6 +2861,8 @@ fn prepare_desktop(
                             speaker_review: speaker_review::SpeakerReview::new(),
                             paragraph_matches: Default::default(),
                             reader_editor_focus,
+                            editor_focus: Default::default(),
+                            editor_scroll_request: Default::default(),
                             #[cfg(test)]
                             rows_built: Default::default(),
                             reader_matches: Default::default(),

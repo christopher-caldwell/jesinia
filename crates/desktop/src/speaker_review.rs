@@ -898,6 +898,16 @@ impl Workbench {
             }
         };
         if !redirected {
+            let editor_key = window.focused(cx).and_then(|focused| {
+                self.editor_focus
+                    .borrow()
+                    .iter()
+                    .find_map(|(key, handle)| (handle == &focused).then(|| key.clone()))
+            });
+            if let Some(key) = editor_key {
+                self.editor_scroll_request.replace(Some(key));
+                cx.notify();
+            }
             self.reveal_focused_row(window, cx);
         }
     }
@@ -1077,6 +1087,7 @@ impl Workbench {
                 segment,
                 play_selector,
                 Some(&play_control),
+                None,
                 cx,
             ));
         }
@@ -1176,7 +1187,13 @@ impl Workbench {
             .children(self.naming_note(detail, &segment.id, index, cx))
             .children(self.edit_blocked_note(&segment.id, index, cx))
             .when(editing, |row| {
-                row.child(self.segment_editor(detail, segment, &detail.row_corrections[index], cx))
+                row.child(self.segment_editor(
+                    detail,
+                    segment,
+                    &detail.row_corrections[index],
+                    None,
+                    cx,
+                ))
             })
     }
 }

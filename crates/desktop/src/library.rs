@@ -1,6 +1,6 @@
 use super::*;
 use crate::processing_activity::WAITING;
-use gpui_base::{Slider, SliderIndicator, SliderThumb, SliderTrack};
+use gpui_base::{ElementExt as _, Slider, SliderIndicator, SliderThumb, SliderTrack};
 use jesinia_application::processing::uses_meeting_asr;
 use jesinia_domain::corrections::{self, SpeakerOverride};
 
@@ -1982,7 +1982,6 @@ impl Workbench {
         self.rows_built.set(self.rows_built.get() + 1);
         let correction = &detail.row_corrections[index];
         let words = detail.text(index).to_owned();
-        let attribution = detail.row_attributions[index].map(|i| &detail.attributions[i]);
         let (label, confirmed, color) = self.speaker_caption(detail, segment, index);
         let track_kind = segment
             .track_id
@@ -1992,9 +1991,6 @@ impl Workbench {
         let source = track_kind.map(track_name).unwrap_or("Unresolved source");
         let is_microphone = track_kind == Some(&TrackKind::Microphone);
         let segment_id = segment.id.clone();
-        let play_id = segment.id.clone();
-        let recording = detail.recording.id.clone();
-        let copy = words.clone();
         let edit_text = words.clone();
         let editing = self.editing_segment.as_deref() == Some(segment.id.as_str());
         // Time and speaker get their own columns when the reader has room.
@@ -2032,50 +2028,46 @@ impl Workbench {
             .when(confirmed, |row| row.child(status_tag("Confirmed", SUCCESS)))
             .when(!names_source, |row| row.child(caption(source)));
         let local = detail.timing_confidence(index) == "source_local_only";
-        let can_play_speech = speech_is_playable(detail, index);
         let time_text = if local {
             "Source only".into()
         } else {
             time_label(segment.start_ms)
         };
-        let time = gated(
-            format!("play-speech-{}", segment.id),
-            quiet(format!("play-speech-{}", segment.id), time_text.clone())
-                .px_1()
-                .accessibility_label(format!("Play speech · {time_text}"))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.play_speech(recording.clone(), play_id.clone(), cx)
-                })),
-            (!can_play_speech).then(|| Self::unplayable_speech(detail, segment, local)),
-        );
-        let actions = div()
-            .flex()
+        let time = div()
+            .id(format!("segment-time-{index}"))
+            .w(px(60.))
             .flex_shrink_0()
-            .gap_1()
-            .child(
-                quiet(format!("copy-segment-{}", segment.id), "Copy").on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
-                }),
-            )
-            .child(gated(
+            .flex()
+            .flex_col()
+            .items_start()
+            .pt_0p5()
+            .debug_selector(move || format!("segment-time-{index}"))
+            .child(caption(time_text));
+        let edit = gated(
+            format!("edit-segment-{}", segment.id),
+            quiet(
                 format!("edit-segment-{}", segment.id),
-                quiet(
-                    format!("edit-segment-{}", segment.id),
-                    if editing { "Close" } else { "Edit" },
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if this.editing_segment.as_deref() == Some(segment_id.as_str()) {
-                        this.close_segment_editor(cx);
-                    } else {
-                        this.open_segment_editor(&segment_id, &edit_text, window, cx);
-                    }
-                })),
-                None,
-            ));
+                if editing { "Close" } else { "Edit" },
+            )
+            .accessibility_label(if editing {
+                "Close segment editor"
+            } else {
+                "Edit segment, play it, identify the speaker or inspect details"
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.editing_segment.as_deref() == Some(segment_id.as_str()) {
+                    this.close_segment_editor(cx);
+                } else {
+                    this.open_segment_editor(&segment_id, &edit_text, window, cx);
+                }
+            })),
+            None,
+        );
         let text = div()
             .id(format!("segment-accessibility-{}", segment.id))
             .role(Role::Label)
             .aria_label(words.clone())
+            .w_full()
             .text_size(px(14.))
             .line_height(px(21.))
             .debug_selector(move || format!("current-segment-{index}"))
@@ -2083,108 +2075,59 @@ impl Workbench {
                 gpui_base::SelectableText::new(format!("segment-text-{}", segment.id), words)
                     .document_order(index as u64),
             );
-        let mut body = div()
-            .flex_1()
-            .min_w_0()
-            .max_w(px(PROSE_WIDTH))
-            .flex()
-            .flex_col()
-            .gap_2();
-        let (speaker_column, trailing) = if columns {
-            body = body.child(text);
-            (Some(speaker), Some(actions))
-        } else {
-            body = body
+        let header = if columns {
+            div()
+                .id(format!("segment-row-header-{index}"))
+                .debug_selector(move || format!("segment-row-header-{index}"))
+                .flex()
+                .w_full()
+                .items_start()
+                .gap_3()
+                .child(time)
+                .child(speaker.w(px(140.)).flex_shrink_0().pt_0p5())
                 .child(
                     div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(speaker)
-                        .child(actions),
-                )
-                .child(text);
-            (None, None)
-        };
-        if let Some(a) = attribution {
-            let uncertain = segment.evidence["uncertain_speech"] == true;
-            let notice = detail.speaker_notice(index);
-            let timing_overlap = self.show_timing_details && a.overlapping_source_audio;
-            let mut evidence = div().flex().flex_wrap().gap_2();
-            // An unresolved row's notice already says voices may overlap.
-            if a.overlapping_speech && notice.is_none() {
-                evidence = evidence.child(pill("Possible overlapping voices", WARNING));
-            }
-            if a.possible_cross_source_duplicate {
-                evidence = evidence.child(pill("Possible duplicate across sources", WARNING));
-            }
-            if uncertain {
-                evidence = evidence.child(pill("Uncertain speech", WARNING));
-            }
-            if let Some(notice) = notice {
-                evidence = evidence.child(
-                    caption(notice)
-                        .w_full()
+                        .flex_1()
                         .min_w_0()
-                        .debug_selector(move || format!("speaker-explanation-{index}")),
-                );
-            }
-            if timing_overlap {
-                evidence = evidence.child(caption("Timing overlaps another audio source"));
-            }
-            if a.overlapping_speech
-                || a.possible_cross_source_duplicate
-                || uncertain
-                || notice.is_some()
-                || timing_overlap
-            {
-                body = body.child(evidence);
-            }
-            if notice.is_some() {
-                body = body.child(self.speaker_review_actions(detail, segment, index, cx));
-            }
-        }
-        body = body.children(self.naming_note(detail, &segment.id, index, cx));
-        body = body.children(self.edit_blocked_note(&segment.id, index, cx));
-        if editing {
-            body = body.child(self.segment_editor(detail, segment, correction, cx));
-        }
-        if self.show_timing_details {
-            let estimated = detail.row_word_indices[index]
-                .iter()
-                .map(|i| &detail.word_attributions[*i])
-                .map(|w| {
-                    format!(
-                        "{} [{} · {}]",
-                        w.word.text,
-                        time_label(w.word.start_ms),
-                        if w.attribution.state == "anonymous_model_attribution" {
-                            w.attribution
-                                .anonymous_speakers
-                                .iter()
-                                .map(|s| {
-                                    detail.anonymous_speaker_label(segment.track_id.as_deref(), s)
-                                })
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        } else {
-                            "Unknown".into()
-                        }
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" · ");
-            if !estimated.is_empty() {
-                body = body.child(caption(estimated).p_3().bg(rgb(PANEL)).rounded_md());
-            }
-        }
+                        .child(div().max_w(px(PROSE_WIDTH)).child(text)),
+                )
+                .child(edit)
+        } else {
+            div()
+                .id(format!("segment-row-header-{index}"))
+                .debug_selector(move || format!("segment-row-header-{index}"))
+                .flex()
+                .w_full()
+                .items_start()
+                .gap_3()
+                .child(time)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(speaker)
+                                .child(edit),
+                        )
+                        .child(text),
+                )
+        };
         div()
+            .debug_selector(move || format!("segment-row-{index}"))
+            .w_full()
             .flex_shrink_0()
             .flex()
-            .items_start()
-            .gap_3()
+            .flex_col()
+            .gap_2()
             .py_3()
             .border_b_1()
             .border_color(rgb(BORDER))
@@ -2194,20 +2137,11 @@ impl Workbench {
                     || self.revealed_segment.as_ref() == Some(&segment.id),
                 |row| row.bg(rgb(PLAYING_TINT)),
             )
-            .child(
-                div()
-                    .w(px(60.))
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .child(time),
-            )
-            .when_some(speaker_column, |row, speaker| {
-                row.child(speaker.w(px(140.)).flex_shrink_0().pt_0p5())
+            .child(header)
+            .children(self.edit_blocked_note(&segment.id, index, cx))
+            .when(editing, |row| {
+                row.child(self.segment_editor(detail, segment, correction, Some(index), cx))
             })
-            .child(body)
-            .when_some(trailing, |row, actions| row.child(actions))
     }
     /// Why this segment's editor didn't open, while that is still true.
     pub(super) fn edit_blocked_note(
@@ -2233,6 +2167,8 @@ impl Workbench {
     /// Explicitly closes the editor, discarding its draft.
     pub(super) fn close_segment_editor(&mut self, cx: &mut Context<Self>) {
         let anchor = self.review_anchor();
+        self.editor_focus.borrow_mut().clear();
+        self.editor_scroll_request.replace(None);
         self.editing_segment = None;
         self.edit_blocked = None;
         self.reset_reader_rows(false);
@@ -2271,6 +2207,8 @@ impl Workbench {
         }
         self.edit_blocked = None;
         if self.editing_segment.as_deref() != Some(segment_id) {
+            self.editor_focus.borrow_mut().clear();
+            self.editor_scroll_request.replace(None);
             self.editing_segment = Some(segment_id.to_owned());
             let words = words.to_owned();
             self.edit_text
@@ -2282,91 +2220,33 @@ impl Workbench {
             self.refresh_review_rows(anchor);
         }
         self.edit_text.focus_handle(cx).focus(window, cx);
+        self.editor_scroll_request
+            .replace(Some("transcript-input-context".into()));
         cx.notify();
     }
 
-    /// What a listener can do about an unresolved speaker: hear the segment on
-    /// its own, name it in the editor, or disclose the evidence.
-    fn speaker_review_actions(
+    fn editor_control_focus(&self, key: String, cx: &mut Context<Self>) -> FocusHandle {
+        let mut handles = self.editor_focus.borrow_mut();
+        handles
+            .entry(key)
+            .or_insert_with(|| cx.focus_handle())
+            .clone()
+    }
+
+    fn autoscroll_editor_control(
         &self,
-        detail: &reader::Document,
-        segment: &TranscriptSegment,
-        index: usize,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let id = segment.id.clone();
-        let editing = self.editing_segment.as_deref() == Some(id.as_str());
-        let disclosed = self.speaker_details.as_deref() == Some(id.as_str());
-        let words = detail.text(index).to_owned();
-        let identify_id = id.clone();
-        let details_id = id.clone();
-        let actions = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            // The open editor has its own playback control.
-            .when(!editing, |actions| {
-                actions.child(self.segment_playback_control(
-                    detail,
-                    segment,
-                    format!("hear-segment-{id}"),
-                    None,
-                    cx,
-                ))
-            })
-            .child(gated(
-                format!("identify-segment-{id}"),
-                quiet(format!("identify-segment-{id}"), "Identify speaker")
-                    .accessibility_label("Identify this segment's speaker in the editor")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_segment_editor(&identify_id, &words, window, cx)
-                    })),
-                None,
-            ))
-            .child(gated(
-                format!("speaker-details-{id}"),
-                quiet(
-                    format!("speaker-details-{id}"),
-                    if disclosed { "Hide details" } else { "Details" },
-                )
-                .accessibility_label(if disclosed {
-                    "Hide speaker evidence"
-                } else {
-                    "Show speaker evidence"
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.speaker_details = (this.speaker_details.as_deref()
-                        != Some(details_id.as_str()))
-                    .then(|| details_id.clone());
-                    this.reset_reader_rows(false);
-                    cx.notify();
-                })),
-                None,
-            ));
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(actions)
-            .when(disclosed, |column| {
-                column.child(
-                    div()
-                        .debug_selector(move || format!("speaker-evidence-{index}"))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .p_3()
-                        .bg(rgb(PANEL))
-                        .rounded_md()
-                        .children(
-                            detail
-                                .speaker_evidence_details(index)
-                                .into_iter()
-                                .map(caption),
-                        ),
-                )
-            })
+        key: String,
+        focus: FocusHandle,
+        control: Stateful<Div>,
+    ) -> Stateful<Div> {
+        let request = self.editor_scroll_request.clone();
+        control.on_prepaint(move |rect, window, _| {
+            let wanted = request.borrow().as_deref() == Some(key.as_str());
+            if wanted && focus.is_focused(window) {
+                request.replace(None);
+                window.request_autoscroll(rect);
+            }
+        })
     }
 
     pub(super) fn segment_editor(
@@ -2374,30 +2254,97 @@ impl Workbench {
         detail: &reader::Document,
         segment: &TranscriptSegment,
         correction: &corrections::CorrectionState,
+        index: Option<usize>,
         cx: &mut Context<Self>,
     ) -> Div {
         let id = segment.id.clone();
+        let segments = index.is_some();
         let notice = self.speaker_eligibility_failure_notice(
             "eligibility-retry-editor",
             "eligibility-retry-editor-button",
             cx,
         );
+        let disclosed = self.speaker_details.as_deref() == Some(id.as_str());
+        let details = index
+            .map(|index| detail.speaker_evidence_details(index))
+            .unwrap_or_default();
+        let play_selector = format!("play-segment-{id}");
+        let play_focus = self.editor_control_focus(play_selector.clone(), cx);
+        let play = self.autoscroll_editor_control(
+            play_selector.clone(),
+            play_focus.clone(),
+            self.segment_playback_control(
+                detail,
+                segment,
+                play_selector,
+                None,
+                Some(&play_focus),
+                cx,
+            ),
+        );
+        let mut tools = div().flex().flex_wrap().items_center().gap_2().child(play);
+        if let Some(index) = index {
+            let copy = detail.text(index).to_owned();
+            let selector = format!("copy-segment-{id}");
+            let focus = self.editor_control_focus(selector.clone(), cx);
+            let copy_button = quiet(selector.clone(), "Copy")
+                .track_focus(&focus)
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                });
+            tools = tools.child(self.autoscroll_editor_control(
+                selector.clone(),
+                focus,
+                gated(selector, copy_button, None),
+            ));
+        }
+        if !details.is_empty() {
+            let details_id = id.clone();
+            let details_selector = format!("speaker-details-{id}");
+            let focus = self.editor_control_focus(details_selector.clone(), cx);
+            let details_button = quiet(
+                details_selector.clone(),
+                if disclosed { "Hide details" } else { "Details" },
+            )
+            .accessibility_label(if disclosed {
+                "Hide speaker evidence"
+            } else {
+                "Show speaker evidence"
+            })
+            .track_focus(&focus)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.speaker_details = (this.speaker_details.as_deref()
+                    != Some(details_id.as_str()))
+                .then(|| details_id.clone());
+                this.reset_reader_rows(false);
+                cx.notify();
+            }));
+            tools = tools.child(self.autoscroll_editor_control(
+                details_selector.clone(),
+                focus,
+                gated(details_selector, details_button, None),
+            ));
+        }
         let mut people = div()
             .flex()
             .flex_wrap()
+            .items_center()
             .gap_2()
             .child(caption("Speaker").py_1());
         // The turn as this frame shows it. A click names exactly this.
         let shown = detail.reviewed_turn(&id);
         let unknown_id = id.clone();
-        people = people.child(gated(
-            format!("unknown-{}", id),
-            button(format!("unknown-{}", id), "Unknown").on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.unknown_segment(unknown_id.clone(), cx);
-                },
-            )),
-            self.busy_blocker(),
+        let selector = format!("unknown-{id}");
+        let focus = self.editor_control_focus(selector.clone(), cx);
+        let unknown_button = button(selector.clone(), "Unknown")
+            .track_focus(&focus)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.unknown_segment(unknown_id.clone(), cx);
+            }));
+        people = people.child(self.autoscroll_editor_control(
+            selector.clone(),
+            focus,
+            gated(selector, unknown_button, self.busy_blocker()),
         ));
         for profile in &self.profiles {
             let profile_id = profile.id.clone();
@@ -2409,92 +2356,216 @@ impl Workbench {
             } else {
                 self.naming_eligibility_blocker(&profile.id, &id)
             };
-            people = people.child(
-                self.eligibility_gated(
-                    format!("assign-{}-{}", id, profile.id),
-                    button(
-                        format!("assign-{}-{}", id, profile.id),
-                        profile.name.clone(),
-                    )
-                    .accessibility_label(me_view::spoken_name(&profile.name, me))
-                    .gap_1()
-                    .children(mark)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(turn) = turn.clone() {
-                            this.name_turn(turn, profile_id.clone(), cx)
-                        }
-                    })),
-                    self.busy_blocker().or(eligibility),
-                    cx,
-                ),
+            let selector = format!("assign-{}-{}", id, profile.id);
+            let focus = self.editor_control_focus(selector.clone(), cx);
+            let assign_button = button(selector.clone(), profile.name.clone())
+                .accessibility_label(me_view::spoken_name(&profile.name, me))
+                .gap_1()
+                .children(mark)
+                .track_focus(&focus)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(turn) = turn.clone() {
+                        this.name_turn(turn, profile_id.clone(), cx)
+                    }
+                }));
+            let assign = self.eligibility_gated(
+                selector,
+                assign_button,
+                self.busy_blocker().or(eligibility),
+                cx,
             );
+            people = people.child(self.autoscroll_editor_control(
+                format!("assign-{}-{}", id, profile.id),
+                focus,
+                assign,
+            ));
         }
+        let disclosure = if segments {
+            "Choosing a name teaches Jesinia that voice."
+        } else {
+            naming::DISCLOSURE
+        };
         let undo_id = id.clone();
-        div()
-            .p_3()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(PANEL))
+        let editor_selector = format!("segment-editor-{id}");
+        let mut editor = div()
+            .debug_selector(move || editor_selector)
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_3();
+        editor = if segments {
+            editor.pt_2()
+        } else {
+            editor
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(PANEL))
+        };
+        if segments {
+            editor = editor
+                .when_some(notice, |column, notice| column.child(notice))
+                .child(tools.child(people))
+                .child(
+                    caption(disclosure)
+                        .whitespace_normal()
+                        .debug_selector(|| "naming-disclosure".into()),
+                );
+        } else {
+            editor = editor
+                .child(tools.child(caption("Plays only this segment from its original source.")))
+                .child(
+                    caption(disclosure)
+                        .whitespace_normal()
+                        .debug_selector(|| "naming-disclosure".into()),
+                )
+                .when_some(notice, |column, notice| column.child(notice))
+                .child(people);
+        }
+        if let Some(index) = index {
+            if let Some(attribution) =
+                detail.row_attributions[index].map(|i| &detail.attributions[i])
+            {
+                let uncertain = segment.evidence["uncertain_speech"] == true;
+                let reason_notice = detail.speaker_notice(index);
+                let timing_overlap =
+                    self.show_timing_details && attribution.overlapping_source_audio;
+                let mut evidence = div().flex().flex_wrap().gap_2();
+                // An unresolved row's notice already says voices may overlap.
+                if attribution.overlapping_speech && reason_notice.is_none() {
+                    evidence = evidence.child(pill("Possible overlapping voices", WARNING));
+                }
+                if attribution.possible_cross_source_duplicate {
+                    evidence = evidence.child(pill("Possible duplicate across sources", WARNING));
+                }
+                if uncertain {
+                    evidence = evidence.child(pill("Uncertain speech", WARNING));
+                }
+                if let Some(reason_notice) = reason_notice {
+                    evidence = evidence.child(
+                        caption(reason_notice)
+                            .w_full()
+                            .min_w_0()
+                            .debug_selector(move || format!("speaker-explanation-{index}")),
+                    );
+                }
+                if timing_overlap {
+                    evidence = evidence.child(caption("Timing overlaps another audio source"));
+                }
+                if attribution.overlapping_speech
+                    || attribution.possible_cross_source_duplicate
+                    || uncertain
+                    || reason_notice.is_some()
+                    || timing_overlap
+                {
+                    editor = editor.child(evidence);
+                }
+            }
+            if disclosed && !details.is_empty() {
+                editor = editor.child(
+                    div()
+                        .debug_selector(move || format!("speaker-evidence-{index}"))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(details.into_iter().map(caption)),
+                );
+            }
+            if self.show_timing_details {
+                let estimated = detail.row_word_indices[index]
+                    .iter()
+                    .map(|i| &detail.word_attributions[*i])
+                    .map(|w| {
+                        format!(
+                            "{} [{} · {}]",
+                            w.word.text,
+                            time_label(w.word.start_ms),
+                            if w.attribution.state == "anonymous_model_attribution" {
+                                w.attribution
+                                    .anonymous_speakers
+                                    .iter()
+                                    .map(|s| {
+                                        detail
+                                            .anonymous_speaker_label(segment.track_id.as_deref(), s)
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            } else {
+                                "Unknown".into()
+                            }
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                if !estimated.is_empty() {
+                    editor = editor.child(
+                        caption(estimated)
+                            .min_w_0()
+                            .whitespace_normal()
+                            .debug_selector(move || format!("segment-word-timing-{index}")),
+                    );
+                }
+            }
+            editor = editor.children(self.naming_note(detail, &id, index, cx));
+        }
+        let input_focus = self.edit_text.focus_handle(cx);
+        self.editor_focus
+            .borrow_mut()
+            .entry("transcript-input-context".into())
+            .or_insert_with(|| input_focus.clone());
+        let save_selector = format!("save-text-{id}");
+        let save_focus = self.editor_control_focus(save_selector.clone(), cx);
+        let save_button = primary(save_selector.clone(), "Save text")
+            .track_focus(&save_focus)
+            .on_click(cx.listener(|this, _, _, cx| this.save_segment_text(cx)));
+        let undo_selector = format!("undo-{id}");
+        let undo_focus = self.editor_control_focus(undo_selector.clone(), cx);
+        let undo_button = quiet(undo_selector.clone(), "Undo latest correction")
+            .track_focus(&undo_focus)
+            .on_click(cx.listener(move |this, _, _, cx| this.undo_segment(undo_id.clone(), cx)));
+        editor
+            .child(
+                self.autoscroll_editor_control(
+                    "transcript-input-context".into(),
+                    input_focus,
+                    div()
+                        .id("transcript-input-context")
+                        .debug_selector(|| "transcript-input-context".into())
+                        .key_context("TranscriptEditor")
+                        .p_3()
+                        .rounded_md()
+                        .bg(rgb(SIDEBAR))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .child(Textarea::new(&self.edit_text)),
+                ),
+            )
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(self.segment_playback_control(
-                        detail,
-                        segment,
-                        format!("play-segment-{id}"),
-                        None,
-                        cx,
+                    .child(self.autoscroll_editor_control(
+                        save_selector.clone(),
+                        save_focus,
+                        gated(save_selector, save_button, self.busy_blocker()),
                     ))
-                    .child(caption("Plays only this segment from its original source.")),
-            )
-            .child(
-                caption(naming::DISCLOSURE)
-                    .whitespace_normal()
-                    .debug_selector(|| "naming-disclosure".into()),
-            )
-            .when_some(notice, |column, notice| column.child(notice))
-            .child(people)
-            .child(
-                div()
-                    .id("transcript-input-context")
-                    .key_context("TranscriptEditor")
-                    .p_3()
-                    .rounded_md()
-                    .bg(rgb(SIDEBAR))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .child(Textarea::new(&self.edit_text)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(gated(
-                        format!("save-text-{id}"),
-                        primary(format!("save-text-{id}"), "Save text")
-                            .on_click(cx.listener(|this, _, _, cx| this.save_segment_text(cx))),
-                        self.busy_blocker(),
-                    ))
-                    .child(gated(
-                        format!("undo-{id}"),
-                        quiet(format!("undo-{id}"), "Undo latest correction").on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.undo_segment(undo_id.clone(), cx)
-                            }),
+                    .child(
+                        self.autoscroll_editor_control(
+                            undo_selector.clone(),
+                            undo_focus,
+                            gated(
+                                undo_selector,
+                                undo_button,
+                                (!correction.can_undo)
+                                    .then_some(Blocker::NothingToUndo)
+                                    .or_else(|| self.busy_blocker()),
+                            ),
                         ),
-                        (!correction.can_undo)
-                            .then_some(Blocker::NothingToUndo)
-                            .or_else(|| self.busy_blocker()),
-                    ))
+                    )
                     .child(caption("⌘↵ to save text")),
             )
     }

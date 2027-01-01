@@ -759,6 +759,13 @@ fn source_label_playback_explains_itself_like_the_reader() {
     };
     cx.update(|cx| view.update(cx, |view, cx| view.open_recording(ID.into(), cx)));
     settle();
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.editing_segment = Some("turn-00".into());
+            view.reset_reader_rows(false);
+            cx.notify();
+        })
+    });
     let tab = |tab: RecordingTab| {
         cx.update(|cx| {
             view.update(cx, |view, cx| {
@@ -842,7 +849,7 @@ fn source_label_playback_explains_itself_like_the_reader() {
             assert_eq!(heard(), None, "{button}: {reason}");
         }
         tab(RecordingTab::Transcript);
-        hover_explains(&mut visual, "play-speech-turn-00", reason);
+        hover_explains(&mut visual, "play-segment-turn-00", reason);
     }
 
     // Playable turns: aligned audio, and source-only timing without alignment.
@@ -863,7 +870,7 @@ fn source_label_playback_explains_itself_like_the_reader() {
             assert_eq!(heard().as_deref(), Some(turn), "{button}");
         }
         tab(RecordingTab::Transcript);
-        assert!(!shows(&mut visual, "blocked:play-speech-turn-00"));
+        assert!(!shows(&mut visual, "blocked:play-segment-turn-00"));
     }
 
     // Labels play their own source only. The reader can still play the
@@ -879,5 +886,5 @@ fn source_label_playback_explains_itself_like_the_reader() {
         hover_explains(&mut visual, button, "reason:AudioMissing");
     }
     tab(RecordingTab::Transcript);
-    assert!(!shows(&mut visual, "blocked:play-speech-turn-00"));
+    hover_explains(&mut visual, "play-segment-turn-00", "reason:AudioMissing");
 }
