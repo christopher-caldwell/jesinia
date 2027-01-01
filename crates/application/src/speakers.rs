@@ -36,6 +36,7 @@ use jesinia_domain::recognition::{
 };
 operation_error!(ListSpeakersError,sources{Persistence:PersistenceError=>"persistence"},values{});
 operation_error!(ListVoiceExamplesError,sources{Persistence:PersistenceError=>"persistence"},values{});
+operation_error!(ListExampleAudioLinksError,sources{Persistence:PersistenceError=>"persistence"},values{});
 operation_error!(CreateSpeakerError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence"},values{});
 operation_error!(RenameSpeakerError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence"},values{NotFound=>"not_found"});
 operation_error!(DeleteSpeakerError,sources{Persistence:PersistenceError=>"persistence"},values{NotFound=>"not_found"});
@@ -122,6 +123,12 @@ pub trait SpeakerQueries: Send + Sync {
     async fn example_counts(&self) -> Result<Vec<VoiceExampleCount>, PersistenceError>;
     async fn profiles(&self) -> Result<Vec<SpeakerProfile>, PersistenceError>;
     async fn examples(&self, profile: Option<&str>) -> Result<Vec<VoiceExample>, PersistenceError>;
+    /// Lightweight saved-example audio spans and active contributor segment IDs
+    /// for one recording, without loading or decoding vectors.
+    async fn example_audio_links(
+        &self,
+        recording_id: &str,
+    ) -> Result<Vec<ExampleAudioLink>, PersistenceError>;
     /// The profile the library's owner marked as themselves, if any.
     async fn me(&self) -> Result<Option<String>, PersistenceError>;
     async fn segment(&self, id: &str) -> Result<Option<TranscriptSegment>, PersistenceError>;
@@ -249,6 +256,14 @@ impl SpeakerService {
             .into_iter()
             .map(VoiceExampleSummary::from)
             .collect())
+    }
+    /// Lightweight saved-example audio spans and active contributor segment IDs
+    /// for one recording. Read again after corrections to refresh eligibility.
+    pub async fn example_audio_links(
+        &self,
+        recording_id: &str,
+    ) -> Result<Vec<ExampleAudioLink>, ListExampleAudioLinksError> {
+        Ok(self.queries.example_audio_links(recording_id).await?)
     }
     /// Counts everyone's examples without reading any voice vector.
     pub async fn example_counts(&self) -> Result<Vec<VoiceExampleCount>, ListVoiceExamplesError> {

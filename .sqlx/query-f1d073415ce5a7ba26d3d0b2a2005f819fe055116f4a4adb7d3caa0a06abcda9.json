@@ -1,0 +1,56 @@
+{
+  "db_name": "SQLite",
+  "query": "-- Lightweight eligibility evidence for one recording. Never selects the vector\n-- payload. Matching example ids use both existing expression indexes; a valid\n-- track keeps its recording even when declared metadata is missing or\n-- inconsistent. Contributor links count only when their segment is active in\n-- this recording.\nWITH matching AS (\n    SELECT voice_examples.id AS id\n    FROM tracks\n    CROSS JOIN voice_examples\n    WHERE tracks.recording_id = ?1\n      AND json_extract(voice_examples.data, '$.track_id') = +tracks.id\n    UNION\n    SELECT voice_examples.id AS id\n    FROM voice_examples\n    LEFT JOIN tracks declared_track\n      ON declared_track.id = json_extract(voice_examples.data, '$.track_id')\n    WHERE json_extract(voice_examples.data, '$.recording_id') = ?1\n      AND (declared_track.recording_id IS NULL OR declared_track.recording_id = ?1)\n)\nSELECT voice_examples.id AS \"id!: String\",\n       voice_examples.profile_id AS \"profile_id!: String\",\n       json_extract(voice_examples.data, '$.track_id') AS \"track_id?: String\",\n       json_extract(voice_examples.data, '$.start_ms') AS \"start_ms?: i64\",\n       json_extract(voice_examples.data, '$.end_ms') AS \"end_ms?: i64\",\n       CASE WHEN example_track.recording_id = ?1 THEN 1 ELSE 0 END AS \"track_in_recording!: bool\",\n       CASE\n           WHEN source.segment_id IS NOT NULL AND segment.recording_id = ?1\n           THEN source.segment_id\n       END AS \"contributor?: String\"\nFROM matching\nJOIN voice_examples ON voice_examples.id = matching.id\nLEFT JOIN tracks example_track\n  ON example_track.id = json_extract(voice_examples.data, '$.track_id')\nLEFT JOIN voice_example_sources source\n  ON source.example_id = voice_examples.id\nLEFT JOIN segments segment\n  ON segment.id = source.segment_id\nORDER BY voice_examples.id, source.segment_id\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!: String",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "profile_id!: String",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "track_id?: String",
+        "ordinal": 2,
+        "type_info": "Null"
+      },
+      {
+        "name": "start_ms?: i64",
+        "ordinal": 3,
+        "type_info": "Null"
+      },
+      {
+        "name": "end_ms?: i64",
+        "ordinal": 4,
+        "type_info": "Null"
+      },
+      {
+        "name": "track_in_recording!: bool",
+        "ordinal": 5,
+        "type_info": "Null"
+      },
+      {
+        "name": "contributor?: String",
+        "ordinal": 6,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "f1d073415ce5a7ba26d3d0b2a2005f819fe055116f4a4adb7d3caa0a06abcda9"
+}

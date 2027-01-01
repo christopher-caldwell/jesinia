@@ -126,6 +126,13 @@ impl SpeakerQueries for FaultyReads {
         self.store.examples(profile).await
     }
 
+    async fn example_audio_links(
+        &self,
+        recording_id: &str,
+    ) -> Result<Vec<ExampleAudioLink>, PersistenceError> {
+        self.store.example_audio_links(recording_id).await
+    }
+
     async fn me(&self) -> Result<Option<String>, PersistenceError> {
         self.store.me().await
     }

@@ -396,5 +396,436 @@ async fn undoing_a_suggestion_decision_retires_what_it_taught() {
     decide("undo").await;
     assert!(scene.saved().await.is_empty());
 }
+#[tokio::test]
+async fn eligibility_links_ignore_only_links_retired_by_reassignment() {
+    let scene = Scene::new().await;
+    scene.assign(TURN, &scene.person).await;
+    let linked = scene.teach(TURN, &scene.person).await;
+    let links = scene.service.example_audio_links("r").await.unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].id, linked);
+    assert_eq!(links[0].profile_id, scene.person);
+    assert_eq!(links[0].recording_id, "r");
+    assert_eq!(links[0].track_id, "track");
+    assert_eq!((links[0].start_ms, links[0].end_ms), (1200, 5600));
+    assert_eq!(links[0].contributors, [TURN.to_owned()]);
+
+    let detail = scene.store.detail("r").await.unwrap().unwrap();
+    let profiles = scene.service.profiles().await.unwrap();
+    let snapshot = EligibilitySnapshot::new(
+        &detail,
+        &profiles,
+        &links,
+        EligibilitySetup {
+            voice_model_ready: true,
+        },
+    );
+    assert_eq!(
+        snapshot.reassignment(&scene.other, TURN),
+        SpeakerEligibility::Allowed
+    );
+    scene.assign(TURN, &scene.other).await;
+    assert!(scene.saved().await.is_empty());
+    assert!(
+        scene
+            .service
+            .example_audio_links("r")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // An independent example is not retired by reassignment, so it still blocks.
+    let scene = Scene::new().await;
+    let hand = scene.enroll_by_hand(&scene.person).await;
+    let links = scene.service.example_audio_links("r").await.unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].id, hand);
+    assert!(links[0].contributors.is_empty());
+    let detail = scene.store.detail("r").await.unwrap().unwrap();
+    let profiles = scene.service.profiles().await.unwrap();
+    let snapshot = EligibilitySnapshot::new(
+        &detail,
+        &profiles,
+        &links,
+        EligibilitySetup {
+            voice_model_ready: true,
+        },
+    );
+    assert_eq!(
+        snapshot.reassignment(&scene.other, TURN),
+        SpeakerEligibility::Blocked(EligibilityReason::VerifiedForSomeoneElse)
+    );
+    scene.assign(TURN, &scene.other).await;
+    assert_eq!(scene.saved().await, [(hand, None)]);
+    assert_eq!(
+        scene.service.example_audio_links("r").await.unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn eligibility_links_refresh_after_corrections_and_undo() {
+    let scene = Scene::new().await;
+    scene.assign(TURN, &scene.person).await;
+    scene.teach(TURN, &scene.person).await;
+    let original = scene.service.example_audio_links("r").await.unwrap();
+    assert_eq!(original.len(), 1);
+
+    scene.correct(TURN, "text", None, Some("New words")).await;
+    assert_eq!(
+        scene.service.example_audio_links("r").await.unwrap(),
+        original
+    );
+    scene.service.undo(TURN).await.unwrap();
+    assert_eq!(
+        scene.service.example_audio_links("r").await.unwrap(),
+        original
+    );
+
+    scene.assign(TURN, &scene.other).await;
+    assert!(scene.saved().await.is_empty());
+    assert!(
+        scene
+            .service
+            .example_audio_links("r")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    scene.service.undo(TURN).await.unwrap();
+    assert!(scene.saved().await.is_empty());
+    assert!(
+        scene
+            .service
+            .example_audio_links("r")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn eligibility_links_carry_joined_and_rebuilt_contributors() {
+    let scene = Scene::new().await;
+    scene.assign(TURN, &scene.person).await;
+    scene.assign(SECOND, &scene.person).await;
+    let detail = scene.store.detail("r").await.unwrap().unwrap();
+    let decision = |id: &str| {
+        jesinia_domain::corrections::speaker_decision(id, &detail.corrections)
+            .unwrap()
+            .id
+            .clone()
+    };
+    let write = LinkedExample {
+        example: jesinia_domain::VoiceExample {
+            id: "joined".into(),
+            profile_id: scene.person.clone(),
+            recording_id: "r".into(),
+            track_id: "track".into(),
+            start_ms: 1200,
+            end_ms: 9700,
+            model: "first".into(),
+            revision: "1".into(),
+            capture_domain: "system".into(),
+            vector: vec![1., 0.],
+            verified_at: "fixture".into(),
+        },
+        track: detail.tracks[0].clone(),
+        turns: [TURN, SECOND]
+            .map(|turn| ExampleSource {
+                segment_id: turn.into(),
+                decision_id: decision(turn),
+            })
+            .to_vec(),
+    };
+    assert!(matches!(
+        scene.store.save_linked_example(&write).await.unwrap(),
+        LinkedSave::Saved(_)
+    ));
+    *scene.model.lock().unwrap() = "second";
+    let rebuilt = scene.service.rebuild_example("joined").await.unwrap().id;
+    assert_ne!(rebuilt, "joined");
+
+    let links = scene.service.example_audio_links("r").await.unwrap();
+    assert_eq!(links.len(), 2);
+    for link in &links {
+        assert_eq!(link.profile_id, scene.person);
+        assert_eq!((link.start_ms, link.end_ms), (1200, 9700));
+        assert_eq!(link.contributors, [SECOND.to_owned(), TURN.to_owned()]);
+    }
+    let detail = scene.store.detail("r").await.unwrap().unwrap();
+    let profiles = scene.service.profiles().await.unwrap();
+    let snapshot = EligibilitySnapshot::new(
+        &detail,
+        &profiles,
+        &links,
+        EligibilitySetup {
+            voice_model_ready: true,
+        },
+    );
+    assert_eq!(
+        snapshot.reassignment(&scene.other, TURN),
+        SpeakerEligibility::Allowed
+    );
+    scene.assign(TURN, &scene.other).await;
+    assert!(scene.saved().await.is_empty());
+    assert!(
+        scene
+            .service
+            .example_audio_links("r")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn eligibility_links_are_recording_scoped_and_handle_inconsistent_provenance() {
+    let scene = Scene::new().await;
+    let hand = scene.enroll_by_hand(&scene.person).await;
+    let mut other = bundle();
+    other.recording.id = "other".into();
+    other.recording.source_key = "original:other".into();
+    other.tracks[0].id = "other-track".into();
+    other.tracks[0].recording_id = "other".into();
+    other.segments[0].id = "other-segment".into();
+    other.segments[0].recording_id = "other".into();
+    other.segments[0].run_id = "import:other".into();
+    other.segments[0].track_id = Some("other-track".into());
+    scene.store.import(&other).await.unwrap();
+    scene
+        .store
+        .enroll(&jesinia_domain::VoiceExample {
+            id: "other-example".into(),
+            profile_id: scene.other.clone(),
+            recording_id: "other".into(),
+            track_id: "other-track".into(),
+            start_ms: 0,
+            end_ms: 4000,
+            model: "first".into(),
+            revision: "1".into(),
+            capture_domain: "system".into(),
+            vector: vec![1.],
+            verified_at: "fixture".into(),
+        })
+        .await
+        .unwrap();
+    let own = scene.service.example_audio_links("r").await.unwrap();
+    assert_eq!(
+        own.iter().map(|link| link.id.as_str()).collect::<Vec<_>>(),
+        [hand.as_str()]
+    );
+    let theirs = scene.service.example_audio_links("other").await.unwrap();
+    assert_eq!(theirs.len(), 1);
+    assert_eq!(theirs[0].id, "other-example");
+
+    // A missing declared recording id still follows the valid track on this recording.
+    let pool = open_existing(&scene.tmp.path().join("test.db"))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE voice_examples SET data=json_remove(data,'$.recording_id') WHERE id=?1")
+        .bind(&hand)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let links = scene.service.example_audio_links("r").await.unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].id, hand);
+    assert_eq!(links[0].recording_id, "r");
+
+    // Missing and other-recording contributor links are not active for this
+    // recording, so they cannot make reassignment ignore this independent example.
+    for segment in ["missing-segment", "other-segment"] {
+        sqlx::query(
+            "INSERT INTO voice_example_sources(example_id,segment_id,decision_id) \
+             VALUES(?1,?2,'bogus-decision')",
+        )
+        .bind(&hand)
+        .bind(segment)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let links = scene.service.example_audio_links("r").await.unwrap();
+    assert_eq!(links.len(), 1);
+    assert!(links[0].contributors.is_empty());
+    let detail = scene.store.detail("r").await.unwrap().unwrap();
+    let profiles = scene.service.profiles().await.unwrap();
+    let snapshot = EligibilitySnapshot::new(
+        &detail,
+        &profiles,
+        &links,
+        EligibilitySetup {
+            voice_model_ready: true,
+        },
+    );
+    assert_eq!(
+        snapshot.reassignment(&scene.other, TURN),
+        SpeakerEligibility::Blocked(EligibilityReason::VerifiedForSomeoneElse)
+    );
+    scene.assign(TURN, &scene.other).await;
+    assert!(
+        scene
+            .service
+            .example_audio_links("r")
+            .await
+            .unwrap()
+            .iter()
+            .any(|link| link.id == hand)
+    );
+
+    // Malformed example placement metadata fails closed instead of disappearing.
+    let broken = json!({
+        "id": "broken",
+        "profile_id": scene.person.clone(),
+        "recording_id": "r",
+        "track_id": "missing-track",
+        "start_ms": 0,
+        "end_ms": 4000,
+        "model": "first",
+        "revision": "1",
+        "capture_domain": "system",
+        "vector": [1.0],
+        "verified_at": "fixture"
+    })
+    .to_string();
+    sqlx::query("INSERT INTO voice_examples(id,profile_id,data) VALUES('broken',?1,?2)")
+        .bind(&scene.person)
+        .bind(broken)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(scene.store.example_audio_links("r").await.is_err());
+}
+
+#[tokio::test]
+async fn eligibility_links_query_uses_indexed_ids_and_direct_joins() {
+    use sqlx::Row;
+    let scene = Scene::new().await;
+    scene.assign(TURN, &scene.person).await;
+    let taught = scene.teach(TURN, &scene.person).await;
+    let pool = open_existing(&scene.tmp.path().join("test.db"))
+        .await
+        .unwrap();
+
+    // Hundreds of unrelated recordings make planner cardinality representative.
+    let mut seed = pool.begin().await.unwrap();
+    for index in 0..500 {
+        let recording = format!("seed-recording-{index}");
+        let track = format!("seed-track-{index}");
+        let segment = format!("seed-segment-{index}");
+        let example = format!("seed-example-{index}");
+        let decision = format!("seed-decision-{index}");
+        let track_data = json!({"id":track.as_str(),"recording_id":recording.as_str()}).to_string();
+        let example_data = json!({
+            "id": example.as_str(),
+            "profile_id": scene.person.as_str(),
+            "recording_id": recording.as_str(),
+            "track_id": track.as_str(),
+            "start_ms": 0,
+            "end_ms": 4000,
+            "model": "first",
+            "revision": "1",
+            "capture_domain": "system",
+            "vector": [1.0],
+            "verified_at": "fixture"
+        })
+        .to_string();
+        sqlx::query(
+            "INSERT INTO recordings(id,source_key,source_kind,source_title,title_override,\
+             created_at,duration_ms,metadata,original) VALUES(?1,?2,'meeting',?3,NULL,\
+             'now',10000,'{}','{}')",
+        )
+        .bind(&recording)
+        .bind(format!("source-{recording}"))
+        .bind(format!("Seed {index}"))
+        .execute(&mut *seed)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO tracks(id,recording_id,data) VALUES(?1,?2,?3)")
+            .bind(&track)
+            .bind(&recording)
+            .bind(&track_data)
+            .execute(&mut *seed)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO segments(id,recording_id,run_id,start_ms,ordinal,data) \
+                     VALUES(?1,?2,'seed-run',0,0,'{}')",
+        )
+        .bind(&segment)
+        .bind(&recording)
+        .execute(&mut *seed)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO voice_examples(id,profile_id,data) VALUES(?1,?2,?3)")
+            .bind(&example)
+            .bind(&scene.person)
+            .bind(&example_data)
+            .execute(&mut *seed)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO voice_example_sources(example_id,segment_id,decision_id) \
+             VALUES(?1,?2,?3)",
+        )
+        .bind(&example)
+        .bind(&segment)
+        .bind(&decision)
+        .execute(&mut *seed)
+        .await
+        .unwrap();
+    }
+    seed.commit().await.unwrap();
+    sqlx::query("ANALYZE").execute(&pool).await.unwrap();
+
+    let links = scene.service.example_audio_links("r").await.unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].id, taught);
+    assert_eq!(links[0].profile_id, scene.person);
+    assert_eq!((links[0].start_ms, links[0].end_ms), (1200, 5600));
+    assert_eq!(links[0].contributors, [TURN.to_owned()]);
+    let seeded = scene
+        .service
+        .example_audio_links("seed-recording-42")
+        .await
+        .unwrap();
+    assert_eq!(seeded.len(), 1);
+    assert_eq!(seeded[0].id, "seed-example-42");
+    assert_eq!(seeded[0].contributors, ["seed-segment-42".to_owned()]);
+
+    let query = include_str!("../../src/speakers/example_audio_links.sql");
+    let plan: Vec<String> = sqlx::query(&format!("EXPLAIN QUERY PLAN {query}"))
+        .bind("r")
+        .map(|row| row.get("detail"))
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    let joined = plan.join("\n");
+    for index in ["voice_examples_track_ref", "voice_examples_recording_ref"] {
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("SEARCH") && line.contains(index)),
+            "missing {index}\n{joined}"
+        );
+    }
+    for table in [
+        "voice_examples",
+        "example",
+        "voice_example_sources",
+        "source",
+        "segments",
+        "segment",
+    ] {
+        assert!(
+            !plan
+                .iter()
+                .any(|line| line.contains(&format!("SCAN {table}"))),
+            "full scan of {table}\n{joined}"
+        );
+    }
+}
+
 #[path = "joined_sources.rs"]
 mod joined;
