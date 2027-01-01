@@ -145,6 +145,7 @@ pub(super) struct SpeakerReview {
     pub(super) selected_only: bool,
     more_filters_open: bool,
     pub(super) source_picker_open: bool,
+    source_picker_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Where the queue was when the selection was opened on its own.
     queue_place: Option<ReviewAnchor>,
     /// Selected segments that the rows don't currently include.
@@ -176,6 +177,7 @@ impl SpeakerReview {
             selected_only: false,
             more_filters_open: false,
             source_picker_open: false,
+            source_picker_bounds: Rc::new(Cell::new(Bounds::default())),
             queue_place: None,
             selected_hidden: 0,
             selected_dropped: 0,
@@ -650,7 +652,7 @@ impl Workbench {
                         .into_any_element()
                 })
                 .collect::<Vec<_>>();
-            let anchor_bounds = Rc::new(Cell::new(Bounds::default()));
+            let anchor_bounds = review.source_picker_bounds.clone();
             let paint_anchor = anchor_bounds.clone();
             Some(
                 div()

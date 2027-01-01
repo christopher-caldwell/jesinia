@@ -277,6 +277,20 @@ fn long_queue_scrolls_filters_steps_and_keeps_its_place_across_modes() {
             menu.top() >= px(-1.) && menu.bottom() <= viewport.height + px(1.),
             "{width}: chooser outside viewport: {menu:?} {viewport:?}"
         );
+        let trigger = bounds(&mut app.visual, "review-source-picker");
+        let aligned_left = (menu.left() - trigger.left()).abs() <= px(8.);
+        let clamped_right = (menu.right() - (viewport.width - px(8.))).abs() <= px(8.);
+        assert!(
+            aligned_left || clamped_right,
+            "{width}: chooser is not beside trigger horizontally: {menu:?} {trigger:?} {viewport:?}"
+        );
+        let below = (menu.top() - trigger.bottom()).abs() <= px(8.);
+        let above = (menu.bottom() - trigger.top()).abs() <= px(8.);
+        let clamped_top = menu.top() <= px(8.);
+        assert!(
+            below || above || clamped_top,
+            "{width}: chooser is not beside trigger vertically: {menu:?} {trigger:?} {viewport:?}"
+        );
         press(&mut app.visual, "escape");
         assert!(!app.shown("review-source-picker-menu"));
     }
