@@ -230,6 +230,14 @@ impl RecordingEnrollmentStore<Unit> for EnrollmentWrites {
         self.store.held_examples(unit).await
     }
 
+    async fn held_examples_for_profile(
+        &self,
+        unit: &mut Unit,
+        profile_id: &str,
+    ) -> Result<Vec<VoiceExample>, PersistenceError> {
+        self.store.held_examples_for_profile(unit, profile_id).await
+    }
+
     async fn held_example_audio_links(
         &self,
         unit: &mut Unit,

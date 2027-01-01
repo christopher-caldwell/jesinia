@@ -68,6 +68,14 @@ pub trait RecordingEnrollmentStore<U: EnrollmentUnit>: RecordingWorkQueries {
 
     async fn held_examples(&self, unit: &mut U) -> Result<Vec<VoiceExample>, PersistenceError>;
 
+    /// One person's saved examples, read on the writer transaction without
+    /// loading the rest of the library.
+    async fn held_examples_for_profile(
+        &self,
+        unit: &mut U,
+        profile_id: &str,
+    ) -> Result<Vec<VoiceExample>, PersistenceError>;
+
     /// Lightweight example spans and contributors for one recording, without
     /// loading vectors, read on the writer transaction.
     async fn held_example_audio_links(

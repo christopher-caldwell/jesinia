@@ -2,6 +2,7 @@
 //! verified voices, for review. It never transcribes and saves nothing; the
 //! service holds no port that could do either. Choosing which speech to compare
 //! is separate from automatic recognition and never changes it.
+use super::eligibility::ExampleAudioSpan;
 use super::*;
 use crate::audio_locations::AudioFileIdentity;
 use crate::recording_work::{RecordingAdmissionError, RecordingWorkQueries, finish_recording_work};
@@ -250,7 +251,14 @@ impl RematchService {
         let mut rows = vec![];
         let mut windows = vec![];
         for segment in &records.detail.segments {
-            let skip = match window(&records, &replaced, &speakers, segment) {
+            let skip = match window(
+                &records.detail,
+                &records.suggestions,
+                &records.examples,
+                &replaced,
+                &speakers,
+                segment,
+            ) {
                 Ok(mut window) => {
                     window.row = rows.len();
                     windows.push(window);
@@ -580,13 +588,14 @@ pub(super) fn replaced_decision_ids(detail: &RecordingDetail) -> Vec<&str> {
 /// The source interval of one segment, when it can be trusted to hold one voice
 /// alone that nobody has decided about. A voice is never carried over from
 /// another segment of the same detected cluster.
-pub(super) fn window(
-    records: &Records,
+pub(super) fn window<E: ExampleAudioSpan>(
+    detail: &RecordingDetail,
+    suggestions: &[SpeakerSuggestion],
+    examples: &[E],
     replaced: &[TranscriptSegment],
     speakers: &BTreeMap<String, SourceSpeakers>,
     segment: &TranscriptSegment,
 ) -> Result<Window, RematchSkip> {
-    let detail = &records.detail;
     let span = meeting_span(segment);
     if corrections::resolve(&segment.id, &detail.corrections)
         .speaker
@@ -616,7 +625,7 @@ pub(super) fn window(
     let (start_ms, end_ms) =
         crate::reliable_local_bounds(segment, track).ok_or(RematchSkip::UnresolvedTiming)?;
     let here = (start_ms, end_ms);
-    let rejected = records.suggestions.iter().any(|suggestion| {
+    let rejected = suggestions.iter().any(|suggestion| {
         suggestion.track_id == track.id
             && overlapping(here, (suggestion.start_ms, suggestion.end_ms))
             && suggestion
@@ -627,10 +636,10 @@ pub(super) fn window(
     if rejected {
         return Err(RematchSkip::RejectedSuggestion);
     }
-    if records.examples.iter().any(|example| {
-        example.recording_id == detail.recording.id
-            && example.track_id == track.id
-            && overlapping(here, (example.start_ms, example.end_ms))
+    if examples.iter().any(|example| {
+        example.recording_id() == detail.recording.id
+            && example.track_id() == track.id
+            && overlapping(here, (example.start_ms(), example.end_ms()))
     }) {
         return Err(RematchSkip::AlreadyVerified);
     }
