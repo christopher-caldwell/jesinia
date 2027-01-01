@@ -34,7 +34,21 @@ impl Opened {
         })
     }
 
+    fn wait_eligibility(&mut self) {
+        until(&self.cx, |_| {
+            self.visual.update(|window, cx| window.draw(cx).clear(cx));
+            self.cx
+                .update(|cx| self.view.read(cx).speaker_eligibility_settled())
+        });
+    }
+
     fn click(&mut self, selector: &'static str) {
+        self.wait_eligibility();
+        click(&mut self.visual, selector);
+        self.visual.run_until_parked();
+    }
+
+    fn click_now(&mut self, selector: &'static str) {
         click(&mut self.visual, selector);
         self.visual.run_until_parked();
     }
@@ -83,6 +97,7 @@ fn open_with_people(
     let bridge = helper(root);
     let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
     fixture_library(root, &runtime);
+    super::recognition_checks::configure_verified_embedding(root, &runtime);
     runtime.block_on(async {
         let store = SqliteStore::new(open_existing(&root.join("jesinia.db")).await.unwrap());
         store.import(&bundle).await.unwrap();
@@ -126,7 +141,7 @@ fn open_with_people(
     let visual = VisualTestContext::from_window(window, &cx);
     visual.simulate_resize(gpui::size(px(1100.), px(900.)));
     cx.update(|cx| view.update(cx, |view, cx| view.open_recording(ID.into(), cx)));
-    let opened = Opened {
+    let mut opened = Opened {
         fixture,
         cx,
         view,
@@ -134,6 +149,7 @@ fn open_with_people(
         _release: release,
     };
     opened.settle();
+    opened.wait_eligibility();
     opened
 }
 
@@ -1665,12 +1681,16 @@ fn reject_never_lands_on_a_suggestion_that_replaced_the_one_shown() {
 fn one_click_names_the_displayed_turn_and_reports_teaching_on_that_turn_alone() {
     use jesinia_application::speakers::CorrectSegmentInput;
     use jesinia_domain::corrections::SpeakerOverride;
-    let mut app = open_with_people(
-        tempfile::tempdir().unwrap(),
-        transcript(ID, 3),
-        &[("alex", "Alex"), ("sam", "Sam")],
-        None,
+    let fixture = tempfile::tempdir().unwrap();
+    let bundle = eligibility_bundle(
+        &fixture,
+        ID,
+        "row",
+        "voice",
+        &[(2_000, 6_000), (8_000, 12_000), (14_000, 18_000)],
     );
+    use_fake_voices(Default::default());
+    let mut app = open_with_people(fixture, bundle, &[("alex", "Alex"), ("sam", "Sam")], None);
     let (library, speakers, runtime) = app.cx.update(|cx| {
         let view = app.view.read(cx);
         (
@@ -1709,12 +1729,11 @@ fn one_click_names_the_displayed_turn_and_reports_teaching_on_that_turn_alone() 
     assert_eq!(held(&app, 1).as_deref(), Some("not saved"));
     assert!(app.shown("naming-note-1"));
 
-    // One more click, on the turn as now shown, saves. This turn has no audio,
-    // so teaching is skipped and the name stays.
+    // One more click, on the turn as now shown, saves and teaches this turn.
     app.click("assign-row-1-alex");
     app.settle();
     assert_eq!(speaker_of(1), Some(SpeakerOverride::Profile("alex".into())));
-    assert!(held(&app, 1).unwrap().contains("Voice not taught"));
+    assert!(held(&app, 1).unwrap().contains("Voice example saved"));
     assert!(app.shown("naming-note-1"));
     assert!(!app.shown("naming-note-0"));
     app.cx
@@ -1920,12 +1939,21 @@ fn a_replaced_suggestion_cannot_be_confirmed() {
 fn a_batch_names_only_the_picks_and_keeps_what_was_not_saved_for_retry() {
     use jesinia_application::speakers::CorrectSegmentInput;
     use jesinia_domain::corrections::SpeakerOverride;
-    let mut app = open_with_people(
-        tempfile::tempdir().unwrap(),
-        transcript(ID, 4),
-        &[("alex", "Alex"), ("sam", "Sam")],
-        None,
+    let fixture = tempfile::tempdir().unwrap();
+    let bundle = eligibility_bundle(
+        &fixture,
+        ID,
+        "row",
+        "voice",
+        &[
+            (1_000, 5_000),
+            (6_000, 10_000),
+            (11_000, 15_000),
+            (16_000, 20_000),
+        ],
     );
+    use_fake_voices(Default::default());
+    let mut app = open_with_people(fixture, bundle, &[("alex", "Alex"), ("sam", "Sam")], None);
     let (library, speakers, runtime) = app.cx.update(|cx| {
         let view = app.view.read(cx);
         (
@@ -1984,7 +2012,6 @@ fn a_batch_names_only_the_picks_and_keeps_what_was_not_saved_for_retry() {
     for row in [0, 2, 3] {
         app.click(leak(format!("review-select-row-{row}")));
     }
-    assert!(app.shown("review-short-0"));
     app.click("review-identify-row-1");
     app.visual.update(|window, cx| {
         app.view.update(cx, |view, cx| {
@@ -2025,7 +2052,7 @@ fn a_batch_names_only_the_picks_and_keeps_what_was_not_saved_for_retry() {
     assert_eq!(speaker_of(2), named("sam"));
     assert_eq!(speaker_of(3), None);
     assert_eq!(selected(&app), ["row-2"]);
-    assert!(held(&app, 0).unwrap().contains("Voice not taught"));
+    assert!(held(&app, 0).unwrap().contains("Voice example saved"));
     assert_eq!(held(&app, 2).as_deref(), Some("not saved"));
     assert_eq!(held(&app, 3), None);
     assert!(app.shown("batch-summary"));
@@ -2460,4 +2487,815 @@ fn short_and_narrow_review_keeps_controls_and_rows_reachable() {
     ] {
         reachable(&mut app, selector);
     }
+}
+
+fn use_fake_voices(unavailable: Arc<std::sync::atomic::AtomicBool>) -> Arc<FakeVoices> {
+    let voices = Arc::new(FakeVoices { unavailable });
+    crate::TEST_VOICE.set(Some(crate::TestVoice {
+        player: voices.clone(),
+        screener: voices.clone(),
+        embeddings: voices.clone(),
+        models: voices.clone(),
+    }));
+    voices
+}
+
+fn eligibility_bundle(
+    fixture: &tempfile::TempDir,
+    recording: &str,
+    prefix: &str,
+    track: &str,
+    rows: &[(i64, i64)],
+) -> crate::ImportBundle {
+    use jesinia_domain::{AudioTrack, TrackKind, TranscriptSegment};
+    let audio = fixture.path().join(format!("{prefix}.synthetic"));
+    std::fs::write(&audio, b"disposable synthetic audio").unwrap();
+    let mut bundle = transcript(recording, rows.len());
+    bundle.recording.duration_ms = Some(60_000);
+    bundle.tracks = vec![AudioTrack {
+        id: track.into(),
+        recording_id: recording.into(),
+        kind: TrackKind::System,
+        path: audio.display().to_string(),
+        start_offset_ms: Some(0),
+        sample_rate: Some(16_000),
+        duration_ms: Some(60_000),
+        available: true,
+        size_bytes: None,
+        modified_unix_ms: None,
+        provenance: serde_json::json!({}),
+    }];
+    bundle.segments = bundle
+        .segments
+        .into_iter()
+        .enumerate()
+        .map(|(index, segment)| {
+            let (start, end) = rows[index];
+            TranscriptSegment {
+                id: format!("{prefix}-{index}"),
+                track_id: Some(track.into()),
+                speaker_claim: None,
+                start_ms: Some(start),
+                end_ms: Some(end),
+                evidence: serde_json::json!({
+                    "local_start_ms": start,
+                    "local_end_ms": end,
+                }),
+                ..segment
+            }
+        })
+        .collect();
+    bundle
+}
+
+fn saved_example(
+    id: &str,
+    profile: &str,
+    recording: &str,
+    track: &str,
+    start: i64,
+    end: i64,
+) -> jesinia_domain::VoiceExample {
+    let (model, revision) =
+        jesinia_domain::recognition::embedding_identity("speakrs-community-1-cpu", "1").unwrap();
+    jesinia_domain::VoiceExample {
+        id: id.into(),
+        profile_id: profile.into(),
+        recording_id: recording.into(),
+        track_id: track.into(),
+        start_ms: start,
+        end_ms: end,
+        model: model.into(),
+        revision,
+        capture_domain: "system".into(),
+        vector: vec![1., 0., 0.],
+        verified_at: "2026-01-01".into(),
+    }
+}
+
+fn seed_example(app: &Opened, example: &jesinia_domain::VoiceExample) {
+    use jesinia_application::speakers::SpeakerWrites;
+    let runtime = app.cx.update(|cx| app.view.read(cx).runtime.clone());
+    runtime.block_on(async {
+        let path = app.fixture.path().join("jesinia.db");
+        let store = SqliteStore::new(open_existing(&path).await.unwrap());
+        store.enroll(example).await.unwrap();
+    });
+}
+
+fn import_recording(app: &Opened, bundle: &crate::ImportBundle) {
+    use jesinia_application::LibraryWrites;
+    let runtime = app.cx.update(|cx| app.view.read(cx).runtime.clone());
+    runtime.block_on(async {
+        let path = app.fixture.path().join("jesinia.db");
+        let store = SqliteStore::new(open_existing(&path).await.unwrap());
+        store.import(bundle).await.unwrap();
+    });
+}
+
+fn wait_eligibility(app: &mut Opened) {
+    until(&app.cx, |_| {
+        app.visual.update(|window, cx| window.draw(cx).clear(cx));
+        app.cx
+            .update(|cx| app.view.read(cx).speaker_eligibility_loaded())
+    });
+}
+
+#[test]
+fn a_blocked_speaker_choice_explains_and_saves_nothing() {
+    use super::availability_checks::hover_explains;
+    use crate::availability::Blocker;
+    use jesinia_application::LibraryQueries;
+    use jesinia_application::speakers::EligibilityReason;
+    let fixture = tempfile::tempdir().unwrap();
+    let bundle = eligibility_bundle(&fixture, ID, "row", "voice", &[(5_000, 9_000)]);
+    use_fake_voices(Default::default());
+    let mut app = open_with_people(fixture, bundle, &[("alex", "Alex"), ("sam", "Sam")], None);
+    seed_example(
+        &app,
+        &saved_example("blocking-example", "sam", ID, "voice", 5_000, 9_000),
+    );
+    app.cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.reset_speaker_eligibility();
+            cx.notify();
+        })
+    });
+    wait_eligibility(&mut app);
+    app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        assert_eq!(
+            view.naming_eligibility_blocker("alex", "row-0"),
+            Some(Blocker::SpeakerEligibility(
+                EligibilityReason::VerifiedForSomeoneElse
+            ))
+        );
+        assert_eq!(view.naming_eligibility_blocker("sam", "row-0"), None);
+    });
+    app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
+    app.click("segments-view");
+    app.click("edit-segment-row-0");
+    assert!(app.shown("blocked:assign-row-0-alex"));
+    assert!(!app.shown("blocked:assign-row-0-sam"));
+    hover_explains(
+        &mut app.visual,
+        "blocked:assign-row-0-alex",
+        "reason:SpeakerEligibility(VerifiedForSomeoneElse)",
+    );
+    assert!(!app.shown("keyboard-reason:assign-row-0-alex"));
+    app.click("speaker-review-view");
+    let mut explained = false;
+    for _ in 0..80 {
+        app.visual.dispatch_action(crate::NextFocus);
+        if app.shown("keyboard-reason:assign-row-0-alex") {
+            explained = true;
+            break;
+        }
+    }
+    assert!(
+        explained,
+        "Tab must reach the blocked speaker choice and visibly show its reason"
+    );
+    assert_eq!(
+        app.cx
+            .update(|cx| app.view.read(cx).eligibility_focus_keys()),
+        ["assign-row-0-alex"]
+    );
+    // A refresh changes the blocker but keeps the same live control and focus.
+    app.cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.reset_speaker_eligibility();
+            cx.notify();
+        })
+    });
+    app.wait_eligibility();
+    assert!(app.shown("keyboard-reason:assign-row-0-alex"));
+    assert_eq!(
+        app.cx
+            .update(|cx| app.view.read(cx).eligibility_focus_keys()),
+        ["assign-row-0-alex"]
+    );
+    app.click("assign-row-0-alex");
+    app.settle();
+    app.cx.update(|cx| {
+        assert!(app.view.read(cx).naming.held(ID, "row-0").is_none());
+    });
+    let runtime = app.cx.update(|cx| app.view.read(cx).runtime.clone());
+    let corrections = runtime.block_on(async {
+        let path = app.fixture.path().join("jesinia.db");
+        let store = SqliteStore::new(open_existing(&path).await.unwrap());
+        store.detail(ID).await.unwrap().unwrap().corrections
+    });
+    assert!(corrections.is_empty());
+}
+
+#[test]
+fn unavailable_voice_model_disables_naming_and_the_whole_batch() {
+    use super::availability_checks::hover_explains;
+    let mut app = open_short_voices(Default::default());
+    wait_eligibility(&mut app);
+    std::fs::remove_file(
+        app.fixture
+            .path()
+            .join("models")
+            .join("speakrs-community-1-cpu")
+            .join("verified.json"),
+    )
+    .unwrap();
+    app.cx.update(|cx| {
+        app.view
+            .update(cx, |view, cx| view.reload_voice_model_facts_for_test(cx))
+    });
+    app.wait_eligibility();
+    app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
+    app.click("review-identify-row-2");
+    assert!(app.shown("blocked:assign-row-2-alex"));
+    hover_explains(
+        &mut app.visual,
+        "blocked:assign-row-2-alex",
+        "reason:SpeakerEligibility(MissingSetup)",
+    );
+    app.click("assign-row-2-alex");
+    app.settle();
+    app.cx.update(|cx| {
+        assert!(app.view.read(cx).naming.held(ID, "row-2").is_none());
+    });
+    app.click("review-identify-row-2");
+    app.click("review-select-row-0");
+    app.click("review-select-row-1");
+    app.click("review-selection");
+    app.click("batch-person-alex");
+    let commit = leak(format!(
+        "batch-commit-{}",
+        app.cx
+            .update(|cx| app.view.read(cx).batch_naming.armed_choice())
+            .expect("the person is armed")
+    ));
+    let blocked = leak(format!("blocked:{commit}"));
+    assert!(app.shown(blocked));
+    hover_explains(
+        &mut app.visual,
+        blocked,
+        "reason:SpeakerEligibility(MissingSetup)",
+    );
+    app.click(commit);
+    app.settle();
+    assert_eq!(named_and_taught(&app), (vec![None, None], vec![]));
+}
+
+#[test]
+fn a_valid_short_group_commit_stays_available_and_teaches_together() {
+    let mut app = open_short_voices(Default::default());
+    wait_eligibility(&mut app);
+    app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
+    app.click("review-select-row-0");
+    app.click("review-select-row-1");
+    app.click("review-selection");
+    assert!(app.shown("review-short-0"));
+    app.click("batch-person-alex");
+    let commit = leak(format!(
+        "batch-commit-{}",
+        app.cx
+            .update(|cx| app.view.read(cx).batch_naming.armed_choice())
+            .expect("the person is armed")
+    ));
+    assert!(app.shown(commit));
+    assert!(!app.shown(leak(format!("blocked:{commit}"))));
+    app.click(commit);
+    app.settle();
+    assert_eq!(
+        named_and_taught(&app),
+        (
+            vec![Some("alex".into()), Some("alex".into())],
+            vec!["alex".into()]
+        )
+    );
+}
+
+#[test]
+fn a_stale_recording_response_cannot_replace_the_new_recordings_evidence() {
+    use crate::availability::Blocker;
+    use jesinia_application::LibraryQueries;
+    use jesinia_application::speakers::EligibilityReason;
+    const SECOND: &str = "speaker-review-second";
+    let fixture = tempfile::tempdir().unwrap();
+    let first = eligibility_bundle(&fixture, ID, "row", "voice", &[(5_000, 9_000)]);
+    let second = eligibility_bundle(
+        &fixture,
+        SECOND,
+        "second",
+        "second-track",
+        &[(5_000, 9_000)],
+    );
+    use_fake_voices(Default::default());
+    let mut app = open_with_people(fixture, first, &[("alex", "Alex"), ("sam", "Sam")], None);
+    import_recording(&app, &second);
+    seed_example(
+        &app,
+        &saved_example(
+            "second-example",
+            "sam",
+            SECOND,
+            "second-track",
+            5_000,
+            9_000,
+        ),
+    );
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    app.cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.reset_speaker_eligibility();
+            view.hold_next_speaker_eligibility(hold.clone());
+            cx.notify();
+        })
+    });
+    until(&app.cx, |_| {
+        app.visual.update(|window, cx| window.draw(cx).clear(cx));
+        app.cx
+            .update(|cx| app.view.read(cx).speaker_eligibility_requested_recording() == Some(ID))
+    });
+    app.cx.update(|cx| {
+        app.view
+            .update(cx, |view, cx| view.open_recording(SECOND.into(), cx))
+    });
+    app.settle();
+    wait_eligibility(&mut app);
+    let blocked = Some(Blocker::SpeakerEligibility(
+        EligibilityReason::VerifiedForSomeoneElse,
+    ));
+    app.cx.update(|cx| {
+        assert_eq!(
+            app.view
+                .read(cx)
+                .naming_eligibility_blocker("alex", "second-0"),
+            blocked
+        );
+    });
+    let completed = app
+        .cx
+        .update(|cx| app.view.read(cx).speaker_eligibility_completed());
+    hold.add_permits(1);
+    until(&app.cx, |_| {
+        app.visual.update(|window, cx| window.draw(cx).clear(cx));
+        app.cx.update(|cx| {
+            let view = app.view.read(cx);
+            view.speaker_eligibility_completed() > completed && view.speaker_eligibility_loaded()
+        })
+    });
+    app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        assert_eq!(
+            view.detail
+                .as_ref()
+                .map(|detail| detail.recording.id.as_str()),
+            Some(SECOND)
+        );
+        assert_eq!(view.naming_eligibility_blocker("alex", "second-0"), blocked);
+    });
+    app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
+    app.click("segments-view");
+    app.click("edit-segment-second-0");
+    assert!(app.shown("blocked:assign-second-0-alex"));
+    app.click("assign-second-0-alex");
+    app.settle();
+    let runtime = app.cx.update(|cx| app.view.read(cx).runtime.clone());
+    let corrections = runtime.block_on(async {
+        let path = app.fixture.path().join("jesinia.db");
+        let store = SqliteStore::new(open_existing(&path).await.unwrap());
+        store.detail(SECOND).await.unwrap().unwrap().corrections
+    });
+    assert!(corrections.is_empty());
+}
+
+fn stored_corrections(app: &Opened, recording: &str) -> Vec<jesinia_domain::Correction> {
+    use jesinia_application::LibraryQueries;
+    let runtime = app.cx.update(|cx| app.view.read(cx).runtime.clone());
+    runtime.block_on(async {
+        let path = app.fixture.path().join("jesinia.db");
+        let store = SqliteStore::new(open_existing(&path).await.unwrap());
+        store.detail(recording).await.unwrap().unwrap().corrections
+    })
+}
+
+#[test]
+fn delayed_and_failed_evidence_reads_block_safely_and_recover() {
+    use super::availability_checks::hover_explains;
+    use crate::availability::Blocker;
+    let fixture = tempfile::tempdir().unwrap();
+    let bundle = eligibility_bundle(&fixture, ID, "row", "voice", &[(5_000, 9_000)]);
+    use_fake_voices(Default::default());
+    let mut app = open_with_people(fixture, bundle, &[("alex", "Alex")], None);
+    app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
+    app.click("segments-view");
+    app.click("edit-segment-row-0");
+
+    // A delayed read blocks named choices, but not text editing or Unknown.
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    app.cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.reset_speaker_eligibility();
+            view.hold_next_speaker_eligibility(hold.clone());
+            cx.notify();
+        })
+    });
+    assert!(app.shown("blocked:assign-row-0-alex"));
+    hover_explains(
+        &mut app.visual,
+        "blocked:assign-row-0-alex",
+        "reason:SpeakerEvidenceLoading",
+    );
+    assert!(!app.shown("blocked:unknown-row-0"));
+    assert!(!app.shown("blocked:save-text-row-0"));
+    app.click_now("assign-row-0-alex");
+    app.visual.run_until_parked();
+    assert!(stored_corrections(&app, ID).is_empty());
+    assert!(
+        app.cx
+            .update(|cx| { app.view.read(cx).naming.held(ID, "row-0").is_none() })
+    );
+
+    hold.add_permits(1);
+    app.wait_eligibility();
+    assert_eq!(
+        app.cx.update(|cx| app
+            .view
+            .read(cx)
+            .naming_eligibility_blocker("alex", "row-0")),
+        None
+    );
+
+    // A failed read says so visibly and offers Check again before anything is saved.
+    app.cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.reset_speaker_eligibility();
+            view.fail_next_speaker_eligibility();
+            cx.notify();
+        })
+    });
+    until(&app.cx, |_| {
+        app.visual.update(|window, cx| window.draw(cx).clear(cx));
+        app.cx.update(|cx| {
+            app.view
+                .read(cx)
+                .naming_eligibility_blocker("alex", "row-0")
+                == Some(Blocker::SpeakerEvidenceFailed)
+        })
+    });
+    assert!(app.shown("blocked:assign-row-0-alex"));
+    assert!(app.shown("eligibility-retry-editor"));
+    assert!(app.shown("eligibility-retry-editor-button"));
+    let notice_bounds = bounds(&mut app.visual, "eligibility-retry-editor");
+    let retry_bounds = bounds(&mut app.visual, "eligibility-retry-editor-button");
+    assert!(
+        notice_bounds.size.height <= px(32.),
+        "wide failure notice should keep Check again on one wrapping row: {notice_bounds:?}"
+    );
+    assert!(retry_bounds.left() > notice_bounds.left());
+    assert!(retry_bounds.right() <= notice_bounds.right() + px(1.));
+    hover_explains(
+        &mut app.visual,
+        "blocked:assign-row-0-alex",
+        "reason:SpeakerEvidenceFailed",
+    );
+    app.click_now("assign-row-0-alex");
+    app.visual.run_until_parked();
+    assert!(stored_corrections(&app, ID).is_empty());
+    assert!(app.shown("eligibility-retry-editor-button"));
+
+    app.click("eligibility-retry-editor-button");
+    app.wait_eligibility();
+    assert_eq!(
+        app.cx.update(|cx| app
+            .view
+            .read(cx)
+            .naming_eligibility_blocker("alex", "row-0")),
+        None
+    );
+    app.click("assign-row-0-alex");
+    app.settle();
+    let corrections = stored_corrections(&app, ID);
+    assert_eq!(corrections.len(), 1);
+    assert_eq!(corrections[0].profile_id.as_deref(), Some("alex"));
+}
+
+#[test]
+fn delayed_and_failed_model_reads_block_safely_and_recover() {
+    use super::availability_checks::hover_explains;
+    use crate::availability::Blocker;
+    let fixture = tempfile::tempdir().unwrap();
+    let bundle = eligibility_bundle(&fixture, ID, "row", "voice", &[(5_000, 9_000)]);
+    use_fake_voices(Default::default());
+    let mut app = open_with_people(fixture, bundle, &[("alex", "Alex")], None);
+    app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
+    app.click("segments-view");
+    app.click("edit-segment-row-0");
+
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    app.cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.hold_next_voice_model_facts(hold.clone());
+            view.reload_voice_model_facts_for_test(cx);
+            cx.notify();
+        })
+    });
+    assert!(app.shown("blocked:assign-row-0-alex"));
+    hover_explains(
+        &mut app.visual,
+        "blocked:assign-row-0-alex",
+        "reason:CheckingVoiceModel",
+    );
+    assert!(!app.shown("blocked:unknown-row-0"));
+    assert!(!app.shown("blocked:save-text-row-0"));
+    app.click_now("assign-row-0-alex");
+    app.visual.run_until_parked();
+    assert!(stored_corrections(&app, ID).is_empty());
+
+    let completed = app
+        .cx
+        .update(|cx| app.view.read(cx).voice_model_facts_completed());
+    hold.add_permits(1);
+    app.wait_eligibility();
+    assert!(
+        app.cx
+            .update(|cx| app.view.read(cx).voice_model_facts_completed())
+            > completed
+    );
+    assert_eq!(
+        app.cx.update(|cx| app
+            .view
+            .read(cx)
+            .naming_eligibility_blocker("alex", "row-0")),
+        None
+    );
+
+    app.cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.fail_next_voice_model_facts();
+            view.reload_voice_model_facts_for_test(cx);
+            cx.notify();
+        })
+    });
+    until(&app.cx, |_| {
+        app.visual.update(|window, cx| window.draw(cx).clear(cx));
+        app.cx.update(|cx| {
+            app.view
+                .read(cx)
+                .naming_eligibility_blocker("alex", "row-0")
+                == Some(Blocker::VoiceModelCheckFailed)
+        })
+    });
+    assert!(app.shown("blocked:assign-row-0-alex"));
+    assert!(app.shown("eligibility-retry-editor"));
+    assert!(app.shown("eligibility-retry-editor-button"));
+    hover_explains(
+        &mut app.visual,
+        "blocked:assign-row-0-alex",
+        "reason:VoiceModelCheckFailed",
+    );
+    app.click_now("assign-row-0-alex");
+    app.visual.run_until_parked();
+    assert!(stored_corrections(&app, ID).is_empty());
+    assert!(app.shown("eligibility-retry-editor-button"));
+
+    app.click("eligibility-retry-editor-button");
+    app.wait_eligibility();
+    assert_eq!(
+        app.cx.update(|cx| app
+            .view
+            .read(cx)
+            .naming_eligibility_blocker("alex", "row-0")),
+        None
+    );
+    app.click("assign-row-0-alex");
+    app.settle();
+    let corrections = stored_corrections(&app, ID);
+    assert_eq!(corrections.len(), 1);
+    assert_eq!(corrections[0].profile_id.as_deref(), Some("alex"));
+}
+
+#[test]
+fn an_invalid_group_blocks_every_pick_and_a_valid_remainder_recovers() {
+    use super::availability_checks::hover_explains;
+    let mut app = open_short_voices(Default::default());
+    app.wait_eligibility();
+    app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
+    app.click("review-select-row-0");
+    app.click("review-select-row-2");
+    app.click("review-selection");
+    app.click("batch-person-alex");
+    let commit = leak(format!(
+        "batch-commit-{}",
+        app.cx
+            .update(|cx| app.view.read(cx).batch_naming.armed_choice())
+            .expect("the person is armed")
+    ));
+    let blocked = leak(format!("blocked:{commit}"));
+    assert!(app.shown(blocked));
+    hover_explains(
+        &mut app.visual,
+        blocked,
+        "reason:SpeakerEligibility(TooShort)",
+    );
+    app.click(commit);
+    app.settle();
+    assert!(stored_corrections(&app, ID).is_empty());
+
+    app.click("review-clear-selection");
+    app.click("review-select-row-2");
+    app.click("review-selection");
+    app.click("batch-person-alex");
+    let commit = leak(format!(
+        "batch-commit-{}",
+        app.cx
+            .update(|cx| app.view.read(cx).batch_naming.armed_choice())
+            .expect("the person is armed")
+    ));
+    assert!(!app.shown(leak(format!("blocked:{commit}"))));
+    app.click(commit);
+    app.settle();
+    let corrections = stored_corrections(&app, ID);
+    assert_eq!(corrections.len(), 1);
+    assert_eq!(corrections[0].segment_id, "row-2");
+    assert_eq!(corrections[0].profile_id.as_deref(), Some("alex"));
+}
+
+#[test]
+fn suggestion_handler_rechecks_navigation_and_stale_source() {
+    let mut app = open_voices(true, true);
+    suggested(&mut app);
+    wait_live(&mut app, &[("row-0", true)]);
+    app.wait_eligibility();
+    let candidate = app
+        .cx
+        .update(|cx| app.view.read(cx).rematch_candidate(ID, "row-0").cloned())
+        .expect("a live suggestion was shown");
+    let runtime = app.cx.update(|cx| app.view.read(cx).runtime.clone());
+    let original = app.cx.update(|cx| {
+        let library = app.view.read(cx).library.clone();
+        runtime.block_on(library.show(ID)).unwrap()
+    });
+
+    app.cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.requested_recording = Some("another-recording".into());
+            view.confirm_rematch(candidate.clone(), "person".into(), cx);
+        })
+    });
+    app.visual.run_until_parked();
+    assert!(stored_corrections(&app, ID).is_empty());
+    assert!(
+        app.cx
+            .update(|cx| app.view.read(cx).naming.held(ID, "row-0").is_none())
+    );
+
+    app.cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.requested_recording = Some(ID.into());
+            let mut stale = original.clone();
+            stale.tracks[0].available = false;
+            view.detail = Some(crate::reader::Document::new(stale));
+            cx.notify();
+            view.confirm_rematch(candidate, "person".into(), cx);
+        })
+    });
+    app.visual.run_until_parked();
+    assert!(stored_corrections(&app, ID).is_empty());
+    assert!(
+        app.cx
+            .update(|cx| app.view.read(cx).naming.held(ID, "row-0").is_none())
+    );
+}
+
+#[test]
+fn comparison_handler_rechecks_navigation_and_stale_source() {
+    use crate::availability::Blocker;
+    use jesinia_application::speakers::{EligibilityReason, ResolveSuggestionInput};
+    let fixture = tempfile::tempdir().unwrap();
+    let bundle = eligibility_bundle(&fixture, ID, "row", "voice", &[(5_000, 9_000)]);
+    use_fake_voices(Default::default());
+    let app = open_with_people(fixture, bundle, &[("alex", "Alex"), ("sam", "Sam")], None);
+    let review = app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        let segment = &view.detail.as_ref().unwrap().segments[0];
+        serde_json::from_value::<SpeakerSuggestionReview>(serde_json::json!({
+            "review_revision": "r",
+            "eligible_segments": [segment],
+            "suggestion": {
+                "id": "comparison", "recording_id": ID, "track_id": "voice",
+                "start_ms": 5000, "end_ms": 9000, "model": "m", "revision": "1",
+                "policy": {"minimum_score": 0.8, "minimum_margin": 0.1, "minimum_examples": 1},
+                "decision": {"suggested_profile": "alex", "candidates": [], "reason": "suggested"},
+                "created_at": "2026-01-01T00:00:00Z"
+            }
+        }))
+        .unwrap()
+    });
+    let input = ResolveSuggestionInput {
+        id: "comparison".into(),
+        review_revision: "r".into(),
+        action: "accept".into(),
+        segment_id: Some("row-0".into()),
+        profile_id: None,
+    };
+    app.cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.suggestion_review = Some(review);
+            view.requested_recording = Some("another-recording".into());
+            view.decide(input.clone(), cx);
+            assert!(!view.deciding());
+        })
+    });
+    app.visual.run_until_parked();
+    assert!(stored_corrections(&app, ID).is_empty());
+
+    app.cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.requested_recording = Some(ID.into());
+            let mut stale = (**view.detail.as_ref().unwrap()).clone();
+            stale.tracks[0].available = false;
+            view.detail = Some(crate::reader::Document::new(stale));
+            assert_eq!(
+                view.suggestion_eligibility_blocker("alex", "row-0"),
+                Some(Blocker::SpeakerEligibility(EligibilityReason::MissingAudio))
+            );
+            view.decide(input, cx);
+            assert!(!view.deciding());
+        })
+    });
+    app.visual.run_until_parked();
+    assert!(stored_corrections(&app, ID).is_empty());
+}
+
+#[test]
+fn keyboard_focus_handles_prune_when_controls_leave_or_recording_changes() {
+    const SECOND: &str = "speaker-review-focus-second";
+    let fixture = tempfile::tempdir().unwrap();
+    let first = eligibility_bundle(&fixture, ID, "row", "voice", &[(5_000, 9_000)]);
+    let second = eligibility_bundle(
+        &fixture,
+        SECOND,
+        "second",
+        "second-track",
+        &[(5_000, 9_000)],
+    );
+    use_fake_voices(Default::default());
+    let mut app = open_with_people(fixture, first, &[("alex", "Alex"), ("sam", "Sam")], None);
+    seed_example(
+        &app,
+        &saved_example("blocking-example", "sam", ID, "voice", 5_000, 9_000),
+    );
+    app.cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.reset_speaker_eligibility();
+            cx.notify();
+        })
+    });
+    app.click("segments-view");
+    app.click("edit-segment-row-0");
+    assert!(app.shown("blocked:assign-row-0-alex"));
+    assert_eq!(
+        app.cx
+            .update(|cx| app.view.read(cx).eligibility_focus_keys()),
+        ["assign-row-0-alex"]
+    );
+
+    // Closing the editor removes its disabled control; stale handles prune.
+    app.click("edit-segment-row-0");
+    assert!(!app.shown("blocked:assign-row-0-alex"));
+    assert!(!app.shown("blocked:assign-row-0-alex"));
+    assert_eq!(
+        app.cx
+            .update(|cx| app.view.read(cx).eligibility_focus_count()),
+        0
+    );
+
+    app.click("edit-segment-row-0");
+    assert!(app.shown("blocked:assign-row-0-alex"));
+    assert_eq!(
+        app.cx
+            .update(|cx| app.view.read(cx).eligibility_focus_keys()),
+        ["assign-row-0-alex"]
+    );
+
+    // Switching recordings drops the previous recording's handles immediately.
+    import_recording(&app, &second);
+    app.cx.update(|cx| {
+        app.view
+            .update(cx, |view, cx| view.open_recording(SECOND.into(), cx))
+    });
+    app.settle();
+    app.wait_eligibility();
+    assert_eq!(
+        app.cx
+            .update(|cx| app.view.read(cx).eligibility_focus_count()),
+        0
+    );
+    app.click("segments-view");
+    app.click("edit-segment-second-0");
+    app.visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(
+        app.cx
+            .update(|cx| app.view.read(cx).eligibility_focus_count()),
+        0
+    );
 }

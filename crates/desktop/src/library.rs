@@ -2377,6 +2377,11 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Div {
         let id = segment.id.clone();
+        let notice = self.speaker_eligibility_failure_notice(
+            "eligibility-retry-editor",
+            "eligibility-retry-editor-button",
+            cx,
+        );
         let mut people = div()
             .flex()
             .flex_wrap()
@@ -2399,22 +2404,30 @@ impl Workbench {
             let turn = shown.clone();
             let me = self.marks_me(&profile.id, &profile.name);
             let mark = me.then(|| me_view::me_mark(format!("assign-me-{}-{}", id, profile.id)));
-            people = people.child(gated(
-                format!("assign-{}-{}", id, profile.id),
-                button(
+            let eligibility = if correction.speaker.is_some() {
+                self.reassignment_eligibility_blocker(&profile.id, &id)
+            } else {
+                self.naming_eligibility_blocker(&profile.id, &id)
+            };
+            people = people.child(
+                self.eligibility_gated(
                     format!("assign-{}-{}", id, profile.id),
-                    profile.name.clone(),
-                )
-                .accessibility_label(me_view::spoken_name(&profile.name, me))
-                .gap_1()
-                .children(mark)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(turn) = turn.clone() {
-                        this.name_turn(turn, profile_id.clone(), cx)
-                    }
-                })),
-                self.busy_blocker(),
-            ));
+                    button(
+                        format!("assign-{}-{}", id, profile.id),
+                        profile.name.clone(),
+                    )
+                    .accessibility_label(me_view::spoken_name(&profile.name, me))
+                    .gap_1()
+                    .children(mark)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(turn) = turn.clone() {
+                            this.name_turn(turn, profile_id.clone(), cx)
+                        }
+                    })),
+                    self.busy_blocker().or(eligibility),
+                    cx,
+                ),
+            );
         }
         let undo_id = id.clone();
         div()
@@ -2446,6 +2459,7 @@ impl Workbench {
                     .whitespace_normal()
                     .debug_selector(|| "naming-disclosure".into()),
             )
+            .when_some(notice, |column, notice| column.child(notice))
             .child(people)
             .child(
                 div()

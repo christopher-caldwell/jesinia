@@ -159,11 +159,17 @@ impl Workbench {
         profile_id: String,
         cx: &mut Context<Self>,
     ) {
-        if self.busy_blocker().is_some() {
-            return;
-        }
         let recording = turn.recording_id().to_owned();
         let segment = turn.segment_id().to_owned();
+        if self.requested_recording.as_deref() != Some(recording.as_str())
+            || self.busy_blocker().is_some()
+            || self
+                .naming_eligibility_blocker(&profile_id, &segment)
+                .is_some()
+        {
+            cx.notify();
+            return;
+        }
         self.naming.forget(&recording, &segment);
         let navigation = self.navigation_generation;
         let speakers = self.speakers.clone();

@@ -173,6 +173,18 @@ impl Workbench {
             cx.notify();
             return;
         }
+        let segments: Vec<String> = armed
+            .turns
+            .iter()
+            .map(|t| t.segment_id().to_owned())
+            .collect();
+        if self
+            .group_eligibility_blocker(&armed.profile_id, &segments)
+            .is_some()
+        {
+            cx.notify();
+            return;
+        }
         let Some(Armed {
             recording,
             profile_id,
@@ -182,7 +194,6 @@ impl Workbench {
         else {
             return;
         };
-        let segments: Vec<String> = turns.iter().map(|t| t.segment_id().to_owned()).collect();
         for segment in &segments {
             self.naming.forget(&recording, segment);
         }
@@ -457,28 +468,51 @@ impl Workbench {
             let id = format!("batch-commit-{}", armed.choice);
             let shown = armed.choice;
             let name = self.named_with_me(&person.id, &person.name);
-            Some(gated(
-                id.clone(),
-                primary(id, format!("Name {} {noun} as {name}", armed.turns.len()))
-                    .on_click(cx.listener(move |this, _, _, cx| this.commit_batch(shown, cx))),
-                self.busy_blocker(),
-            ))
+            let segments: Vec<String> = armed
+                .turns
+                .iter()
+                .map(|turn| turn.segment_id().to_owned())
+                .collect();
+            let blocker = self
+                .busy_blocker()
+                .or_else(|| self.group_eligibility_blocker(&armed.profile_id, &segments));
+            Some(
+                self.eligibility_gated(
+                    id.clone(),
+                    primary(id, format!("Name {} {noun} as {name}", armed.turns.len()))
+                        .on_click(cx.listener(move |this, _, _, cx| this.commit_batch(shown, cx))),
+                    blocker,
+                    cx,
+                ),
+            )
         });
         // The panel scrolls, so a short window shows what takes input first.
         if short {
+            let notice = self.speaker_eligibility_failure_notice(
+                "eligibility-retry-batch",
+                "eligibility-retry-batch-button",
+                cx,
+            );
             panel
                 .children(commit)
                 .child(people)
                 .children(dropped)
                 .child(disclosure)
+                .when_some(notice, |panel, notice| panel.child(notice))
                 .children(summary)
         } else {
+            let notice = self.speaker_eligibility_failure_notice(
+                "eligibility-retry-batch",
+                "eligibility-retry-batch-button",
+                cx,
+            );
             panel
                 .children(summary)
                 .child(disclosure)
                 .children(dropped)
                 .child(people)
                 .children(commit.map(|commit| div().flex().child(commit)))
+                .when_some(notice, |panel, notice| panel.child(notice))
         }
     }
 }

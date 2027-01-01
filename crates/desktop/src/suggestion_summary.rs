@@ -414,6 +414,19 @@ impl Workbench {
         {
             return;
         }
+        let profile_id = match input.action.as_str() {
+            "accept" => review.suggestion.decision.suggested_profile.as_deref(),
+            "replace" => input.profile_id.as_deref(),
+            _ => None,
+        };
+        if let (Some(profile_id), Some(segment_id)) = (profile_id, input.segment_id.as_deref())
+            && self
+                .suggestion_eligibility_blocker(profile_id, segment_id)
+                .is_some()
+        {
+            cx.notify();
+            return;
+        }
         self.suggestion_summary.deciding = true;
         #[cfg(test)]
         let fail_reread = std::mem::take(&mut self.suggestion_summary.fail_next_reread);
