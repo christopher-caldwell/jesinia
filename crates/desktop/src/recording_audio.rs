@@ -314,7 +314,23 @@ impl Workbench {
             .iter()
             .chain(self.detail.as_ref().map(|detail| &detail.recording))
             .find(|known| known.id == recording)
-            .map(|known| display::deletion_target(&known.created_at, known.duration_ms));
+            .map(|known| {
+                let target = display::deletion_target(&known.created_at, known.duration_ms);
+                // A duplicate import can share even the exact timestamp and duration.
+                let duplicate = self.records.iter().any(|other| {
+                    other.id != known.id
+                        && other.created_at == known.created_at
+                        && other.duration_ms == known.duration_ms
+                        && display::title(other) == display::title(known)
+                });
+                if duplicate
+                    && let Some(row) = self.records.iter().position(|row| row.id == recording)
+                {
+                    format!("{target} · Row {} in the current list", row + 1)
+                } else {
+                    target
+                }
+            });
         self.recording_audio.panel = Some(Panel {
             recording,
             title,
