@@ -1,4 +1,4 @@
-# Using the desktop workflows from the CLI
+# Jesinia capability matrix and CLI workflows
 
 Both entry points open the same SQLite library and call the same Rust application services. Use the same explicit data root for both. Refresh or reopen a desktop view after editing from another process. The desktop caches some views and preferences.
 
@@ -23,40 +23,145 @@ Use `meetings export RECORDING_ID --format jsonl` or `--format xml` for a [struc
 
 The reader searches corrected text case-insensitively. Each row includes displayed `text`, the original `segment`, the active `correction`, model attribution and up to 100 word attributions. Use `meetings show` for complete evidence. The offset counts matching rows. Use segment IDs for edits because positions can change.
 
-## Desktop action map
+## Capability matrix
 
-| Desktop action | CLI commands | Shared code |
-|---|---|---|
-| [Meeting assistance](meeting-assistance.md) | `meetings assistance`, `meetings generate-title`, `meetings notes` | MeetingAssistanceService |
-| Set up or upgrade a library | `db create`, `db migrate`, `db verify` | Database lifecycle |
-| Import, browse, search, rename, export | `meetings import`, `list --search`, `recent`, `show`, `reader`, `rename`, `export` | LibraryService and presentation Document |
-| Play from a position, play a clip or a transcript row | `meetings play ID --track TRACK --start-ms MS --to-end`, replace `--to-end` with `--duration-ms MS` for a clip, or use `meetings play-segment ID SEGMENT` | PlaybackService |
-| Inspect or repair audio links | `meetings tracks`, `fingerprint`, `relink --dry-run`, `relink` | LibraryService and AudioLocationService |
-| Install, verify, choose or remove models | `models list`, `install`, `verify`, `selected`, `select`, `select-embedding`, `remove` | ModelService |
-| Dismiss or restore a Processing reminder without deleting audio or progress | `meetings dismiss-transcription ID`, `meetings restore-transcription ID` | MeetingService |
-| Inspect or decide which transcript is Current | `meetings transcript inspect`, `accept`, `discard`, `restore-original` | TranscriptDecisionService |
-| Transcribe or resume a whole recording | `meetings finalize ID`, `meetings pending-transcriptions` | MeetingService |
-| Process one source or run a fresh pass | `transcribe ID --track TRACK` with optional `--word-timestamps`, `speakers diarize`, `transcribe-all` | ProcessingService |
-| Analyze a meeting and inspect evidence | `meetings analyze`, `meetings analysis`, `speakers candidates` | MeetingAnalysisService and SpeakerService |
-| Edit transcript or speaker | `speakers text`, `assign`, `unknown`, `reject`, `undo` | SpeakerService |
-| Manage voices and references | `speakers list`, `create`, `rename`, `delete`, `examples`, `enroll`, `remove-example` | SpeakerService |
-| Compare voices and review suggestions | `speakers suggest`, `suggestions`, `review-suggestion`, `resolve-suggestion` | SpeakerService |
-| Inspect and edit anonymous clusters | `speakers clusters`, `split-cluster`, `merge-clusters`, `undo-cluster-edit` | ClusterEditingService |
-| Track, cancel, recover or retry work | `jobs pending`, `show`, `cancel`, `recover`, `retry` | ProcessingControlService, ProcessingRecoveryService and ProcessingService |
-| Import and transcribe a video | `media inspect`, `import`, `transcribe` | MediaService and MediaTranscriptionService |
-| Select inputs and record | `capture devices`, `permissions`, `settings`, `record --saved --health` | AudioInspectionService, AudioSettingsService, CaptureService and MeetingService |
-| Inspect, recover, dismiss or restore interrupted captures | `capture recoverable [--dismissed]`, `inspect SESSION_ID`, `recover --session-id SESSION_ID`, `dismiss SESSION_ID`, `restore SESSION_ID` | CaptureRecoveryService |
-| Keep dictation model loaded | `models dictation-residency always|ten-minutes|save-memory`, `models dictation-preload on|off`, `models selected` | ModelService and one readiness loop per process |
-| Meeting transcription model | `models meeting-asr follow|MODEL`, `models selected`, `models list` | ModelService and `ModelSelection::meeting_asr_id` |
-| Configure and run dictation | `dictation audio-settings --microphone-uid UID`, `listen --saved`, `history`, `show`, `recover-clipboard` | DictationListener, DictationService, history and recovery services |
-| Configure shortcuts or prompt routes | `shortcuts list`, `set FILE`, `prompts list`, `put FILE`, `test --dry-run`, `revoke` | SettingsService |
-| Read, preview or save content retention settings | `storage content policy`, `preview`, `set-policy` | ContentRetentionService and ContentPreviewService |
-| Remove or protect audio for a meeting or dictation | `storage audio status`, `review`, `confirm`, `cancel`, `pending`, `resume`, `restore`, `protect` | RecordingAudioWorkflow |
-| Inspect scratch storage or review reversible cleanup | `storage usage`, `policy`, `preview`, `set-policy`, `storage cleanup review`, `list`, `show`, `apply`, `restore` | StorageService and CleanupService |
+This matrix follows the desktop workflows inventoried at `be86914` and includes the CLI commands added for those workflows. **Both** means the operation is reachable through both entry points, with any difference noted in the last column. **Desktop** and **CLI** mark operations exposed on one surface. **Native UI** marks macOS app interactions. A dash means there is no direct counterpart. The matrix covers product operations, including diagnostic commands and desktop workflows that combine several operations.
 
-Run each subcommand with `--help` for IDs and required options. A desktop download-and-transcribe action is two explicit CLI calls. Install or verify the chosen model, then use `meetings finalize ID --model MODEL` or `transcribe ID --track TRACK --model MODEL`. Existing plans retain their pinned model. Only enroll a human-verified identity. Shortcut files replace the entire list. Prompt authorization requires an explicit flag.
+### Library, import and playback
 
-Use `capture settings --sources microphone_and_system`, `microphone` or `system`. The saved microphone comes from `dictation audio-settings`. Set `--transcribe-after-stop true` or `--analyze-after-stop true` on `capture settings`. Inspect the settings before using `capture record --saved --seconds 7200 --health`. The default CLI limit is 60 seconds. Ctrl-C requests Stop, then the process waits for saving and any configured processing. Health updates go to stderr. Use job cancellation for active inference.
+| Capability | CLI | Desktop UI | Coverage and boundary |
+|---|---|---|---|
+| Select a library | `--data-root` and optional `--database` | Launch with `--data-root` or use the saved launch library | Both. The separate database-file override is CLI-only. |
+| Create or migrate a library | `db create`, `db migrate` | Set Up or Update Database confirmation on launch | Both use the database lifecycle. |
+| Check database integrity and runtime prerequisites | `db verify`, `doctor` | — | CLI. Desktop startup checks library readiness. The CLI reports SQLite integrity, schema, and environment diagnostics. |
+| Import local audio or artifact folders | `meetings import` | Library → Import audio or Import path | Both use `LibraryService`. |
+| Import an original MacParakeet database | `meetings import-source-db` | Library’s MacParakeet database picker | Both use the read-only source import service. |
+| Discover or audit source artifacts and preview imports | `meetings discover` with optional `--details`; local and source DB import with `--dry-run` | — | CLI. Desktop imports are explicit writes to the Jesinia library. |
+| Import and transcribe YouTube audio | `media transcribe` | Library → YouTube → Download & transcribe | Both use `MediaTranscriptionService`. The CLI accepts a model override. |
+| Inspect YouTube metadata or download without ASR | `media inspect`, `media import` | — | CLI. Metadata inspection runs without opening the library. `MediaService` handles import. |
+| Browse and search recordings | `meetings list` with optional `--search`, `meetings recent` | Library search and All/Meetings/Dictations/Media filters; recent meetings on the capture page | Both use the indexed library. Category filters are desktop controls. |
+| Read detail, source and timing evidence | `meetings show`, `meetings tracks`, `meetings reader` | Transcript, Audio & sources and Processing tabs | Both. The CLI exposes raw detail and paged reader JSON. The desktop presents source history, timing details and word evidence. |
+| Rename a recording | `meetings rename` | Library title editor | Both use the same persistent title override. |
+| Play the conversation or a transcript row | `meetings play` with a position or `--segment`, `meetings play-segment` | Conversation player, scrubber and row-level playback | Both use `PlaybackService`. Playback following and interactive stop are desktop controls. |
+| Play a source interval or continue from an offset | `meetings play --track` with `--duration-ms` or `--to-end` | Audio & sources → Play source or Play clip | Both use source-local playback. |
+| Request a standalone playback plan | `meetings play --plan` | Player shows the clock and source availability | CLI exposes the full plan as JSON. Desktop presents selected facts. |
+| Fingerprint or relink audio | `meetings fingerprint`, `meetings relink` with optional `--dry-run` | Audio & sources → Save content fingerprint, test replacement and relink | Both use `AudioLocationService`. |
+| Prepare the owned recording folder and publish a Current transcript snapshot | `meetings prepare-folder` | Actions → Show in Finder or Copy Path | Both use `PrepareRecordingFolderService`. The CLI returns the checked path and snapshot outcome. [Folder workflow](recording-folder.md#library-actions) |
+
+Source paths [CLI library and media dispatch](../crates/cli/src/main.rs), [desktop Library](../crates/desktop/src/library.rs), [conversation player](../crates/desktop/src/conversation.rs), [folder actions](../crates/desktop/src/folder_actions.rs).
+
+### Capture, dictation and local models
+
+| Capability | CLI | Desktop UI | Coverage and boundary |
+|---|---|---|---|
+| Inspect audio devices and permissions | `capture devices`, `capture permissions` | Recording input menus and Dictation setup checks | Both use the native inspection adapter. Desktop can open the affected macOS permission pane. |
+| Set capture sources, preferred and backup microphones, and after-Stop work | `capture settings`, `dictation audio-settings` | Settings → Recording | Both. Saved requests use the same source and microphone resolution. |
+| Record a meeting and monitor source health | `capture record --saved --health` or explicit capture flags; Ctrl-C stops | Record a meeting → Start/Stop and source health; status menu controls | Both use `MeetingService`. CLI capture has a time limit. Desktop continues until Stop and uses a background worker for saved work. |
+| Inspect, recover, dismiss or restore an interrupted capture | `capture recoverable`, `inspect`, `recover`, `dismiss`, `restore` | Processing → Interrupted captures | Both use `CaptureRecoveryService`. CLI also keeps the legacy directory form of recovery. |
+| Configure shortcuts and run hold-to-dictate | `shortcuts list`, `shortcuts set`, `dictation listen --saved` or `--microphone-uid` | Dictation setup, shortcut editor and Enable/Disable controls | Both use the same shortcut validation and listener service. CLI replaces the list from JSON and owns a foreground listener. Desktop records keys and owns the listener for the app session. |
+| Read retained dictation text and insertion outcomes | `dictation history`, `dictation show` | Dictation history with search, Copy text and Open recording | Both read the same saved receipts. Desktop history search and clipboard actions are presentation features. |
+| Recover an interrupted clipboard paste | `dictation recover-clipboard` | Dictation recovery action and eligible interactive startup | Both use `InsertionRecoveryService`. |
+| Launch at login and restore the saved listener request | — | Settings → Dictation → Startup | Native UI. Two separate opt-ins govern login registration and listener restoration. |
+| List, download, verify or remove models | `models list`, `install`, `verify`, `remove` | Settings → Local models | Both use `ModelService`. |
+| Choose ASR, diarization and embedding models | `models selected`, `select`, `meeting-asr`, `select-embedding` | Recording, Dictation and Local models selectors | Both. The meeting ASR can follow dictation or use an override. |
+| Control dictation model residency | `models dictation-residency`; `dictation-preload` alias | Dictation model residency choices | Both. The desktop maintains readiness while the library is open. The CLI maintains it while listening. |
+
+Source paths [CLI capture and dictation dispatch](../crates/cli/src/main.rs), [recording controls](../crates/desktop/src/capture_view.rs), [dictation and startup settings](../crates/desktop/src/settings_view.rs), [model controls](../crates/desktop/src/local_models.rs).
+
+### Processing and transcript decisions
+
+| Capability | CLI | Desktop UI | Coverage and boundary |
+|---|---|---|---|
+| Finalize or resume a recording transcript | `meetings finalize`, `meetings pending-transcriptions` | Library → Transcribe; Processing → Resume | Both reach `MeetingService::finalize`. The desktop may download or verify the model from the same action. The CLI uses a separate model command. |
+| Dismiss or restore an unfinished transcription reminder | `meetings dismiss-transcription`, `meetings restore-transcription` | Processing → Dismiss; Library → Restore to Processing | Both preserve the saved recording and progress. |
+| Transcribe or diarize a selected source | `transcribe` with optional `--word-timestamps`, `speakers diarize` | Audio & sources → Transcribe, Transcribe with word estimates, or Detect speakers | Both use `ProcessingService`. Desktop runs these actions over the selected source. |
+| Process an explicit source interval or run direct whole-recording ASR | `transcribe` or `speakers diarize` with `--start-ms` and `--duration-ms`; `transcribe-all` | Whole source actions, meeting finalization and Analyze | CLI exposes bounds and direct `ProcessingService::recording` as separate operations. |
+| Analyze a meeting and inspect results | `meetings analyze`, `meetings analysis`, `speakers candidates` | Library → Processing analysis, with optional matching and playable candidates | Both use `MeetingAnalysisService` and `SpeakerService`. |
+| Inspect, cancel, recover or retry jobs | `jobs pending`, `show`, `cancel`, `recover`, `retry` | Processing screen and recording run history | Both share durable processing control, recovery and retry services. |
+| Inspect or decide between Current, Preview and Original | `meetings transcript inspect`, `accept`, `discard`, `restore-original` | Current/Preview reader and Restore Original | Both use revision-checked `TranscriptDecisionService` decisions. |
+| Search or edit Current and undo the latest correction | `meetings reader --search`, `speakers text`, `speakers unknown`, `speakers undo` | In-transcript search, Edit, Unknown and Undo | Both share the reader projection, correction resolver and `SpeakerService`. |
+| Inspect retained correction history outside Current | `meetings transcript inspect`, `meetings transcript history` | Review saved edits or Review affected edits | Both use `retained_correction_history` for the original wording, resolved edit and paged events. |
+| Export the corrected transcript | `meetings export --format text\|jsonl\|xml` | Save text, JSONL or XML; copy Current or structured text | Both use the same export services. |
+| Export raw detail or Markdown | `meetings export --format json\|markdown` | — | CLI. JSON detail includes underlying recording and transcript evidence. |
+
+Source paths [CLI transcript decisions](../crates/cli/src/transcript_commands.rs), [desktop meeting worker](../crates/desktop/src/meeting_processing.rs), [desktop transcript review](../crates/desktop/src/transcript_review.rs), [retained edits](../crates/desktop/src/retained_edits.rs).
+
+### People, attribution and speaker review
+
+| Capability | CLI | Desktop UI | Coverage and boundary |
+|---|---|---|---|
+| Inspect, split, merge and undo anonymous clusters | `speakers clusters`, `split-cluster`, `merge-clusters`, `undo-cluster-edit` | Anonymous voice cluster controls | Both use `ClusterEditingService`. |
+| Create, list, rename or delete people | `speakers create`, `list`, `rename`, `delete` | People → profile actions | Both use `SpeakerService`. |
+| Read voice examples, enroll a verified interval, rebuild or remove an example | `speakers examples`, `enroll --confirmed`, `rebuild-example`, `remove-example` | People → example list, clip audition and verified enrollment | Both use `SpeakerService`. The CLI takes exact source bounds and explicit human confirmation. |
+| Inspect profile readiness from verified examples | `speakers example-counts`, `speakers examples` | People shows per-profile counts, distinct recordings, compatibility limits and grouped clips with a transcript jump | Both expose core counts and examples. The desktop’s presentation of compatibility limits remains desktop-specific. |
+| Read, mark or clear the person designated Me | `speakers me show`, `mark`, `clear` | People → This is me / Remove Me label | Both use `SpeakerService`. |
+| Save a speaker label without teaching | `speakers assign` or `resolve-suggestion` for a reviewed comparison | Existing comparison confirmation | Both expose a label-only path. The current Speaker review naming action also attempts guarded teaching. |
+| Compare one interval and decide on the saved comparison | `speakers suggest`, `suggestions`, `review-suggestion`, `resolve-suggestion` | Identity comparisons, playback and evidence-checked decisions | Both use the existing interval suggestion workflow. |
+| Enable, disable or tune saved meeting recognition | `speakers recognition status`, `enable`, `disable` | Settings → Recording → speaker suggestion opt-in with named or custom strictness | Both use `MeetingRecognitionSettingsService`. `capture record --saved` consumes the same settings. |
+| Review and restart recognition for an unfinished meeting | `speakers recognition restart-offer`, `restart` | Processing → reviewed recognition restart | Both use `MeetingService` and confirm the exact analysis ID. |
+| Re-identify speakers across an existing recording | `speakers rematch run`, `history` | Speaker review → Re-identify speakers, cancel and saved pass history | Both invoke `RematchService` and the guarded `RematchHistoryService` save. Ctrl-C stops a CLI comparison before save. |
+| Review, reject, undo or confirm a live rematch suggestion | `speakers rematch candidates`, `confirm`, `reject`, `undo-rejection` | Speaker review → Confirm, Choose someone else, Reject or Undo | Both use the existing rematch review and confirmation services. The CLI confirms the live candidate in the same terminal session. |
+| Name and teach one turn, with a checked retry | `speakers teach` with one segment and optional `--retry-once` | Speaker review → Identify speaker and retry teaching | Both invoke `SpeakerService::assign_and_teach` and `retry_teaching`. CLI retry uses the core receipt during the same invocation. |
+| Name selected turns and teach from eligible individual or joined clips | `speakers teach` with multiple segment IDs and optional `--retry-once` | Speaker review selection → name the picked turns and retry eligible failures | Both use `SpeakerService::assign_and_teach_batch`. The CLI returns per-turn and joined outcomes. |
+| Preview, apply and undo a source-scoped person or group label | `speakers source-label preview`, `apply`, `history`, `review-undo`, `undo` | Audio & sources → source labeling and saved-label history | Both use `SourceLabelService`. The CLI uses a request file and the exact revision. |
+| Screen and audition reviewed voice samples before teaching | `speakers voice-samples screen`, `audition`, `teach` | Voice samples for a saved person label | Both use voice screening, audition and guarded teaching. CLI teaching plays the clip before asking for verification in the same session. |
+
+Source paths [CLI speaker commands](../crates/cli/src/main.rs), [People and voice evidence](../crates/desktop/src/speaker_view.rs), [recognition settings](../crates/desktop/src/recognition_view.rs), [recognition restart](../crates/desktop/src/recognition_restart.rs), [rematch](../crates/desktop/src/rematch_view.rs), [turn naming](../crates/desktop/src/naming.rs), [batch naming](../crates/desktop/src/batch_naming.rs), [source labeling](../crates/desktop/src/source_label_view.rs), [voice samples](../crates/desktop/src/voice_sample_view.rs).
+
+### Storage and deletion
+
+| Capability | CLI | Desktop UI | Coverage and boundary |
+|---|---|---|---|
+| Inspect usage and preview or save scratch policy | `storage usage`, `policy`, `preview`, `set-policy` | Settings → Storage → Processing scratch | Both use `StorageService`. |
+| Review, stage or restore scratch cleanup | `storage cleanup review`, `list`, `show`, `apply`, `restore` | Scratch cleanup review, staging and recovered files | Both use `CleanupService`. Staging is reversible. |
+| Preview and save audio and transcript retention rules | `storage content policy`, `preview`, `set-policy` | Storage → Audio & transcripts, review draft and Save reviewed settings | Both share content policy and preview services. CLI provides a policy file, cursor and optional preview clock. |
+| Enable, disable or run automatic retention | `storage content automatic status`, `enable`, `disable`, `run` | Automatic retention controls and Check due recordings | Both share guarded retention services. Desktop schedules eligible work. CLI runs a bounded page per invocation. |
+| Protect or remove a recording’s audio and recover from interruption | `storage audio status`, `protect`, `review`, `confirm`, `cancel`, `pending`, `show`, `resume`, `restore` | Library or Dictation → Manage audio | Both use `RecordingAudioWorkflow`. CLI also enumerates pending intents across the library. |
+| Delete the transcript while keeping audio | `storage delete-transcript review`, `status`, `confirm`, `cancel` | Review and confirm Delete transcript | Both use exact, guarded single-recording deletion. |
+| Delete one recording and its owned files | `storage delete-recording review`, `status`, `confirm`, `cancel` | Library actions or row menu → Delete recording | Both use exact, guarded single-recording deletion. |
+| Review and delete a selected set with one approval | `storage bulk-delete` with exact recording IDs, or `--review-only` | Library multi-selection → Review deletion, confirm, stop and view per-recording outcomes | Both use `BulkDeletionReviewService`. Interactive CLI confirmation uses the exact in-memory review. |
+
+Source paths [CLI storage dispatch](../crates/cli/src/main.rs), [audio removal commands](../crates/cli/src/audio_commands.rs), [single-recording deletion](../crates/cli/src/transcript_deletion.rs), [desktop retention](../crates/desktop/src/storage/content.rs), [recording audio and deletion](../crates/desktop/src/recording_audio.rs), [bulk deletion](../crates/desktop/src/bulk_deletion.rs).
+
+### Assistance, evaluation and macOS integration
+
+| Capability | CLI | Desktop UI | Coverage and boundary |
+|---|---|---|---|
+| Configure meeting transcript sharing, provider/model and automatic title or notes generation | `meetings assistance show`, `providers`, `configure`, `disable`, `test` | Privacy & AI → Meeting assistance, destination and test connection | Both use `MeetingAssistanceService`. Sharing requires explicit consent. |
+| Generate a title or notes, read note history, export Markdown and edit templates | `meetings generate-title`; `meetings notes generate`, `history`, `export`, `templates`, `save-template` | Library title action and Notes tab with history, export and templates | Both use `MeetingAssistanceService`. |
+| Manage per-app dictation rewriting | `prompts list`, `put`, `revoke` | Privacy & AI → Writing assistance | Both use `SettingsService`. CLI accepts the full profile, including timeout. Desktop saves a 60-second timeout. |
+| Test a specific writing-assistance route directly | `prompts test` with optional `--dry-run` | — | CLI. The desktop connection test above targets meeting assistance. |
+| Run offline evaluation suites, score supplied results or read an evaluation report | `benchmark run`, `score`, `score-speakers`, `report` | — | CLI. This includes diarization and speaker-word scoring. A report can be read by path without opening the library. |
+| Check and install a signed application update | — | Desktop updater with review and restart | Native UI. |
+| Manage window, clipboard and Finder interactions | — | Menu bar, window show/hide, app navigation, copy/save controls, Finder reveal | Native UI. Data operations behind these controls are covered in their own rows. |
+
+Source paths [CLI assistance, prompts and benchmark commands](../crates/cli/src/main.rs), [desktop assistance](../crates/desktop/src/meeting_assistance.rs), [writing assistance editor](../crates/desktop/src/settings_view.rs), [desktop updater](../crates/desktop/src/updates.rs).
+
+### Service boundaries and verification
+
+Both entry points explicitly compose the shared Application services and their SQLite and native adapters. For the core paths traced here, Application owns the persistence and capability ports. The existing `media inspect` entry point calls the media adapter directly. The CLI and desktop still call the rematch and guarded save as separate Application operations. Consolidating that workflow belongs to a separate Application change. [CLI composition](../crates/cli/src/main.rs#L908) · [Desktop rematch](../crates/desktop/src/rematch_view.rs#L109)
+
+The matrix was checked against desktop call sites and the rebuilt CLI’s `--help` for all 166 executable commands. The desktop inventory audit passed 45 CLI tests and workspace Clippy with warnings denied. A real local Parakeet run verified import, transcription, edit, export and undo on a disposable SQLite library. A headless GPUI test invoked the built CLI against the desktop fixture’s library and matched Current transcript rows, speaker corrections, exports, notes history and the title. The broader headless desktop run had 146 passes, two skips and one recording-tooltip failure that passed in isolation. Desktop controls, native permissions and hardware behavior have separate evidence in [verification.md](verification.md).
+
+The CLI parity pass passed 48 CLI tests on main with disposable SQLite libraries. The new checks cover retained edit history, Me and example counts, stale recognition settings, rematch history, source label apply and undo, voice-sample screening and stale audition refusal, folder preparation, and both declining and confirming a terminal review for batch teaching and deletion. The new CLI checks used synthetic inputs. They did not enroll a real voice, run a live audition, or exercise changed-reference recognition restart to completion.
+
+Run a subcommand with `--help` for required arguments and flags. Use `capture settings --sources microphone_and_system`, `microphone` or `system`, and set the preferred microphone with `dictation audio-settings`. For saved recording, `capture record --saved --seconds 7200 --health` sets a two-hour limit and reports progress on stderr. The default CLI limit is 60 seconds. Ctrl-C requests Stop and waits for saving and any configured processing. Use job cancellation for active inference.
+
+## Reviewed CLI workflows
+
+`speakers rematch run RECORDING` compares the saved transcript and attempts the existing guarded save. Use `history` to read saved passes and `candidates` for live suggestions. `confirm` and `reject` take the recording and segment IDs plus the shown `--pass-id`. Confirmation accepts an optional `--profile` for a different person. To listen first, pass the candidate’s interval to `meetings play`. Undo a rejection with its exact recording, segment and correction IDs.
+
+`speakers teach RECORDING PROFILE SEGMENT [SEGMENT ...]` prints the selected Current turns to the terminal and asks before saving names or teaching. `--retry-once` applies only to retryable outcomes from that invocation. The core does not expose a serializable retry receipt for use by a subsequent process. `speakers assign` continues to save only a speaker label.
+
+For source labels, supply a JSON object with `recording_id`, `track_id`, `target`, `scope` and `exceptions`. A group target is `{"group":{"label":"Example group"}}`. A person target is `{"person":{"profile_id":"PROFILE","confirmed_voices":[]}}`. The scope is `"whole_source"` or `{"turns":["SEGMENT"]}`. Exceptions use meeting-clock `start_ms` and `end_ms`. Run `speakers source-label preview REQUEST.json`, review the result, and pass its `review_revision` to `apply REQUEST.json --review-revision REVISION --confirm`. Use `review-undo RECORDING BATCH` before `undo` with its own revision and confirmation.
+
+`speakers voice-samples screen RECORDING TRACK BATCH PROFILE` prepares eligible samples from one saved person label. For `audition` or `teach`, add the segment and `--review-revision` from screening. Teaching plays that clip again and prompts afterward. The audition receipt is held only in that process. Declining leaves the examples alone.
+
+`speakers recognition status` reports the preferences revision and selected model ID and revision. Use those with `enable --expected-revision N --model MODEL --model-revision REVISION` and either `--preset` or the explicit matching thresholds. For a recording-specific restart, use `restart-offer RECORDING` followed by `restart RECORDING --expected-analysis-id ANALYSIS --confirm`.
+
+`meetings prepare-folder RECORDING` returns the owned path and one of `snapshot`, `no_current` or `no_text`. `meetings transcript history RECORDING SEGMENT` reads retained history outside Current. Add `--candidate-id` or `--before-restore` for those decision scopes.
+
+`storage bulk-delete RECORDING [RECORDING ...] --review-only` returns the review and retires its receipts. To delete, run without that flag in a terminal and confirm the newly displayed review. Ctrl-C during execution stops before the next recording. If an item needs recovery, use its receipt with the existing single-recording deletion status and confirmation commands.
 
 ## Conversation playback
 
@@ -191,7 +296,7 @@ python3 scripts/test-cli-parity.py --model-dir /path/to/models/whisper-base.en
 
 Alternatively, use `--install` instead of `--model-dir` to download about 148 MB into the disposable library. The script uses macOS Samantha speech synthesis, FFmpeg, FFprobe and real local Whisper. It deletes its temporary library, model copy and generated audio on exit. The native recording and playback bridge is simulated. The script sends a process-group interrupt to exercise graceful Stop.
 
-The table maps available operations. The checks exercise selected workflows. They do not drive GPUI controls, test physical audio devices or shortcuts, establish speaker identity, or run external prompt routes. Desktop window management, the signed app updater and OS permission dialogs remain native. CLI maintenance and benchmark tools have no corresponding desktop controls.
+The speech test exercises the CLI, local ASR and the simulated device boundary. See [verification](#service-boundaries-and-verification) for the separate desktop and shared-library checks.
 
 ### Hold shortcuts
 
