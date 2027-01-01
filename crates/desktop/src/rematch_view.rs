@@ -52,6 +52,11 @@ pub(super) struct Rematch {
     pub(super) hold: Option<Arc<tokio::sync::Semaphore>>,
     #[cfg(test)]
     pub(super) held: Arc<AtomicBool>,
+    /// Holds a deferred queue check before it inspects the shared queue.
+    #[cfg(test)]
+    pub(super) check_hold: Option<Arc<tokio::sync::Semaphore>>,
+    #[cfg(test)]
+    pub(super) check_held: Arc<AtomicBool>,
 }
 
 /// The counts of one snapshot, each against what it was counted from.
@@ -152,7 +157,8 @@ impl Workbench {
         let Some(recording) = self.detail.as_ref().map(|d| d.recording.id.clone()) else {
             return;
         };
-        if self.rematch.requested.contains(&recording)
+        if self.rematch.request_checking.is_some()
+            || !self.rematch.requested.is_empty()
             || self.queue_needs_deferred_rematch(&recording)
         {
             self.request_rematch_after_choices(recording, cx);
@@ -169,6 +175,8 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.rematch.running.is_some()
+            || self.rematch.request_checking.is_some()
+            || !self.speaker_queue_enqueues.is_empty()
             || self.update_installing
             || self.rematch_blocker().is_some()
             || self.quit.in_progress()
@@ -204,7 +212,6 @@ impl Workbench {
                 None => match controller.pause_claims_for_rematch_if_idle().await {
                     Ok(Some(pause)) => pause,
                     Ok(None) => return Ok(RematchTask::Deferred),
-                    Ok(Err(error)) => return Err(error.to_string()),
                     Err(error) => return Err(error.to_string()),
                 },
             };
@@ -317,16 +324,28 @@ impl Workbench {
         }
         self.rematch.request_checking = Some(wake);
         let controller = self.speaker_queue.clone();
-        let handle = self
-            .runtime
-            .spawn(async move { controller.pause_claims_for_rematch_if_idle().await });
+        #[cfg(test)]
+        let check_hold = self.rematch.check_hold.clone();
+        #[cfg(test)]
+        let check_held = self.rematch.check_held.clone();
+        let handle = self.runtime.spawn(async move {
+            #[cfg(test)]
+            if let Some(hold) = check_hold {
+                check_held.store(true, Ordering::SeqCst);
+                let _released = hold.acquire().await;
+            }
+            controller.pause_claims_for_rematch_if_idle().await
+        });
         cx.spawn(async move |this, cx| {
             let result = handle.await;
             let _ = this.update(cx, |this, cx| {
                 if this.rematch.request_checking == Some(wake) {
                     this.rematch.request_checking = None;
                 }
-                let stale = wake != this.rematch.request_wake;
+                let stale = wake != this.rematch.request_wake
+                    || !this.speaker_queue_enqueues.is_empty()
+                    || this.quit.in_progress()
+                    || this.queue_shutdown_started;
                 match result {
                     Ok(Ok(Some(pause))) => {
                         if stale {

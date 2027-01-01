@@ -6,7 +6,7 @@
 //! pause new claims while another shared-model pass runs.
 use super::*;
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
@@ -85,7 +85,7 @@ struct RunnerInner<E> {
     stop_signal: Notify,
     resume: Notify,
     stopped: AtomicBool,
-    paused: AtomicBool,
+    pause_depth: AtomicUsize,
     executing: AtomicBool,
     claim_gate: AsyncMutex<()>,
     events: broadcast::Sender<SpeakerDecisionQueueRunnerEvent>,
@@ -162,7 +162,7 @@ where
                 stop_signal: Notify::new(),
                 resume: Notify::new(),
                 stopped: AtomicBool::new(false),
-                paused: AtomicBool::new(false),
+                pause_depth: AtomicUsize::new(0),
                 executing: AtomicBool::new(false),
                 claim_gate: AsyncMutex::new(()),
                 events,
@@ -195,17 +195,27 @@ where
 
     /// Stop claiming or recovering new decisions while a dependent model pass
     /// runs. Any in-progress claim step finishes first, and active execution is
-    /// left to finish rather than interrupted.
+    /// left to finish rather than interrupted. Each call must be paired with
+    /// `resume_claims`, so overlapping guards cannot release each other's pause.
     pub async fn pause_claims(&self) {
         let _gate = self.inner.claim_gate.lock().await;
-        self.inner.paused.store(true, Ordering::SeqCst);
+        self.inner.pause_depth.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Resume claiming and wake an idle consumer.
+    /// Release one pause and wake an idle consumer when no pauses remain. An
+    /// unmatched release is ignored rather than resuming another guard's pause.
     pub fn resume_claims(&self) {
-        self.inner.paused.store(false, Ordering::SeqCst);
-        self.inner.resume.notify_one();
-        self.inner.wake.notify_one();
+        if let Ok(previous) =
+            self.inner
+                .pause_depth
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |depth| {
+                    depth.checked_sub(1)
+                })
+            && previous == 1
+        {
+            self.inner.resume.notify_one();
+            self.inner.wake.notify_one();
+        }
     }
 
     /// Whether a claimed decision is currently executing.
@@ -270,7 +280,7 @@ where
     if inner.stopped.load(Ordering::Acquire) {
         return ClaimStep::Stopped;
     }
-    if inner.paused.load(Ordering::Acquire) {
+    if inner.pause_depth.load(Ordering::Acquire) > 0 {
         return ClaimStep::Paused;
     }
     let now = Utc::now();
@@ -351,7 +361,7 @@ where
         if inner.stopped.load(Ordering::Acquire) {
             break;
         }
-        if inner.paused.load(Ordering::Acquire) {
+        if inner.pause_depth.load(Ordering::Acquire) > 0 {
             wait_until_resumed(&inner).await;
             continue;
         }
@@ -455,7 +465,7 @@ where
 
 async fn wait_until_resumed<E>(inner: &RunnerInner<E>) {
     loop {
-        if inner.stopped.load(Ordering::Acquire) || !inner.paused.load(Ordering::Acquire) {
+        if inner.stopped.load(Ordering::Acquire) || inner.pause_depth.load(Ordering::Acquire) == 0 {
             return;
         }
         tokio::select! {
