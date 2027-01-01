@@ -6,6 +6,7 @@ mod bulk_execution;
 mod execution;
 mod manifest;
 mod persistence;
+mod recording_deletion;
 mod transcript_deletion;
 pub use authorization::*;
 pub use bulk_carry::*;
@@ -13,6 +14,7 @@ pub use bulk_deletion::*;
 pub use bulk_execution::*;
 pub use execution::*;
 pub use persistence::*;
+pub use recording_deletion::*;
 pub use transcript_deletion::*;
 
 use super::{
@@ -30,12 +32,13 @@ use super::{
 use crate::storage::content::exact_review::ContentReviewFreshness;
 use crate::{CapabilityError, PersistenceError};
 use jesinia_domain::ValidationError;
-use manifest::ManifestNames;
+use manifest::{ConfirmedFileBinding, ManifestNames};
 use serde::Serialize;
 use std::{future::Future, pin::Pin, sync::Arc};
 
 pub use manifest::ContentReviewManifest;
 
+#[derive(Clone)]
 pub struct ReviewContentRemovalInput {
     pub recording_id: String,
     pub scope: ContentInventoryScope,
@@ -211,6 +214,131 @@ impl ContentRemovalReviewPlanner {
             .with_review(input, |_| Box::pin(async {}))
             .await?
             .into_report())
+    }
+
+    /// Read-only preflight for a single-recording deletion that will stop
+    /// related processing and discard a pending preview after confirmation.
+    /// Planned processing scratch is excluded from the stable file binding and
+    /// accounted for separately before the durable guarded save.
+    pub(super) async fn inspect_deletion_preflight(
+        &self,
+        input: ReviewContentRemovalInput,
+        inspect_files: bool,
+        planned_runs: &std::collections::BTreeSet<String>,
+    ) -> Result<ContentRemovalReviewOutcome<Option<ConfirmedFileBinding>>, ReviewContentRemovalError>
+    {
+        let worker = self.clone();
+        let planned_runs = planned_runs.clone();
+        tokio::spawn(async move {
+            worker
+                .deletion_preflight(input, inspect_files, &planned_runs)
+                .await
+        })
+        .await
+        .map_err(CapabilityError::new)?
+    }
+
+    async fn deletion_preflight(
+        &self,
+        input: ReviewContentRemovalInput,
+        inspect_files: bool,
+        planned_runs: &std::collections::BTreeSet<String>,
+    ) -> Result<ContentRemovalReviewOutcome<Option<ConfirmedFileBinding>>, ReviewContentRemovalError>
+    {
+        if !self
+            .queries
+            .matches_audio_removal_library(&input.library)
+            .await?
+        {
+            return Err(ReviewContentRemovalError::ScopeChanged);
+        }
+        let exact = self
+            .queries
+            .exact_content_review(&input.recording_id, input.scope)
+            .await?
+            .ok_or(ReviewContentRemovalError::NotFound)?;
+        if exact.stamp.recording_id() != input.recording_id
+            || exact.stamp.scope() != input.scope
+            || exact.inventory.scope != input.scope
+            || exact.inventory.snapshot.recording_id != input.recording_id
+        {
+            return Err(ReviewContentRemovalError::ScopeChanged);
+        }
+        let mut report = database_report(&exact);
+        report.blockers.retain(|blocker| {
+            !matches!(
+                blocker,
+                ContentRemovalReviewBlocker::Dependency(
+                    InventoryDependency::RunningProcessing
+                        | InventoryDependency::PendingTranscriptDecision
+                )
+            )
+        });
+        if !report.blockers.is_empty() {
+            return Ok(ContentRemovalReviewOutcome::Blocked(report));
+        }
+        if !inspect_files {
+            return Ok(ContentRemovalReviewOutcome::Reviewed {
+                report,
+                continuation: None,
+            });
+        }
+        let mut names = ManifestNames::new(input.scope);
+        let files = ExactOwnedFileReviewService::new(self.queries.clone(), self.inspection.clone());
+        let stable_runs = !planned_runs.is_empty();
+        let inspected = if stable_runs {
+            files
+                .inspect_deletion_stable(
+                    &exact.stamp,
+                    &input.library,
+                    Some(&mut names),
+                    planned_runs,
+                )
+                .await
+        } else {
+            files
+                .inspect_guarded(&exact.stamp, &input.library, Some(&mut names))
+                .await
+        };
+        let held = match inspected {
+            Ok(held) => held,
+            Err(InspectExactFilesError::Persistence(error)) => return Err(error.into()),
+            Err(error) => {
+                report.blockers.push(file_error(error));
+                return Ok(ContentRemovalReviewOutcome::Blocked(report));
+            }
+        };
+        check_files(&exact, &held.report, &mut report.blockers);
+        if let Some(blocker) = names.blocker() {
+            report.blockers.push(blocker);
+        }
+        if !report.blockers.is_empty() {
+            report.files = Some(held.report);
+            return Ok(ContentRemovalReviewOutcome::Blocked(report));
+        }
+        if !held.access.verify_scope_held().await? {
+            report
+                .blockers
+                .push(ContentRemovalReviewBlocker::ChangedFilesOrReferences);
+            report.files = Some(held.report);
+            return Ok(ContentRemovalReviewOutcome::Blocked(report));
+        }
+        let stable_files =
+            ConfirmedFileBinding::new(names.names_snapshot(), held.report.binding.references());
+        let (_manifest, summary) = names
+            .bind(
+                exact.stamp,
+                input.library,
+                &held.report.binding,
+                &report.database,
+            )
+            .map_err(CapabilityError::new)?;
+        report.files = Some(held.report);
+        report.manifest = Some(summary);
+        Ok(ContentRemovalReviewOutcome::Reviewed {
+            report,
+            continuation: Some(stable_files),
+        })
     }
 
     /// Runs the continuation only after the exact passes agree and all blockers

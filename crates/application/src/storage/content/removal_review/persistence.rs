@@ -285,7 +285,7 @@ impl<S: ContentRemovalReviewStore + 'static> ContentRemovalReviewService<S> {
         }
     }
 
-    async fn save_held(
+    pub(super) async fn save_held(
         &self,
         held: GuardedContentRemovalReview<'_>,
         selection: &ContentRemovalReviewSelection,
