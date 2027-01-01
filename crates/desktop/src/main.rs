@@ -64,7 +64,7 @@ use jesinia_domain::*;
 use jesinia_infrastructure::native::{CaptureDiscoveryPriority, MeetingCaptureProgress};
 use jesinia_infrastructure::{
     artifacts::MacParakeetArtifacts, audio::LocalPlayback, executables::native_helper,
-    models::ModelFiles, speech::LocalSpeech, transformation::AuthorizedCli,
+    models::ModelFiles, speech::LocalSpeech, transformation::AuthorizedDictation,
 };
 use jesinia_presentation::people::VoiceEvidence;
 use lifecycle::{AppEvent, Control, Desktop, QuitFlow};
@@ -1766,6 +1766,7 @@ impl Workbench {
             enabled: authorized,
             authorized,
             timeout_seconds: 60,
+            authorized_route: None,
         };
         let service = self.settings.clone();
         self.task(
@@ -2400,7 +2401,7 @@ fn prepare_desktop(
     let settings = Arc::new(SettingsService::new(
         store.clone(),
         store.clone(),
-        Arc::new(AuthorizedCli),
+        Arc::new(AuthorizedDictation::new(&root)),
     ));
     let playback = Arc::new(PlaybackService::new(store.clone(), player));
     let (events, requests) = tokio::sync::mpsc::unbounded_channel();

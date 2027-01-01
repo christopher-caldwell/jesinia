@@ -132,6 +132,7 @@ mod tests {
             route: "local".into(),
             authorized: false,
             timeout_seconds: 2,
+            authorized_route: None,
         }
     }
     #[tokio::test]
@@ -141,6 +142,10 @@ mod tests {
         p.executable.clear();
         p.prompt = "Keep it short.".into();
         p.route = PromptProfile::CONFIGURED_PROVIDER_ROUTE.into();
+        p.authorized_route = Some(jesinia_domain::meeting_assistance::MeetingRoute {
+            provider: jesinia_domain::meeting_assistance::MeetingProvider::Claude,
+            model: "sonnet".into(),
+        });
         let error = AuthorizedCli.transform(&p, "raw").await.unwrap_err();
         assert!(error.to_string().contains("configured provider"), "{error}");
     }

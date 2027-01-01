@@ -265,6 +265,10 @@ pub struct PromptProfile {
     pub route: String,
     pub authorized: bool,
     pub timeout_seconds: u64,
+    /// The meeting provider and model shown when this app was authorized.
+    /// Changing the meeting destination never silently redirects dictation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorized_route: Option<crate::meeting_assistance::MeetingRoute>,
 }
 impl PromptProfile {
     /// Reuse the already-authorized provider/model instead of a per-app CLI.
@@ -283,6 +287,15 @@ impl PromptProfile {
         {
             return Err(ValidationError(
                 "profile needs a bundle ID, an explicit configured/local/remote route, and 1–600 second timeout"
+                    .into(),
+            ));
+        }
+        if let Some(route) = &self.authorized_route {
+            route.validate()?;
+        }
+        if self.uses_configured_provider() && self.authorized && self.authorized_route.is_none() {
+            return Err(ValidationError(
+                "configured app rewriting needs the provider and model shown when it was authorized"
                     .into(),
             ));
         }
@@ -433,10 +446,19 @@ mod tests {
             route: PromptProfile::CONFIGURED_PROVIDER_ROUTE.into(),
             authorized: true,
             timeout_seconds: 60,
+            authorized_route: Some(crate::meeting_assistance::MeetingRoute {
+                provider: crate::meeting_assistance::MeetingProvider::Claude,
+                model: "sonnet".into(),
+            }),
         };
         assert!(profile.uses_configured_provider());
         profile.validate().unwrap();
         assert!(profile.permits("com.example.mail"));
+        let mut unbound = profile.clone();
+        unbound.authorized_route = None;
+        assert!(unbound.validate().is_err());
+        unbound.authorized = false;
+        unbound.validate().unwrap();
         let mut invalid = profile.clone();
         invalid.prompt.clear();
         assert!(invalid.validate().is_err());

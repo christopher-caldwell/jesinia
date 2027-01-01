@@ -11,7 +11,7 @@ use jesinia_infrastructure::{
     media::YouTubeMedia,
     models::ModelFiles,
     speech::LocalSpeech,
-    transformation::AuthorizedCli,
+    transformation::AuthorizedDictation,
 };
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
@@ -1287,7 +1287,7 @@ async fn execute(
     let settings = Arc::new(SettingsService::new(
         store.clone(),
         store.clone(),
-        Arc::new(AuthorizedCli),
+        Arc::new(AuthorizedDictation::new(&root)),
     ));
     let locations = jesinia_application::audio_locations::AudioLocationService::new(
         store.clone(),

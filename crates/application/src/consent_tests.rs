@@ -59,6 +59,7 @@ fn profile() -> PromptProfile {
         route: "local".into(),
         authorized: false,
         timeout_seconds: 5,
+        authorized_route: None,
     }
 }
 fn input(bundle: &str, dry_run: bool) -> TransformTextInput {
@@ -135,7 +136,7 @@ impl TextTransformation for Spy {
     }
 }
 #[tokio::test]
-async fn configured_app_rewrites_reuse_the_authorized_route_only_with_explicit_app_consent() {
+async fn configured_app_rewrites_bind_consent_to_the_authorized_route() {
     assert_eq!(
         DICTATION_REWRITE_DESCRIPTION,
         "Rewrite your dictation in targeted apps using custom instructions"
@@ -143,37 +144,69 @@ async fn configured_app_rewrites_reuse_the_authorized_route_only_with_explicit_a
     let store = Arc::new(Store::default());
     let spy = Arc::new(Spy::default());
     let service = SettingsService::new(store.clone(), store.clone(), spy.clone());
-    let app = |id: Option<&str>, bundle_id: &str, instructions: &str, authorized: bool| {
-        DictationAppInput {
-            id: id.map(str::to_owned),
-            bundle_id: bundle_id.into(),
-            application_name: "Example".into(),
-            instructions: instructions.into(),
-            authorized,
-        }
+    let app = |id: Option<&str>,
+               bundle_id: &str,
+               instructions: &str,
+               authorized: bool,
+               route: Option<MeetingRoute>| DictationAppInput {
+        id: id.map(str::to_owned),
+        bundle_id: bundle_id.into(),
+        application_name: "Example".into(),
+        instructions: instructions.into(),
+        authorized,
+        route,
     };
-    // No configured provider/model yet: authorizing is refused before any send.
-    let error = service
-        .save_dictation_app(app(None, "com.example.mail", "Keep it short.", true))
-        .await
-        .unwrap_err();
-    assert_eq!(error.kind(), "invalid_input");
     let route = MeetingRoute {
         provider: MeetingProvider::Claude,
         model: "sonnet".into(),
     };
+    let other = MeetingRoute {
+        provider: MeetingProvider::Codex,
+        model: "gpt-fixture".into(),
+    };
+    // No configured provider/model yet: authorizing is refused before any send.
+    let error = service
+        .save_dictation_app(app(
+            None,
+            "com.example.mail",
+            "Keep it short.",
+            true,
+            Some(route.clone()),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), "invalid_input");
     *store.1.lock().unwrap() = Some(route.clone());
+    // An authorized app must name the provider and model shown to the user.
+    let missing_shown = service
+        .save_dictation_app(app(None, "com.example.mail", "Keep it short.", true, None))
+        .await
+        .unwrap_err();
+    assert_eq!(missing_shown.kind(), "invalid_input");
     let profile = service
-        .save_dictation_app(app(None, "com.example.mail", " Keep it short. ", true))
+        .save_dictation_app(app(
+            None,
+            "com.example.mail",
+            " Keep it short. ",
+            true,
+            Some(route.clone()),
+        ))
         .await
         .unwrap();
     assert_eq!(profile.route, PromptProfile::CONFIGURED_PROVIDER_ROUTE);
+    assert_eq!(profile.authorized_route.as_ref(), Some(&route));
     assert_eq!(profile.executable, "");
     assert!(profile.arguments.is_empty());
     assert_eq!(profile.prompt, "Keep it short.");
     assert!(profile.authorized && profile.enabled && profile.permits("com.example.mail"));
     let duplicate = service
-        .save_dictation_app(app(None, "com.example.mail", "Other.", true))
+        .save_dictation_app(app(
+            None,
+            "com.example.mail",
+            "Other.",
+            true,
+            Some(route.clone()),
+        ))
         .await
         .unwrap_err();
     assert_eq!(duplicate.kind(), "conflict");
@@ -209,10 +242,11 @@ async fn configured_app_rewrites_reuse_the_authorized_route_only_with_explicit_a
     assert_eq!(spy.configured.lock().unwrap().len(), 1);
     // A disabled app never sends and is not an error.
     let draft = service
-        .save_dictation_app(app(None, "com.example.notes", "Tidy.", false))
+        .save_dictation_app(app(None, "com.example.notes", "Tidy.", false, None))
         .await
         .unwrap();
     assert!(!draft.authorized && !draft.permits("com.example.notes"));
+    assert_eq!(draft.authorized_route, None);
     let inactive = service
         .transform(TransformTextInput {
             bundle_id: "com.example.notes".into(),
@@ -223,6 +257,64 @@ async fn configured_app_rewrites_reuse_the_authorized_route_only_with_explicit_a
         .unwrap();
     assert!(inactive.enhanced.is_none() && inactive.failure.is_none());
     assert_eq!(spy.configured.lock().unwrap().len(), 1);
+
+    // Changing the meeting destination does not redirect this app's consent.
+    *store.1.lock().unwrap() = Some(other.clone());
+    let changed = service
+        .transform(TransformTextInput {
+            bundle_id: "com.example.mail".into(),
+            raw: "hello there".into(),
+            dry_run: false,
+        })
+        .await
+        .unwrap();
+    assert!(changed.enhanced.is_none());
+    assert!(
+        changed
+            .failure
+            .as_deref()
+            .unwrap()
+            .contains("destination changed")
+    );
+    assert_eq!(spy.configured.lock().unwrap().len(), 1);
+    // Saving against the destination the user was not shown is refused.
+    let mismatched = service
+        .save_dictation_app(app(
+            Some(&profile.id),
+            "com.example.mail",
+            "Keep it short.",
+            true,
+            Some(route.clone()),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(mismatched.kind(), "conflict");
+    // Explicit reauthorization binds the new provider/model shown to the user.
+    let rebound = service
+        .save_dictation_app(app(
+            Some(&profile.id),
+            "com.example.mail",
+            "Keep it short.",
+            true,
+            Some(other.clone()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rebound.authorized_route.as_ref(), Some(&other));
+    let rewired = service
+        .transform(TransformTextInput {
+            bundle_id: "com.example.mail".into(),
+            raw: "hello again".into(),
+            dry_run: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rewired.enhanced.as_deref(), Some("rewritten: hello again"));
+    {
+        let calls = spy.configured.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].0, other);
+    }
     // Losing the configured route keeps raw text and does not call the provider.
     *store.1.lock().unwrap() = None;
     let unavailable = service
@@ -241,11 +333,13 @@ async fn configured_app_rewrites_reuse_the_authorized_route_only_with_explicit_a
             .unwrap()
             .contains("Choose and authorize")
     );
-    assert_eq!(spy.configured.lock().unwrap().len(), 1);
-    // Revoking per-app consent stops rewriting even when the route returns.
-    *store.1.lock().unwrap() = Some(route);
-    service.revoke(&profile.id).await.unwrap();
-    let revoked = service
+    assert_eq!(spy.configured.lock().unwrap().len(), 2);
+    // Revoking clears the bound consent and stops rewriting even when the route returns.
+    *store.1.lock().unwrap() = Some(other.clone());
+    let revoked = service.revoke(&profile.id).await.unwrap();
+    assert!(!revoked.authorized && !revoked.enabled);
+    assert_eq!(revoked.authorized_route, None);
+    let after_revoke = service
         .transform(TransformTextInput {
             bundle_id: "com.example.mail".into(),
             raw: "hello there".into(),
@@ -253,13 +347,19 @@ async fn configured_app_rewrites_reuse_the_authorized_route_only_with_explicit_a
         })
         .await
         .unwrap();
-    assert!(revoked.enhanced.is_none() && revoked.failure.is_none());
-    assert_eq!(spy.configured.lock().unwrap().len(), 1);
+    assert!(after_revoke.enhanced.is_none() && after_revoke.failure.is_none());
+    assert_eq!(spy.configured.lock().unwrap().len(), 2);
     // Custom instructions are bounded plain text.
     let long = "a".repeat(4001);
     for instructions in ["", long.as_str(), "line\0break"] {
         let error = service
-            .save_dictation_app(app(None, "com.example.bad", instructions, false))
+            .save_dictation_app(app(
+                None,
+                "com.example.bad",
+                instructions,
+                false,
+                Some(other.clone()),
+            ))
             .await
             .unwrap_err();
         assert_eq!(error.kind(), "invalid_input");
