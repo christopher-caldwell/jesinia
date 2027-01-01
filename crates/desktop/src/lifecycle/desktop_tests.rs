@@ -34,6 +34,8 @@ mod selection_checks;
 mod source_label_checks;
 #[path = "source_label_history_checks.rs"]
 mod source_label_history_checks;
+#[path = "speaker_queue_checks.rs"]
+mod speaker_queue_checks;
 #[path = "speaker_review_checks.rs"]
 mod speaker_review_checks;
 #[path = "status_feedback_checks.rs"]
