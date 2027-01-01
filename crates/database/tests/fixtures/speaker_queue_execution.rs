@@ -1089,3 +1089,56 @@ async fn commit_file_witness_rejects_same_path_swap_and_rolls_back_both_writes()
         Some(SpeakerDecisionOutcome::Conflict { .. })
     ));
 }
+
+#[tokio::test]
+async fn queued_unknown_decision_is_fast_and_teaches_nothing() {
+    let scene = scene().await;
+    let detail = scene.store.detail("r").await.unwrap().unwrap();
+    let item = EnqueueSpeakerDecision {
+        id: "unknown-1".into(),
+        recording_id: "r".into(),
+        decision: SpeakerDecisionKind::Individual {
+            segment_id: "first".into(),
+            profile_id: None,
+        },
+        evidence: SpeakerDecisionEvidence::review(&detail, &["first".into()]).unwrap(),
+        enqueued_at: "2026-01-01T00:00:00Z".into(),
+    };
+    assert!(matches!(
+        scene.store.enqueue_speaker_decision(&item).await.unwrap(),
+        EnqueueSpeakerDecisionOutcome::Enqueued(_)
+    ));
+    let token = claim(&scene, "unknown-1").await;
+    let outcome = scene
+        .executor
+        .execute_claimed(ExecuteSpeakerDecisionInput {
+            decision_id: "unknown-1".into(),
+            claim_token: token,
+        })
+        .await
+        .unwrap();
+    let SpeakerDecisionExecution::AppliedWithoutTeaching { correction_id } = outcome else {
+        panic!("expected direct Unknown");
+    };
+    assert_eq!(scene.embeddings.calls.load(Ordering::SeqCst), 0);
+    let detail = scene.store.detail("r").await.unwrap().unwrap();
+    assert_eq!(detail.corrections.len(), 1);
+    assert_eq!(detail.corrections[0].id, correction_id);
+    assert_eq!(detail.corrections[0].segment_id, "first");
+    assert_eq!(detail.corrections[0].action, "unknown");
+    assert_eq!(detail.corrections[0].profile_id, None);
+    assert!(scene.store.examples(None).await.unwrap().is_empty());
+    let entry = scene
+        .store
+        .speaker_decision_entry("unknown-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.status, SpeakerDecisionQueueStatus::Settled);
+    assert_eq!(
+        entry.outcome,
+        Some(SpeakerDecisionOutcome::Applied {
+            correction_ids: vec![correction_id],
+        })
+    );
+}

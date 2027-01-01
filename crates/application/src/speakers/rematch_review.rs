@@ -3,6 +3,7 @@
 //! be compared the same way. Rejecting one records the ordinary speaker
 //! correction, so it outlasts later passes and teaches nothing.
 use super::assign_teach::assign_held;
+use super::eligibility::ExampleAudioSpan;
 use super::rematch_confirm::suggestion_changed;
 use super::*;
 use std::collections::BTreeMap;
@@ -40,6 +41,15 @@ impl RematchCandidate {
             && self.profile_id == other.profile_id
             && self.evidence == other.evidence
             && self.decisions == other.decisions
+    }
+    pub(super) fn matches_displayed(&self, queued: &QueuedRematchCandidate) -> bool {
+        self.recording_id == queued.evidence.recording_id
+            && self.pass_id == queued.pass_id
+            && self.segment_id == queued.segment_id
+            && self.profile_id == queued.proposed_profile_id
+            && self.evidence == queued.evidence
+            && self.interval == queued.interval
+            && self.decisions == queued.decisions
     }
 }
 #[derive(Debug, Clone)]
@@ -93,6 +103,116 @@ trait RematchReviewer: Send + Sync {
     ) -> Result<(ReviewedTurn, String), ConfirmRematchError>;
 }
 
+struct CandidateBasis<'a, E: ExampleAudioSpan> {
+    pass: &'a SavedRematchPass,
+    detail: &'a RecordingDetail,
+    suggestions: &'a [SpeakerSuggestion],
+    profiles: &'a [SpeakerProfile],
+    recording_examples: &'a [E],
+    supported_examples: &'a [VoiceExample],
+    replaced: &'a [TranscriptSegment],
+    speakers: &'a BTreeMap<String, rematch::SourceSpeakers>,
+}
+
+/// Current open candidates from one set of retained records. Both the review
+/// listing and queued execution use this same candidate semantics.
+fn candidates_from_records<E: ExampleAudioSpan>(
+    basis: &CandidateBasis<'_, E>,
+    segment_id: Option<&str>,
+) -> Vec<RematchCandidate> {
+    let people: BTreeMap<String, String> = basis
+        .profiles
+        .iter()
+        .map(|person| (person.id.clone(), person.name.clone()))
+        .collect();
+    let mut open = vec![];
+    let requested = basis
+        .pass
+        .outcomes
+        .iter()
+        .filter(|outcome| segment_id.is_none_or(|id| outcome.segment_id == id));
+    for outcome in requested {
+        let SavedRematchResult::Suggested {
+            newly,
+            evidence,
+            score,
+            margin,
+        } = &outcome.result
+        else {
+            continue;
+        };
+        let Some((profile_id, profile_name)) = outcome
+            .profile_id
+            .as_ref()
+            .and_then(|id| people.get_key_value(id))
+        else {
+            continue;
+        };
+        let Some(segment) = basis
+            .detail
+            .segments
+            .iter()
+            .find(|segment| segment.id == outcome.segment_id)
+        else {
+            continue;
+        };
+        // The same rules that chose the turn must still choose this audio. They
+        // also vouch that it is safe to play.
+        let Ok(window) = rematch::window(
+            basis.detail,
+            basis.suggestions,
+            basis.recording_examples,
+            basis.replaced,
+            basis.speakers,
+            segment,
+        ) else {
+            continue;
+        };
+        let unchanged = window.track.id == evidence.track_id
+            && window.start_ms == evidence.start_ms
+            && window.end_ms == evidence.end_ms
+            && window.transcription_run_id == evidence.transcription_run_id
+            && window.speaker_run_id == evidence.speaker_run_id
+            && window.track.provenance["content_sha256"]
+                .as_str()
+                .is_none_or(|hash| hash == evidence.source_sha256);
+        let domain = capture_domain(&window.track);
+        // Removing the person's verified clips withdraws what rested on them.
+        let supported = basis.supported_examples.iter().any(|example| {
+            example.profile_id == *profile_id
+                && is_comparable(example, &evidence.model, &evidence.revision, &domain)
+        });
+        if !unchanged || !supported {
+            continue;
+        }
+        let decisions = basis
+            .detail
+            .corrections
+            .iter()
+            .filter(|correction| correction.segment_id == segment.id)
+            .count();
+        open.push(RematchCandidate {
+            recording_id: basis.detail.recording.id.clone(),
+            pass_id: basis.pass.pass_id.clone(),
+            segment_id: segment.id.clone(),
+            profile_id: profile_id.clone(),
+            profile_name: profile_name.clone(),
+            newly: *newly,
+            score: *score,
+            margin: *margin,
+            evidence: evidence.clone(),
+            interval: PlayAudioInput {
+                recording_id: basis.detail.recording.id.clone(),
+                track_id: window.track.id,
+                start_ms: window.start_ms,
+                duration_ms: window.end_ms - window.start_ms,
+            },
+            decisions,
+        });
+    }
+    open
+}
+
 /// The latest pass's suggestions that the retained records still support.
 async fn open_candidates<E>(
     store: &E,
@@ -116,104 +236,78 @@ where
             detail,
         });
     };
-    let records = rematch::Records {
-        examples: store.held_examples(unit).await?,
-        suggestions: store.held_recording_suggestions(unit, recording_id).await?,
-        detail,
-    };
+    let examples = store.held_examples(unit).await?;
+    let suggestions = store.held_recording_suggestions(unit, recording_id).await?;
+    let profiles = store.held_profiles(unit).await?;
     let mut replaced = vec![];
-    for id in rematch::replaced_decision_ids(&records.detail) {
-        replaced.extend(store.held_segment(unit, id).await?);
-    }
-    let people: BTreeMap<String, String> = store
-        .held_profiles(unit)
-        .await?
-        .into_iter()
-        .map(|person| (person.id, person.name))
-        .collect();
-    let speakers = rematch::source_speakers(&records.detail);
-
-    let mut open = vec![];
-    let requested = pass
-        .outcomes
-        .iter()
-        .filter(|outcome| segment_id.is_none_or(|id| outcome.segment_id == id));
-    for outcome in requested {
-        let SavedRematchResult::Suggested {
-            newly,
-            evidence,
-            score,
-            margin,
-        } = &outcome.result
-        else {
-            continue;
-        };
-        let Some((profile_id, profile_name)) = outcome
-            .profile_id
-            .as_ref()
-            .and_then(|id| people.get_key_value(id))
-        else {
-            continue;
-        };
-        let Some(segment) = records
-            .detail
-            .segments
-            .iter()
-            .find(|segment| segment.id == outcome.segment_id)
-        else {
-            continue;
-        };
-        // The same rules that chose the turn must still choose this audio. They
-        // also vouch that it is safe to play.
-        let Ok(window) = rematch::window(&records, &replaced, &speakers, segment) else {
-            continue;
-        };
-        let unchanged = window.track.id == evidence.track_id
-            && window.start_ms == evidence.start_ms
-            && window.end_ms == evidence.end_ms
-            && window.transcription_run_id == evidence.transcription_run_id
-            && window.speaker_run_id == evidence.speaker_run_id
-            && window.track.provenance["content_sha256"]
-                .as_str()
-                .is_none_or(|hash| hash == evidence.source_sha256);
-        let domain = capture_domain(&window.track);
-        // Removing the person's verified clips withdraws what rested on them.
-        let supported = records.examples.iter().any(|example| {
-            example.profile_id == *profile_id
-                && is_comparable(example, &evidence.model, &evidence.revision, &domain)
-        });
-        if !unchanged || !supported {
-            continue;
+    for id in rematch::replaced_decision_ids(&detail) {
+        if let Some(segment) = store.held_segment(unit, id).await? {
+            replaced.push(segment);
         }
-        let decisions = records
-            .detail
-            .corrections
-            .iter()
-            .filter(|c| c.segment_id == segment.id)
-            .count();
-        open.push(RematchCandidate {
-            recording_id: recording_id.into(),
-            pass_id: pass.pass_id.clone(),
-            segment_id: segment.id.clone(),
-            profile_id: profile_id.clone(),
-            profile_name: profile_name.clone(),
-            newly: *newly,
-            score: *score,
-            margin: *margin,
-            evidence: evidence.clone(),
-            interval: PlayAudioInput {
-                recording_id: recording_id.into(),
-                track_id: window.track.id,
-                start_ms: window.start_ms,
-                duration_ms: window.end_ms - window.start_ms,
-            },
-            decisions,
-        });
     }
-    Ok(Projection {
-        open,
-        detail: records.detail,
-    })
+    let speakers = rematch::source_speakers(&detail);
+    let basis = CandidateBasis {
+        pass: &pass,
+        detail: &detail,
+        suggestions: &suggestions,
+        profiles: &profiles,
+        recording_examples: &examples,
+        supported_examples: &examples,
+        replaced: &replaced,
+        speakers: &speakers,
+    };
+    let open = candidates_from_records(&basis, segment_id);
+    Ok(Projection { open, detail })
+}
+
+/// Recheck one queued rematch candidate under the caller's held transaction,
+/// using the same current-pass, window, speaker, evidence, support and decision
+/// rules as the review listing, but loading only the proposed person's examples.
+pub(super) async fn queued_candidate_is_current_held<E>(
+    store: &E,
+    unit: &mut E::Unit,
+    recording_id: &str,
+    queued: &QueuedRematchCandidate,
+) -> Result<bool, PersistenceError>
+where
+    E: EnrollmentTransactions
+        + RecordingEnrollmentStore<E::Unit>
+        + RematchHistoryStore<E::Unit>
+        + ReviewedCorrectionStore<E::Unit>,
+{
+    let Some(detail) = store.held_detail(unit, recording_id).await? else {
+        return Ok(false);
+    };
+    let Some(pass) = store.held_latest_rematch_pass(unit, recording_id).await? else {
+        return Ok(false);
+    };
+    let suggestions = store.held_recording_suggestions(unit, recording_id).await?;
+    let profiles = store.held_profiles(unit).await?;
+    let recording_examples = store.held_example_audio_links(unit, recording_id).await?;
+    let supported_examples = store
+        .held_examples_for_profile(unit, &queued.proposed_profile_id)
+        .await?;
+    let mut replaced = vec![];
+    for id in rematch::replaced_decision_ids(&detail) {
+        if let Some(segment) = store.held_segment(unit, id).await? {
+            replaced.push(segment);
+        }
+    }
+    let speakers = rematch::source_speakers(&detail);
+    let basis = CandidateBasis {
+        pass: &pass,
+        detail: &detail,
+        suggestions: &suggestions,
+        profiles: &profiles,
+        recording_examples: &recording_examples,
+        supported_examples: &supported_examples,
+        replaced: &replaced,
+        speakers: &speakers,
+    };
+    let open = candidates_from_records(&basis, Some(&queued.segment_id));
+    Ok(open
+        .iter()
+        .any(|candidate| candidate.matches_displayed(queued)))
 }
 
 #[async_trait]

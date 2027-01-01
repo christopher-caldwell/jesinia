@@ -3424,6 +3424,7 @@ struct Voices {
     stall: AtomicBool,
     started: tokio::sync::Notify,
     release: tokio::sync::Notify,
+    fail_next: AtomicBool,
 }
 #[async_trait]
 impl VoiceEmbeddings for Voices {
@@ -3433,6 +3434,9 @@ impl VoiceEmbeddings for Voices {
         if self.stall.swap(false, Ordering::SeqCst) {
             self.started.notify_one();
             self.release.notified().await;
+        }
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            return Err(CapabilityError::message("synthetic embedding failure"));
         }
         let vector = self
             .vectors
@@ -4711,4 +4715,489 @@ async fn rematch_confirm_keeps_the_name_when_teaching_must_be_retried() {
         assigned("fixture-person")
     );
     assert_eq!(taught_here(&f).await, ["fixture-person"]);
+}
+
+fn queue_rematch_executor(
+    f: &Fixture,
+    voices: Arc<Voices>,
+) -> Arc<SpeakerDecisionExecutor<SqliteStore>> {
+    let db = f.tmp.path().join("db");
+    Arc::new(SpeakerDecisionExecutor::new(
+        f.store.clone(),
+        f.store.clone(),
+        f.store.clone(),
+        voices,
+        f.models.clone(),
+        Arc::new(LocalAudioIdentity),
+        Arc::new(jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership::new(&db)),
+    ))
+}
+
+async fn enqueue_suggestion(
+    f: &Fixture,
+    id: &str,
+    candidate: &RematchCandidate,
+    action: SuggestionQueueAction,
+    replacement_profile_id: Option<&str>,
+) {
+    let detail = f.store.detail("r").await.unwrap().unwrap();
+    let item = EnqueueSpeakerDecision::from_rematch_candidate(
+        id.into(),
+        "r".into(),
+        candidate,
+        action,
+        replacement_profile_id.map(str::to_owned),
+        &detail,
+        "2026-01-01T00:00:00Z".into(),
+    )
+    .unwrap();
+    assert!(matches!(
+        f.store.enqueue_speaker_decision(&item).await.unwrap(),
+        EnqueueSpeakerDecisionOutcome::Enqueued(_)
+    ));
+}
+
+async fn claim_queue(f: &Fixture, id: &str) -> String {
+    let entry = f
+        .store
+        .claim_next_speaker_decision("worker", "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.id, id);
+    entry.claim.unwrap().token
+}
+
+fn spawn_queue_execution(
+    executor: Arc<SpeakerDecisionExecutor<SqliteStore>>,
+    id: &str,
+    token: &str,
+) -> tokio::task::JoinHandle<Result<SpeakerDecisionExecution, ExecuteSpeakerDecisionError>> {
+    let input = ExecuteSpeakerDecisionInput {
+        decision_id: id.into(),
+        claim_token: token.into(),
+    };
+    tokio::spawn(async move { executor.execute_claimed(input).await })
+}
+
+async fn queue_entry(f: &Fixture, id: &str) -> SpeakerDecisionQueueEntry {
+    f.store.speaker_decision_entry(id).await.unwrap().unwrap()
+}
+
+fn first_suggestion(candidates: Vec<RematchCandidate>, segment: &str) -> RematchCandidate {
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.segment_id == segment)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn queued_rematch_accept_names_and_teaches_the_confirmed_suggestion() {
+    let (f, voices) = rematch_review_fixture().await;
+    let candidate = first_suggestion(open_suggestions(&f).await, "first");
+    enqueue_suggestion(
+        &f,
+        "queue-accept",
+        &candidate,
+        SuggestionQueueAction::Accept,
+        None,
+    )
+    .await;
+    let token = claim_queue(&f, "queue-accept").await;
+    let outcome = queue_rematch_executor(&f, voices)
+        .execute_claimed(ExecuteSpeakerDecisionInput {
+            decision_id: "queue-accept".into(),
+            claim_token: token,
+        })
+        .await
+        .unwrap();
+    let SpeakerDecisionExecution::Applied {
+        correction_id,
+        example,
+        already_present,
+    } = outcome
+    else {
+        panic!("expected applied suggestion acceptance");
+    };
+    assert!(!already_present);
+    assert_eq!(example.profile_id, "fixture-person");
+    assert_eq!(
+        turn_decisions(&f, "first").await,
+        assigned("fixture-person")
+    );
+    assert_eq!(taught_here(&f).await, ["fixture-person"]);
+    assert_eq!(open_turns(&f).await, ["second"]);
+    let entry = queue_entry(&f, "queue-accept").await;
+    assert_eq!(entry.status, SpeakerDecisionQueueStatus::Settled);
+    assert_eq!(
+        entry.outcome,
+        Some(SpeakerDecisionOutcome::Applied {
+            correction_ids: vec![correction_id],
+        })
+    );
+}
+
+#[tokio::test]
+async fn queued_rematch_replace_teaches_only_the_explicitly_chosen_person() {
+    let (f, voices) = rematch_review_fixture().await;
+    f.store
+        .create_profile(&SpeakerProfile {
+            id: "other-person".into(),
+            name: "Another synthetic identity".into(),
+            created_at: now(),
+        })
+        .await
+        .unwrap();
+    let candidate = first_suggestion(open_suggestions(&f).await, "first");
+    let proposed_person_examples = f
+        .store
+        .examples(Some("fixture-person"))
+        .await
+        .unwrap()
+        .len();
+    enqueue_suggestion(
+        &f,
+        "queue-replace",
+        &candidate,
+        SuggestionQueueAction::Replace,
+        Some("other-person"),
+    )
+    .await;
+    let token = claim_queue(&f, "queue-replace").await;
+    let outcome = queue_rematch_executor(&f, voices)
+        .execute_claimed(ExecuteSpeakerDecisionInput {
+            decision_id: "queue-replace".into(),
+            claim_token: token,
+        })
+        .await
+        .unwrap();
+    let SpeakerDecisionExecution::Applied {
+        correction_id,
+        example,
+        already_present,
+    } = outcome
+    else {
+        panic!("expected applied suggestion replacement");
+    };
+    assert!(!already_present);
+    assert_eq!(example.profile_id, "other-person");
+    assert_eq!(
+        turn_decisions(&f, "first").await,
+        vec![("assign".into(), Some("other-person".into()))]
+    );
+    assert_eq!(taught_here(&f).await, ["other-person"]);
+    assert_eq!(
+        f.store
+            .examples(Some("fixture-person"))
+            .await
+            .unwrap()
+            .len(),
+        proposed_person_examples
+    );
+    let entry = queue_entry(&f, "queue-replace").await;
+    assert_eq!(entry.status, SpeakerDecisionQueueStatus::Settled);
+    assert_eq!(
+        entry.outcome,
+        Some(SpeakerDecisionOutcome::Applied {
+            correction_ids: vec![correction_id],
+        })
+    );
+}
+
+#[tokio::test]
+async fn queued_rematch_refuses_a_pass_replaced_mid_inference() {
+    let (f, voices) = rematch_review_fixture().await;
+    let candidate = first_suggestion(open_suggestions(&f).await, "first");
+    enqueue_suggestion(
+        &f,
+        "queue-replaced",
+        &candidate,
+        SuggestionQueueAction::Accept,
+        None,
+    )
+    .await;
+    let token = claim_queue(&f, "queue-replaced").await;
+    voices.stall.store(true, Ordering::SeqCst);
+    let task = spawn_queue_execution(
+        queue_rematch_executor(&f, voices.clone()),
+        "queue-replaced",
+        &token,
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        voices.started.notified(),
+    )
+    .await
+    .unwrap();
+    saved_pass(&f, &voices).await;
+    voices.release.notify_one();
+    assert!(matches!(
+        task.await.unwrap().unwrap(),
+        SpeakerDecisionExecution::Conflict { .. }
+    ));
+    assert!(turn_decisions(&f, "first").await.is_empty());
+    assert!(taught_here(&f).await.is_empty());
+    let entry = queue_entry(&f, "queue-replaced").await;
+    assert_eq!(entry.status, SpeakerDecisionQueueStatus::Settled);
+    assert!(matches!(
+        entry.outcome,
+        Some(SpeakerDecisionOutcome::Conflict { .. })
+    ));
+}
+
+#[tokio::test]
+async fn queued_rematch_refuses_a_candidate_rejected_mid_inference() {
+    let (f, voices) = rematch_review_fixture().await;
+    let candidate = first_suggestion(open_suggestions(&f).await, "first");
+    enqueue_suggestion(
+        &f,
+        "queue-rejected",
+        &candidate,
+        SuggestionQueueAction::Accept,
+        None,
+    )
+    .await;
+    let token = claim_queue(&f, "queue-rejected").await;
+    voices.stall.store(true, Ordering::SeqCst);
+    let task = spawn_queue_execution(
+        queue_rematch_executor(&f, voices.clone()),
+        "queue-rejected",
+        &token,
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        voices.started.notified(),
+    )
+    .await
+    .unwrap();
+    rematch_review(&f)
+        .reject(RejectRematchInput {
+            candidate: candidate.clone(),
+        })
+        .await
+        .unwrap();
+    voices.release.notify_one();
+    assert!(matches!(
+        task.await.unwrap().unwrap(),
+        SpeakerDecisionExecution::Conflict { .. }
+    ));
+    assert_eq!(
+        turn_decisions(&f, "first").await,
+        vec![("reject".into(), None)]
+    );
+    assert!(taught_here(&f).await.is_empty());
+    let entry = queue_entry(&f, "queue-rejected").await;
+    assert_eq!(entry.status, SpeakerDecisionQueueStatus::Settled);
+    assert!(matches!(
+        entry.outcome,
+        Some(SpeakerDecisionOutcome::Conflict { .. })
+    ));
+}
+
+#[tokio::test]
+async fn queued_rematch_cancellation_mid_inference_leaves_no_writes() {
+    let (f, voices) = rematch_review_fixture().await;
+    let candidate = first_suggestion(open_suggestions(&f).await, "first");
+    enqueue_suggestion(
+        &f,
+        "queue-cancel",
+        &candidate,
+        SuggestionQueueAction::Accept,
+        None,
+    )
+    .await;
+    let token = claim_queue(&f, "queue-cancel").await;
+    voices.stall.store(true, Ordering::SeqCst);
+    let task = spawn_queue_execution(
+        queue_rematch_executor(&f, voices.clone()),
+        "queue-cancel",
+        &token,
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        voices.started.notified(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        f.store
+            .cancel_speaker_decision("queue-cancel", "2026-01-01T00:00:01Z")
+            .await
+            .unwrap(),
+        CancelSpeakerDecisionOutcome::Cancelled(_)
+    ));
+    voices.release.notify_one();
+    assert!(matches!(
+        task.await.unwrap().unwrap(),
+        SpeakerDecisionExecution::Cancelled
+    ));
+    assert!(turn_decisions(&f, "first").await.is_empty());
+    assert!(taught_here(&f).await.is_empty());
+    let entry = queue_entry(&f, "queue-cancel").await;
+    assert_eq!(entry.status, SpeakerDecisionQueueStatus::Cancelled);
+    assert!(entry.outcome.is_none());
+}
+
+#[tokio::test]
+async fn queued_rematch_undo_removes_the_assignment_and_its_taught_example() {
+    let (f, voices) = rematch_review_fixture().await;
+    let candidate = first_suggestion(open_suggestions(&f).await, "first");
+    enqueue_suggestion(
+        &f,
+        "queue-undo",
+        &candidate,
+        SuggestionQueueAction::Accept,
+        None,
+    )
+    .await;
+    let token = claim_queue(&f, "queue-undo").await;
+    let outcome = queue_rematch_executor(&f, voices)
+        .execute_claimed(ExecuteSpeakerDecisionInput {
+            decision_id: "queue-undo".into(),
+            claim_token: token,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SpeakerDecisionExecution::Applied { .. }));
+    assert_eq!(taught_here(&f).await, ["fixture-person"]);
+    rematch_speakers(&f).undo("first").await.unwrap();
+    assert_eq!(
+        turn_decisions(&f, "first").await,
+        vec![
+            ("assign".into(), Some("fixture-person".into())),
+            ("undo".into(), None),
+        ]
+    );
+    assert!(taught_here(&f).await.is_empty());
+}
+
+#[tokio::test]
+async fn queued_rematch_retry_after_transient_failure_saves_safely() {
+    let (f, voices) = rematch_review_fixture().await;
+    let candidate = first_suggestion(open_suggestions(&f).await, "first");
+    enqueue_suggestion(
+        &f,
+        "queue-retry-failed",
+        &candidate,
+        SuggestionQueueAction::Accept,
+        None,
+    )
+    .await;
+    let token = claim_queue(&f, "queue-retry-failed").await;
+    voices.fail_next.store(true, Ordering::SeqCst);
+    let executor = queue_rematch_executor(&f, voices);
+    let failed = executor
+        .execute_claimed(ExecuteSpeakerDecisionInput {
+            decision_id: "queue-retry-failed".into(),
+            claim_token: token,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(failed, SpeakerDecisionExecution::Failed { .. }));
+    assert!(turn_decisions(&f, "first").await.is_empty());
+    assert!(taught_here(&f).await.is_empty());
+    let entry = queue_entry(&f, "queue-retry-failed").await;
+    assert_eq!(entry.status, SpeakerDecisionQueueStatus::Settled);
+    assert!(matches!(
+        entry.outcome,
+        Some(SpeakerDecisionOutcome::Failed { .. })
+    ));
+
+    enqueue_suggestion(
+        &f,
+        "queue-retry",
+        &candidate,
+        SuggestionQueueAction::Accept,
+        None,
+    )
+    .await;
+    let token = claim_queue(&f, "queue-retry").await;
+    let outcome = executor
+        .execute_claimed(ExecuteSpeakerDecisionInput {
+            decision_id: "queue-retry".into(),
+            claim_token: token,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SpeakerDecisionExecution::Applied { .. }));
+    assert_eq!(
+        turn_decisions(&f, "first").await,
+        assigned("fixture-person")
+    );
+    assert_eq!(taught_here(&f).await, ["fixture-person"]);
+}
+
+#[tokio::test]
+async fn queued_rematch_refuses_a_withdrawn_candidate_before_start() {
+    let (f, voices) = rematch_review_fixture().await;
+    let candidate = first_suggestion(open_suggestions(&f).await, "first");
+    enqueue_suggestion(
+        &f,
+        "queue-withdrawn",
+        &candidate,
+        SuggestionQueueAction::Accept,
+        None,
+    )
+    .await;
+    let token = claim_queue(&f, "queue-withdrawn").await;
+    f.store.remove_example("elsewhere").await.unwrap();
+    let executor = queue_rematch_executor(&f, voices.clone());
+    let calls = voices.calls.load(Ordering::SeqCst);
+    let outcome = executor
+        .execute_claimed(ExecuteSpeakerDecisionInput {
+            decision_id: "queue-withdrawn".into(),
+            claim_token: token,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SpeakerDecisionExecution::Conflict { .. }));
+    assert_eq!(voices.calls.load(Ordering::SeqCst), calls);
+    assert!(turn_decisions(&f, "first").await.is_empty());
+    assert!(taught_here(&f).await.is_empty());
+    let entry = queue_entry(&f, "queue-withdrawn").await;
+    assert_eq!(entry.status, SpeakerDecisionQueueStatus::Settled);
+    assert!(matches!(
+        entry.outcome,
+        Some(SpeakerDecisionOutcome::Conflict { .. })
+    ));
+}
+
+#[tokio::test]
+async fn queued_suggestion_rejection_is_fast_and_teaches_nothing() {
+    let (f, voices) = rematch_review_fixture().await;
+    let candidate = first_suggestion(open_suggestions(&f).await, "first");
+    enqueue_suggestion(
+        &f,
+        "queue-reject",
+        &candidate,
+        SuggestionQueueAction::Reject,
+        None,
+    )
+    .await;
+    let token = claim_queue(&f, "queue-reject").await;
+    let calls = voices.calls.load(Ordering::SeqCst);
+    let outcome = queue_rematch_executor(&f, voices.clone())
+        .execute_claimed(ExecuteSpeakerDecisionInput {
+            decision_id: "queue-reject".into(),
+            claim_token: token,
+        })
+        .await
+        .unwrap();
+    let SpeakerDecisionExecution::AppliedWithoutTeaching { correction_id } = outcome else {
+        panic!("expected direct rejection");
+    };
+    assert_eq!(voices.calls.load(Ordering::SeqCst), calls);
+    assert_eq!(
+        turn_decisions(&f, "first").await,
+        vec![("reject".into(), None)]
+    );
+    assert!(taught_here(&f).await.is_empty());
+    assert_eq!(open_turns(&f).await, ["second"]);
+    let entry = queue_entry(&f, "queue-reject").await;
+    assert_eq!(
+        entry.outcome,
+        Some(SpeakerDecisionOutcome::Applied {
+            correction_ids: vec![correction_id],
+        })
+    );
 }

@@ -5,6 +5,7 @@
 //! completion together. Embedding runs outside every database transaction, and
 //! a recording work lease keeps content removal away for the whole attempt.
 use super::assign_teach::assign_held;
+use super::rematch_review::queued_candidate_is_current_held;
 use super::*;
 use crate::audio_locations::{AudioFileIdentityReader, AudioFileWitness};
 use crate::processing::{EmbeddingRequest, VoiceEmbeddings};
@@ -28,6 +29,11 @@ pub enum SpeakerDecisionExecution {
         example: Box<VoiceExampleSummary>,
         already_present: bool,
     },
+    /// A direct Unknown or suggestion rejection saved its correction without
+    /// teaching a voice example.
+    AppliedWithoutTeaching {
+        correction_id: String,
+    },
     Skipped {
         reason: String,
     },
@@ -48,8 +54,21 @@ pub enum ExecuteSpeakerDecisionError {
     Persistence(#[from] PersistenceError),
     #[error("speaker decision not found")]
     NotFound,
-    #[error("only one claimed individual named-speaker decision can run here")]
+    #[error("only one claimed single-turn speaker decision can run here")]
     UnsupportedDecision,
+}
+
+enum PlannedDecision {
+    Teach {
+        segment_id: String,
+        profile_id: String,
+        candidate: Option<QueuedRematchCandidate>,
+    },
+    Direct {
+        segment_id: String,
+        action: &'static str,
+        candidate: Option<QueuedRematchCandidate>,
+    },
 }
 
 const EXTRACTION_FAILED: &str = "Voice teaching didn't finish. Retry this decision.";
@@ -87,6 +106,8 @@ where
         + SpeakerDecisionQueueStore<E::Unit>
         + SpeakerDecisionQueueQueries
         + SpeakerDecisionQueueWrites
+        + RematchHistoryQueries
+        + RematchHistoryStore<E::Unit>
         + 'static,
 {
     #[allow(clippy::too_many_arguments)]
@@ -111,9 +132,24 @@ where
         }
     }
 
-    /// Run the claimed decision's eligibility, extraction and atomic save.
-    /// Only `SpeakerDecisionKind::Individual` naming a person is supported here.
+    /// Run one claimed single-turn decision: individual naming/Unknown,
+    /// rematch Accept/Replace, or direct rematch rejection.
+    pub async fn execute_claimed(
+        &self,
+        input: ExecuteSpeakerDecisionInput,
+    ) -> Result<SpeakerDecisionExecution, ExecuteSpeakerDecisionError> {
+        self.execute_claimed_decision(input).await
+    }
+
+    /// Compatibility name for the single-turn executor.
     pub async fn execute_claimed_individual(
+        &self,
+        input: ExecuteSpeakerDecisionInput,
+    ) -> Result<SpeakerDecisionExecution, ExecuteSpeakerDecisionError> {
+        self.execute_claimed(input).await
+    }
+
+    async fn execute_claimed_decision(
         &self,
         input: ExecuteSpeakerDecisionInput,
     ) -> Result<SpeakerDecisionExecution, ExecuteSpeakerDecisionError> {
@@ -138,12 +174,72 @@ where
         {
             return Ok(SpeakerDecisionExecution::ClaimLost);
         }
-        let (segment_id, profile_id) = match &entry.decision {
+        let plan = match &entry.decision {
             SpeakerDecisionKind::Individual {
                 segment_id,
-                profile_id: Some(profile_id),
-            } => (segment_id.clone(), profile_id.clone()),
-            _ => return Err(ExecuteSpeakerDecisionError::UnsupportedDecision),
+                profile_id,
+            } => match profile_id.as_deref() {
+                Some(profile_id) if !profile_id.is_empty() => PlannedDecision::Teach {
+                    segment_id: segment_id.clone(),
+                    profile_id: profile_id.to_owned(),
+                    candidate: None,
+                },
+                None => PlannedDecision::Direct {
+                    segment_id: segment_id.clone(),
+                    action: "unknown",
+                    candidate: None,
+                },
+                Some(_) => return Err(ExecuteSpeakerDecisionError::UnsupportedDecision),
+            },
+            SpeakerDecisionKind::SelectedGroup { .. } => {
+                return Err(ExecuteSpeakerDecisionError::UnsupportedDecision);
+            }
+            SpeakerDecisionKind::Suggestion {
+                candidate,
+                action,
+                replacement_profile_id,
+            } => match action {
+                SuggestionQueueAction::Accept => {
+                    if replacement_profile_id.is_some() {
+                        return Err(ExecuteSpeakerDecisionError::UnsupportedDecision);
+                    }
+                    PlannedDecision::Teach {
+                        segment_id: candidate.segment_id.clone(),
+                        profile_id: candidate.proposed_profile_id.clone(),
+                        candidate: Some((**candidate).clone()),
+                    }
+                }
+                SuggestionQueueAction::Replace => {
+                    let Some(profile_id) = replacement_profile_id
+                        .as_deref()
+                        .filter(|id| !id.trim().is_empty())
+                    else {
+                        return Err(ExecuteSpeakerDecisionError::UnsupportedDecision);
+                    };
+                    if profile_id == candidate.proposed_profile_id {
+                        return Err(ExecuteSpeakerDecisionError::UnsupportedDecision);
+                    }
+                    PlannedDecision::Teach {
+                        segment_id: candidate.segment_id.clone(),
+                        profile_id: profile_id.to_owned(),
+                        candidate: Some((**candidate).clone()),
+                    }
+                }
+                SuggestionQueueAction::Reject => {
+                    if replacement_profile_id.is_some() {
+                        return Err(ExecuteSpeakerDecisionError::UnsupportedDecision);
+                    }
+                    PlannedDecision::Direct {
+                        segment_id: candidate.segment_id.clone(),
+                        action: "reject",
+                        candidate: Some((**candidate).clone()),
+                    }
+                }
+            },
+        };
+        let segment_id = match &plan {
+            PlannedDecision::Teach { segment_id, .. }
+            | PlannedDecision::Direct { segment_id, .. } => segment_id.clone(),
         };
         let Some(target) = entry
             .evidence
@@ -153,6 +249,29 @@ where
             .cloned()
         else {
             return Err(ExecuteSpeakerDecisionError::UnsupportedDecision);
+        };
+        let (profile_id, candidate) = match plan {
+            PlannedDecision::Direct {
+                segment_id,
+                action,
+                candidate,
+            } => {
+                return self
+                    .execute_direct(
+                        &input,
+                        &entry,
+                        &target,
+                        &segment_id,
+                        action,
+                        candidate.as_ref(),
+                    )
+                    .await;
+            }
+            PlannedDecision::Teach {
+                profile_id,
+                candidate,
+                ..
+            } => (profile_id, candidate),
         };
 
         let lease: Arc<dyn RecordingWorkLease> =
@@ -196,6 +315,22 @@ where
                 .settle_conflict(&input, "This turn is no longer in the current transcript.")
                 .await;
         };
+        if let Some(queued) = &candidate {
+            let mut check = self.store.begin_enrollment().await?;
+            let current = queued_candidate_is_current_held(
+                self.store.as_ref(),
+                &mut check,
+                &entry.recording_id,
+                queued,
+            )
+            .await?;
+            check.rollback().await?;
+            if !current {
+                return self
+                    .settle_conflict(&input, "This suggestion changed. Review it again.")
+                    .await;
+            }
+        }
 
         let model_id = match self.models.selection().await {
             Ok(selection) => selection.embedding,
@@ -266,6 +401,13 @@ where
                     .await;
             }
         };
+        if let Some(queued) = &candidate
+            && heard.sha256 != queued.evidence.source_sha256
+        {
+            return self
+                .settle_conflict(&input, "This suggestion's audio changed. Review it again.")
+                .await;
+        }
         if lease.verify().await.is_err() {
             return self.settle_failed(&input, EXTRACTION_FAILED).await;
         }
@@ -447,6 +589,21 @@ where
                 )
                 .await;
         }
+        if let Some(queued) = &candidate {
+            let current = queued_candidate_is_current_held(
+                self.store.as_ref(),
+                &mut unit,
+                &entry.recording_id,
+                queued,
+            )
+            .await?;
+            if !current {
+                unit.rollback().await?;
+                return self
+                    .settle_conflict(&input, "This suggestion changed. Review it again.")
+                    .await;
+            }
+        }
         let held_profiles = self.store.held_profiles(&mut unit).await?;
         let held_links = self
             .store
@@ -572,6 +729,178 @@ where
                 self.settle_conflict(
                     &input,
                     "The assignment could not be verified before saving. Review it again.",
+                )
+                .await
+            }
+        }
+    }
+
+    /// Save an Unknown or reviewed rematch rejection without any audio,
+    /// model, inference or voice example work.
+    async fn execute_direct(
+        &self,
+        input: &ExecuteSpeakerDecisionInput,
+        entry: &SpeakerDecisionQueueEntry,
+        target: &SpeakerDecisionTargetEvidence,
+        segment_id: &str,
+        action: &'static str,
+        candidate: Option<&QueuedRematchCandidate>,
+    ) -> Result<SpeakerDecisionExecution, ExecuteSpeakerDecisionError> {
+        if let Some(queued) = candidate {
+            let mut check = self.store.begin_enrollment().await?;
+            let current = queued_candidate_is_current_held(
+                self.store.as_ref(),
+                &mut check,
+                &entry.recording_id,
+                queued,
+            )
+            .await?;
+            check.rollback().await?;
+            if !current {
+                return self
+                    .settle_conflict(input, "This suggestion changed. Review it again.")
+                    .await;
+            }
+        }
+
+        let mut unit = self.store.begin_enrollment().await?;
+        match self
+            .store
+            .preflight_speaker_decision(&mut unit, &input.decision_id, &input.claim_token)
+            .await?
+        {
+            SpeakerDecisionPreflight::Ready(_) => {}
+            SpeakerDecisionPreflight::ClaimLost => {
+                unit.rollback().await?;
+                return Ok(SpeakerDecisionExecution::ClaimLost);
+            }
+            SpeakerDecisionPreflight::Cancelled => {
+                unit.rollback().await?;
+                return Ok(SpeakerDecisionExecution::Cancelled);
+            }
+            SpeakerDecisionPreflight::AlreadySettled => {
+                unit.rollback().await?;
+                return Ok(SpeakerDecisionExecution::AlreadySettled);
+            }
+            SpeakerDecisionPreflight::NotFound => {
+                unit.rollback().await?;
+                return Err(ExecuteSpeakerDecisionError::NotFound);
+            }
+            SpeakerDecisionPreflight::StaleTarget => {
+                unit.rollback().await?;
+                return self
+                    .settle_conflict(
+                        input,
+                        "This turn or its decision changed before saving. Review it again.",
+                    )
+                    .await;
+            }
+        }
+        let Some(held_detail) = self
+            .store
+            .held_detail(&mut unit, &entry.recording_id)
+            .await?
+        else {
+            unit.rollback().await?;
+            return self
+                .settle_conflict(input, "Reopen the recording before naming this turn.")
+                .await;
+        };
+        if held_detail.recording.id != entry.recording_id || !target.matches_detail(&held_detail) {
+            unit.rollback().await?;
+            return self
+                .settle_conflict(
+                    input,
+                    "This turn or its decision changed before saving. Review it again.",
+                )
+                .await;
+        }
+        if let Some(queued) = candidate {
+            let current = queued_candidate_is_current_held(
+                self.store.as_ref(),
+                &mut unit,
+                &entry.recording_id,
+                queued,
+            )
+            .await?;
+            if !current {
+                unit.rollback().await?;
+                return self
+                    .settle_conflict(input, "This suggestion changed. Review it again.")
+                    .await;
+            }
+        }
+        let history: Vec<Correction> = held_detail
+            .corrections
+            .iter()
+            .filter(|correction| correction.segment_id == segment_id)
+            .cloned()
+            .collect();
+        let previous = history.last();
+        let correction = Correction {
+            id: new_id(),
+            segment_id: segment_id.to_owned(),
+            profile_id: None,
+            replacement_text: previous.and_then(|correction| correction.replacement_text.clone()),
+            action: action.into(),
+            created_at: now(),
+            batch: None,
+        };
+        let attributed = profile_after(&history, &correction);
+        if !self
+            .store
+            .insert_held_correction(&mut unit, &correction, history.len(), attributed.as_deref())
+            .await?
+        {
+            unit.rollback().await?;
+            return self
+                .settle_conflict(
+                    input,
+                    "This turn or its decision changed before saving. Review it again.",
+                )
+                .await;
+        }
+        let completion = self
+            .store
+            .complete_speaker_decision(
+                &mut unit,
+                &CompleteSpeakerDecisionInput {
+                    id: input.decision_id.clone(),
+                    claim_token: input.claim_token.clone(),
+                    settled_at: now(),
+                    correction_ids: vec![correction.id.clone()],
+                },
+            )
+            .await?;
+        match completion {
+            CompleteSpeakerDecisionOutcome::Settled(_) => {
+                unit.commit().await?;
+                Ok(SpeakerDecisionExecution::AppliedWithoutTeaching {
+                    correction_id: correction.id,
+                })
+            }
+            CompleteSpeakerDecisionOutcome::ClaimLost => {
+                unit.rollback().await?;
+                Ok(SpeakerDecisionExecution::ClaimLost)
+            }
+            CompleteSpeakerDecisionOutcome::Cancelled => {
+                unit.rollback().await?;
+                Ok(SpeakerDecisionExecution::Cancelled)
+            }
+            CompleteSpeakerDecisionOutcome::AlreadySettled => {
+                unit.rollback().await?;
+                Ok(SpeakerDecisionExecution::AlreadySettled)
+            }
+            CompleteSpeakerDecisionOutcome::NotFound => {
+                unit.rollback().await?;
+                Err(ExecuteSpeakerDecisionError::NotFound)
+            }
+            CompleteSpeakerDecisionOutcome::StaleTarget
+            | CompleteSpeakerDecisionOutcome::UnlinkedResult => {
+                unit.rollback().await?;
+                self.settle_conflict(
+                    input,
+                    "The decision could not be verified before saving. Review it again.",
                 )
                 .await
             }
