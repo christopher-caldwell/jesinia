@@ -14,6 +14,7 @@ use std::{collections::HashMap, ops::Deref, rc::Rc};
 pub mod capture_health;
 pub mod people;
 mod speaker_evidence;
+pub use speaker_evidence::speaker_number;
 
 pub struct Document {
     detail: RecordingDetail,

@@ -3,8 +3,9 @@
 //! segments, corrections, editor and playback as Segments, and saves nothing of
 //! its own.
 use super::*;
-use crate::library::time_label;
+use crate::library::{time_label, voice_color};
 use gpui_base::ElementExt as _;
+use jesinia_application::playback::ReaderSpeaker;
 use jesinia_domain::corrections::SpeakerOverride;
 use std::{
     cell::{Cell, RefCell},
@@ -13,6 +14,8 @@ use std::{
 };
 
 const ROW_HEIGHT_HINT: f32 = 128.;
+/// Below this group width, the review controls wrap below the transcript.
+const WIDE_ROW_GROUP_WIDTH: f32 = 700.;
 
 /// Where one segment's speaker stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1263,6 +1266,46 @@ impl Workbench {
         }
     }
 
+    /// The speaker shown on a review row. The source is already in the row's
+    /// leading metadata, so detected voices use a short human voice label.
+    fn review_speaker_caption(
+        &self,
+        detail: &reader::Document,
+        segment: &TranscriptSegment,
+        index: usize,
+    ) -> (String, bool, u32) {
+        if !matches!(
+            detail.speaker_provenance(index),
+            ReaderSpeaker::AnonymousModel
+        ) {
+            return self.speaker_caption(detail, segment, index);
+        }
+        let Some(attribution) =
+            detail.row_attributions[index].and_then(|index| detail.attributions.get(index))
+        else {
+            return ("Detected speaker".into(), false, MUTED);
+        };
+        let label = attribution
+            .anonymous_speakers
+            .iter()
+            .map(|id| super::review_voice_label(id.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let label = if label.is_empty() {
+            "Detected speaker".into()
+        } else {
+            label
+        };
+        let color = voice_color(
+            attribution
+                .anonymous_speakers
+                .first()
+                .map(String::as_str)
+                .unwrap_or("unknown"),
+        );
+        (label, false, color)
+    }
+
     /// Tab can move to a row's controls while they are outside the list.
     pub(super) fn reveal_focused_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.showing_review() {
@@ -1326,7 +1369,7 @@ impl Workbench {
         self.speaker_review.begin_row(&id);
         let words = detail.text(index).to_owned();
         let state = self.review_state(detail, index);
-        let (speaker, _, color) = self.speaker_caption(detail, segment, index);
+        let (speaker, _, color) = self.review_speaker_caption(detail, segment, index);
         let (tag, tag_color) = state.tag();
         let me = self.row_marks_me(detail, index);
         let source = detail.source_name(segment.track_id.as_deref());
@@ -1408,7 +1451,13 @@ impl Workbench {
                     )
                 })
         });
-        let mut actions = div().flex().flex_wrap().items_center().gap_2();
+        let mut actions = div()
+            .debug_selector(move || format!("review-row-actions-{index}"))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .max_w_full();
         let select_selector = format!("review-select-{id}");
         let select_control = self.review_control(&id, select_selector.clone(), cx);
         let select_action = choice(
@@ -1480,7 +1529,47 @@ impl Workbench {
                 None,
             ));
         }
-        div()
+        let source_selector = format!("review-row-source-{index}-{source}");
+        let metadata = div()
+            .debug_selector(move || format!("review-row-meta-{index}"))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(caption(format!("{time} · {source}")).debug_selector(move || source_selector))
+            .child(
+                div()
+                    .id(("review-speaker", index))
+                    .debug_selector(move || format!("review-speaker-{index}"))
+                    .role(Role::Label)
+                    .aria_label(me_view::spoken_name(&speaker, me))
+                    .min_w_0()
+                    .max_w_full()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(color))
+                    .child(speaker),
+            )
+            .when(me, |line| {
+                line.child(me_view::me_mark(format!("review-me-{index}")))
+            })
+            .child(
+                div()
+                    .debug_selector(move || format!("review-state-{index}-{state:?}"))
+                    .child(status_tag(tag, tag_color)),
+            );
+        let text = div()
+            .debug_selector(move || format!("review-row-text-{index}"))
+            .max_w(px(PROSE_WIDTH))
+            .min_w_0()
+            .text_size(px(14.))
+            .line_height(px(21.))
+            .child(
+                gpui_base::SelectableText::new(format!("review-text-{id}"), words)
+                    .document_order(index as u64),
+            );
+        let wide = self.group_width >= px(WIDE_ROW_GROUP_WIDTH);
+        let mut row = div()
             .debug_selector(move || format!("review-row-{index}"))
             .w_full()
             .min_w_0()
@@ -1495,57 +1584,42 @@ impl Workbench {
                     || self.speaker_review.current.as_ref() == Some(&id),
                 |row| row.bg(rgb(PLAYING_TINT)),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child({
-                        let selector = format!("review-row-source-{index}-{source}");
-                        caption(format!("{time} · {source}")).debug_selector(move || selector)
-                    })
-                    .child(
-                        div()
-                            .id(("review-speaker", index))
-                            .role(Role::Label)
-                            .aria_label(me_view::spoken_name(&speaker, me))
-                            .min_w_0()
-                            .max_w_full()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(color))
-                            .child(speaker),
-                    )
-                    .when(me, |line| {
-                        line.child(me_view::me_mark(format!("review-me-{index}")))
-                    })
-                    .child(
-                        div()
-                            .debug_selector(move || format!("review-state-{index}-{state:?}"))
-                            .child(status_tag(tag, tag_color)),
-                    ),
-            )
-            .child(
-                div()
-                    .max_w(px(PROSE_WIDTH))
-                    .text_size(px(14.))
-                    .line_height(px(21.))
-                    .child(
-                        gpui_base::SelectableText::new(format!("review-text-{id}"), words)
-                            .document_order(index as u64),
-                    ),
-            )
-            .children(reason.map(caption))
-            .children(
-                (selected || selected_only)
-                    .then(|| self.short_turn_label(segment, index))
-                    .flatten(),
-            )
-            .children(rematch)
-            .children(suggestion_row)
-            .child(actions)
-            .children(self.queue_decision_note(detail, &segment.id, index, cx))
+            .child(metadata);
+        if wide {
+            row = row
+                .child(
+                    div()
+                        .debug_selector(move || format!("review-row-main-{index}"))
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_start()
+                        .gap_3()
+                        .child(text.flex_1().min_w_0())
+                        .child(actions),
+                )
+                .children(reason.map(caption))
+                .children(
+                    (selected || selected_only)
+                        .then(|| self.short_turn_label(segment, index))
+                        .flatten(),
+                )
+                .children(rematch)
+                .children(suggestion_row);
+        } else {
+            row = row
+                .child(text)
+                .children(reason.map(caption))
+                .children(
+                    (selected || selected_only)
+                        .then(|| self.short_turn_label(segment, index))
+                        .flatten(),
+                )
+                .children(rematch)
+                .children(suggestion_row)
+                .child(actions);
+        }
+        row.children(self.queue_decision_note(detail, &segment.id, index, cx))
             .children(self.edit_blocked_note(&segment.id, index, cx))
             .when(editing, |row| {
                 row.child(self.segment_editor(

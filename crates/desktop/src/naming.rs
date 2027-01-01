@@ -2,9 +2,8 @@
 use super::*;
 
 /// Said before the person picks a name.
-pub(super) const DISCLOSURE: &str = "Choosing a name saves it on this turn and, when the audio \
-                                     is clear enough, teaches their voice from this turn. \
-                                     Unknown teaches nothing.";
+pub(super) const DISCLOSURE: &str =
+    "Choosing a name teaches Jesinia from clear audio. Unknown skips teaching.";
 
 impl Workbench {
     /// One click names the turn exactly as the reader drew it.

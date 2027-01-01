@@ -864,18 +864,16 @@ impl Workbench {
             };
             return Some(
                 card.debug_selector(move || format!("review-live-{index}"))
-                    .child(caption(format!("Suggested: {shown_name}")))
                     .child(
                         div()
                             .debug_selector(move || {
                                 format!("review-{}-{index}", if newly { "new" } else { "prior" })
                             })
-                            .child(caption(age)),
+                            .child(caption(format!("{shown_name} · {age}")).whitespace_normal()),
                     )
-                    .child(caption(naming::DISCLOSURE).whitespace_normal())
                     .child(
                         caption(
-                            "Rejecting marks this speaker Unknown until you undo it or name someone. No voice is trained.",
+                            "Choosing a name teaches Jesinia from clear audio. Reject marks this line Unknown.",
                         )
                         .whitespace_normal(),
                     )

@@ -2510,7 +2510,7 @@ impl Workbench {
             }
         } else {
             editor = editor
-                .child(tools.child(caption("Plays only this segment from its original source.")))
+                .child(tools)
                 .child(
                     caption(disclosure)
                         .whitespace_normal()

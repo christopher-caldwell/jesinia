@@ -3,6 +3,22 @@ use crate::Document;
 use jesinia_application::playback::ReaderSpeaker;
 use jesinia_domain::{TrackKind, reconciliation::SpeakerEvidence};
 
+/// Render zero-based cluster numbers consistently across transcript views.
+pub fn speaker_number(leaf: &str) -> Option<usize> {
+    [
+        "SPEAKER_",
+        "speaker_",
+        "anonymous-",
+        "anonymous_",
+        "Anonymous-",
+        "spk-",
+    ]
+    .into_iter()
+    .find_map(|prefix| leaf.strip_prefix(prefix))
+    .and_then(|number| number.parse::<usize>().ok())
+    .and_then(|number| number.checked_add(1))
+}
+
 impl Document {
     /// Speaker numbers restart on every source, so the label names the source.
     pub fn anonymous_speaker_label(&self, track_id: Option<&str>, speaker: &str) -> String {
@@ -10,9 +26,8 @@ impl Document {
         let voice = if speaker.starts_with("manual:") {
             format!("edited voice {}", leaf.chars().take(8).collect::<String>())
         } else {
-            leaf.strip_prefix("SPEAKER_")
-                .and_then(|n| n.parse::<usize>().ok())
-                .map(|n| format!("speaker {}", n + 1))
+            speaker_number(leaf)
+                .map(|n| format!("speaker {n}"))
                 .unwrap_or_else(|| format!("speaker {leaf}"))
         };
         format!("{} {voice}", self.source_name(track_id))
