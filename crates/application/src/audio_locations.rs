@@ -9,8 +9,16 @@ pub struct AudioFileIdentity {
     pub sha256: String,
 }
 #[async_trait]
+pub trait AudioFileWitness: Send + Sync {
+    /// Cheaply recheck that the witnessed path still names the same unchanged
+    /// file, without streaming its contents.
+    async fn unchanged(&self) -> Result<bool, CapabilityError>;
+}
+#[async_trait]
 pub trait AudioFileIdentityReader: Send + Sync {
     async fn identify(&self, path: &Path) -> Result<AudioFileIdentity, CapabilityError>;
+    /// Observe a cheap metadata witness while the file stays cheap to recheck.
+    async fn witness(&self, path: &Path) -> Result<Box<dyn AudioFileWitness>, CapabilityError>;
 }
 #[async_trait]
 pub trait AudioLocationWrites: Send + Sync {

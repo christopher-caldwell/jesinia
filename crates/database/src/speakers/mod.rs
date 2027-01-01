@@ -295,6 +295,13 @@ impl EnrollmentUnit for SqliteEnrollmentUnit {
             .await
             .map_err(PersistenceError::new)
     }
+
+    async fn rollback(self) -> Result<(), PersistenceError> {
+        self.transaction
+            .rollback()
+            .await
+            .map_err(PersistenceError::new)
+    }
 }
 
 #[async_trait]
@@ -354,6 +361,14 @@ impl RecordingEnrollmentStore<SqliteEnrollmentUnit> for SqliteStore {
         unit: &mut SqliteEnrollmentUnit,
     ) -> Result<Vec<VoiceExample>, PersistenceError> {
         example_records(&mut unit.transaction, None).await
+    }
+
+    async fn held_example_audio_links(
+        &self,
+        unit: &mut SqliteEnrollmentUnit,
+        recording_id: &str,
+    ) -> Result<Vec<ExampleAudioLink>, PersistenceError> {
+        example_audio_links(&mut unit.transaction, recording_id).await
     }
 
     async fn held_example_sources(
