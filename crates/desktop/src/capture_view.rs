@@ -603,7 +603,7 @@ impl Workbench {
         );
         setting_row(
             "Backup microphone",
-            Some("Used at the start of a meeting if the preferred input is unavailable or doesn’t start.".into()),
+            Some("Meetings and dictation use this mic if your preferred mic is unavailable or won’t start.".into()),
             menu,
             stacked(self.group_width),
         )

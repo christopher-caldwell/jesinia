@@ -1971,10 +1971,18 @@ impl Workbench {
         if blocker.is_some() {
             return;
         }
-        let Some(uid) = self.audio_preferences.microphone_uid.clone() else {
+        if self
+            .audio_preferences
+            .dictation_capture_microphones()
+            .is_none()
+        {
             self.listener_start_failed("Choose a microphone in Settings → Recording", cx);
             return;
-        };
+        }
+        let shown_microphones = (
+            self.audio_preferences.microphone_uid.clone(),
+            self.audio_preferences.meeting_backup_microphone_uid.clone(),
+        );
         if !silent && !self.set_listener_request(true, cx) {
             return;
         }
@@ -1996,9 +2004,14 @@ impl Workbench {
         self.launch(
             "Listening for configured hold shortcuts",
             Box::pin(async move {
-                // Never listen on a microphone that is no longer the saved one.
+                // Never listen on a microphone or backup that is no longer the saved one.
                 match settings.get().await {
-                    Ok(latest) if latest.microphone_uid.as_ref() != Some(&uid) => {
+                    Ok(latest)
+                        if (
+                            latest.microphone_uid.clone(),
+                            latest.meeting_backup_microphone_uid.clone(),
+                        ) != shown_microphones =>
+                    {
                         return Ok(Update::RecordingSettingsChanged(Box::new(latest)));
                     }
                     Ok(_) => {}
@@ -2008,12 +2021,12 @@ impl Workbench {
                 }
                 let result = if silent {
                     match models.check_dictation_installation() {
-                        Ok(()) => listener.restore_until_shutdown(uid, stop, &shutdown).await
+                        Ok(()) => listener.restore_saved_until_shutdown(stop, &shutdown).await
                             .map_err(|error| format!("Could not restore dictation. {error}")),
                         Err(error) => Err(format!("Could not restore dictation. Check the installed dictation model in Settings. {error}")),
                     }
                 } else {
-                    listener.run_until_shutdown(uid, stop, &shutdown).await
+                    listener.run_saved_until_shutdown(stop, &shutdown).await
                         .map_err(|error| format!("Dictation stopped. {error}"))
                 };
                 Ok(Update::DictationStopped(result))
