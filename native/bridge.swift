@@ -1342,6 +1342,8 @@ func record(_ o: [String: Any], using environment: CaptureEnvironment = CaptureE
     var engine: LiveMicrophone?; var stream: LiveSystem?
     var effectiveUID: String?; var effectiveName: String?
     var errors: [String] = []
+    // A dictation primary failure that may still be recovered by its backup.
+    var pendingPrimaryError: String?
     // Sources whose startup has not failed; capture ends when all of them are terminal.
     var microphoneExpected = microphonePending != nil; var systemExpected = systemPending != nil
     var announced = false
@@ -1359,7 +1361,12 @@ func record(_ o: [String: Any], using environment: CaptureEnvironment = CaptureE
             microphonePending = nil
             engine = result.live; effectiveUID = result.uid; effectiveName = result.name
             if let error = result.error {
-                errors.append(error); microphoneExpected = false
+                if dictation && backupUID != nil && currentUID == requestedUID {
+                    pendingPrimaryError = error
+                } else {
+                    errors.append(error)
+                }
+                microphoneExpected = false
                 mic.markFailure(error, code: environment.microphoneDenied() ? "permission_denied" : "startup_failed")
             }
             if case .engine(let active)? = engine {
@@ -1472,6 +1479,10 @@ func record(_ o: [String: Any], using environment: CaptureEnvironment = CaptureE
         if !dictation {
             errors.append("microphone: preferred input did not start; the configured backup was tried")
         }
+        // The primary failure stays in failover/health details, not in errors
+        // that would retain a recovered dictation. Unrecovered errors are
+        // appended before the report below.
+        pendingPrimaryError = nil
         backupUID = nil; fence = nil
         currentUID = backup; effectiveUID = nil; effectiveName = nil
         mic = microphoneWriter(issues); progress = StartupProgress(); microphoneSince = now
@@ -1499,7 +1510,11 @@ func record(_ o: [String: Any], using environment: CaptureEnvironment = CaptureE
                 if let error = expireStartup(mic, pending: microphonePending != nil, at: clock.awake,
                                              since: asked.answered ?? microphoneSince,
                                              limit: asked.waiting ? environment.permissionLimit : environment.startupLimit) {
-                    errors.append(error)
+                    if dictation && backupUID != nil && currentUID == requestedUID {
+                        pendingPrimaryError = error
+                    } else {
+                        errors.append(error)
+                    }
                     if microphonePending != nil { microphoneExpected = false }
                 }
             }
@@ -1552,6 +1567,7 @@ func record(_ o: [String: Any], using environment: CaptureEnvironment = CaptureE
         errors.append(failed.message)
         issues.issue("source_stop_failed", source: failed.source, message: failed.message)
     }
+    if let pending = pendingPrimaryError { errors.append(pending) }
     let micReport = try mic.report()
     let sysReport = try system.report()
     held?.release()
