@@ -325,18 +325,18 @@ impl Workbench {
             .route
             .as_ref()
             .filter(|_| state.saved.authorized);
-        let sharing = if destination.is_some() {
-            status_tag("Sharing on", ACCENT)
+        let status = if destination.is_some() {
+            status_tag("AI on", ACCENT)
         } else {
-            status_tag("Sharing off", MUTED)
+            status_tag("AI off", MUTED)
         };
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(section_header("Meeting titles & notes", sharing))
+            .child(section_header("Meeting titles & notes", status))
             .child(supporting(
-                "When sharing is on, the saved CLI can send corrected meeting transcripts to its provider for titles and notes.",
+                "When on, the saved provider receives corrected meeting transcripts to generate titles and notes. Audio stays on this Mac.",
             ))
             .when_some(state.settings_error.clone(), |view, error| {
                 view.child(inline_error(
@@ -368,7 +368,7 @@ impl Workbench {
             .when(state.saved.authorized, |view| {
                 view.child(gated(
                     "meeting-disable-sharing",
-                    button("meeting-disable-sharing", "Turn off sharing").on_click(cx.listener(
+                    button("meeting-disable-sharing", "Turn off AI").on_click(cx.listener(
                         |this, _, _, cx| {
                             let mut next = this.assistance.saved.clone();
                             next.authorized = false;
@@ -520,7 +520,7 @@ impl Workbench {
         let (status, color, detail) = connection_status(state.connection.as_ref(), &draft, cli);
         let test_blocker =
             settings_blocker(state).or_else(|| (!valid_draft).then_some(Blocker::InvalidModelName));
-        let share_blocker = test_blocker.or_else(|| {
+        let allow_blocker = test_blocker.or_else(|| {
             cli.is_some_and(|cli| !cli.compatible)
                 .then_some(Blocker::CliUnavailable)
         });
@@ -614,8 +614,8 @@ impl Workbench {
                     .child(pending)
                     .child(gated(
                         "meeting-allow-sharing",
-                        primary("meeting-allow-sharing", "Allow sharing & save").on_click(
-                            cx.listener(|this, _, _, cx| {
+                        primary("meeting-allow-sharing", "Allow AI & save").on_click(cx.listener(
+                            |this, _, _, cx| {
                                 this.save_assistance(
                                     MeetingAssistancePreferences {
                                         authorized: true,
@@ -626,9 +626,9 @@ impl Workbench {
                                     },
                                     cx,
                                 );
-                            }),
-                        ),
-                        share_blocker,
+                            },
+                        )),
+                        allow_blocker,
                     )),
             );
         }
@@ -849,11 +849,11 @@ impl Workbench {
                 blocker,
             ));
         } else {
-            header = header.child(
-                quiet("meeting-notes-privacy", "Set up meeting assistance").on_click(cx.listener(
-                    |this, _, _, cx| this.navigate(Area::Settings(SettingsTab::Privacy), cx),
-                )),
-            );
+            header = header.child(quiet("meeting-notes-privacy", "Open AI settings").on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.navigate(Area::Settings(SettingsTab::Privacy), cx)
+                }),
+            ));
         }
         let refresh_id = id.clone();
         header = header.child(
@@ -911,7 +911,7 @@ impl Workbench {
             .child(header)
             .when(!state.saved.authorized, |view| {
                 view.child(caption(
-                    "To generate notes, allow transcript sharing for this library.",
+                    "To generate notes, turn on AI post-processing in Privacy & AI.",
                 ))
             })
             .when(detail.segments.is_empty(), |view| {
