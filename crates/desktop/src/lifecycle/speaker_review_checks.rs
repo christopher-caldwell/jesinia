@@ -2535,21 +2535,16 @@ fn reachable(app: &mut Opened, selector: &'static str) {
 #[test]
 fn wide_review_rows_pair_content_and_actions_while_narrow_rows_wrap() {
     let mut app = open_voices(true, true);
+    assert_eq!(crate::anonymous_label("anonymous-0"), "Speaker 1");
+    assert_eq!(crate::anonymous_label("SPEAKER_01"), "Speaker 2");
+    assert_eq!(crate::anonymous_label("a"), "Speaker A");
+    assert_eq!(crate::anonymous_label("b"), "Speaker B");
+    let manual = crate::anonymous_label("manual:private-cluster-identifier");
+    assert_eq!(manual, "Edited voice");
+    assert!(!manual.contains("private"));
     assert_eq!(
-        crate::speaker_review::review_anonymous_voice("anonymous-0"),
-        "Speaker 1"
-    );
-    assert_eq!(
-        crate::speaker_review::review_anonymous_voice("SPEAKER_01"),
-        "Speaker 2"
-    );
-    assert_eq!(
-        crate::speaker_review::review_anonymous_voice("a"),
-        "Speaker A"
-    );
-    assert_eq!(
-        crate::speaker_review::review_anonymous_voice("b"),
-        "Speaker B"
+        crate::anonymous_label(&format!("anonymous-{}", usize::MAX)),
+        "Detected speaker"
     );
 
     // Native 1240 px with the expanded navigation and library sidebars.

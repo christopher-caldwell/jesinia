@@ -5,6 +5,7 @@
 use super::*;
 use crate::library::{time_label, voice_color};
 use gpui_base::ElementExt as _;
+use jesinia_application::playback::ReaderSpeaker;
 use jesinia_domain::corrections::SpeakerOverride;
 use std::{
     cell::{Cell, RefCell},
@@ -15,27 +16,6 @@ use std::{
 const ROW_HEIGHT_HINT: f32 = 128.;
 /// Below this group width, the review controls wrap below the transcript.
 const WIDE_ROW_GROUP_WIDTH: f32 = 700.;
-
-/// A human label for a detected speaker inside the row that already names its
-/// source. Raw model IDs stay internal.
-pub(super) fn review_anonymous_voice(id: &str) -> String {
-    let leaf = id.rsplit(':').next().unwrap_or(id);
-    if id.starts_with("manual:") {
-        return format!("Edited voice {}", leaf.chars().take(8).collect::<String>());
-    }
-    for prefix in ["SPEAKER_", "speaker_", "anonymous-", "Anonymous-"] {
-        if let Some(number) = leaf
-            .strip_prefix(prefix)
-            .and_then(|number| number.parse::<usize>().ok())
-        {
-            return format!("Speaker {}", number + 1);
-        }
-    }
-    if leaf.len() == 1 && leaf.chars().all(|c| c.is_ascii_alphabetic()) {
-        return format!("Speaker {}", leaf.to_ascii_uppercase());
-    }
-    "Detected speaker".into()
-}
 
 /// Where one segment's speaker stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1296,19 +1276,26 @@ impl Workbench {
     ) -> (String, bool, u32) {
         if !matches!(
             detail.speaker_provenance(index),
-            jesinia_application::playback::ReaderSpeaker::AnonymousModel
+            ReaderSpeaker::AnonymousModel
         ) {
             return self.speaker_caption(detail, segment, index);
         }
-        let attribution = detail.row_attributions[index]
-            .map(|index| &detail.attributions[index])
-            .expect("anonymous speaker has attribution");
+        let Some(attribution) =
+            detail.row_attributions[index].and_then(|index| detail.attributions.get(index))
+        else {
+            return ("Detected speaker".into(), false, MUTED);
+        };
         let label = attribution
             .anonymous_speakers
             .iter()
-            .map(|id| review_anonymous_voice(id.as_str()))
+            .map(|id| super::anonymous_label(id.as_str()))
             .collect::<Vec<_>>()
             .join(", ");
+        let label = if label.is_empty() {
+            "Detected speaker".into()
+        } else {
+            label
+        };
         let color = voice_color(
             attribution
                 .anonymous_speakers

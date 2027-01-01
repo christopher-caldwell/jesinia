@@ -453,12 +453,27 @@ struct Workbench {
 fn anonymous_label(s: &str) -> String {
     let leaf = s.rsplit(':').next().unwrap_or(s);
     if s.starts_with("manual:") {
-        return format!("Edited voice {}", leaf.chars().take(8).collect::<String>());
+        return "Edited voice".into();
     }
-    leaf.strip_prefix("SPEAKER_")
-        .and_then(|s| s.parse::<usize>().ok())
-        .map(|n| format!("Speaker {}", n + 1))
-        .unwrap_or_else(|| leaf.to_owned())
+    let number = [
+        "SPEAKER_",
+        "speaker_",
+        "anonymous-",
+        "anonymous_",
+        "Anonymous-",
+        "spk-",
+    ]
+    .into_iter()
+    .find_map(|prefix| leaf.strip_prefix(prefix))
+    .and_then(|number| number.parse::<usize>().ok())
+    .and_then(|number| number.checked_add(1));
+    if let Some(number) = number {
+        return format!("Speaker {number}");
+    }
+    if leaf.len() == 1 && leaf.chars().all(|c| c.is_ascii_alphabetic()) {
+        return format!("Speaker {}", leaf.to_ascii_uppercase());
+    }
+    "Detected speaker".into()
 }
 impl Update {
     fn detail(detail: RecordingDetail) -> Self {
