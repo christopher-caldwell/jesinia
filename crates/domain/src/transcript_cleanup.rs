@@ -58,6 +58,9 @@ pub struct CleanupVersion {
     pub recording_id: String,
     pub created_at: String,
     pub base_revision: i64,
+    /// Recording-wide correction watermark when the source was captured.
+    #[serde(default)]
+    pub base_correction_sequence: i64,
     pub base_fingerprint: String,
     pub route: MeetingRoute,
     pub prompt_version: String,
@@ -75,8 +78,10 @@ impl CleanupVersion {
         self.rows.iter().filter(|row| row.removed()).count()
     }
 
-    pub fn is_based_on(&self, revision: i64, fingerprint: &str) -> bool {
-        self.base_revision == revision && self.base_fingerprint == fingerprint
+    pub fn is_based_on(&self, revision: i64, correction_sequence: i64, fingerprint: &str) -> bool {
+        self.base_revision == revision
+            && self.base_correction_sequence == correction_sequence
+            && self.base_fingerprint == fingerprint
     }
 }
 
@@ -276,6 +281,7 @@ mod tests {
             recording_id: "rec-1".into(),
             created_at: "2026-12-31".into(),
             base_revision: 4,
+            base_correction_sequence: 9,
             base_fingerprint: "fp".into(),
             route: MeetingRoute {
                 provider: MeetingProvider::Claude,
@@ -287,8 +293,17 @@ mod tests {
         };
         assert_eq!(version.changed_count(), 3);
         assert_eq!(version.removed_count(), 1);
-        assert!(version.is_based_on(4, "fp"));
-        assert!(!version.is_based_on(5, "fp"));
+        assert!(version.is_based_on(4, 9, "fp"));
+        assert!(!version.is_based_on(5, 9, "fp"));
+        assert!(!version.is_based_on(4, 10, "fp"));
+        // Older saved cleanup JSON without the watermark remains readable.
+        let mut legacy = serde_json::to_value(&version).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("base_correction_sequence");
+        let restored: CleanupVersion = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.base_correction_sequence, 0);
     }
 
     #[test]

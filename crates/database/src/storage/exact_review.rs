@@ -240,6 +240,13 @@ pub(super) async fn read_exact(
     scan!(
         evidence,
         connection,
+        "src/storage/exact_review_cleanup_version.sql",
+        CleanupVersion,
+        id
+    );
+    scan!(
+        evidence,
+        connection,
         "src/storage/exact_review_assistance.sql",
         NotesRevision,
         id

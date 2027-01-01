@@ -531,6 +531,10 @@ async fn playback_processing_enrollment_and_saved_text_dependencies_are_scoped()
         .unwrap();
     sqlx::query("INSERT INTO meeting_notes_revisions(id, recording_id, data) VALUES ('saved-notes', ?1, '{}')")
         .bind(&seed.id).execute(&library.pool).await.unwrap();
+    sqlx::query("INSERT INTO transcript_cleanup_versions(id, recording_id, data) VALUES ('saved-cleanup', ?1, ?2)")
+        .bind(&seed.id)
+        .bind(json!({"id":"saved-cleanup","recording_id":seed.id,"rows":[]}).to_string())
+        .execute(&library.pool).await.unwrap();
     let preview = service.page(input()).await.unwrap();
     assert_eq!(preview.totals.audio_candidate_files, 1);
     assert_eq!(preview.totals.transcript_candidate_recordings, 0);
@@ -545,6 +549,12 @@ async fn playback_processing_enrollment_and_saved_text_dependencies_are_scoped()
             .transcript
             .blockers
             .contains(&ContentPreviewBlocker::SavedNotes)
+    );
+    assert!(
+        preview.recordings[0]
+            .transcript
+            .blockers
+            .contains(&ContentPreviewBlocker::SavedCleanup)
     );
 }
 
@@ -757,6 +767,7 @@ async fn scoped_transcript_and_enrollment_queries_use_indexes() {
         "voice_examples_recording_ref",
         "voice_examples_track_ref",
         "meeting_notes_revisions_recording",
+        "transcript_cleanup_versions_recording",
         "meeting_assistance_unfinished",
     ] {
         assert!(

@@ -33,6 +33,7 @@ pub struct ContentDependencies {
     pub uncertain_enrollment: bool,
     pub saved_corrections: bool,
     pub saved_notes: bool,
+    pub saved_cleanup: bool,
     pub dictation_receipt: bool,
     pub unfinished_assistance: bool,
     pub processing_run_ids: Vec<String>,
@@ -97,6 +98,7 @@ pub enum ContentPreviewBlocker {
     StorageEvidenceUnknown,
     SavedCorrections,
     SavedNotes,
+    SavedCleanup,
     DictationReceipt,
     UnsupportedTranscriptSource,
     UnfinishedAssistance,
@@ -475,6 +477,7 @@ impl ContentPreviewRecording {
             for (blocked, reason) in [
                 (dep.saved_corrections, SavedCorrections),
                 (dep.saved_notes, SavedNotes),
+                (dep.saved_cleanup, SavedCleanup),
                 (
                     dep.dictation_receipt
                         && !matches!(self.work, ContentWorkEvidence::ConfirmedDelivery { .. }),
