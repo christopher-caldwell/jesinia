@@ -612,8 +612,10 @@ fn picked_segments_are_reviewed_on_their_own_without_losing_drafts_or_place() {
     assert_eq!(selection(&app), (2, 2));
 
     // On its own the selection is in transcript order, whatever is filtered.
+    assert!(app.shown("rematch-start"));
     app.click("review-selection");
     assert_eq!(app.queue(), [0, 3]);
+    assert!(!app.shown("rematch-start"));
     assert_eq!(selection(&app), (2, 0));
     assert!(!app.shown("review-filter-open"));
     app.click(selector("review-play", 3));
@@ -637,6 +639,7 @@ fn picked_segments_are_reviewed_on_their_own_without_losing_drafts_or_place() {
     assert_eq!(app.queue(), [3]);
     app.click("review-back-to-queue");
     assert_eq!(app.queue(), [5]);
+    assert!(app.shown("rematch-start"));
     search(&app, "");
     assert_eq!(app.queue(), [1, 3, 5]);
 

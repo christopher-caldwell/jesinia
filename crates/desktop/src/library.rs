@@ -1610,7 +1610,7 @@ impl Workbench {
         } else {
             segments
         };
-        let (review_action, review_details) = if reviewing {
+        let (review_action, review_details) = if reviewing && !self.speaker_review.selected_only {
             let (action, details) = self.rematch_panel(detail, cx);
             (Some(action), details)
         } else {
