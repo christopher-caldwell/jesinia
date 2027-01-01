@@ -59,10 +59,25 @@ pub(super) fn joined_interval(
         }
         positions.push(position);
     }
+    joined_interval_for_positions(detail, &positions, profile_id, examples)
+}
+
+/// The same interval for turns already at these Current transcript positions,
+/// without requiring saved decisions. Preflight uses this before naming.
+pub(super) fn joined_interval_for_positions(
+    detail: &RecordingDetail,
+    positions: &[usize],
+    profile_id: &str,
+    examples: &[VoiceExample],
+) -> Result<(i64, i64), TeachingSkip> {
     if positions.windows(2).any(|pair| pair[0] + 1 != pair[1]) {
         return Err(TeachingSkip::NotContiguous);
     }
-    let turns: Vec<_> = positions.iter().map(|i| &detail.segments[*i]).collect();
+    let turns: Option<Vec<_>> = positions
+        .iter()
+        .map(|index| detail.segments.get(*index))
+        .collect();
+    let turns = turns.ok_or(TeachingSkip::NotCurrent)?;
     let first = turns.first().ok_or(TeachingSkip::NotCurrent)?;
     let track = detail
         .tracks
@@ -190,7 +205,7 @@ pub(super) fn joined_interval(
     }) {
         return Err(TeachingSkip::VerifiedForSomeoneElse);
     }
-    if members.len() < 2 || end_ms - start_ms < 3_000 {
+    if turns.len() < 2 || end_ms - start_ms < 3_000 {
         return Err(TeachingSkip::TooShort);
     }
     Ok((start_ms, end_ms))
