@@ -143,6 +143,7 @@ pub(super) struct SpeakerReview {
     selections: HashMap<String, HashSet<String>>,
     /// The queue shows only the selection.
     pub(super) selected_only: bool,
+    more_filters_open: bool,
     /// Where the queue was when the selection was opened on its own.
     queue_place: Option<ReviewAnchor>,
     /// Selected segments that the rows don't currently include.
@@ -172,6 +173,7 @@ impl SpeakerReview {
             entry: None,
             selections: Default::default(),
             selected_only: false,
+            more_filters_open: false,
             queue_place: None,
             selected_hidden: 0,
             selected_dropped: 0,
@@ -586,30 +588,70 @@ impl Workbench {
                     .any(|segment| segment.track_id.as_ref() == Some(&track.id))
             })
             .collect();
-        let source_filters: Vec<_> =
-            if sources.len() > 1 {
-                std::iter::once((None, "All sources".to_owned()))
-                    .chain(
-                        sources.iter().map(|track| {
-                            (Some(track.id.clone()), detail.source_name(Some(&track.id)))
-                        }),
-                    )
-                    .enumerate()
-                    .map(|(n, (source, label))| {
-                        let filter = review.filter;
-                        let selected = review.source == source;
-                        div()
-                            .debug_selector(move || format!("review-source-{n}"))
-                            .child(choice(("review-source", n), label, selected).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.set_review_filter(filter, source.clone(), cx)
-                                }),
-                            ))
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+        let (primary_filters, secondary_filters): (Vec<_>, Vec<_>) = filters
+            .into_iter()
+            .enumerate()
+            .partition(|(index, _)| *index < 3);
+        let primary_filters = primary_filters
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect::<Vec<_>>();
+        let secondary_filters = secondary_filters
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect::<Vec<_>>();
+        let source_choice = if sources.len() > 1 {
+            let options = std::iter::once(None)
+                .chain(sources.iter().map(|track| Some(track.id.clone())))
+                .collect::<Vec<_>>();
+            let next = options
+                .iter()
+                .position(|source| *source == review.source)
+                .unwrap_or(0)
+                .wrapping_add(1)
+                % options.len();
+            let next_source = options[next].clone();
+            let label = review.source.as_ref().map_or_else(
+                || "All".to_owned(),
+                |id| {
+                    let index = sources
+                        .iter()
+                        .position(|track| &track.id == id)
+                        .unwrap_or(0)
+                        + 1;
+                    format!("Source {index}")
+                },
+            );
+            let full_label = review
+                .source
+                .as_deref()
+                .map(|id| detail.source_name(Some(id)))
+                .unwrap_or_else(|| "All sources".to_owned());
+            Some(
+                div()
+                    .debug_selector(|| "review-source-picker".into())
+                    .border_l_1()
+                    .border_color(rgb(BORDER))
+                    .pl_1()
+                    .child(
+                        choice(
+                            "review-source-picker-control",
+                            label,
+                            review.source.is_some(),
+                        )
+                        .accessibility_label(format!("Source: {full_label}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_review_filter(
+                                this.speaker_review.filter,
+                                next_source.clone(),
+                                cx,
+                            )
+                        })),
+                    ),
+            )
+        } else {
+            None
+        };
         let selected_only = review.selected_only;
         let count = self.selected_segments().map_or(0, HashSet::len);
         let selection = (count > 0 || review.selected_dropped > 0 || selected_only).then(|| {
@@ -715,18 +757,66 @@ impl Workbench {
             };
             // A short window has no room for a line per group of controls.
             view = if short {
-                view.child(controls().children(filters).children(source_filters))
-                    .children(details)
+                view.child(
+                    controls()
+                        .debug_selector(|| "review-toolbar-filters".into())
+                        .children(primary_filters)
+                        .when_some(source_choice, |row, picker| row.child(picker))
+                        .child(
+                            div().debug_selector(|| "review-more-filters".into()).child(
+                                choice(
+                                    "review-more-filters",
+                                    if review.more_filters_open {
+                                        "Less"
+                                    } else {
+                                        "More"
+                                    },
+                                    review.more_filters_open,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.speaker_review.more_filters_open =
+                                            !this.speaker_review.more_filters_open;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                        )
+                        .when(review.more_filters_open, |row| {
+                            row.children(secondary_filters)
+                        }),
+                )
+                .children(details)
             } else {
                 view.child(
                     controls()
                         .debug_selector(|| "review-toolbar-filters".into())
                         .py_1()
-                        .child(caption("Review filters"))
-                        .children(filters)
-                        .child(div().w(px(1.)).h(px(20.)).bg(rgb(BORDER)))
-                        .child(caption("Source"))
-                        .children(source_filters),
+                        .children(primary_filters)
+                        .when_some(source_choice, |row, picker| row.child(picker))
+                        .child(
+                            div().debug_selector(|| "review-more-filters".into()).child(
+                                choice(
+                                    "review-more-filters",
+                                    if review.more_filters_open {
+                                        "Less"
+                                    } else {
+                                        "More"
+                                    },
+                                    review.more_filters_open,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.speaker_review.more_filters_open =
+                                            !this.speaker_review.more_filters_open;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                        )
+                        .when(review.more_filters_open, |row| {
+                            row.children(secondary_filters)
+                        }),
                 )
                 .children(details)
             };

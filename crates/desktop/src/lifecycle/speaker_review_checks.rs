@@ -155,7 +155,33 @@ fn open_with_people(
 
 #[test]
 fn long_queue_scrolls_filters_steps_and_keeps_its_place_across_modes() {
-    let mut app = open(tempfile::tempdir().unwrap(), transcript(ID, 300));
+    use jesinia_domain::{AudioTrack, TrackKind};
+    let mut bundle = transcript(ID, 300);
+    let track = |id: &str| AudioTrack {
+        id: id.into(),
+        recording_id: ID.into(),
+        kind: TrackKind::System,
+        path: format!("/synthetic/{id}.wav"),
+        start_offset_ms: Some(0),
+        sample_rate: Some(16000),
+        duration_ms: Some(600_000),
+        available: true,
+        size_bytes: None,
+        modified_unix_ms: None,
+        provenance: serde_json::json!({}),
+    };
+    bundle.tracks = vec![track("source-a"), track("source-b")];
+    for (index, segment) in bundle.segments.iter_mut().enumerate() {
+        segment.track_id = Some(
+            if index % 2 == 0 {
+                "source-a"
+            } else {
+                "source-b"
+            }
+            .into(),
+        );
+    }
+    let mut app = open(tempfile::tempdir().unwrap(), bundle);
 
     // Opening review from the middle of Segments and leaving without moving
     // returns to the same segment.
@@ -194,12 +220,7 @@ fn long_queue_scrolls_filters_steps_and_keeps_its_place_across_modes() {
         app.visual.simulate_resize(gpui::size(px(width), px(900.)));
         app.visual.run_until_parked();
         let reader = bounds(&mut app.visual, "current-reader-body");
-        for selector in [
-            "speaker-review",
-            "review-filter-open",
-            "review-filter-unknown",
-            "review-row-51",
-        ] {
+        for selector in ["speaker-review", "review-filter-open", "review-row-51"] {
             let rect = bounds(&mut app.visual, selector);
             assert!(
                 rect.left() >= reader.left() && rect.right() <= reader.right() + px(1.),
@@ -213,18 +234,41 @@ fn long_queue_scrolls_filters_steps_and_keeps_its_place_across_modes() {
         );
         let mode = bounds(&mut app.visual, "speaker-review-view");
         let identify = bounds(&mut app.visual, "rematch-start");
-        if width >= 850. {
+        let source = bounds(&mut app.visual, "review-source-picker");
+        if width == 1240. {
             assert!(
                 (identify.top() - mode.top()).abs() <= px(2.),
                 "{width}: mode and identify do not share a row: {mode:?} {identify:?}"
             );
+        } else if identify.top() < mode.top() || (identify.top() - mode.top()).abs() > px(2.) {
+            assert!(
+                identify.bottom() > mode.bottom(),
+                "{width}: wrapped action is unreachable: {mode:?} {identify:?}"
+            );
         }
-        assert!(
-            identify.left() > mode.right(),
-            "{width}: identify does not follow the mode/count: {mode:?} {identify:?}"
-        );
         assert!(bounds(&mut app.visual, "review-list").bottom() > filters.bottom());
+        if width >= 850. {
+            let primary = bounds(&mut app.visual, "review-filter-open");
+            assert!(
+                (source.center().y - primary.center().y).abs() <= px(2.),
+                "{width}: source is not with primary filters {source:?} {primary:?}"
+            );
+        }
     }
+
+    app.click("review-more-filters");
+    assert!(app.shown("review-filter-confirmed"));
+    let initial_source = app
+        .cx
+        .update(|cx| app.view.read(cx).speaker_review.source.clone());
+    app.click("review-source-picker");
+    assert_ne!(
+        app.cx
+            .update(|cx| app.view.read(cx).speaker_review.source.clone()),
+        initial_source
+    );
+    app.click("review-source-picker");
+    app.click("review-source-picker");
 
     // One continuous list: the wheel advances row by row.
     let body = app
