@@ -505,6 +505,7 @@ impl Workbench {
             self.stop_hidden_row_playback(cx);
             cx.notify();
         }
+        self.reconcile_requested_rematches(cx);
     }
 
     /// Said on a picked row before anything is named.

@@ -258,6 +258,7 @@ impl Workbench {
             // A refused suggestion is read again.
             self.rematch_candidates_stale();
         }
+        self.reconcile_requested_rematches(cx);
     }
 
     /// Counts and examples follow any change to who is on a turn.
