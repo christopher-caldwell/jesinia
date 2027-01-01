@@ -200,7 +200,7 @@ impl Workbench {
             async move {
                 service
                     .save_dictation_app(DictationAppInput {
-                        id,
+                        id: Some(id),
                         bundle_id,
                         application_name,
                         instructions,

@@ -1,9 +1,6 @@
 //! Native macOS application selection and bundle metadata for writing assistance.
 use gpui::PathPromptOptions;
-use std::{
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{path::Path, process::Command};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SelectedApp {

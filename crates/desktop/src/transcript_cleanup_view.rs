@@ -541,7 +541,7 @@ impl Workbench {
         &self,
         detail: &reader::Document,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let state = &self.transcript_cleanup;
         let recording_id = detail.recording.id.clone();
         let selected_route = self.assistance.rewrite_route();
@@ -858,7 +858,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn cleanup_consent_tracks_the_selected_provider_without_silent_rebind() {
         let selected = route(MeetingProvider::Claude, "sonnet");
         let other = route(MeetingProvider::Codex, "gpt");
@@ -885,7 +885,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn comparison_shows_original_manual_current_and_cleaned_without_moving_speaker_or_timing() {
         let detail = detail();
         let version = CleanupVersion {

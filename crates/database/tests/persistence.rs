@@ -4452,10 +4452,12 @@ mod example_sources;
 async fn configured_dictation_app_persists_bound_route_and_detects_changed_destination() {
     use jesinia_application::{
         CapabilityError,
-        meeting_assistance::{MeetingAssistancePreferences, MeetingAssistanceWrites},
+        meeting_assistance::MeetingAssistanceWrites,
         settings::{DictationAppInput, SettingsService, TextTransformation, TransformTextInput},
     };
-    use jesinia_domain::meeting_assistance::{MeetingProvider, MeetingRoute};
+    use jesinia_domain::meeting_assistance::{
+        MeetingAssistancePreferences, MeetingProvider, MeetingRoute,
+    };
     use std::sync::{Arc, Mutex};
 
     #[derive(Default)]

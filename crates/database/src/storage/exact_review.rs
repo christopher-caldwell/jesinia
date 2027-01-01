@@ -237,13 +237,16 @@ pub(super) async fn read_exact(
         NotesRevision,
         id
     );
-    scan!(
-        evidence,
-        connection,
-        "src/storage/exact_review_cleanup_version.sql",
-        CleanupVersion,
-        id
-    );
+    // Preserve the v1 review stamp for recordings with no cleanup versions.
+    if snapshot.derived.cleanup_versions > 0 {
+        scan!(
+            evidence,
+            connection,
+            "src/storage/exact_review_cleanup_version.sql",
+            CleanupVersion,
+            id
+        );
+    }
     scan!(
         evidence,
         connection,

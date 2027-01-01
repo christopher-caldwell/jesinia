@@ -564,8 +564,11 @@ async fn inventory_queries_use_scoped_parent_and_child_indexes() {
                 "resolutions_suggestion",
                 "meeting_notes_revisions_recording",
                 "dictations_recording_id",
-                "transcript_cleanup_versions_recording",
             ],
+        ),
+        (
+            include_str!("../src/storage/cleanup_count.sql"),
+            &["transcript_cleanup_versions_recording"],
         ),
         (
             include_str!("../src/storage/content_inventory_journals.sql"),

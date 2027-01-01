@@ -12,9 +12,6 @@ SELECT EXISTS (
            SELECT 1 FROM meeting_notes_revisions WHERE recording_id = ?1
        ) AS "saved_notes!: bool",
        EXISTS (
-           SELECT 1 FROM transcript_cleanup_versions WHERE recording_id = ?1
-       ) AS "saved_cleanup!: bool",
-       EXISTS (
            SELECT 1 FROM dictations WHERE recording_id = ?1
        ) AS "dictation_receipt!: bool",
        EXISTS (
