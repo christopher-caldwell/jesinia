@@ -931,6 +931,10 @@ impl SpeakerDecisionQueueQueries for RenewalStore {
     async fn speaker_decision_next_claim_expiry(&self) -> Result<Option<String>, PersistenceError> {
         self.store.speaker_decision_next_claim_expiry().await
     }
+
+    async fn speaker_decision_queue_has_pending(&self) -> Result<bool, PersistenceError> {
+        self.store.speaker_decision_queue_has_pending().await
+    }
 }
 
 #[async_trait::async_trait]

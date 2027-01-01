@@ -210,6 +210,16 @@ fn changed() -> RematchError {
     RematchError::Conflict("The recording or voice evidence changed. Compare again".into())
 }
 
+fn embedding_failure_message(error: &CapabilityError) -> String {
+    let message = error.to_string();
+    let lower = message.to_lowercase();
+    if lower.contains("model") && (lower.contains("busy") || lower.contains("lease")) {
+        "Another task is using the model. Try again when it finishes.".into()
+    } else {
+        message
+    }
+}
+
 impl RematchService {
     pub fn new(dependencies: RematchDependencies) -> Self {
         let RematchDependencies {
@@ -329,7 +339,7 @@ impl RematchService {
                 let output = match embedded {
                     Ok(output) => output,
                     Err(error) => {
-                        failure = Some(error.to_string());
+                        failure = Some(embedding_failure_message(&error));
                         continue;
                     }
                 };

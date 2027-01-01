@@ -1,6 +1,7 @@
 //! Re-identify speakers: one pass over the open recording's existing transcript,
 //! saved as a snapshot. It transcribes and assigns nothing.
 use super::*;
+use crate::speaker_queue::QueueClaimPause;
 use jesinia_domain::recognition::ReviewUnresolved;
 use std::{
     collections::{HashMap, HashSet},
@@ -13,6 +14,12 @@ pub(super) struct RunningRematch {
     cancel: Arc<AtomicBool>,
     /// Taken once, by whichever comes first: Cancel or the save.
     claimed: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RematchTask {
+    Finished,
+    Deferred,
 }
 
 #[derive(Default)]
@@ -69,6 +76,19 @@ pub(super) fn summary_lines(counts: &RematchPassCounts) -> [String; 2] {
     ]
 }
 
+/// Keep raw model-lease diagnostics out of the inline comparison note while
+/// preserving other specific errors and the recovery wording.
+fn rematch_note(error: String) -> String {
+    let lower = error.to_lowercase();
+    let friendly = if lower.contains("model") && (lower.contains("busy") || lower.contains("lease"))
+    {
+        "Another task is using the model. Try again when it finishes.".to_owned()
+    } else {
+        error.trim_end_matches('.').to_owned()
+    };
+    format!("{friendly}. Nothing was saved.")
+}
+
 /// What to do when a pass suggested nobody because something it needs is
 /// missing. Each entry is a selector and its sentence.
 fn next_steps(pass: &SavedRematchPass) -> Vec<(&'static str, &'static str)> {
@@ -116,9 +136,10 @@ impl Workbench {
     }
 
     /// Runs beside the app's other work, so reading, playback and editing go on.
-    /// A change to what the pass read makes its save refuse. When speaker
-    /// choices are still pending, the click becomes one recording-scoped
-    /// request that runs after the durable queue for that recording settles.
+    /// A change to what the pass read makes its save refuse. When the shared
+    /// speaker queue still has work on any recording, the click becomes one
+    /// recording-scoped request that runs after the queue is idle across the
+    /// library, with queue claims held for the comparison pass.
     pub(super) fn start_rematch(&mut self, cx: &mut Context<Self>) {
         if self.rematch.running.is_some()
             || self.update_installing
@@ -137,11 +158,16 @@ impl Workbench {
             self.request_rematch_after_choices(recording, cx);
             return;
         }
-        self.start_rematch_for(recording, cx);
+        self.start_rematch_for(recording, None, cx);
         cx.notify();
     }
 
-    fn start_rematch_for(&mut self, recording: String, cx: &mut Context<Self>) -> bool {
+    fn start_rematch_for(
+        &mut self,
+        recording: String,
+        pause: Option<QueueClaimPause>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.rematch.running.is_some()
             || self.update_installing
             || self.rematch_blocker().is_some()
@@ -167,11 +193,21 @@ impl Workbench {
         }
         let rematch = self.rematch_service.clone();
         let history = self.rematch_history_service.clone();
+        let controller = self.speaker_queue.clone();
         #[cfg(test)]
         let hold = self.rematch.hold.clone();
         #[cfg(test)]
         let held = self.rematch.held.clone();
         let handle = self.runtime.spawn(async move {
+            let _pause = match pause {
+                Some(pause) => pause,
+                None => match controller.pause_claims_for_rematch_if_idle().await {
+                    Ok(Some(pause)) => pause,
+                    Ok(None) => return Ok(RematchTask::Deferred),
+                    Ok(Err(error)) => return Err(error.to_string()),
+                    Err(error) => return Err(error.to_string()),
+                },
+            };
             let input = RematchInput {
                 recording_id: recording,
                 cancel,
@@ -183,12 +219,12 @@ impl Workbench {
                 let _released = hold.acquire().await;
             }
             if claimed.swap(true, Ordering::SeqCst) {
-                return Ok(());
+                return Ok(RematchTask::Finished);
             }
             history
                 .save(&report)
                 .await
-                .map(|_| ())
+                .map(|_| RematchTask::Finished)
                 .map_err(|e| e.to_string())
         });
         cx.spawn(async move |this, cx| {
@@ -242,38 +278,27 @@ impl Workbench {
         }
     }
 
-    /// Any queue runner event is only a wake-up: the durable rows decide
-    /// whether the recording has actually settled.
+    /// Any queue runner event is a wake-up because a comparison waits for the
+    /// shared voice queue to be idle across every recording, not just its own.
     pub(super) fn receive_speaker_queue_runner_event(
         &mut self,
         event: SpeakerDecisionQueueRunnerEvent,
         cx: &mut Context<Self>,
     ) {
-        if self.rematch.requested.is_empty() {
+        if self.rematch.requested.is_empty()
+            || matches!(event, SpeakerDecisionQueueRunnerEvent::Renewed { .. })
+        {
             return;
         }
-        let recording = match &event {
-            SpeakerDecisionQueueRunnerEvent::Claimed { recording_id, .. }
-            | SpeakerDecisionQueueRunnerEvent::Settled { recording_id, .. }
-            | SpeakerDecisionQueueRunnerEvent::ExecutionError { recording_id, .. } => {
-                Some(recording_id.as_str())
-            }
-            SpeakerDecisionQueueRunnerEvent::Renewed { .. } => return,
-            SpeakerDecisionQueueRunnerEvent::Recovered { .. }
-            | SpeakerDecisionQueueRunnerEvent::Idle
-            | SpeakerDecisionQueueRunnerEvent::Error { .. }
-            | SpeakerDecisionQueueRunnerEvent::Stopped => None,
-        };
-        if recording.is_none_or(|recording| self.rematch.requested.contains(recording)) {
-            self.rematch.request_wake = self.rematch.request_wake.wrapping_add(1);
-            self.reconcile_requested_rematches(cx);
-            cx.notify();
-        }
+        self.rematch.request_wake = self.rematch.request_wake.wrapping_add(1);
+        self.reconcile_requested_rematches(cx);
+        cx.notify();
     }
 
     /// Check durable queue truth outside the render thread, once per change.
     /// In-flight enqueue acknowledgements and stale reply generations are
     /// guarded so a comparison cannot race a writer or retarget another meeting.
+    /// The returned pause keeps the shared queue from claiming during the pass.
     pub(super) fn reconcile_requested_rematches(&mut self, cx: &mut Context<Self>) {
         if self.rematch.requested.is_empty()
             || self.rematch.running.is_some()
@@ -282,23 +307,8 @@ impl Workbench {
             || self.quit.in_progress()
             || self.queue_shutdown_started
             || self.rematch_blocker().is_some()
+            || !self.speaker_queue_enqueues.is_empty()
         {
-            return;
-        }
-        let recordings: Vec<String> = self
-            .rematch
-            .requested
-            .iter()
-            .filter(|recording| {
-                self.speaker_queue_enqueues
-                    .get(*recording)
-                    .copied()
-                    .unwrap_or(0)
-                    == 0
-            })
-            .cloned()
-            .collect();
-        if recordings.is_empty() {
             return;
         }
         let wake = self.rematch.request_wake;
@@ -307,62 +317,71 @@ impl Workbench {
         }
         self.rematch.request_checking = Some(wake);
         let controller = self.speaker_queue.clone();
-        let handle = self.runtime.spawn(async move {
-            let mut settled = Vec::new();
-            for recording in recordings {
-                if controller.recording_queue_settled(&recording).await? {
-                    settled.push(recording);
-                }
-            }
-            Ok::<_, crate::speaker_queue::DecisionQueueError>(settled)
-        });
+        let handle = self
+            .runtime
+            .spawn(async move { controller.pause_claims_for_rematch_if_idle().await });
         cx.spawn(async move |this, cx| {
             let result = handle.await;
             let _ = this.update(cx, |this, cx| {
                 if this.rematch.request_checking == Some(wake) {
                     this.rematch.request_checking = None;
                 }
-                if wake != this.rematch.request_wake {
-                    this.reconcile_requested_rematches(cx);
-                    cx.notify();
-                    return;
-                }
+                let stale = wake != this.rematch.request_wake;
                 match result {
-                    Ok(Ok(settled)) => {
-                        this.rematch.request_checked = wake;
-                        let Some(recording) = settled
-                            .into_iter()
-                            .find(|recording| this.rematch.requested.contains(recording))
-                        else {
-                            cx.notify();
-                            return;
-                        };
-                        if this.start_rematch_for(recording.clone(), cx) {
-                            this.rematch.requested.remove(&recording);
+                    Ok(Ok(Some(pause))) => {
+                        if stale {
+                            drop(pause);
+                            this.reconcile_requested_rematches(cx);
                         } else {
-                            // Something else took the pass or a blocker began.
-                            // Recheck when it clears instead of losing the click.
-                            this.rematch.request_wake =
-                                this.rematch.request_wake.wrapping_add(1);
+                            this.rematch.request_checked = wake;
+                            let Some(recording) = this.rematch.requested.iter().next().cloned()
+                            else {
+                                drop(pause);
+                                cx.notify();
+                                return;
+                            };
+                            if this.start_rematch_for(recording.clone(), Some(pause), cx) {
+                                this.rematch.requested.remove(&recording);
+                            } else {
+                                // Something else took the pass or a blocker began.
+                                // Recheck when it clears instead of losing the click.
+                                this.rematch.request_wake =
+                                    this.rematch.request_wake.wrapping_add(1);
+                            }
+                        }
+                    }
+                    Ok(Ok(None)) => {
+                        if stale {
+                            this.reconcile_requested_rematches(cx);
+                        } else {
+                            this.rematch.request_checked = wake;
                         }
                     }
                     Ok(Err(error)) => {
-                        this.rematch.requested.clear();
-                        this.report_failure(
-                            format!(
-                                "Couldn’t check pending speaker choices before re-identifying. {error}"
-                            ),
-                            "Choose Re-identify again after pending choices finish.",
-                        );
+                        if stale {
+                            this.reconcile_requested_rematches(cx);
+                        } else {
+                            this.rematch.requested.clear();
+                            this.report_failure(
+                                format!(
+                                    "Couldn’t check pending speaker choices before re-identifying. {error}"
+                                ),
+                                "Choose Re-identify again after pending choices finish.",
+                            );
+                        }
                     }
                     Err(error) => {
-                        this.rematch.requested.clear();
-                        this.report_failure(
-                            format!(
-                                "Checking pending speaker choices before re-identifying stopped. {error}"
-                            ),
-                            "Choose Re-identify again after pending choices finish.",
-                        );
+                        if stale {
+                            this.reconcile_requested_rematches(cx);
+                        } else {
+                            this.rematch.requested.clear();
+                            this.report_failure(
+                                format!(
+                                    "Checking pending speaker choices before re-identifying stopped. {error}"
+                                ),
+                                "Choose Re-identify again after pending choices finish.",
+                            );
+                        }
                     }
                 }
                 cx.notify();
@@ -371,16 +390,34 @@ impl Workbench {
         .detach();
     }
 
-    fn finish_rematch(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
+    fn finish_rematch(&mut self, result: Result<RematchTask, String>, cx: &mut Context<Self>) {
         let Some(finished) = self.rematch.running.take() else {
             return;
+        };
+        if matches!(&result, Ok(RematchTask::Deferred)) {
+            if finished.cancel.load(Ordering::SeqCst) {
+                self.rematch.note = Some((
+                    finished.recording.clone(),
+                    "Stopped. Nothing was saved.".to_owned(),
+                ));
+            } else if !self.quit.in_progress()
+                && !self.queue_shutdown_started
+                && self.rematch.requested.insert(finished.recording.clone())
+            {
+                self.rematch.request_wake = self.rematch.request_wake.wrapping_add(1);
+            }
+            self.reconcile_requested_rematches(cx);
+            cx.notify();
+            return;
+        }
+        let error = match result {
+            Ok(RematchTask::Finished) | Ok(RematchTask::Deferred) => None,
+            Err(error) => Some(error),
         };
         let note = if finished.cancel.load(Ordering::SeqCst) {
             Some("Stopped. Nothing was saved.".to_owned())
         } else {
-            result
-                .err()
-                .map(|error| format!("{error}. Nothing was saved."))
+            error.map(rematch_note)
         };
         self.rematch.note = note.map(|note| (finished.recording.clone(), note));
         if self.requested_recording.as_ref() == Some(&finished.recording) {

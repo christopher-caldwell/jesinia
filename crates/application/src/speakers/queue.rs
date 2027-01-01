@@ -767,6 +767,10 @@ pub trait SpeakerDecisionQueueQueries: Send + Sync {
     /// Earliest current claim expiry, for scheduling recovery of work that
     /// expires later rather than polling continuously.
     async fn speaker_decision_next_claim_expiry(&self) -> Result<Option<String>, PersistenceError>;
+
+    /// Whether any recording still has queued or claimed speaker decisions.
+    /// Used to keep shared model work idle across meetings before a comparison.
+    async fn speaker_decision_queue_has_pending(&self) -> Result<bool, PersistenceError>;
 }
 
 #[async_trait]
