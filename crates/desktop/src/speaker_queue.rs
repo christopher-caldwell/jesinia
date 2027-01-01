@@ -507,6 +507,31 @@ impl SpeakerQueueController {
         Ok(item)
     }
 
+    /// Build one durable decision from the exact rematch candidate shown in
+    /// Speaker review. Queue execution rechecks that candidate before writing.
+    pub(super) fn prepare_suggestion(
+        &self,
+        detail: &RecordingDetail,
+        candidate: &RematchCandidate,
+        action: SuggestionQueueAction,
+        replacement_profile_id: Option<String>,
+    ) -> Result<EnqueueSpeakerDecision, DecisionQueueError> {
+        self.ensure_open()?;
+        if candidate.recording_id != detail.recording.id {
+            return Err(ValidationError("suggestion belongs to another recording".into()).into());
+        }
+        let item = EnqueueSpeakerDecision::from_rematch_candidate(
+            new_decision_id(),
+            candidate.recording_id.clone(),
+            candidate,
+            action,
+            replacement_profile_id,
+            detail,
+            timestamp(),
+        )?;
+        Ok(item)
+    }
+
     /// Queue one prepared decision without waiting for inference.
     pub(super) async fn enqueue_prepared(
         &self,

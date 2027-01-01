@@ -103,6 +103,14 @@ struct NoteSpec {
     retry: Option<RetryBinding>,
 }
 
+fn suggestion_action_label(action: SuggestionQueueAction) -> &'static str {
+    match action {
+        SuggestionQueueAction::Accept => "Accepting suggestion for",
+        SuggestionQueueAction::Replace => "Choosing another person for",
+        SuggestionQueueAction::Reject => "Rejecting suggestion for",
+    }
+}
+
 impl View {
     /// Whether the current view still has pending durable choices or has not
     /// finished reading them, so Re-identify should wait for durable truth.
@@ -434,6 +442,7 @@ impl Workbench {
             })
             .unwrap_or_default();
         let mut newly_applied = false;
+        let mut suggestion_terminal = false;
         let mut needs_detail = false;
         let mut missing_corrections = Vec::new();
         for entry in &status.entries {
@@ -443,6 +452,9 @@ impl Workbench {
                     old.status != SpeakerDecisionQueueStatus::Settled
                         || old.outcome != entry.outcome
                 });
+            if newly_terminal && matches!(entry.decision, SpeakerDecisionKind::Suggestion { .. }) {
+                suggestion_terminal = true;
+            }
             match &entry.outcome {
                 Some(SpeakerDecisionOutcome::Applied { correction_ids })
                     if entry.status == SpeakerDecisionQueueStatus::Settled =>
@@ -469,6 +481,10 @@ impl Workbench {
             self.speaker_evidence_changed(cx);
         }
         self.wake_requested_rematch_for(&recording, cx);
+        if suggestion_terminal {
+            self.rematch_candidates_stale();
+            self.follow_rematch_candidates(cx);
+        }
         if !missing_corrections.is_empty() || needs_detail {
             self.request_speaker_detail_refresh(recording, missing_corrections, needs_detail, cx);
         }
@@ -703,12 +719,27 @@ impl Workbench {
         {
             return None;
         }
+        let current_candidate = self.rematch_candidate(&detail.recording.id, segment);
         let is_target = |entry: &&SpeakerDecisionQueueEntry| {
-            entry
-                .evidence
-                .targets
-                .iter()
-                .any(|target| target.segment_id == segment)
+            matches!(
+                &entry.decision,
+                SpeakerDecisionKind::Individual { segment_id, .. } if segment_id == segment
+            ) || matches!(&entry.decision, SpeakerDecisionKind::SelectedGroup { .. })
+                && entry
+                    .evidence
+                    .targets
+                    .iter()
+                    .any(|target| target.segment_id == segment)
+                || matches!(
+                    &entry.decision,
+                    SpeakerDecisionKind::Suggestion { candidate, .. }
+                        if candidate.segment_id == segment
+                            && (matches!(entry.outcome,Some(SpeakerDecisionOutcome::Applied{..})) || current_candidate.is_some_and(|current| {
+                                candidate.pass_id == current.pass_id
+                                    && candidate.proposed_profile_id == current.profile_id
+                                    && candidate.evidence == current.evidence
+                            }))
+                )
         };
         let active = status.entries.iter().rev().find(|entry| {
             is_target(entry)
@@ -720,10 +751,42 @@ impl Workbench {
         active.or_else(|| status.entries.iter().rev().find(is_target))
     }
 
+    pub(super) fn suggestion_decision_pending(&self, recording: &str, segment: &str) -> bool {
+        self.speaker_queue_view
+            .status
+            .as_ref()
+            .is_some_and(|status| {
+                status.recording_id == recording
+                    && status.entries.iter().any(|entry| {
+                        matches!(
+                            entry.status,
+                            SpeakerDecisionQueueStatus::Queued
+                                | SpeakerDecisionQueueStatus::Claimed
+                        ) && matches!(&entry.decision,
+                            SpeakerDecisionKind::Suggestion { candidate, .. }
+                                if candidate.segment_id == segment
+                        )
+                    })
+            })
+    }
+
     fn queue_note_spec(&self, detail: &RecordingDetail, segment: &str) -> Option<NoteSpec> {
         let entry = self.individual_entry(detail, segment)?;
-        let SpeakerDecisionKind::Individual { profile_id, .. } = &entry.decision else {
-            return None;
+        let (profile_id, action, retryable) = match &entry.decision {
+            SpeakerDecisionKind::Individual { profile_id, .. } => (profile_id.clone(), None, true),
+            SpeakerDecisionKind::Suggestion {
+                candidate,
+                action,
+                replacement_profile_id,
+            } => {
+                let profile_id = match action {
+                    SuggestionQueueAction::Accept => Some(candidate.proposed_profile_id.clone()),
+                    SuggestionQueueAction::Replace => replacement_profile_id.clone(),
+                    SuggestionQueueAction::Reject => Some(candidate.proposed_profile_id.clone()),
+                };
+                (profile_id, Some(*action), false)
+            }
+            SpeakerDecisionKind::SelectedGroup { .. } => return None,
         };
         let name = profile_id.as_deref().and_then(|id| {
             self.profiles
@@ -735,7 +798,11 @@ impl Workbench {
             SpeakerDecisionQueueStatus::Queued | SpeakerDecisionQueueStatus::Claimed => {
                 let (action, text) = match profile_id {
                     Some(_) => (
-                        format!("Naming {}", name.unwrap_or("selected person")),
+                        format!(
+                            "{} {}",
+                            action.map_or("Naming", suggestion_action_label),
+                            name.unwrap_or("selected person")
+                        ),
                         if entry.status == SpeakerDecisionQueueStatus::Queued {
                             "queued"
                         } else {
@@ -765,6 +832,9 @@ impl Workbench {
             SpeakerDecisionQueueStatus::Cancelled => None,
             SpeakerDecisionQueueStatus::Settled => match &entry.outcome {
                 Some(SpeakerDecisionOutcome::Applied { correction_ids }) => {
+                    if action == Some(SuggestionQueueAction::Reject) {
+                        return None;
+                    }
                     let name = name?;
                     let [correction_id] = correction_ids.as_slice() else {
                         return None;
@@ -796,7 +866,7 @@ impl Workbench {
                         text: format!("Not saved: {reason}"),
                         color: WARNING,
                         pending: None,
-                        retry: Some(RetryBinding {
+                        retry: retryable.then(|| RetryBinding {
                             decision_id: entry.id.clone(),
                             recording_id: entry.recording_id.clone(),
                             segment_id: segment.to_owned(),

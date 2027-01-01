@@ -42,6 +42,14 @@ impl Opened {
         });
     }
 
+    fn settle_queue(&self) {
+        until(&self.cx, |_| {
+            self.cx
+                .update(|cx| self.view.read(cx).speaker_queue_view.settled())
+        });
+        self.settle();
+    }
+
     fn click(&mut self, selector: &'static str) {
         self.wait_eligibility();
         click(&mut self.visual, selector);
@@ -1695,6 +1703,7 @@ fn a_live_suggestion_is_rejected_and_restored_in_place_without_training() {
         input.update(cx, |input, cx| input.set_value("Unsaved draft", window, cx));
     });
     app.click("review-reject-row-0");
+    app.settle_queue();
     wait_live(&mut app, &[]);
     assert_eq!(app.queue(), [0, 1]);
     assert!(app.shown("review-state-0-Unknown"));
@@ -1805,7 +1814,7 @@ fn reject_never_lands_on_a_suggestion_that_replaced_the_one_shown() {
     app.settle();
     assert!(undecided());
     app.cx
-        .update(|cx| assert!(app.view.read(cx).last_error.is_some()));
+        .update(|cx| assert!(app.view.read(cx).last_error.is_none()));
     until(&app.cx, |_| {
         app.visual.update(|window, cx| window.draw(cx).clear(cx));
         held_pass(&app.cx, &app.view) == Some(replacement.pass_id.clone())
@@ -1853,7 +1862,6 @@ fn one_click_names_the_displayed_turn_and_reports_teaching_on_that_turn_alone() 
                     text
                 }
             })
-            .or_else(|| view.naming.held(ID, &segment))
         })
     };
     app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
@@ -1941,7 +1949,6 @@ fn suggested(app: &mut Opened) {
 }
 
 fn wait_live(app: &mut Opened, expected: &[(&str, bool)]) {
-    app.settle();
     until(&app.cx, |_| {
         app.visual.update(|window, cx| window.draw(cx).clear(cx));
         live(&app.cx, &app.view) == expected
@@ -1982,6 +1989,7 @@ fn confirming_names_and_teaches_and_undo_brings_the_suggestion_back() {
     app.click("review-filter-suggested");
 
     app.click("review-confirm-row-0");
+    app.settle_queue();
     wait_live(&mut app, &[]);
     assert_eq!(
         named_and_taught(&app),
@@ -2027,7 +2035,7 @@ fn confirming_names_and_teaches_and_undo_brings_the_suggestion_back() {
 }
 
 #[test]
-fn choosing_someone_else_names_them_and_a_failed_teaching_can_be_retried() {
+fn choosing_someone_else_reports_queue_failure_and_can_be_chosen_again() {
     let unavailable = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut app = open_voices_with(true, true, unavailable.clone());
     suggested(&mut app);
@@ -2037,19 +2045,20 @@ fn choosing_someone_else_names_them_and_a_failed_teaching_can_be_retried() {
 
     unavailable.store(true, std::sync::atomic::Ordering::SeqCst);
     app.click("review-person-row-0-other");
-    wait_live(&mut app, &[]);
-    assert_eq!(
-        named_and_taught(&app),
-        (vec![Some("other".into()), None], vec![])
-    );
+    app.settle_queue();
+    app.settle();
     assert!(app.shown("naming-note-0"));
-    assert!(app.shown("retry-teaching-row-0"));
+    assert!(app.shown("review-other-row-0"));
+    assert_eq!(named_and_taught(&app), (vec![None, None], vec![]));
 
     unavailable.store(false, std::sync::atomic::Ordering::SeqCst);
-    app.click("retry-teaching-row-0");
-    app.settle();
-    assert_eq!(named_and_taught(&app).1, ["other"]);
-    assert!(!app.shown("retry-teaching-row-0"));
+    app.click("review-other-row-0");
+    app.click("review-person-row-0-other");
+    app.settle_queue();
+    assert_eq!(
+        named_and_taught(&app),
+        (vec![Some("other".into()), None], vec!["other".into()])
+    );
 }
 
 #[test]
@@ -2077,10 +2086,14 @@ fn a_replaced_suggestion_cannot_be_confirmed() {
         history.save(&report).await.unwrap();
     });
     app.click("review-confirm-row-0");
+    app.settle_queue();
     // The refusal reads the current suggestion again.
     wait_live(&mut app, &[("row-0", false)]);
     assert_eq!(named_and_taught(&app), (vec![None, None], vec![]));
-    assert!(app.shown("naming-note-0"));
+    assert!(
+        !app.shown("naming-note-0"),
+        "the replacement must not inherit an old error"
+    );
     assert!(app.shown("review-confirm-row-0"));
 }
 
@@ -2234,43 +2247,39 @@ fn a_batch_names_only_the_picks_and_keeps_what_was_not_saved_for_retry() {
     assert!(!app.shown("batch-summary"));
 }
 
-/// Seeds one direct teaching result for the batch-retry tests without using
-/// the individual queue path those tests do not exercise.
-fn seed_direct_naming(app: &Opened, row: usize, profile: &str) {
-    use jesinia_application::speakers::AssignAndTeachInput;
-    let (library, speakers, runtime) = app.cx.update(|cx| {
-        let view = app.view.read(cx);
-        (
-            view.library.clone(),
-            view.speakers.clone(),
-            view.runtime.clone(),
-        )
-    });
-    let detail = runtime.block_on(library.show(ID)).unwrap();
-    let segment = format!("row-{row}");
-    let turn = detail.reviewed_turn(&segment).expect("the shown turn");
-    let result = runtime
-        .block_on(speakers.assign_and_teach(AssignAndTeachInput {
-            turn,
-            profile_id: profile.into(),
-            confirmed: true,
-        }))
-        .unwrap();
-    let updated = runtime.block_on(library.show(ID)).unwrap();
+/// Queue an unrelated decision through the same path as the editor.
+fn seed_queued_naming(app: &Opened, row: usize, profile: &str) {
     app.cx.update(|cx| {
         app.view.update(cx, |view, cx| {
-            view.receive_naming(ID, &segment, profile.into(), Ok(result));
-            view.receive_detail(crate::reader::Document::new(updated));
-            view.speaker_evidence_changed(cx);
-            cx.notify();
+            let item = view
+                .speaker_queue
+                .prepare_individual(
+                    view.detail.as_ref().unwrap(),
+                    &format!("row-{row}"),
+                    Some(profile),
+                )
+                .unwrap();
+            view.queue_speaker_decision(item, cx);
         })
     });
+    until(&app.cx, |_| {
+        app.cx.update(|cx| {
+            let view = app.view.read(cx);
+            view.detail.as_ref().is_some_and(|detail| {
+                detail.corrections.iter().any(|correction| {
+                    correction.segment_id == format!("row-{row}")
+                        && correction.profile_id.as_deref() == Some(profile)
+                })
+            })
+        })
+    });
+    app.settle_queue();
 }
 
 #[test]
 fn a_joined_short_group_retries_after_queue_failure_and_saves_one_example() {
     use jesinia_application::speakers::SpeakerQueries;
-    let unavailable = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let unavailable = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut app = open_short_voices(unavailable.clone());
     wait_eligibility(&mut app);
     app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
@@ -2299,7 +2308,8 @@ fn a_joined_short_group_retries_after_queue_failure_and_saves_one_example() {
     };
 
     // An unrelated turn keeps its own result outside the selected group.
-    seed_direct_naming(&app, 2, "sam");
+    seed_queued_naming(&app, 2, "sam");
+    unavailable.store(true, std::sync::atomic::Ordering::SeqCst);
     app.click("review-select-row-0");
     app.click("review-select-row-1");
     app.click("review-selection");
@@ -2307,7 +2317,10 @@ fn a_joined_short_group_retries_after_queue_failure_and_saves_one_example() {
     app.click("batch-person-alex");
     app.click(commit(&app));
     app.settle();
-    assert_eq!(named_and_taught(&app), (vec![None, None], vec![]));
+    assert_eq!(
+        named_and_taught(&app),
+        (vec![None, None], vec!["sam".into()])
+    );
     assert_eq!(selected(&app), ["row-0", "row-1"]);
     assert_eq!(
         summary(&app).as_deref(),
@@ -2325,7 +2338,7 @@ fn a_joined_short_group_retries_after_queue_failure_and_saves_one_example() {
         named_and_taught(&app),
         (
             vec![Some("alex".into()), Some("alex".into())],
-            vec!["alex".into()]
+            vec!["alex".into(), "sam".into()]
         )
     );
     assert!(selected(&app).is_empty());
@@ -2373,7 +2386,7 @@ fn a_detail_refresh_recounts_only_current_group_corrections() {
     };
 
     // An unrelated turn on the same recording keeps its own result.
-    seed_direct_naming(&app, 2, "sam");
+    seed_queued_naming(&app, 2, "sam");
 
     // Name the adjacent pair together through the durable group queue.
     app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
@@ -2820,7 +2833,14 @@ fn a_blocked_speaker_choice_explains_and_saves_nothing() {
     app.click("assign-row-0-alex");
     app.settle();
     app.cx.update(|cx| {
-        assert!(app.view.read(cx).naming.held(ID, "row-0").is_none());
+        assert!(
+            app.view
+                .read(cx)
+                .detail
+                .as_ref()
+                .and_then(|detail| app.view.read(cx).queue_note_text(detail, "row-0"))
+                .is_none()
+        );
     });
     let runtime = app.cx.update(|cx| app.view.read(cx).runtime.clone());
     let corrections = runtime.block_on(async {
@@ -2860,7 +2880,14 @@ fn unavailable_voice_model_disables_naming_and_the_whole_batch() {
     app.click("assign-row-2-alex");
     app.settle();
     app.cx.update(|cx| {
-        assert!(app.view.read(cx).naming.held(ID, "row-2").is_none());
+        assert!(
+            app.view
+                .read(cx)
+                .detail
+                .as_ref()
+                .and_then(|detail| app.view.read(cx).queue_note_text(detail, "row-2"))
+                .is_none()
+        );
     });
     app.click("review-identify-row-2");
     app.click("review-select-row-0");
@@ -3051,10 +3078,14 @@ fn delayed_and_failed_evidence_reads_block_safely_and_recover() {
     app.click_now("assign-row-0-alex");
     app.visual.run_until_parked();
     assert!(stored_corrections(&app, ID).is_empty());
-    assert!(
-        app.cx
-            .update(|cx| { app.view.read(cx).naming.held(ID, "row-0").is_none() })
-    );
+    assert!(app.cx.update(|cx| {
+        app.view
+            .read(cx)
+            .detail
+            .as_ref()
+            .and_then(|detail| app.view.read(cx).queue_note_text(detail, "row-0"))
+            .is_none()
+    }));
 
     hold.add_permits(1);
     app.wait_eligibility();
@@ -3285,10 +3316,14 @@ fn suggestion_handler_rechecks_navigation_and_stale_source() {
     });
     app.visual.run_until_parked();
     assert!(stored_corrections(&app, ID).is_empty());
-    assert!(
-        app.cx
-            .update(|cx| app.view.read(cx).naming.held(ID, "row-0").is_none())
-    );
+    assert!(app.cx.update(|cx| {
+        app.view
+            .read(cx)
+            .detail
+            .as_ref()
+            .and_then(|detail| app.view.read(cx).queue_note_text(detail, "row-0"))
+            .is_none()
+    }));
 
     app.cx.update(|cx| {
         app.view.update(cx, |view, cx| {
@@ -3302,10 +3337,14 @@ fn suggestion_handler_rechecks_navigation_and_stale_source() {
     });
     app.visual.run_until_parked();
     assert!(stored_corrections(&app, ID).is_empty());
-    assert!(
-        app.cx
-            .update(|cx| app.view.read(cx).naming.held(ID, "row-0").is_none())
-    );
+    assert!(app.cx.update(|cx| {
+        app.view
+            .read(cx)
+            .detail
+            .as_ref()
+            .and_then(|detail| app.view.read(cx).queue_note_text(detail, "row-0"))
+            .is_none()
+    }));
 }
 
 #[test]

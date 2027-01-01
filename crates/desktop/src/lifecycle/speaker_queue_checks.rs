@@ -1562,6 +1562,109 @@ fn exact_suggestion_enqueue_cancel_and_settlement_use_the_reviewed_candidate() {
 }
 
 #[test]
+fn speaker_review_click_can_cancel_held_suggestion_while_second_choice_queues() {
+    let mut desk = launch_desk(false, false);
+    open_first_ui(&mut desk);
+    let candidates = rematch_candidates(&desk, SECOND);
+    assert!(candidates.len() >= 2, "fixture needs two suggestions");
+    open_second_ui(&mut desk);
+    click(&mut desk, "speaker-review-view");
+    wait_ui(&mut desk, "both candidates available", |desk| {
+        desk.visual
+            .debug_bounds("review-confirm-second-1")
+            .is_some()
+    });
+    click(&mut desk, "review-filter-suggested");
+    wait_ui(&mut desk, "suggested rows", |desk| {
+        desk.visual
+            .debug_bounds("review-confirm-second-0")
+            .is_some()
+    });
+    desk.voices.hold_next();
+    click(&mut desk, "review-confirm-second-0");
+    desk.runtime
+        .block_on(async { tokio::time::timeout(WAIT, desk.voices.entered.notified()).await })
+        .expect("clicked suggestion extraction was not held");
+    wait_ui(&mut desk, "clicked suggestion claimed", |desk| {
+        desk.cx.update(|cx| {
+            desk.view
+                .read(cx)
+                .speaker_queue_view
+                .status
+                .as_ref()
+                .is_some_and(|status| {
+                    status.entries.iter().any(|entry| {
+                        matches!(&entry.decision, SpeakerDecisionKind::Suggestion { candidate, .. }
+                        if candidate.segment_id == candidates[0].segment_id)
+                            && entry.status == SpeakerDecisionQueueStatus::Claimed
+                    })
+                })
+        })
+    });
+    assert!(desk.visual.debug_bounds("queue-cancel-second-0").is_some());
+
+    click(&mut desk, "review-confirm-second-1");
+    wait_ui(&mut desk, "second clicked suggestion queued", |desk| {
+        desk.cx.update(|cx| {
+            desk.view
+                .read(cx)
+                .speaker_queue_view
+                .status
+                .as_ref()
+                .is_some_and(|status| {
+                    status.entries.iter().any(|entry| {
+                        matches!(&entry.decision, SpeakerDecisionKind::Suggestion { candidate, .. }
+                        if candidate.segment_id == candidates[1].segment_id)
+                            && entry.status == SpeakerDecisionQueueStatus::Queued
+                    })
+                })
+        })
+    });
+    click(&mut desk, "queue-cancel-second-0");
+    wait_ui(&mut desk, "only first suggestion cancelled", |desk| {
+        desk.cx.update(|cx| {
+            desk.view
+                .read(cx)
+                .speaker_queue_view
+                .status
+                .as_ref()
+                .is_some_and(|status| {
+                    status.entries.iter().any(|entry| {
+                        matches!(&entry.decision, SpeakerDecisionKind::Suggestion { candidate, .. }
+                        if candidate.segment_id == candidates[0].segment_id)
+                            && entry.status == SpeakerDecisionQueueStatus::Cancelled
+                    }) && status.entries.iter().any(|entry| {
+                        matches!(&entry.decision, SpeakerDecisionKind::Suggestion { candidate, .. }
+                        if candidate.segment_id == candidates[1].segment_id)
+                            && entry.status == SpeakerDecisionQueueStatus::Queued
+                    })
+                })
+        })
+    });
+    desk.voices.release();
+    wait_ui(&mut desk, "second suggestion settles", |desk| {
+        desk.cx
+            .update(|cx| desk.view.read(cx).speaker_queue_view.settled())
+    });
+    let detail = desk
+        .runtime
+        .block_on(desk.store.detail(SECOND))
+        .unwrap()
+        .unwrap();
+    assert!(detail.corrections.iter().any(|correction| {
+        correction.segment_id == candidates[1].segment_id
+            && correction.profile_id.as_deref() == Some(PERSON)
+    }));
+    assert!(
+        !detail
+            .corrections
+            .iter()
+            .any(|correction| { correction.segment_id == candidates[0].segment_id })
+    );
+    desk.runtime.block_on(controller(&desk).shutdown()).unwrap();
+}
+
+#[test]
 fn recording_status_refresh_guards_stale_generations_and_evicts_old_meetings() {
     let desk = launch_desk(false, false);
     let controller = controller(&desk);

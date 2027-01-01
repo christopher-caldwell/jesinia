@@ -1472,7 +1472,7 @@ impl Workbench {
             .children(rematch)
             .children(suggestion_row)
             .child(actions)
-            .children(self.naming_note(detail, &segment.id, index, cx))
+            .children(self.queue_decision_note(detail, &segment.id, index, cx))
             .children(self.edit_blocked_note(&segment.id, index, cx))
             .when(editing, |row| {
                 row.child(self.segment_editor(

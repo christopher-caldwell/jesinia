@@ -750,7 +750,6 @@ impl Workbench {
                 }
             }
         };
-        self.naming.forget(&recording, &id);
         self.queue_speaker_decision(item, cx);
         cx.notify();
     }
@@ -761,7 +760,6 @@ impl Workbench {
         };
         let drafting = self.editing_segment.as_deref() == Some(id.as_str())
             && *self.edit_text.read(cx).value() != *self.edit_baseline;
-        self.naming.forget(&recording, &id);
         let navigation = self.navigation_generation;
         let service = self.speakers.clone();
         let library = self.library.clone();
@@ -2453,7 +2451,7 @@ impl Workbench {
                         .debug_selector(|| "naming-disclosure".into()),
                 );
             if let Some(index) = index {
-                editor = editor.children(self.naming_note(detail, &id, index, cx));
+                editor = editor.children(self.queue_decision_note(detail, &id, index, cx));
             }
         } else {
             editor = editor

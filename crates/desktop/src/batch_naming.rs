@@ -358,9 +358,6 @@ impl Workbench {
             }
         };
         self.batch_naming.armed = None;
-        for segment in &segments {
-            self.naming.forget(&recording, segment);
-        }
         let item_id = item.id.clone();
         let pending = PendingGroup {
             recording,

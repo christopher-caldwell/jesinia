@@ -564,36 +564,57 @@ impl Workbench {
 
     /// Rejects exactly the suggestion that was on screen. The service refuses
     /// it if it has since been replaced.
+    fn suggestion_queue_blocker(&self) -> Option<Blocker> {
+        if self.queue_shutdown_started
+            || self.quit.in_progress()
+            || self.update_installing
+            || self.recording_audio.deletion_in_progress()
+        {
+            return Some(Blocker::WorkInProgress);
+        }
+        if self.capture_stop.is_some() {
+            return Some(Blocker::RecordingMeeting);
+        }
+        self.busy_blocker()
+            .filter(|b| !matches!(b, Blocker::PlayingAudio))
+    }
+
     pub(super) fn reject_rematch(&mut self, candidate: RematchCandidate, cx: &mut Context<Self>) {
+        if self.suggestion_queue_blocker().is_some()
+            || self.suggestion_decision_pending(&candidate.recording_id, &candidate.segment_id)
+        {
+            return;
+        }
         let recording = candidate.recording_id.clone();
-        if self.requested_recording.as_ref() != Some(&recording) {
+        if self.requested_recording.as_ref() != Some(&recording)
+            || self.rematch_candidate(&recording, &candidate.segment_id) != Some(&candidate)
+        {
+            self.rematch.live_basis = None;
+            self.follow_rematch_candidates(cx);
             return;
         }
         let segment = candidate.segment_id.clone();
-        self.naming.forget(&recording, &segment);
-        let service = self.rematch_review_service.clone();
-        let library = self.library.clone();
-        let navigation = self.navigation_generation;
-        self.task(
-            "Rejecting suggestion",
-            async move {
-                let saved = match service.reject(RejectRematchInput { candidate }).await {
-                    Ok(_) => library
-                        .show(&recording)
-                        .await
-                        .map(reader::Document::new)
-                        .map_err(|e| e.to_string()),
-                    Err(error) => Err(error.to_string()),
-                };
-                Ok(Update::RematchDecided(navigation, segment, saved))
-            },
-            cx,
-        );
+        let Some(detail) = self.detail.as_ref() else {
+            return;
+        };
+        match self.speaker_queue.prepare_suggestion(
+            detail,
+            &candidate,
+            SuggestionQueueAction::Reject,
+            None,
+        ) {
+            Ok(item) => {
+                self.speaker_review.kept = Some(segment);
+                self.queue_speaker_decision(item, cx);
+            }
+            Err(error) => self.report_failure(
+                format!("Couldn’t queue this rejection. {error}"),
+                "Check the suggestion and try again.",
+            ),
+        }
     }
 
     fn undo_rematch_rejection(&mut self, rejection: RematchRejection, cx: &mut Context<Self>) {
-        self.naming
-            .forget(&rejection.recording_id, &rejection.segment_id);
         let service = self.rematch_review_service.clone();
         let library = self.library.clone();
         let navigation = self.navigation_generation;
@@ -627,51 +648,56 @@ impl Workbench {
         profile_id: String,
         cx: &mut Context<Self>,
     ) {
+        if self.suggestion_queue_blocker().is_some()
+            || self.suggestion_decision_pending(&candidate.recording_id, &candidate.segment_id)
+        {
+            return;
+        }
         let recording = candidate.recording_id.clone();
-        if self.busy_blocker().is_some()
-            || self.requested_recording.as_ref() != Some(&recording)
-            || self
-                .suggestion_eligibility_blocker(&profile_id, &candidate.segment_id)
-                .is_some()
+        if self.requested_recording.as_ref() != Some(&recording) {
+            cx.notify();
+            return;
+        }
+        if self.rematch_candidate(&recording, &candidate.segment_id) != Some(&candidate) {
+            self.rematch.live_basis = None;
+            self.follow_rematch_candidates(cx);
+            return;
+        }
+        if self
+            .suggestion_eligibility_blocker(&profile_id, &candidate.segment_id)
+            .is_some()
         {
             cx.notify();
             return;
         }
         let segment = candidate.segment_id.clone();
-        self.naming.forget(&recording, &segment);
+        let action = if profile_id == candidate.profile_id {
+            SuggestionQueueAction::Accept
+        } else {
+            SuggestionQueueAction::Replace
+        };
+        let Some(detail) = self.detail.as_ref() else {
+            return;
+        };
+        let item = match self.speaker_queue.prepare_suggestion(
+            detail,
+            &candidate,
+            action,
+            (action == SuggestionQueueAction::Replace).then(|| profile_id.clone()),
+        ) {
+            Ok(item) => item,
+            Err(error) => {
+                self.report_failure(
+                    format!("Couldn’t queue this speaker choice. {error}"),
+                    "Check the suggestion and try again.",
+                );
+                return;
+            }
+        };
         self.rematch.choosing = None;
         // The row stays, with what came of it and any retry.
         self.speaker_review.kept = Some(segment.clone());
-        let navigation = self.navigation_generation;
-        let service = self.rematch_confirm_service.clone();
-        let library = self.library.clone();
-        self.task(
-            "Naming the speaker",
-            async move {
-                let result = service
-                    .confirm(ConfirmRematchInput {
-                        candidate,
-                        profile_id: profile_id.clone(),
-                        confirmed: true,
-                    })
-                    .await
-                    .map_err(|error| error.to_string());
-                let detail = library
-                    .show(&recording)
-                    .await
-                    .map(reader::Document::new)
-                    .map_err(|error| error.to_string());
-                Ok(Update::TurnNamed(Box::new(naming::NamedTurn {
-                    navigation,
-                    recording,
-                    segment,
-                    profile_id,
-                    result,
-                    detail,
-                })))
-            },
-            cx,
-        );
+        self.queue_speaker_decision(item, cx);
     }
 
     /// Confirm, someone else and Reject for one displayed suggestion.
@@ -705,7 +731,7 @@ impl Workbench {
         let confirm = self.eligibility_gated(
             selector.clone(),
             Self::tracked_review_control(&control, action),
-            self.busy_blocker()
+            self.suggestion_queue_blocker()
                 .or_else(|| self.suggestion_eligibility_blocker(&candidate.profile_id, &segment)),
             cx,
         );
@@ -722,7 +748,7 @@ impl Workbench {
         let other = gated(
             selector.clone(),
             Self::tracked_review_control(&control, action),
-            self.busy_blocker(),
+            self.suggestion_queue_blocker(),
         );
         let selector = format!("review-reject-{segment}");
         let rejected = candidate.clone();
@@ -732,7 +758,7 @@ impl Workbench {
         let reject = gated(
             selector.clone(),
             Self::tracked_review_control(&control, action),
-            self.busy_blocker(),
+            self.suggestion_queue_blocker(),
         );
         let mut actions = div().flex().flex_col().gap_1().child(
             div()
@@ -768,7 +794,7 @@ impl Workbench {
                     self.eligibility_gated(
                         selector.clone(),
                         Self::tracked_review_control(&control, action),
-                        self.busy_blocker()
+                        self.suggestion_queue_blocker()
                             .or_else(|| self.suggestion_eligibility_blocker(&person.id, &segment)),
                         cx,
                     ),
@@ -821,6 +847,7 @@ impl Workbench {
         let card = div().flex().flex_col().items_start().gap_1();
         if detail.row_corrections[index].speaker.is_none() {
             let candidate = self.rematch_candidate(recording, segment)?;
+            let pending = self.suggestion_decision_pending(recording, segment);
             let profile = &candidate.profile_id;
             let name = self
                 .profiles
@@ -851,7 +878,7 @@ impl Workbench {
                         )
                         .whitespace_normal(),
                     )
-                    .child(self.rematch_actions(candidate, name, cx)),
+                    .when(!pending, |card| card.child(self.rematch_actions(candidate, name, cx))),
             );
         }
         let newest = detail

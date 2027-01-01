@@ -122,9 +122,6 @@ enum Update {
     PeopleChanged(Option<String>, Vec<SpeakerProfile>),
     Examples(u64, String, voice_examples::VoiceExamples),
     ExamplesChanged(String),
-    TurnNamed(Box<naming::NamedTurn>),
-    /// Recording, segment, the saved decision and what teaching came to.
-    TeachingRetried(String, String, String, TeachingOutcome),
     ExampleCounts(u64, Result<Vec<VoiceExampleCount>, String>),
     Me(u64, Result<Option<String>, String>),
     MeChanged,
@@ -236,7 +233,6 @@ struct Workbench {
     rematch_service: RematchService,
     rematch_history_service: RematchHistoryService,
     rematch_review_service: RematchReviewService,
-    rematch_confirm_service: RematchConfirmService,
     rematch: rematch_view::Rematch,
     speaker_queue: speaker_queue::SpeakerQueueController,
     speaker_queue_view: speaker_queue_view::View,
@@ -363,7 +359,6 @@ struct Workbench {
     show_timing_details: bool,
     /// The one segment whose speaker evidence is disclosed.
     speaker_details: Option<String>,
-    naming: naming::Naming,
     batch_naming: batch_naming::BatchNaming,
     speaker_eligibility: speaker_eligibility::Evidence,
     eligibility_focus: speaker_eligibility::FocusState,
@@ -727,17 +722,12 @@ impl Workbench {
                             }
                             Update::ExamplesChanged(profile_id) => {
                                 this.rematch_candidates_stale();
-                                this.naming.forget_examples_of(&profile_id);
                                 this.reset_reader_rows(false);
                                 this.voice_examples_changed(cx);
                                 this.load_example_counts(cx);
                                 if this.selected_profile.as_ref() == Some(&profile_id) {
                                     this.load_examples(cx);
                                 }
-                            }
-                            Update::TurnNamed(named) => this.receive_named_turn(*named, cx),
-                            Update::TeachingRetried(recording, segment, decision, teaching) => {
-                                this.receive_teaching_retry(recording, segment, decision, teaching, cx)
                             }
                             // Counting is background work; it leaves the status alone.
                             Update::ExampleCounts(generation, counts) => {
@@ -1126,7 +1116,6 @@ impl Workbench {
         self.stop_playback(cx);
         self.segment_playback = None;
         self.speaker_details = None;
-        self.naming.forget_refusals();
         self.batch_naming.disarm();
         self.speaker_eligibility.reset();
         self.eligibility_focus.clear();
@@ -2401,8 +2390,6 @@ fn prepare_desktop(
         recording_work.clone(),
         audio_identity.clone(),
     ));
-    let rematch_confirm_service =
-        RematchConfirmService::new(rematch_review_service.clone(), speakers.as_ref().clone());
     let voice_samples = jesinia_application::voice_review::VoiceSampleService::new(
         store.clone(),
         store.clone(),
@@ -2774,7 +2761,6 @@ fn prepare_desktop(
                             rematch_service,
                             rematch_history_service,
                             rematch_review_service,
-                            rematch_confirm_service,
                             rematch: Default::default(),
                             speaker_queue,
                             speaker_queue_view: Default::default(),
@@ -2927,7 +2913,6 @@ fn prepare_desktop(
                             show_run_history: false,
                             show_timing_details: false,
                             speaker_details: None,
-                            naming: Default::default(),
                             batch_naming: Default::default(),
                             speaker_eligibility: Default::default(),
                             eligibility_focus: Default::default(),
