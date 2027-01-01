@@ -1092,10 +1092,15 @@ async fn review_comparison_reads_verified_clips_and_saves_nothing() {
         embedding: EmbeddingOutput {
             model: "wespeaker-voxceleb-resnet34".into(),
             revision: "1".into(),
-            vector: vec![0.8, 0.6],
+            vector: vec![0.81, 0.59],
             metrics: json!({}),
         },
     };
+    let mut borderline = input(4000, "system");
+    borderline.embedding.vector = vec![0.8, 0.6];
+    let result = speakers.compare_for_review(borderline).await.unwrap();
+    assert!(result.decision.candidates[0].score < 0.80);
+    assert_eq!(result.unresolved, Some(ReviewUnresolved::BelowScore));
     let later = speakers
         .compare_for_review(input(4000, "system"))
         .await
@@ -3465,7 +3470,9 @@ const VOICE_REVISION: &str = "1:speakrs-0.7.0:masked-window-v1:cpu";
 /// The named person, another voice and a near match of the named person.
 const PERSON: [f32; 3] = [1., 0., 0.];
 const STRANGER: [f32; 3] = [0.1, 0., 0.99];
-const NEAR_PERSON: [f32; 3] = [0.8, 0.6, 0.];
+// Keep the positive workflow fixture above the review floor. Normalizing
+// [0.8, 0.6] from f32 yields a cosine just below 0.8.
+const NEAR_PERSON: [f32; 3] = [0.81, 0.59, 0.];
 
 /// A meeting with timed turns, given as (id, track, source start, source end).
 async fn rematch_fixture(two: bool, turns: &[(&str, &str, i64, i64)]) -> Fixture {
