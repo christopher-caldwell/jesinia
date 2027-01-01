@@ -1247,3 +1247,447 @@ async fn normal_single_recording_deletion_preserves_unrelated_data_and_profiles(
     };
     assert_eq!(copy.completed_at_ms, receipt.completed_at_ms);
 }
+
+const QUEUE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const QUEUE_VOICE_MODEL: &str = "speakrs-community-1-cpu";
+
+struct QueueModels;
+
+#[async_trait::async_trait]
+impl jesinia_application::LocalModels for QueueModels {
+    async fn selection(&self) -> Result<jesinia_application::ModelSelection, CapabilityError> {
+        Ok(jesinia_application::ModelSelection {
+            embedding: QUEUE_VOICE_MODEL.into(),
+            ..Default::default()
+        })
+    }
+    async fn list(&self) -> Result<Vec<jesinia_application::ModelInfo>, CapabilityError> {
+        Ok(vec![])
+    }
+    async fn select(&self, _: &str) -> Result<(), CapabilityError> {
+        Ok(())
+    }
+    async fn select_embedding(&self, _: &str) -> Result<(), CapabilityError> {
+        Ok(())
+    }
+    async fn install(&self, id: &str) -> Result<jesinia_application::ModelInfo, CapabilityError> {
+        self.readiness(id).await
+    }
+    async fn verify(&self, id: &str) -> Result<jesinia_application::ModelInfo, CapabilityError> {
+        self.readiness(id).await
+    }
+    async fn readiness(&self, id: &str) -> Result<jesinia_application::ModelInfo, CapabilityError> {
+        Ok(jesinia_application::ModelInfo {
+            experimental_word_timestamps: false,
+            id: id.into(),
+            category: "embedding".into(),
+            revision: "1".into(),
+            installed: true,
+            verified: true,
+            bytes: None,
+            license: "synthetic".into(),
+            path: None,
+            detail: json!({"provides_voice_embeddings": true}),
+        })
+    }
+    async fn remove(&self, _: &str) -> Result<(), CapabilityError> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct HeldEmbeddings {
+    hold: AtomicBool,
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl jesinia_application::processing::VoiceEmbeddings for HeldEmbeddings {
+    async fn embed(
+        &self,
+        request: &jesinia_application::processing::EmbeddingRequest,
+    ) -> Result<jesinia_application::processing::EmbeddingOutput, CapabilityError> {
+        assert!(request.yields_to_dictation);
+        if self.hold.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.resume.notified().await;
+        }
+        let (space, revision) =
+            jesinia_domain::recognition::embedding_identity(&request.model, "1")
+                .ok_or_else(|| CapabilityError::message("unsupported synthetic embedding model"))?;
+        Ok(jesinia_application::processing::EmbeddingOutput {
+            model: space.into(),
+            revision,
+            vector: vec![1.0, 0.0],
+            metrics: json!({"mock": true}),
+        })
+    }
+}
+
+async fn long_native_seed(library: &Library, session: &str, texts: &[&str]) -> Seed {
+    let session = CaptureSessionId::parse(session).unwrap();
+    let id = session.recording_id();
+    let track = format!("track-{id}");
+    let path = library
+        .root
+        .join(format!("captures/{}/microphone-raw.caf", session.as_str()));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"synthetic owned audio for queued speaker decisions").unwrap();
+    let mut audio = fixture_audio_track(&id, &track, TrackKind::Microphone, &path).await;
+    audio.duration_ms = Some(10_000);
+    library
+        .store
+        .import(&ImportBundle {
+            recording: Recording {
+                id: id.clone(),
+                source_key: session.source_key(),
+                source_kind: "meeting".into(),
+                source_title: "Fixture".into(),
+                title_override: None,
+                generated_title: None,
+                created_at: THEN.into(),
+                duration_ms: Some(10_000),
+                metadata: json!({"capture_mode":"meeting"}),
+            },
+            tracks: vec![audio],
+            segments: vec![],
+            original: json!({"transcript":null}),
+            warnings: vec![],
+        })
+        .await
+        .unwrap();
+    let candidate = library
+        .store
+        .create_transcript_candidate(&CreateTranscriptCandidate {
+            recording_id: id.clone(),
+            expected_revision: 0,
+            track_ids: vec![track.clone()],
+            model: "fixture".into(),
+            model_revision: "1".into(),
+        })
+        .await
+        .unwrap();
+    let owner = CandidateRunOwner {
+        candidate_id: candidate.id.clone(),
+        track_id: track.clone(),
+    };
+    let request = RunProcessingInput {
+        recording_id: id.clone(),
+        track_id: track.clone(),
+        model: "fixture".into(),
+        start_ms: 0,
+        duration_ms: None,
+        word_timestamps: false,
+    };
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let mut run = library
+        .store
+        .start_candidate_run(
+            &owner,
+            &ProcessingRun {
+                id: run_id.clone(),
+                recording_id: id.clone(),
+                kind: "transcription".into(),
+                model: "fixture".into(),
+                model_revision: "1".into(),
+                started_at: THEN.into(),
+                completed_at: None,
+                status: "running".into(),
+                result: json!({}),
+                error: None,
+                configuration: json!({
+                    "request": request,
+                    "track": {"id": track, "recording_id": id},
+                    "ownership_protocol": OWNERSHIP_PROTOCOL,
+                    "control_protocol": CONTROL_PROTOCOL,
+                }),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    run.status = "completed".into();
+    run.completed_at = Some(THEN.into());
+    let segments = texts
+        .iter()
+        .enumerate()
+        .map(|(ordinal, text)| {
+            let start = ordinal as i64 * 5_000;
+            let end = start + 4_000;
+            TranscriptSegment {
+                id: format!("{run_id}-{ordinal}"),
+                recording_id: id.clone(),
+                run_id: run_id.clone(),
+                track_id: Some(track.clone()),
+                ordinal,
+                start_ms: Some(start),
+                end_ms: Some(end),
+                text: (*text).into(),
+                speaker_claim: None,
+                evidence: json!({"local_start_ms": start, "local_end_ms": end}),
+            }
+        })
+        .collect::<Vec<_>>();
+    library
+        .store
+        .finish_candidate_run(&owner, &run, &segments)
+        .await
+        .unwrap();
+    Seed {
+        id,
+        track,
+        run: run_id,
+        path,
+    }
+}
+
+#[tokio::test]
+async fn held_speaker_decision_waits_for_recording_deletion_and_pending_queue_retires() {
+    use jesinia_application::speakers::{
+        EnqueueSpeakerDecision, EnqueueSpeakerDecisionOutcome, ExecuteSpeakerDecisionInput,
+        SpeakerDecisionExecution, SpeakerDecisionExecutor, SpeakerDecisionQueueQueries,
+        SpeakerDecisionQueueStatus, SpeakerDecisionQueueWrites, SpeakerQueries,
+    };
+
+    let library = Library::new().await;
+    let deleted = long_native_seed(
+        &library,
+        A,
+        &[
+            "delete this first synthetic marker",
+            "delete this second synthetic marker",
+        ],
+    )
+    .await;
+    let kept = long_native_seed(&library, B, &["keep unrelated synthetic marker"]).await;
+    captured_sidecars(&library, &deleted, A);
+    captured_sidecars(&library, &kept, B);
+    gate(&library).await;
+    library.profile().await;
+    library.enroll(&kept).await;
+    library
+        .store
+        .create_profile(&SpeakerProfile {
+            id: "person".into(),
+            name: "Queued synthetic person".into(),
+            created_at: THEN.into(),
+        })
+        .await
+        .unwrap();
+
+    let detail = library.store.detail(&deleted.id).await.unwrap().unwrap();
+    for (id, segment, profile) in [
+        ("held-decision", detail.segments[0].id.clone(), "person"),
+        ("pending-decision", detail.segments[1].id.clone(), "person"),
+    ] {
+        let item = EnqueueSpeakerDecision::from_individual(
+            id.into(),
+            deleted.id.clone(),
+            segment,
+            profile.into(),
+            &detail,
+            THEN.into(),
+        )
+        .unwrap();
+        assert!(matches!(
+            library.store.enqueue_speaker_decision(&item).await.unwrap(),
+            EnqueueSpeakerDecisionOutcome::Enqueued(_)
+        ));
+    }
+    let embeddings = Arc::new(HeldEmbeddings {
+        hold: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let models = Arc::new(QueueModels);
+    let executor = Arc::new(SpeakerDecisionExecutor::new(
+        library.store.clone(),
+        library.store.clone(),
+        library.store.clone(),
+        embeddings.clone(),
+        models,
+        Arc::new(LocalAudioIdentity),
+        Arc::new(LocalRecordingWorkOwnership::new(&library.database)),
+    ));
+    let claimed = library
+        .store
+        .claim_next_speaker_decision(
+            "queue-worker",
+            "2026-01-01T00:00:01Z",
+            "2026-01-01T00:02:00Z",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.id, "held-decision");
+    let token = claimed.claim.as_ref().unwrap().token.clone();
+    assert_eq!(
+        library
+            .store
+            .speaker_decision_entry("pending-decision")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        SpeakerDecisionQueueStatus::Queued
+    );
+    let executing = {
+        let executor = executor.clone();
+        tokio::spawn(async move {
+            executor
+                .execute_claimed(ExecuteSpeakerDecisionInput {
+                    decision_id: "held-decision".into(),
+                    claim_token: token,
+                })
+                .await
+        })
+    };
+    tokio::time::timeout(QUEUE_WAIT, embeddings.entered.notified())
+        .await
+        .expect("held embedding did not start");
+
+    let service = deletion_service(&library).await;
+    let review = ready(
+        service
+            .review(review_input(&library, &deleted.id).await)
+            .await
+            .unwrap(),
+    );
+    let while_held = tokio::time::timeout(QUEUE_WAIT, service.confirm(&review, NOW + 1))
+        .await
+        .expect("confirm did not return while embedding was held")
+        .unwrap();
+    let RecordingDeletionOutcome::Stopping(pending) = while_held else {
+        panic!("held recording work did not make deletion wait");
+    };
+    assert_eq!(pending.stopping_runs, 0);
+    assert!(pending.waiting_for_recording_work);
+    assert!(library.store.detail(&deleted.id).await.unwrap().is_some());
+    assert!(deleted.path.is_file());
+    assert_eq!(
+        library
+            .store
+            .speaker_decision_entry("held-decision")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        SpeakerDecisionQueueStatus::Cancelled
+    );
+    assert_eq!(
+        library
+            .store
+            .speaker_decision_entry("pending-decision")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        SpeakerDecisionQueueStatus::Cancelled
+    );
+
+    embeddings.resume.notify_one();
+    let executed = tokio::time::timeout(QUEUE_WAIT, executing)
+        .await
+        .expect("queued execution did not finish")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(executed, SpeakerDecisionExecution::Cancelled));
+    assert_eq!(
+        library
+            .store
+            .speaker_decision_entry("held-decision")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        SpeakerDecisionQueueStatus::Cancelled
+    );
+    assert_eq!(
+        library
+            .store
+            .speaker_decision_entry("pending-decision")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        SpeakerDecisionQueueStatus::Cancelled
+    );
+    let detail = library.store.detail(&deleted.id).await.unwrap().unwrap();
+    assert!(detail.corrections.is_empty());
+    assert!(
+        library
+            .store
+            .examples(Some("person"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let continued = tokio::time::timeout(QUEUE_WAIT, service.confirm(&review, NOW + 2))
+        .await
+        .expect("confirm did not finish after release")
+        .unwrap();
+    let RecordingDeletionOutcome::Deleted(receipt) = continued else {
+        panic!("same review did not continue in place after active work finished");
+    };
+    assert_eq!(receipt.recording_id, deleted.id);
+
+    let reopened = SqliteStore::new(open_existing(&library.database).await.unwrap());
+    assert!(reopened.detail(&deleted.id).await.unwrap().is_none());
+    assert!(!deleted.path.exists());
+    assert!(
+        reopened
+            .speaker_decision_entry("held-decision")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        reopened
+            .speaker_decision_entry("pending-decision")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        reopened
+            .speaker_decision_queue(&deleted.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        reopened
+            .claim_next_speaker_decision(
+                "reopen-worker",
+                "2026-01-01T00:03:00Z",
+                "2026-01-01T00:04:00Z",
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(reopened.list(Some("delete this")).await.unwrap().is_empty());
+    assert!(reopened.detail(&kept.id).await.unwrap().is_some());
+    assert!(kept.path.is_file());
+    assert!(kept.path.with_file_name("transcript.json").is_file());
+    assert_eq!(
+        reopened
+            .list(Some("keep unrelated synthetic marker"))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let profiles = reopened.profiles().await.unwrap();
+    assert!(profiles.iter().any(|profile| profile.id == "person"));
+    assert!(
+        profiles
+            .iter()
+            .any(|profile| profile.id == "fixture-profile")
+    );
+    let examples = reopened.examples(None).await.unwrap();
+    assert_eq!(examples.len(), 1);
+    assert_eq!(examples[0].recording_id, kept.id);
+    assert_eq!(examples[0].profile_id, "fixture-profile");
+}

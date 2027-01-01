@@ -11,6 +11,9 @@ use crate::{
     jobs::{OWNERSHIP_PROTOCOL, ProcessingOwnership, ProcessingQueries, RecoveryWrites},
     processing_control::{CONTROL_PROTOCOL, RunControlWrites},
     recording_work::RecordingWorkAccess,
+    speakers::{
+        SpeakerDecisionQueueQueries, SpeakerDecisionQueueStatus, SpeakerDecisionQueueWrites,
+    },
     storage::content::{
         evidence::ContentFactsRevision,
         inventory::{
@@ -185,6 +188,8 @@ where
         + RecoveryWrites
         + TranscriptDecisionQueries
         + TranscriptDecisionWrites
+        + SpeakerDecisionQueueQueries
+        + SpeakerDecisionQueueWrites
         + 'static,
 {
     pub fn new(
@@ -304,6 +309,8 @@ where
             }
         }
         loop {
+            self.cancel_recording_speaker_decisions(&reviewed.recording_id, at_ms)
+                .await?;
             if let StopWait::Waiting(stopping_runs) =
                 self.stop_related_work(reviewed, at_ms).await?
             {
@@ -404,6 +411,8 @@ where
                 return Ok(RecordingDeletionOutcome::Blocked { report });
             }
         }
+        self.cancel_recording_speaker_decisions(&reviewed.recording_id, at_ms)
+            .await?;
         let Some(lease) = self
             .removal
             .ownership
@@ -603,6 +612,31 @@ where
             return Err(RecordingDeletionError::StaleConfirmation);
         }
         Ok(observed)
+    }
+
+    async fn cancel_recording_speaker_decisions(
+        &self,
+        recording_id: &str,
+        at_ms: i64,
+    ) -> Result<(), RecordingDeletionError> {
+        let cancelled_at = timestamp(at_ms)?;
+        for entry in self
+            .removal
+            .store
+            .speaker_decision_queue(recording_id)
+            .await?
+        {
+            if matches!(
+                entry.status,
+                SpeakerDecisionQueueStatus::Queued | SpeakerDecisionQueueStatus::Claimed
+            ) {
+                self.removal
+                    .store
+                    .cancel_speaker_decision(&entry.id, &cancelled_at)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     async fn stop_related_work(
