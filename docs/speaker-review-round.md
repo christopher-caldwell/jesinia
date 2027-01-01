@@ -16,10 +16,27 @@ A person reviewing hundreds of transcript segments should be able to listen, nam
 10. Inline play/replay in segment editing and review plays only the original source interval and stops at its end. Use existing playback safeguards, offsets and leases. No per-segment files or extra scrubbers. Explain unavailable audio or timing.
 11. Allow one profile to be designated Me, with simple enrollment and preferred display name. A microphone can pick up others. Consider preference only with evidence it does not increase false owner matches.
 12. Segments (default), Reading and Speaker review share Current, corrections and position. Reading groups uninterrupted speech with clickable paragraph times, source tint, source-only fallback, anonymous labels and confirmed names. Speaker review filters pending, uncertain and unknown speech with inline play, confirm, reject, correct and next. Retain search, follow and continuous scrolling.
-13. Explicitly naming an individual voice once updates the transcript and teaches from eligible isolated audio. Make this effect clear up front. Explain skips inline, preserve labels, prevent duplicates, and invalidate linked evidence on undo or reassignment. Never learn from guesses, bulk source labels or previously saved corrections without explicit review.
+13. Explicitly naming an individual voice once updates the transcript and teaches from eligible isolated audio. Make this effect clear up front. Disable predictable failures before naming, prevent duplicates, and invalidate linked evidence on undo or reassignment. Never learn from guesses, bulk source labels or previously saved corrections without explicit review.
 14. Stage several clips, audition individually and confirm selected examples together. Combine short contiguous verified same-person speech only with reliable timing, same source and no intervening voice or overlap. Report saved, skipped and retryable items locally.
 15. Unrelated edits must not invalidate pending examples. Recheck relevant identity, segment, selected audio and speaker evidence at save including concurrent changes. Preserve pending work and offer a targeted retry. The reported conflict cause remains a hypothesis until reproduced.
 16. Hide Details when it repeats the banner. Otherwise explain what changed, what was saved and how to recover. Keep diagnostics private.
+
+## Realignment after testing 608cb5b
+
+These criteria supersede conflicting earlier acceptance rules, including saving a new name when the app already knows teaching cannot work. Existing corrections and independent evidence remain protected.
+
+### First priority
+
+- Check eligibility from available facts without inference or a blocking per-row read. Apply the same decision to individual, batch, suggestion and reassignment actions. Disable predictable failures before recording a decision. Give a short, keyboard-accessible tooltip such as “More than one person is speaking here. Choose a clearer section.” Keep listening and text editing available. Evaluate short clips together when a valid group is selected. Never silently apply part of a blocked selection.
+- Accept 50 mixed speaker decisions continuously while the first slow job is still busy. Distinguish queued from confirmed. Show one progress summary. Preserve work across navigation and relaunch, cancel safely, deduplicate retries and prevent stale writes after correction, undo or deletion. Recheck eligibility at execution and commit. Offer targeted recovery for unexpected failures. Respect recording and dictation priority. Coalesce requested rematching after the queue settles and leave suggestions for human review.
+- Actions → Delete recording → one explicit confirmation. Name the target and consequences. Stop related jobs safely and discard pending previews as part of deletion, including when both exist. Prevent late writes. Protect external originals, shared profiles and unrelated work. Resolve genuine blockers in place without sending people through other screens.
+
+### Interaction and layout
+
+- Align every Actions label at the left edge, including disabled items. Suppress underlying tooltips. Keep Reading quiet. Show time, speaker, text and Edit in collapsed Segments. Expand to play, name, inspect details or edit. Avoid repeated controls on every row.
+- In Speaker review, keep the active controls ready for the next decision. Advance immediately without losing position or waiting for processing. Support selected groups and preserve drafts. Follow with keyboard shortcuts and range selection.
+- At wide widths use two toolbar rows. Pair modes and counts with Re-identify, then primary filters with source choice. Keep secondary filters accessible. Audit horizontal space across the desktop. Avoid stacked short lines beside large empty areas, nested cards and clipped actions.
+- Verify actual synthetic screens at 560 × 420, 700, 850 and wide widths with the UI review skill. Measure row count, reachability, clicks and waits. Review the images independently. Exercise hundreds of segments, slow processing, relaunch, stale decisions, two recordings and deletion during pending and active work. Keep main on hold through acceptance.
 
 ## Delivery sequence
 
