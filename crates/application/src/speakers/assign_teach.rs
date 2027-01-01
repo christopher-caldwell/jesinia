@@ -1,6 +1,7 @@
 //! One person names the voice on one turn. The name is saved first and on its
 //! own; teaching from that turn's audio follows only when it is safe, and can be
 //! retried without naming the turn again. Nothing earlier is learned from.
+use super::eligibility::ExampleAudioSpan;
 use super::*;
 use crate::voice_review::{competing_speech, other_source_voices};
 use jesinia_domain::corrections::{resolve, speaker_decision};
@@ -214,12 +215,12 @@ operation_error!(AssignSpeakerError,sources{Persistence:PersistenceError=>"persi
 
 /// Audio that teaching from a single named turn must leave alone, beyond what
 /// makes a clip invalid.
-pub(super) fn unsafe_to_teach(
+pub(super) fn unsafe_to_teach<E: ExampleAudioSpan>(
     detail: &RecordingDetail,
     clip: &PlayAudioInput,
     segment_id: &str,
     profile_id: &str,
-    examples: &[VoiceExample],
+    examples: &[E],
 ) -> Option<TeachingSkip> {
     let segment = detail
         .segments
@@ -236,11 +237,12 @@ pub(super) fn unsafe_to_teach(
     examples
         .iter()
         .any(|example| {
-            example.profile_id != profile_id
-                && example.recording_id == clip.recording_id
-                && example.track_id == clip.track_id
-                && example.start_ms < end_ms
-                && example.end_ms > clip.start_ms
+            example.profile_id() != profile_id
+                && !example.retired_by(profile_id, &[segment_id])
+                && example.recording_id() == clip.recording_id.as_str()
+                && example.track_id() == clip.track_id.as_str()
+                && example.start_ms() < end_ms
+                && example.end_ms() > clip.start_ms
         })
         .then_some(TeachingSkip::VerifiedForSomeoneElse)
 }

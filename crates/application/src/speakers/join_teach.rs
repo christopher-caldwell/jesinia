@@ -1,5 +1,6 @@
 //! Short turns a person named together can teach as one example when they are
 //! one uninterrupted stretch of that person alone on one original source.
+use super::eligibility::ExampleAudioSpan;
 use super::linked_example::JoinGuard;
 use super::*;
 use crate::recording_work::{RecordingWorkLease, finish_recording_work};
@@ -36,11 +37,11 @@ type Prepared = Result<(AudioTrack, i64, i64), TeachingSkip>;
 
 /// The source interval these turns cover, if they can teach as one. `TooShort`
 /// means nothing else is wrong yet and another turn could still be added.
-pub(super) fn joined_interval(
+pub(super) fn joined_interval<E: ExampleAudioSpan>(
     detail: &RecordingDetail,
     members: &[Member],
     profile_id: &str,
-    examples: &[VoiceExample],
+    examples: &[E],
 ) -> Result<(i64, i64), TeachingSkip> {
     let mut positions = Vec::with_capacity(members.len());
     for member in members {
@@ -59,10 +60,25 @@ pub(super) fn joined_interval(
         }
         positions.push(position);
     }
+    joined_interval_for_positions(detail, &positions, profile_id, examples)
+}
+
+/// The same interval for turns already at these Current transcript positions,
+/// without requiring saved decisions. Preflight uses this before naming.
+pub(super) fn joined_interval_for_positions<E: ExampleAudioSpan>(
+    detail: &RecordingDetail,
+    positions: &[usize],
+    profile_id: &str,
+    examples: &[E],
+) -> Result<(i64, i64), TeachingSkip> {
     if positions.windows(2).any(|pair| pair[0] + 1 != pair[1]) {
         return Err(TeachingSkip::NotContiguous);
     }
-    let turns: Vec<_> = positions.iter().map(|i| &detail.segments[*i]).collect();
+    let turns: Option<Vec<_>> = positions
+        .iter()
+        .map(|index| detail.segments.get(*index))
+        .collect();
+    let turns = turns.ok_or(TeachingSkip::NotCurrent)?;
     let first = turns.first().ok_or(TeachingSkip::NotCurrent)?;
     let track = detail
         .tracks
@@ -181,16 +197,18 @@ pub(super) fn joined_interval(
     if others.unverifiable {
         return Err(TeachingSkip::OtherSourceUnverifiable);
     }
+    let segment_ids: Vec<&str> = turns.iter().map(|turn| turn.id.as_str()).collect();
     if examples.iter().any(|example| {
-        example.profile_id != profile_id
-            && example.recording_id == detail.recording.id
-            && example.track_id == track.id
-            && example.start_ms < end_ms
-            && example.end_ms > start_ms
+        example.profile_id() != profile_id
+            && !example.retired_by(profile_id, &segment_ids)
+            && example.recording_id() == detail.recording.id.as_str()
+            && example.track_id() == track.id.as_str()
+            && example.start_ms() < end_ms
+            && example.end_ms() > start_ms
     }) {
         return Err(TeachingSkip::VerifiedForSomeoneElse);
     }
-    if members.len() < 2 || end_ms - start_ms < 3_000 {
+    if turns.len() < 2 || end_ms - start_ms < 3_000 {
         return Err(TeachingSkip::TooShort);
     }
     Ok((start_ms, end_ms))
@@ -294,29 +312,22 @@ fn retry_groups(rows: &mut [BatchTurn], short: &[Member], profile_id: &str, reas
 }
 
 /// Split short turns into the longest usable stretches, in transcript order.
-fn joinable_groups(
-    detail: &RecordingDetail,
-    mut short: Vec<Member>,
-    profile_id: &str,
-    examples: &[VoiceExample],
-) -> Vec<Vec<Member>> {
-    short.sort_by_key(|member| {
-        detail
-            .segments
-            .iter()
-            .position(|segment| segment.id == member.turn.segment_id())
-    });
-    let usable =
-        |group: &[Member]| joined_interval(detail, group, profile_id, examples).map(|_| ());
+/// Service grouping and preflight share this partition rule.
+pub(super) fn partition_short_groups<T>(
+    mut short: Vec<T>,
+    mut key: impl FnMut(&T) -> Option<usize>,
+    mut usable: impl FnMut(&[T]) -> Result<(), TeachingSkip>,
+) -> Vec<Vec<T>> {
+    short.sort_by_key(|item| key(item));
     let mut groups = vec![];
-    let mut group: Vec<Member> = vec![];
-    for member in short {
-        group.push(member);
+    let mut group: Vec<T> = vec![];
+    for item in short {
+        group.push(item);
         if matches!(usable(&group), Ok(()) | Err(TeachingSkip::TooShort)) {
             continue;
         }
-        if let Some(member) = group.pop() {
-            let finished = std::mem::replace(&mut group, vec![member]);
+        if let Some(item) = group.pop() {
+            let finished = std::mem::replace(&mut group, vec![item]);
             if usable(&finished).is_ok() {
                 groups.push(finished);
             }
@@ -326,6 +337,25 @@ fn joinable_groups(
         groups.push(group);
     }
     groups
+}
+
+/// Split short turns into the longest usable stretches, in transcript order.
+fn joinable_groups(
+    detail: &RecordingDetail,
+    short: Vec<Member>,
+    profile_id: &str,
+    examples: &[VoiceExample],
+) -> Vec<Vec<Member>> {
+    partition_short_groups(
+        short,
+        |member| {
+            detail
+                .segments
+                .iter()
+                .position(|segment| segment.id == member.turn.segment_id())
+        },
+        |group| joined_interval(detail, group, profile_id, examples).map(|_| ()),
+    )
 }
 
 impl SpeakerService {
