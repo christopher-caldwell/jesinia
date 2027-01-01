@@ -46,8 +46,11 @@ struct QueueVoices {
     hold_next: AtomicBool,
     hold_all: AtomicBool,
     fail_next: AtomicBool,
+    hold_playback: AtomicBool,
     entered: Notify,
     resume: Notify,
+    playback_entered: Notify,
+    playback_resume: Notify,
 }
 
 impl QueueVoices {
@@ -142,6 +145,10 @@ impl LocalModels for QueueVoices {
 #[async_trait::async_trait]
 impl AudioPlayback for QueueVoices {
     async fn play(&self, _: &AudioTrack, _: i64, _: i64) -> Result<(), CapabilityError> {
+        if self.hold_playback.swap(false, Ordering::SeqCst) {
+            self.playback_entered.notify_one();
+            self.playback_resume.notified().await;
+        }
         Ok(())
     }
 
@@ -1293,12 +1300,49 @@ fn segments_choices_cancel_pending_and_confirm_unknown_through_the_queue() {
     open_first_ui(&mut desk);
     click(&mut desk, "edit-segment-first-0");
 
-    // Queue and cancel an individual name while the runner holds extraction.
+    // A real UI click can submit a speaker choice while segment playback is held.
+    // TEST_VOICE replaces the audition player only. Exercise the segment
+    // service over this same library with a controllable playback adapter.
+    desk.cx.update(|cx| {
+        desk.view.update(cx, |view, _| {
+            view.playback = Arc::new(crate::PlaybackService::new(
+                desk.store.clone(),
+                desk.voices.clone(),
+            ));
+        });
+    });
+    desk.voices.hold_playback.store(true, Ordering::SeqCst);
+    click(&mut desk, "play-segment-first-0");
+    desk.runtime.block_on(async {
+        tokio::time::timeout(WAIT, desk.voices.playback_entered.notified())
+            .await
+            .expect("segment playback was not held");
+    });
     desk.voices.hold_next();
     click(&mut desk, "assign-first-0-person");
-    desk.runtime
-        .block_on(async { tokio::time::timeout(WAIT, desk.voices.entered.notified()).await })
-        .expect("first extraction was not held");
+    wait_ui(&mut desk, "choice submitted during playback", |desk| {
+        desk.cx.update(|cx| {
+            desk.view.read(cx).speaker_queue_view.status.as_ref().is_some_and(|status| {
+                status.entries.iter().any(|entry| {
+                    matches!(&entry.decision, SpeakerDecisionKind::Individual { segment_id, profile_id }
+                        if segment_id == "first-0" && profile_id.as_deref() == Some(PERSON))
+                        && matches!(entry.status, SpeakerDecisionQueueStatus::Claimed | SpeakerDecisionQueueStatus::Queued)
+                })
+            })
+        })
+    });
+    desk.runtime.block_on(async {
+        tokio::time::timeout(WAIT, desk.voices.entered.notified())
+            .await
+            .expect("speaker extraction was not held after playback click");
+    });
+    desk.voices.playback_resume.notify_one();
+    wait_ui(&mut desk, "segment playback finished", |desk| {
+        desk.cx
+            .update(|cx| desk.view.read(cx).playback_abort.is_none())
+    });
+
+    // Cancel that same submitted choice while its extraction is held.
     wait_ui(&mut desk, "segments pending note", |desk| {
         desk.cx.update(|cx| {
             desk.view

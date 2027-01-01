@@ -611,6 +611,26 @@ impl Workbench {
         })
     }
 
+    /// Speaker decisions may be queued while playback continues, but capture,
+    /// shutdown, deletion and other active work still block the choice.
+    pub(super) fn speaker_choice_blocker(&self) -> Option<Blocker> {
+        if self.queue_shutdown_started || self.recording_audio.deletion_in_progress() {
+            return Some(Blocker::WorkInProgress);
+        }
+        self.shutdown_blocker().or_else(|| {
+            if self.capture_stop.is_some() {
+                Some(Blocker::RecordingMeeting)
+            } else if self.pending
+                > usize::from(self.dictation_stop.is_some())
+                    + usize::from(self.playback_abort.is_some())
+            {
+                Some(Blocker::WorkInProgress)
+            } else {
+                None
+            }
+        })
+    }
+
     /// Recording settings are fixed for the length of a meeting.
     pub(super) fn recording_settings_blocker(&self) -> Option<Blocker> {
         if self.capture_stop.is_some() {
