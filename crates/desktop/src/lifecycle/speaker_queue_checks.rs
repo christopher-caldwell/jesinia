@@ -12,9 +12,9 @@ use jesinia_application::{
         CancelSpeakerDecisionOutcome, CorrectSegmentInput, EnqueueSpeakerDecision,
         EnqueueSpeakerDecisionOutcome, RematchCandidate, RematchDependencies,
         RematchHistoryQueries, RematchHistoryService, RematchInput, RematchReviewService,
-        RematchService, SpeakerDecisionEvidence, SpeakerDecisionKind, SpeakerDecisionQueueEntry,
-        SpeakerDecisionQueueQueries, SpeakerDecisionQueueStatus, SpeakerDecisionQueueWrites,
-        SpeakerQueries, SpeakerWrites, SuggestionQueueAction,
+        RematchService, SpeakerDecisionEvidence, SpeakerDecisionKind, SpeakerDecisionOutcome,
+        SpeakerDecisionQueueEntry, SpeakerDecisionQueueQueries, SpeakerDecisionQueueStatus,
+        SpeakerDecisionQueueWrites, SpeakerQueries, SpeakerWrites, SuggestionQueueAction,
     },
 };
 use jesinia_domain::recognition::embedding_identity;
@@ -44,6 +44,7 @@ struct QueueVoices {
     calls: AtomicUsize,
     completed: AtomicUsize,
     hold_next: AtomicBool,
+    hold_all: AtomicBool,
     fail_next: AtomicBool,
     entered: Notify,
     resume: Notify,
@@ -52,6 +53,14 @@ struct QueueVoices {
 impl QueueVoices {
     fn hold_next(&self) {
         self.hold_next.store(true, Ordering::SeqCst);
+    }
+
+    fn hold_every(&self) {
+        self.hold_all.store(true, Ordering::SeqCst);
+    }
+
+    fn stop_holding(&self) {
+        self.hold_all.store(false, Ordering::SeqCst);
     }
 
     fn release(&self) {
@@ -63,7 +72,7 @@ impl QueueVoices {
 impl VoiceEmbeddings for QueueVoices {
     async fn embed(&self, request: &EmbeddingRequest) -> Result<EmbeddingOutput, CapabilityError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        if self.hold_next.swap(false, Ordering::SeqCst) {
+        if self.hold_next.swap(false, Ordering::SeqCst) || self.hold_all.load(Ordering::SeqCst) {
             self.entered.notify_one();
             self.resume.notified().await;
         }
@@ -284,7 +293,7 @@ async fn seed_expired_claim(store: &SqliteStore) {
 }
 
 struct Desk {
-    fixture: tempfile::TempDir,
+    fixture: Arc<tempfile::TempDir>,
     cx: TestAppContext,
     view: Entity<Workbench>,
     visual: VisualTestContext,
@@ -294,13 +303,12 @@ struct Desk {
     _release: ReleaseOnDrop,
 }
 
-fn launch_desk(extra_many: bool, restart_claim: bool) -> Desk {
-    let fixture = tempfile::tempdir().unwrap();
-    let root = fixture.path();
-    let bridge = helper(root);
-    let runtime = Arc::new(Runtime::new().unwrap());
-    fixture_library(root, &runtime);
-    super::recognition_checks::configure_verified_embedding(root, &runtime);
+fn prepare_desk_fixture(
+    root: &Path,
+    runtime: &Runtime,
+    extra_many: bool,
+    restart_claim: bool,
+) -> Arc<SqliteStore> {
     let first_turns = [
         ("first-0", 0),
         ("first-1", 5_000),
@@ -312,7 +320,7 @@ fn launch_desk(extra_many: bool, restart_claim: bool) -> Desk {
     let many_turns: Vec<(String, i64)> = (0..80)
         .map(|i| (format!("many-{i:02}"), i as i64 * 1_000))
         .collect();
-    let store = runtime.block_on(async {
+    runtime.block_on(async {
         let store = Arc::new(SqliteStore::new(
             open_existing(&root.join("jesinia.db")).await.unwrap(),
         ));
@@ -348,8 +356,17 @@ fn launch_desk(extra_many: bool, restart_claim: bool) -> Desk {
             seed_expired_claim(&store).await;
         }
         store
-    });
-    let voices = Arc::new(QueueVoices::default());
+    })
+}
+
+fn launch_desk_with_fixture(
+    fixture: Arc<tempfile::TempDir>,
+    runtime: Arc<Runtime>,
+    store: Arc<SqliteStore>,
+    voices: Arc<QueueVoices>,
+) -> Desk {
+    let root = fixture.path();
+    let bridge = helper(root);
     crate::TEST_VOICE.set(Some(crate::TestVoice {
         player: voices.clone(),
         screener: voices.clone(),
@@ -394,6 +411,48 @@ fn launch_desk(extra_many: bool, restart_claim: bool) -> Desk {
     }
 }
 
+fn launch_desk(extra_many: bool, restart_claim: bool) -> Desk {
+    let fixture = Arc::new(tempfile::tempdir().unwrap());
+    let runtime = Arc::new(Runtime::new().unwrap());
+    let root = fixture.path();
+    fixture_library(root, &runtime);
+    super::recognition_checks::configure_verified_embedding(root, &runtime);
+    let store = prepare_desk_fixture(root, &runtime, extra_many, restart_claim);
+    let voices = Arc::new(QueueVoices::default());
+    launch_desk_with_fixture(fixture, runtime, store, voices)
+}
+
+/// A disposable library with detection data for the first recording, prepared
+/// for a genuine quit and relaunch over the same database and audio files.
+fn launch_relaunchable_desk() -> Desk {
+    let fixture = Arc::new(tempfile::tempdir().unwrap());
+    let runtime = Arc::new(Runtime::new().unwrap());
+    let root = fixture.path();
+    fixture_library(root, &runtime);
+    super::recognition_checks::configure_verified_embedding(root, &runtime);
+    let store = prepare_desk_fixture(root, &runtime, false, false);
+    runtime.block_on(detect(&store, FIRST));
+    let voices = Arc::new(QueueVoices::default());
+    launch_desk_with_fixture(fixture, runtime, store, voices)
+}
+
+/// Launch a new desktop over an existing disposable library, optionally holding
+/// the first recovered job before extraction finishes.
+fn relaunch_desk(fixture: &Arc<tempfile::TempDir>, hold_every: bool) -> Desk {
+    let runtime = Arc::new(Runtime::new().unwrap());
+    let root = fixture.path();
+    let store = runtime.block_on(async {
+        Arc::new(SqliteStore::new(
+            open_existing(&root.join("jesinia.db")).await.unwrap(),
+        ))
+    });
+    let voices = Arc::new(QueueVoices::default());
+    if hold_every {
+        voices.hold_every();
+    }
+    launch_desk_with_fixture(fixture.clone(), runtime, store, voices)
+}
+
 fn draw(desk: &mut Desk) {
     desk.visual.update(|window, cx| window.draw(cx).clear(cx));
 }
@@ -433,6 +492,28 @@ fn open_first_ui(desk: &mut Desk) {
                 && view.speaker_queue_view.settled()
                 && view.speaker_eligibility_settled()
         })
+    });
+}
+
+fn open_first_review_while_queue_pending(desk: &mut Desk) {
+    wait_ui(desk, "reopened library rows", |desk| {
+        desk.cx
+            .update(|cx| desk.view.read(cx).records.iter().any(|row| row.id == FIRST))
+    });
+    click(desk, "recording-row:queue-first");
+    wait_ui(desk, "reopened first recording eligible", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.detail
+                .as_ref()
+                .is_some_and(|detail| detail.recording.id == FIRST)
+                && !view.busy()
+                && view.speaker_eligibility_settled()
+        })
+    });
+    click(desk, "speaker-review-view");
+    wait_ui(desk, "reopened review ready", |desk| {
+        desk.visual.debug_bounds("rematch-start").is_some()
     });
 }
 
@@ -1843,6 +1924,463 @@ fn desktop_launch_recovers_an_expired_claim_from_the_previous_runner() {
         assert_eq!(correction.action, "unknown");
     }
     desk.runtime.block_on(controller.shutdown()).unwrap();
+}
+
+fn queue_rows(desk: &Desk) -> Vec<SpeakerDecisionQueueEntry> {
+    desk.runtime
+        .block_on(desk.store.speaker_decision_queue(FIRST))
+        .unwrap()
+}
+
+#[test]
+fn genuine_desktop_shutdown_relaunch_recovers_groups_waits_for_rematch_and_avoids_duplicates() {
+    let mut first = launch_relaunchable_desk();
+    let fixture = first.fixture.clone();
+    open_first_review(&mut first);
+
+    // Hold the first claimed choice during inference, then queue two disjoint
+    // groups behind it through the real batch controls.
+    first.voices.hold_next();
+    click(&mut first, "review-identify-first-0");
+    click(&mut first, "assign-first-0-person");
+    first
+        .runtime
+        .block_on(async { tokio::time::timeout(WAIT, first.voices.entered.notified()).await })
+        .expect("first extraction was not held");
+    wait_ui(&mut first, "first choice claimed", |desk| {
+        desk.cx
+            .update(|cx| desk.view.read(cx).queue_progress_text(FIRST))
+            .as_deref()
+            == Some("1 working")
+    });
+
+    click(&mut first, "review-select-first-1");
+    click(&mut first, "review-select-first-2");
+    click(&mut first, "review-selection");
+    let commit = batch_commit(&mut first);
+    click(&mut first, commit);
+    wait_ui(&mut first, "first group queued", |desk| {
+        desk.cx
+            .update(|cx| desk.view.read(cx).queue_progress_text(FIRST))
+            .as_deref()
+            == Some("1 queued · 1 working")
+    });
+    click(&mut first, "review-clear-selection");
+    click(&mut first, "review-select-first-3");
+    click(&mut first, "review-select-first-4");
+    click(&mut first, "review-selection");
+    let commit = batch_commit(&mut first);
+    click(&mut first, commit);
+    wait_ui(&mut first, "second group queued", |desk| {
+        desk.cx
+            .update(|cx| desk.view.read(cx).queue_progress_text(FIRST))
+            .as_deref()
+            == Some("2 queued · 1 working")
+    });
+    click(&mut first, "review-back-to-queue");
+    draw(&mut first);
+    let before = queue_rows(&first);
+    assert_eq!(before.len(), 3);
+    assert_eq!(before[0].status, SpeakerDecisionQueueStatus::Claimed);
+    assert_eq!(before[1].status, SpeakerDecisionQueueStatus::Queued);
+    assert_eq!(before[2].status, SpeakerDecisionQueueStatus::Queued);
+    assert!(matches!(
+        before[1].decision,
+        SpeakerDecisionKind::SelectedGroup { .. }
+    ));
+    assert!(matches!(
+        before[2].decision,
+        SpeakerDecisionKind::SelectedGroup { .. }
+    ));
+    let ids: Vec<String> = before.iter().map(|entry| entry.id.clone()).collect();
+
+    // Request a comparison while work is pending, then quit. Shutdown must
+    // wait for the held job, stop claiming, and leave both queued groups.
+    for _ in 0..2 {
+        click(&mut first, "rematch-start");
+    }
+    assert!(first.cx.update(|cx| {
+        let view = first.view.read(cx);
+        view.rematch.requested.contains(FIRST) && view.rematch.running.is_none()
+    }));
+    window_action(&first.cx, Control::Quit);
+    first.cx.run_until_parked();
+    assert!(first.cx.update(|cx| {
+        let view = first.view.read(cx);
+        view.queue_shutdown_started
+            && !view.queue_shutdown_complete
+            && view.quit.draining()
+            && view.rematch.requested.is_empty()
+    }));
+    assert_eq!(queue_rows(&first), before);
+
+    first.voices.release();
+    wait_for(
+        &first,
+        "desktop shutdown completes after active work",
+        || {
+            first.cx.update(|cx| {
+                let view = first.view.read(cx);
+                view.queue_shutdown_complete && view.quit.phase == QuitPhase::Exiting
+            })
+        },
+    );
+    let after_shutdown = queue_rows(&first);
+    assert_eq!(
+        after_shutdown
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        ids.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        after_shutdown[0].status,
+        SpeakerDecisionQueueStatus::Settled
+    );
+    assert!(matches!(
+        after_shutdown[0].outcome,
+        Some(SpeakerDecisionOutcome::Applied { .. })
+    ));
+    assert_eq!(after_shutdown[0].attempts, 1);
+    for group in &after_shutdown[1..] {
+        assert_eq!(group.status, SpeakerDecisionQueueStatus::Queued);
+        assert_eq!(group.attempts, 0);
+        assert!(group.claim.is_none());
+    }
+    let first_detail = first
+        .runtime
+        .block_on(first.store.detail(FIRST))
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_detail.corrections.len(), 1);
+    assert_eq!(first_detail.corrections[0].segment_id, "first-0");
+    assert!(saved_passes(&first, FIRST).is_empty());
+    drop(first);
+
+    // Reopen a fresh desktop over the same library. The first recovered group
+    // is held while a comparison is requested repeatedly.
+    let mut second = relaunch_desk(&fixture, true);
+    wait_for(&second, "first recovered group claimed", || {
+        let rows = queue_rows(&second);
+        rows.len() == 3
+            && rows[0].status == SpeakerDecisionQueueStatus::Settled
+            && rows[1].status == SpeakerDecisionQueueStatus::Claimed
+            && rows[1].attempts == 1
+            && rows[2].status == SpeakerDecisionQueueStatus::Queued
+    });
+    second
+        .runtime
+        .block_on(async { tokio::time::timeout(WAIT, second.voices.entered.notified()).await })
+        .expect("recovered group extraction was not held");
+    open_first_review_while_queue_pending(&mut second);
+    wait_ui(&mut second, "recovered queue summary", |desk| {
+        desk.cx
+            .update(|cx| desk.view.read(cx).queue_progress_text(FIRST))
+            .as_deref()
+            == Some("1 queued · 1 working · 1 saved")
+    });
+    // Re-submitting the same group after relaunch resolves to the existing
+    // durable row instead of inserting a duplicate.
+    let recovered_detail = second
+        .runtime
+        .block_on(second.store.detail(FIRST))
+        .unwrap()
+        .unwrap();
+    let duplicate = second
+        .runtime
+        .block_on(controller(&second).enqueue_group(
+            &recovered_detail,
+            PERSON.into(),
+            vec!["first-1".into(), "first-2".into()],
+        ))
+        .unwrap();
+    assert!(matches!(
+        duplicate,
+        EnqueueSpeakerDecisionOutcome::Duplicate(entry) if entry.id == ids[1]
+    ));
+    assert_eq!(queue_rows(&second).len(), 3);
+    for _ in 0..3 {
+        click(&mut second, "rematch-start");
+    }
+    draw(&mut second);
+    assert!(second.visual.debug_bounds("rematch-requested").is_some());
+    assert!(second.visual.debug_bounds("rematch-cancel").is_some());
+    assert!(second.cx.update(|cx| {
+        let view = second.view.read(cx);
+        view.rematch.running.is_none()
+            && view.rematch.requested.contains(FIRST)
+            && view.queue_progress_text(FIRST).as_deref() == Some("1 queued · 1 working · 1 saved")
+    }));
+    assert!(saved_passes(&second, FIRST).is_empty());
+
+    // Finish both clips of the first recovered group, then hold the second
+    // recovered group after it is claimed. The requested comparison remains
+    // deferred across every recovered clip and job.
+    second.voices.release();
+    second
+        .runtime
+        .block_on(async { tokio::time::timeout(WAIT, second.voices.entered.notified()).await })
+        .expect("first recovered group's second clip was not held");
+    assert_eq!(
+        queue_rows(&second)[1].status,
+        SpeakerDecisionQueueStatus::Claimed
+    );
+    second.voices.release();
+    second
+        .runtime
+        .block_on(async { tokio::time::timeout(WAIT, second.voices.entered.notified()).await })
+        .expect("second recovered group's first clip was not held");
+    wait_for(
+        &second,
+        "first recovered group applied and second claimed",
+        || {
+            let rows = queue_rows(&second);
+            rows.len() == 3
+                && matches!(
+                    rows[1].outcome,
+                    Some(SpeakerDecisionOutcome::Applied { .. })
+                )
+                && rows[2].status == SpeakerDecisionQueueStatus::Claimed
+                && rows[2].attempts == 1
+        },
+    );
+    wait_ui(&mut second, "second recovered group held", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.queue_progress_text(FIRST).as_deref() == Some("1 working · 2 saved")
+                && view.rematch.running.is_none()
+                && view.rematch.requested.contains(FIRST)
+        })
+    });
+    draw(&mut second);
+    assert!(second.visual.debug_bounds("rematch-requested").is_some());
+    assert!(saved_passes(&second, FIRST).is_empty());
+
+    // Release the second group clip by clip; its completion must not let the
+    // comparison run early either.
+    second.voices.release();
+    second
+        .runtime
+        .block_on(async { tokio::time::timeout(WAIT, second.voices.entered.notified()).await })
+        .expect("second recovered group's second clip was not held");
+    assert!(saved_passes(&second, FIRST).is_empty());
+    assert!(
+        second
+            .cx
+            .update(|cx| second.view.read(cx).rematch.requested.contains(FIRST))
+    );
+    second.voices.stop_holding();
+    second.voices.release();
+    wait_ui(
+        &mut second,
+        "all recovered work and one comparison finish",
+        |desk| {
+            desk.cx.update(|cx| {
+                let view = desk.view.read(cx);
+                view.speaker_queue_view.settled()
+                    && view.rematch.running.is_none()
+                    && view.rematch.requested.is_empty()
+                    && view.detail.as_ref().is_some_and(|detail| {
+                        detail.corrections.len() == 5
+                            && (0..5).all(|index| {
+                                detail
+                                    .corrections
+                                    .iter()
+                                    .filter(|correction| {
+                                        correction.segment_id == format!("first-{index}")
+                                            && correction.profile_id.as_deref() == Some(PERSON)
+                                    })
+                                    .count()
+                                    == 1
+                            })
+                    })
+            }) && saved_passes(desk, FIRST).len() == 1
+        },
+    );
+    let after = queue_rows(&second);
+    assert_eq!(
+        after
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        ids.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    assert_eq!(after.len(), 3);
+    for (index, entry) in after.iter().enumerate() {
+        assert_eq!(entry.status, SpeakerDecisionQueueStatus::Settled);
+        assert_eq!(entry.attempts, 1);
+        assert!(entry.claim.is_none());
+        let correction_ids = match &entry.outcome {
+            Some(SpeakerDecisionOutcome::Applied { correction_ids }) => correction_ids,
+            other => panic!("entry {index} was not applied: {other:?}"),
+        };
+        assert_eq!(correction_ids.len(), if index == 0 { 1 } else { 2 });
+    }
+    let detail = second
+        .runtime
+        .block_on(second.store.detail(FIRST))
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.corrections.len(), 5);
+    let examples = second
+        .runtime
+        .block_on(second.store.examples(Some(PERSON)))
+        .unwrap();
+    let example_ids: std::collections::HashSet<&str> =
+        examples.iter().map(|example| example.id.as_str()).collect();
+    assert_eq!(example_ids.len(), examples.len());
+    let pass = saved_passes(&second, FIRST).pop().unwrap();
+    let counts = pass.counts();
+    assert_eq!(
+        (
+            counts.segments,
+            counts.confirmed,
+            counts.compared,
+            counts.skipped
+        ),
+        (5, 5, 0, 0),
+        "the deferred comparison must run after every recovered job"
+    );
+    second
+        .runtime
+        .block_on(controller(&second).shutdown())
+        .unwrap();
+}
+
+#[test]
+fn recovered_group_cancellation_blocks_late_writer_and_reconciles() {
+    let mut first = launch_relaunchable_desk();
+    let fixture = first.fixture.clone();
+    open_first_review(&mut first);
+    first.voices.hold_next();
+    click(&mut first, "review-identify-first-0");
+    click(&mut first, "assign-first-0-person");
+    first
+        .runtime
+        .block_on(async { tokio::time::timeout(WAIT, first.voices.entered.notified()).await })
+        .expect("first extraction was not held");
+    wait_ui(&mut first, "first choice claimed", |desk| {
+        desk.cx
+            .update(|cx| desk.view.read(cx).queue_progress_text(FIRST))
+            .as_deref()
+            == Some("1 working")
+    });
+    click(&mut first, "review-select-first-1");
+    click(&mut first, "review-select-first-2");
+    click(&mut first, "review-selection");
+    let commit = batch_commit(&mut first);
+    click(&mut first, commit);
+    wait_ui(&mut first, "group queued behind held choice", |desk| {
+        desk.cx
+            .update(|cx| desk.view.read(cx).queue_progress_text(FIRST))
+            .as_deref()
+            == Some("1 queued · 1 working")
+    });
+    let queued_group = queue_rows(&first)
+        .into_iter()
+        .find(|entry| entry.status == SpeakerDecisionQueueStatus::Queued)
+        .expect("queued group is durable");
+    let group_id = queued_group.id.clone();
+    window_action(&first.cx, Control::Quit);
+    first.cx.run_until_parked();
+    first.voices.release();
+    wait_for(&first, "desktop shutdown leaves group queued", || {
+        first.cx.update(|cx| {
+            let view = first.view.read(cx);
+            view.queue_shutdown_complete && view.quit.phase == QuitPhase::Exiting
+        })
+    });
+    let rows = queue_rows(&first);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].status, SpeakerDecisionQueueStatus::Settled);
+    assert_eq!(rows[1].id, group_id);
+    assert_eq!(rows[1].status, SpeakerDecisionQueueStatus::Queued);
+    drop(first);
+
+    // Reopen and hold the recovered group after it is claimed.
+    let mut second = relaunch_desk(&fixture, true);
+    wait_for(&second, "recovered group claimed", || {
+        queue_rows(&second).iter().any(|entry| {
+            entry.id == group_id && entry.status == SpeakerDecisionQueueStatus::Claimed
+        })
+    });
+    second
+        .runtime
+        .block_on(async { tokio::time::timeout(WAIT, second.voices.entered.notified()).await })
+        .expect("recovered group extraction was not held");
+    open_first_review_while_queue_pending(&mut second);
+    wait_ui(&mut second, "recovered group controls visible", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.queue_progress_text(FIRST).as_deref() == Some("1 working · 1 saved")
+        })
+    });
+    draw(&mut second);
+    assert!(second.visual.debug_bounds("batch-pending").is_some());
+    click(
+        &mut second,
+        leak_selector(format!("batch-cancel-{group_id}")),
+    );
+    wait_for(&second, "recovered group cancelled durably", || {
+        queue_rows(&second).iter().any(|entry| {
+            entry.id == group_id && entry.status == SpeakerDecisionQueueStatus::Cancelled
+        })
+    });
+    let idle_before = second
+        .cx
+        .update(|cx| second.view.read(cx).speaker_queue.idle_events());
+    second.voices.release();
+    wait_for(
+        &second,
+        "cancelled executor finishes without writing",
+        || {
+            second.cx.update(|cx| {
+                let view = second.view.read(cx);
+                view.speaker_queue.idle_events() > idle_before && view.speaker_queue_view.settled()
+            })
+        },
+    );
+    draw(&mut second);
+    let rows = queue_rows(&second);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].status, SpeakerDecisionQueueStatus::Settled);
+    assert_eq!(rows[1].id, group_id);
+    assert_eq!(rows[1].status, SpeakerDecisionQueueStatus::Cancelled);
+    assert_eq!(rows[1].attempts, 1);
+    assert!(rows[1].claim.is_none());
+    assert!(rows[1].outcome.is_none());
+    let detail = second
+        .runtime
+        .block_on(second.store.detail(FIRST))
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.corrections.len(), 1);
+    assert_eq!(detail.corrections[0].segment_id, "first-0");
+    assert!(detail.corrections.iter().all(|correction| {
+        correction.segment_id != "first-1" && correction.segment_id != "first-2"
+    }));
+    let examples = second
+        .runtime
+        .block_on(second.store.examples(Some(PERSON)))
+        .unwrap();
+    assert!(
+        examples
+            .iter()
+            .filter(|example| example.recording_id == FIRST)
+            .all(|example| example.start_ms < 5_000),
+        "the cancelled recovered group must not leave a late voice example"
+    );
+    assert!(second.visual.debug_bounds("batch-pending").is_none());
+    assert_eq!(
+        second
+            .cx
+            .update(|cx| second.view.read(cx).queue_progress_text(FIRST)),
+        Some("1 saved · 1 cancelled".into())
+    );
+    second
+        .runtime
+        .block_on(controller(&second).shutdown())
+        .unwrap();
 }
 
 #[test]
