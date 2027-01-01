@@ -719,12 +719,20 @@ impl Workbench {
                 )
                 .children(details)
             } else {
-                view.child(controls().py_1().child(actions))
-                    .children(details)
-                    .child(controls().py_1().children(filters))
-                    .when(!source_filters.is_empty(), |view| {
-                        view.child(controls().pb_1().children(source_filters))
-                    })
+                view.child(
+                    controls()
+                        .debug_selector(|| "review-toolbar-primary".into())
+                        .py_1()
+                        .child(div().flex_1().min_w_0().children(details))
+                        .child(actions),
+                )
+                .child(
+                    controls()
+                        .debug_selector(|| "review-toolbar-filters".into())
+                        .py_1()
+                        .children(filters)
+                        .children(source_filters),
+                )
             };
         }
         view.children(selection)

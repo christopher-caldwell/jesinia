@@ -190,7 +190,7 @@ fn long_queue_scrolls_filters_steps_and_keeps_its_place_across_modes() {
     }
     assert_eq!(app.review_top(), 51);
 
-    for width in [560., 720., 1100.] {
+    for width in [560., 700., 850., 1240.] {
         app.visual.simulate_resize(gpui::size(px(width), px(900.)));
         app.visual.run_until_parked();
         let reader = bounds(&mut app.visual, "current-reader-body");
@@ -206,6 +206,25 @@ fn long_queue_scrolls_filters_steps_and_keeps_its_place_across_modes() {
                 "{width}: {selector} {rect:?} leaves {reader:?}"
             );
         }
+        let primary = bounds(&mut app.visual, "review-toolbar-primary");
+        let filters = bounds(&mut app.visual, "review-toolbar-filters");
+        assert!(
+            primary.top() < filters.top(),
+            "{width}: primary {primary:?}, filters {filters:?}"
+        );
+        assert!(
+            filters.bottom() <= reader.bottom(),
+            "{width}: filters {filters:?} leaves {reader:?}"
+        );
+        let identify = bounds(&mut app.visual, "rematch-start");
+        assert!(
+            identify.right() <= primary.right(),
+            "{width}: identify {identify:?}, primary {primary:?}"
+        );
+        assert!(
+            identify.left() > primary.left() + px(100.),
+            "{width}: identify is not at the trailing side: {identify:?} {primary:?}"
+        );
     }
 
     // One continuous list: the wheel advances row by row.
