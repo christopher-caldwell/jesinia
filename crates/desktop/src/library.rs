@@ -2399,6 +2399,11 @@ impl Workbench {
             let turn = shown.clone();
             let me = self.marks_me(&profile.id, &profile.name);
             let mark = me.then(|| me_view::me_mark(format!("assign-me-{}-{}", id, profile.id)));
+            let eligibility = if correction.speaker.is_some() {
+                self.reassignment_eligibility_blocker(&profile.id, &id)
+            } else {
+                self.naming_eligibility_blocker(&profile.id, &id)
+            };
             people = people.child(gated(
                 format!("assign-{}-{}", id, profile.id),
                 button(
@@ -2413,7 +2418,7 @@ impl Workbench {
                         this.name_turn(turn, profile_id.clone(), cx)
                     }
                 })),
-                self.busy_blocker(),
+                self.busy_blocker().or(eligibility),
             ));
         }
         let undo_id = id.clone();

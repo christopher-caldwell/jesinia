@@ -2,6 +2,7 @@
 use super::*;
 use crate::activity::MeetingStatus;
 use gpui_base::Radio;
+use jesinia_application::speakers::EligibilityReason;
 
 /// A real condition that makes a control unavailable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +110,7 @@ pub(super) enum Blocker {
     VoiceModelNotReady,
     IncompleteThresholds,
     SavedVoiceModelUnavailable,
+    SpeakerEligibility(EligibilityReason),
 }
 
 impl Blocker {
@@ -229,6 +231,7 @@ impl Blocker {
             Self::MaintenancePending => "Automatic retention hasn’t caught up yet.",
             Self::DictationMicrophoneUnavailable => "The chosen microphone isn’t available.",
             Self::CheckingDictationSetup => "Dictation requirements are being checked.",
+            Self::SpeakerEligibility(reason) => reason.explanation(),
         }
     }
 
@@ -357,11 +360,17 @@ impl Blocker {
             Self::InvalidRetentionAge => {
                 "Check each After age rule under App defaults, Meetings and Dictation."
             }
+            Self::SpeakerEligibility(_) => "",
         }
     }
 
     pub(super) fn explanation(self) -> String {
-        format!("{} {}", self.reason(), self.remedy())
+        let remedy = self.remedy();
+        if remedy.is_empty() {
+            self.reason().to_owned()
+        } else {
+            format!("{} {remedy}", self.reason())
+        }
     }
 }
 
@@ -416,18 +425,36 @@ pub(super) fn gated(
         .max_w_full()
         .child(control)
         .when_some(blocker, |wrapper, blocker| {
+            let keyboard_reason = matches!(blocker, Blocker::SpeakerEligibility(_));
+            let explanation = blocker.explanation();
+            let overlay = div()
+                .id(format!("blocked:{explanation}"))
+                .debug_selector(move || format!("blocked:{selector}"))
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .block_mouse_except_scroll()
+                .tooltip(move |_, cx| cx.new(|_| Explanation(blocker)).into());
+            // Speaker eligibility reasons stay reachable by keyboard too: the
+            // cover itself takes focus and carries the same short explanation.
+            let overlay = if keyboard_reason {
+                overlay
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .focusable()
+                    .tab_index(0)
+                    .role(Role::Label)
+                    .aria_label(explanation.clone())
+                    .aria_description(explanation)
+                    .focus(|style| style.border_color(rgb(ACCENT)))
+            } else {
+                overlay
+            };
             wrapper.child(
                 // A changed reason is a new element, so an open tooltip never
                 // keeps an old one.
-                div()
-                    .id(("blocked", blocker as usize))
-                    .debug_selector(move || format!("blocked:{selector}"))
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .block_mouse_except_scroll()
-                    .tooltip(move |_, cx| cx.new(|_| Explanation(blocker)).into()),
+                overlay,
             )
         })
 }

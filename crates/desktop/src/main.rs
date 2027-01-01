@@ -40,6 +40,7 @@ mod settings_view;
 mod shell;
 mod source_label_history;
 mod source_label_view;
+mod speaker_eligibility;
 mod speaker_review;
 mod speaker_view;
 mod startup;
@@ -354,6 +355,7 @@ struct Workbench {
     speaker_details: Option<String>,
     naming: naming::Naming,
     batch_naming: batch_naming::BatchNaming,
+    speaker_eligibility: speaker_eligibility::Evidence,
     records: Vec<Recording>,
     detail: Option<reader::Document>,
     profiles: Vec<SpeakerProfile>,
@@ -1086,6 +1088,7 @@ impl Workbench {
     }
     fn open_recording(&mut self, id: String, cx: &mut Context<Self>) {
         self.begin_recording(id.clone(), cx);
+        self.load_voice_model_facts(cx);
         let lib = self.library.clone();
         let navigation = self.navigation_generation;
         self.task(
@@ -1106,6 +1109,7 @@ impl Workbench {
         self.speaker_details = None;
         self.naming.forget_refusals();
         self.batch_naming.disarm();
+        self.speaker_eligibility.reset();
         self.edit_blocked = None;
         self.conversation.reset_selection();
         self.selection = Default::default();
@@ -1307,6 +1311,7 @@ impl Render for Workbench {
         self.single_pane = single_library_pane(width, self.sidebar_collapsed);
         self.sync_recording_folder(cx);
         self.follow_rematch_candidates(cx);
+        self.follow_speaker_eligibility(cx);
         self.group_width = if self.area == Area::Library {
             // The reader's pane: what the recording list leaves it.
             let pane = width - sidebar_width(width, self.sidebar_collapsed);
@@ -2862,6 +2867,7 @@ fn prepare_desktop(
                             speaker_details: None,
                             naming: Default::default(),
                             batch_naming: Default::default(),
+                            speaker_eligibility: Default::default(),
                             records,
                             detail: None,
                             profiles,
@@ -3500,36 +3506,47 @@ impl Workbench {
                 } else {
                     "Confirming a speaker leaves the transcript unchanged."
                 });
-            if suggestion.decision.suggested_profile.is_some() {
-                row = row.child(
-                    button(
-                        format!("accept-comparison-{}", segment.id),
-                        "I listened — confirm speaker",
-                    )
-                    .debug_selector(|| "accept-comparison".into())
-                    .disabled(self.deciding())
-                    .self_start()
-                    .on_click(cx.listener(move |this, _, _, cx| this.decide(accept.clone(), cx))),
-                );
+            if let Some(profile_id) = suggestion.decision.suggested_profile.as_deref() {
+                let id = format!("accept-comparison-{}", segment.id);
+                let blocker = self
+                    .deciding()
+                    .then_some(Blocker::SavingDecision)
+                    .or_else(|| self.suggestion_eligibility_blocker(profile_id, &segment.id));
+                row = row.child(gated(
+                    id.clone(),
+                    button(id, "I listened — confirm speaker")
+                        .debug_selector(|| "accept-comparison".into())
+                        .self_start()
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.decide(accept.clone(), cx)),
+                        ),
+                    blocker,
+                ));
             }
-            if self.replacement_profile.is_some() {
-                row = row.child(
+            if let Some(profile_id) = self.replacement_profile.as_deref() {
+                let id = format!("replace-comparison-{}", segment.id);
+                let blocker = self
+                    .deciding()
+                    .then_some(Blocker::SavingDecision)
+                    .or_else(|| self.suggestion_eligibility_blocker(profile_id, &segment.id));
+                row = row.child(gated(
+                    id.clone(),
                     button(
-                        format!("replace-comparison-{}", segment.id),
+                        id,
                         format!(
                             "I listened — assign {} to this speech",
-                            self.replacement_profile
-                                .as_ref()
-                                .and_then(|id| self.profiles.iter().find(|p| &p.id == id))
+                            self.profiles
+                                .iter()
+                                .find(|p| p.id.as_str() == profile_id)
                                 .map(|p| p.name.as_str())
                                 .unwrap_or("selected person")
                         ),
                     )
                     .debug_selector(|| "replace-comparison".into())
-                    .disabled(self.deciding())
                     .self_start()
                     .on_click(cx.listener(move |this, _, _, cx| this.decide(replace.clone(), cx))),
-                );
+                    blocker,
+                ));
             }
             panel = panel.child(row);
         }

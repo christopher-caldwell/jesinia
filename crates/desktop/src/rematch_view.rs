@@ -373,7 +373,13 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let recording = candidate.recording_id.clone();
-        if self.busy_blocker().is_some() || self.requested_recording.as_ref() != Some(&recording) {
+        if self.busy_blocker().is_some()
+            || self.requested_recording.as_ref() != Some(&recording)
+            || self
+                .suggestion_eligibility_blocker(&profile_id, &candidate.segment_id)
+                .is_some()
+        {
+            cx.notify();
             return;
         }
         let segment = candidate.segment_id.clone();
@@ -444,7 +450,8 @@ impl Workbench {
         let confirm = gated(
             selector.clone(),
             Self::tracked_review_control(&control, action),
-            self.busy_blocker(),
+            self.busy_blocker()
+                .or_else(|| self.suggestion_eligibility_blocker(&candidate.profile_id, &segment)),
         );
         let selector = format!("review-other-{segment}");
         let toggled = (segment.clone(), candidate.pass_id.clone());
@@ -504,7 +511,8 @@ impl Workbench {
                 people = people.child(gated(
                     selector.clone(),
                     Self::tracked_review_control(&control, action),
-                    self.busy_blocker(),
+                    self.busy_blocker()
+                        .or_else(|| self.suggestion_eligibility_blocker(&person.id, &segment)),
                 ));
             }
             actions = actions.child(if offered {

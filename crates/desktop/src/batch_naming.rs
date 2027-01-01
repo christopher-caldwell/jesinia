@@ -173,6 +173,18 @@ impl Workbench {
             cx.notify();
             return;
         }
+        let segments: Vec<String> = armed
+            .turns
+            .iter()
+            .map(|t| t.segment_id().to_owned())
+            .collect();
+        if self
+            .group_eligibility_blocker(&armed.profile_id, &segments)
+            .is_some()
+        {
+            cx.notify();
+            return;
+        }
         let Some(Armed {
             recording,
             profile_id,
@@ -182,7 +194,6 @@ impl Workbench {
         else {
             return;
         };
-        let segments: Vec<String> = turns.iter().map(|t| t.segment_id().to_owned()).collect();
         for segment in &segments {
             self.naming.forget(&recording, segment);
         }
@@ -457,11 +468,19 @@ impl Workbench {
             let id = format!("batch-commit-{}", armed.choice);
             let shown = armed.choice;
             let name = self.named_with_me(&person.id, &person.name);
+            let segments: Vec<String> = armed
+                .turns
+                .iter()
+                .map(|turn| turn.segment_id().to_owned())
+                .collect();
+            let blocker = self
+                .busy_blocker()
+                .or_else(|| self.group_eligibility_blocker(&armed.profile_id, &segments));
             Some(gated(
                 id.clone(),
                 primary(id, format!("Name {} {noun} as {name}", armed.turns.len()))
                     .on_click(cx.listener(move |this, _, _, cx| this.commit_batch(shown, cx))),
-                self.busy_blocker(),
+                blocker,
             ))
         });
         // The panel scrolls, so a short window shows what takes input first.
