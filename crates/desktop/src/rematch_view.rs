@@ -77,6 +77,45 @@ fn next_steps(pass: &SavedRematchPass) -> Vec<(&'static str, &'static str)> {
     if counts.suggested > 0 {
         return steps;
     }
+    let not_enough_recordings = pass
+        .outcomes
+        .iter()
+        .filter(|outcome| {
+            matches!(
+                outcome.result,
+                SavedRematchResult::Unresolved {
+                    reason: ReviewUnresolved::NotEnoughRecordings,
+                    ..
+                }
+            )
+        })
+        .count();
+    let all_not_enough = not_enough_recordings > 0
+        && not_enough_recordings
+            + pass
+                .outcomes
+                .iter()
+                .filter(|outcome| {
+                    !matches!(
+                        outcome.result,
+                        SavedRematchResult::Unresolved {
+                            reason: ReviewUnresolved::NotEnoughRecordings,
+                            ..
+                        }
+                    )
+                })
+                .count()
+            == pass.outcomes.len();
+    let redimnet = pass.outcomes.iter().any(|outcome| {
+        matches!(&outcome.result, SavedRematchResult::Unresolved { evidence, .. }
+            if evidence.model == jesinia_application::speakers::REDIMNET2_B2)
+    });
+    if all_not_enough && redimnet {
+        steps.push((
+            "rematch-next-recordings",
+            "ReDimNet2 needs voice examples from two other recordings before it can suggest a speaker. You can enable WeSpeaker in speaker suggestion settings to review a first-meeting match.",
+        ));
+    }
     if pass.outcomes.iter().any(|outcome| {
         matches!(
             outcome.result,
