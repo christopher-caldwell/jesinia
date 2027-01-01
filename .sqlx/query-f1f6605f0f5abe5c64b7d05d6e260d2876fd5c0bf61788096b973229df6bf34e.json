@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT json_array(v.sequence, v.id, v.recording_id) AS \"header!: String\",\n       v.data AS \"body?: String\",\n       coalesce((json_type(v.data) IS NOT 'object'\n        OR (json_type(v.data, '$.id') IS NOT NULL AND json_extract(v.data, '$.id') IS NOT v.id)\n        OR (json_type(v.data, '$.recording_id') IS NOT NULL AND json_extract(v.data, '$.recording_id') IS NOT v.recording_id)), 0) AS \"invalid!: bool\"\nFROM transcript_cleanup_versions v INDEXED BY transcript_cleanup_versions_recording WHERE v.recording_id = ?1 ORDER BY v.sequence\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "header!: String",
+        "ordinal": 0,
+        "type_info": "Null"
+      },
+      {
+        "name": "body?: String",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "invalid!: bool",
+        "ordinal": 2,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      null,
+      false,
+      null
+    ]
+  },
+  "hash": "f1f6605f0f5abe5c64b7d05d6e260d2876fd5c0bf61788096b973229df6bf34e"
+}

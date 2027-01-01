@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO transcript_cleanup_versions(id, recording_id, data) VALUES (?1, ?2, ?3)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "044f273fbb6c90d3aaa86e21ccd287fcc708c0330fa04fa19207bf243cd53f02"
+}

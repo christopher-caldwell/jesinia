@@ -1,7 +1,7 @@
 use jesinia_application::{
     CapabilityError, LibraryWrites,
     speakers::SpeakerWrites,
-    storage::content::{ContentInventoryService, exact_review::*, inventory::*},
+    storage::content::{exact_review::*, inventory::*},
     transcripts::*,
 };
 use jesinia_database::{SqliteStore, create_empty, migrate, open_existing, open_read_only};
