@@ -704,11 +704,97 @@ async fn eligibility_links_query_uses_indexed_ids_and_direct_joins() {
     use sqlx::Row;
     let scene = Scene::new().await;
     scene.assign(TURN, &scene.person).await;
-    scene.teach(TURN, &scene.person).await;
+    let taught = scene.teach(TURN, &scene.person).await;
     let pool = open_existing(&scene.tmp.path().join("test.db"))
         .await
         .unwrap();
+
+    // Hundreds of unrelated recordings make planner cardinality representative.
+    let mut seed = pool.begin().await.unwrap();
+    for index in 0..500 {
+        let recording = format!("seed-recording-{index}");
+        let track = format!("seed-track-{index}");
+        let segment = format!("seed-segment-{index}");
+        let example = format!("seed-example-{index}");
+        let decision = format!("seed-decision-{index}");
+        let track_data = json!({"id":track.as_str(),"recording_id":recording.as_str()}).to_string();
+        let example_data = json!({
+            "id": example.as_str(),
+            "profile_id": scene.person.as_str(),
+            "recording_id": recording.as_str(),
+            "track_id": track.as_str(),
+            "start_ms": 0,
+            "end_ms": 4000,
+            "model": "first",
+            "revision": "1",
+            "capture_domain": "system",
+            "vector": [1.0],
+            "verified_at": "fixture"
+        })
+        .to_string();
+        sqlx::query(
+            "INSERT INTO recordings(id,source_key,source_kind,source_title,title_override,\
+             created_at,duration_ms,metadata,original) VALUES(?1,?2,'meeting',?3,NULL,\
+             'now',10000,'{}','{}')",
+        )
+        .bind(&recording)
+        .bind(format!("source-{recording}"))
+        .bind(format!("Seed {index}"))
+        .execute(&mut *seed)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO tracks(id,recording_id,data) VALUES(?1,?2,?3)")
+            .bind(&track)
+            .bind(&recording)
+            .bind(&track_data)
+            .execute(&mut *seed)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO segments(id,recording_id,run_id,start_ms,ordinal,data) \
+                     VALUES(?1,?2,'seed-run',0,0,'{}')",
+        )
+        .bind(&segment)
+        .bind(&recording)
+        .execute(&mut *seed)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO voice_examples(id,profile_id,data) VALUES(?1,?2,?3)")
+            .bind(&example)
+            .bind(&scene.person)
+            .bind(&example_data)
+            .execute(&mut *seed)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO voice_example_sources(example_id,segment_id,decision_id) \
+             VALUES(?1,?2,?3)",
+        )
+        .bind(&example)
+        .bind(&segment)
+        .bind(&decision)
+        .execute(&mut *seed)
+        .await
+        .unwrap();
+    }
+    seed.commit().await.unwrap();
     sqlx::query("ANALYZE").execute(&pool).await.unwrap();
+
+    let links = scene.service.example_audio_links("r").await.unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].id, taught);
+    assert_eq!(links[0].profile_id, scene.person);
+    assert_eq!((links[0].start_ms, links[0].end_ms), (1200, 5600));
+    assert_eq!(links[0].contributors, [TURN.to_owned()]);
+    let seeded = scene
+        .service
+        .example_audio_links("seed-recording-42")
+        .await
+        .unwrap();
+    assert_eq!(seeded.len(), 1);
+    assert_eq!(seeded[0].id, "seed-example-42");
+    assert_eq!(seeded[0].contributors, ["seed-segment-42".to_owned()]);
+
     let query = include_str!("../../src/speakers/example_audio_links.sql");
     let plan: Vec<String> = sqlx::query(&format!("EXPLAIN QUERY PLAN {query}"))
         .bind("r")
