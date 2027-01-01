@@ -10,8 +10,9 @@ use crate::speaker_queue::{
     QueueRefresh, QueueRefreshTicket, RecordingQueueStatus, RetrySpeakerDecisionOutcome,
 };
 use jesinia_application::speakers::{
-    CancelSpeakerDecisionOutcome, EnqueueSpeakerDecision, SpeakerDecisionKind,
-    SpeakerDecisionOutcome, SpeakerDecisionQueueEntry, SpeakerDecisionQueueStatus,
+    CancelSpeakerDecisionOutcome, EnqueueSpeakerDecision, EnqueueSpeakerDecisionOutcome,
+    SpeakerDecisionKind, SpeakerDecisionOutcome, SpeakerDecisionQueueEntry,
+    SpeakerDecisionQueueStatus,
 };
 use jesinia_domain::corrections::speaker_decision;
 use std::collections::{HashMap, HashSet};
@@ -321,6 +322,7 @@ impl Workbench {
         if !missing_corrections.is_empty() || needs_detail {
             self.request_speaker_detail_refresh(recording, missing_corrections, needs_detail, cx);
         }
+        self.sync_batch_queue(cx);
         cx.notify();
     }
 
@@ -446,6 +448,19 @@ impl Workbench {
         item: EnqueueSpeakerDecision,
         cx: &mut Context<Self>,
     ) {
+        self.queue_speaker_decision_with(item, cx, |_, _, _| {});
+    }
+
+    /// Queue one prepared decision and hand its durable admission result to a
+    /// caller that tracks the admitted queue ID. Failures are reported here.
+    pub(super) fn queue_speaker_decision_with(
+        &mut self,
+        item: EnqueueSpeakerDecision,
+        cx: &mut Context<Self>,
+        on_result: impl FnOnce(&mut Self, Result<EnqueueSpeakerDecisionOutcome, ()>, &mut Context<Self>)
+        + Send
+        + 'static,
+    ) {
         let recording = item.recording_id.clone();
         self.bind_speaker_queue_recording(&recording, cx);
         let controller = self.speaker_queue.clone();
@@ -456,15 +471,21 @@ impl Workbench {
             let result = handle.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(error)) => this.report_failure(
-                        format!("Couldn’t queue this speaker choice. {error}"),
-                        "Check this turn and try again.",
-                    ),
-                    Err(error) => this.report_failure(
-                        format!("Queueing this speaker choice stopped. {error}"),
-                        "Check this turn and try again.",
-                    ),
+                    Ok(Ok(outcome)) => on_result(this, Ok(outcome), cx),
+                    Ok(Err(error)) => {
+                        this.report_failure(
+                            format!("Couldn’t queue this speaker choice. {error}"),
+                            "Check this turn and try again.",
+                        );
+                        on_result(this, Err(()), cx);
+                    }
+                    Err(error) => {
+                        this.report_failure(
+                            format!("Queueing this speaker choice stopped. {error}"),
+                            "Check this turn and try again.",
+                        );
+                        on_result(this, Err(()), cx);
+                    }
                 }
                 cx.notify();
             });

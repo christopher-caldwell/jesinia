@@ -2139,24 +2139,7 @@ fn a_batch_names_only_the_picks_and_keeps_what_was_not_saved_for_retry() {
             ids
         })
     };
-    let held = |app: &Opened, row: usize| {
-        app.cx.update(|cx| {
-            let view = app.view.read(cx);
-            let segment = format!("row-{row}");
-            let note = view
-                .detail
-                .as_ref()
-                .and_then(|detail| view.queue_note_text(detail, &segment));
-            note.map(|text| {
-                if text.starts_with("Not saved") {
-                    "not saved".to_owned()
-                } else {
-                    text
-                }
-            })
-            .or_else(|| view.naming.held(ID, &segment))
-        })
-    };
+    let summary = |app: &Opened| app.cx.update(|cx| app.view.read(cx).batch_summary_text(ID));
     let armed = |app: &Opened| {
         app.cx
             .update(|cx| app.view.read(cx).batch_naming.armed_choice())
@@ -2197,9 +2180,14 @@ fn a_batch_names_only_the_picks_and_keeps_what_was_not_saved_for_retry() {
     app.click("review-select-row-3");
     assert_eq!(armed(&app), None);
     assert!(!app.shown(first));
+    app.click("review-back-to-queue");
+    app.click("review-filter-open");
+    app.click("review-select-row-3");
+    app.click("review-selection");
     app.click("batch-person-alex");
 
-    // One pick changes behind the reader, so only the other is saved.
+    // One pick changes behind the reader: the selected group is atomic, so
+    // nothing is saved and every tested turn remains selected for retry.
     runtime
         .block_on(speakers.correct(CorrectSegmentInput {
             segment_id: "row-2".into(),
@@ -2210,44 +2198,37 @@ fn a_batch_names_only_the_picks_and_keeps_what_was_not_saved_for_retry() {
         .unwrap();
     app.click(commit(&app));
     app.settle();
-    assert_eq!(speaker_of(0), named("alex"));
+    assert_eq!(speaker_of(0), None);
     assert_eq!(speaker_of(1), None);
     assert_eq!(speaker_of(2), named("sam"));
     assert_eq!(speaker_of(3), None);
-    assert_eq!(selected(&app), ["row-2"]);
-    assert!(held(&app, 0).unwrap().contains("Voice example saved"));
-    assert_eq!(held(&app, 2).as_deref(), Some("not saved"));
-    assert_eq!(held(&app, 3), None);
+    assert_eq!(selected(&app), ["row-0", "row-2", "row-3"]);
+    assert!(
+        summary(&app)
+            .expect("the conflict keeps batch feedback")
+            .starts_with("Nothing was saved")
+    );
     assert!(app.shown("batch-summary"));
-    assert!(app.shown("naming-note-0"));
-    assert!(app.shown("naming-note-2"));
-    assert_eq!(app.queue(), [0, 1, 2]);
     drafting(&app);
 
-    // Stopping before the row starts saves nothing and keeps the pick.
-    let hold = Arc::new(tokio::sync::Semaphore::new(0));
-    app.cx.update(|cx| {
-        app.view
-            .update(cx, |view, _| view.batch_naming.hold = Some(hold.clone()))
-    });
+    // Retrying only the still-selected turns succeeds and clears those picks.
+    app.click("review-select-row-2");
+    assert_eq!(selected(&app), ["row-0", "row-3"]);
     app.click("batch-person-alex");
-    app.click(commit(&app));
-    app.click("batch-cancel");
-    hold.add_permits(1);
+    let retry = commit(&app);
+    app.click(retry);
     app.settle();
+    assert_eq!(speaker_of(0), named("alex"));
+    assert_eq!(speaker_of(1), None);
     assert_eq!(speaker_of(2), named("sam"));
-    assert_eq!(selected(&app), ["row-2"]);
-    assert_eq!(held(&app, 2).as_deref(), Some("not saved"));
-
-    app.cx
-        .update(|cx| app.view.update(cx, |view, _| view.batch_naming.hold = None));
-    app.click("batch-person-alex");
-    app.click(commit(&app));
-    app.settle();
-    assert_eq!(speaker_of(2), named("alex"));
+    assert_eq!(speaker_of(3), named("alex"));
     assert!(selected(&app).is_empty());
-    assert_eq!((decisions(0), decisions(2), decisions(3)), (1, 2, 0));
+    assert_eq!(
+        summary(&app).as_deref(),
+        Some("2 named as Alex. Voice teaching saved.")
+    );
     assert!(app.shown("batch-summary"));
+    assert_eq!((decisions(0), decisions(2), decisions(3)), (1, 1, 1));
     drafting(&app);
     app.click("review-back-to-queue");
     assert!(!app.shown("batch-summary"));
@@ -2287,227 +2268,165 @@ fn seed_direct_naming(app: &Opened, row: usize, profile: &str) {
 }
 
 #[test]
-fn a_joined_retry_from_either_row_updates_the_group_and_counts_one_example() {
+fn a_joined_short_group_retries_after_queue_failure_and_saves_one_example() {
     use jesinia_application::speakers::SpeakerQueries;
-    for retry_row in 0..=1 {
-        let unavailable = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let mut app = open_short_voices(unavailable.clone());
-        let held = |app: &Opened, row: usize| {
-            app.cx.update(|cx| {
-                let view = app.view.read(cx);
-                let segment = format!("row-{row}");
-                let note = view
-                    .detail
-                    .as_ref()
-                    .and_then(|detail| view.queue_note_text(detail, &segment));
-                note.map(|text| {
-                    if text.starts_with("Not saved") {
-                        "not saved".to_owned()
-                    } else {
-                        text
-                    }
-                })
-                .or_else(|| view.naming.held(ID, &segment))
-            })
-        };
-        let summary = |app: &Opened| {
-            app.cx.update(|cx| {
-                app.view
-                    .read(cx)
-                    .batch_summary_text(ID)
-                    .expect("the batch keeps its summary")
-            })
-        };
-        let examples = |app: &Opened| {
-            let runtime = app.cx.update(|cx| app.view.read(cx).runtime.clone());
-            runtime.block_on(async {
-                let path = app.fixture.path().join("jesinia.db");
-                let store = SqliteStore::new(open_existing(&path).await.unwrap());
-                store.examples(None).await.unwrap()
-            })
-        };
-
-        // An unrelated turn on the same recording already has its own retry.
-        app.click("review-identify-row-2");
-        seed_direct_naming(&app, 2, "alex");
-        let unrelated = held(&app, 2).expect("the unrelated turn keeps its note");
-        assert!(unrelated.contains("Teaching didn't finish"));
-        assert!(app.shown("retry-teaching-row-2"));
-        app.click("review-identify-row-2");
-        app.settle();
-
-        // Name the adjacent pair together while teaching fails for both.
-        app.click("review-select-row-0");
-        app.click("review-select-row-1");
-        app.click("review-selection");
-        app.click("batch-person-alex");
-        let commit = leak(format!(
+    let unavailable = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut app = open_short_voices(unavailable.clone());
+    wait_eligibility(&mut app);
+    app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
+    let selected = |app: &Opened| {
+        app.cx.update(|cx| {
+            let mut ids: Vec<String> = app
+                .view
+                .read(cx)
+                .selected_segments()
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
+            ids.sort();
+            ids
+        })
+    };
+    let summary = |app: &Opened| app.cx.update(|cx| app.view.read(cx).batch_summary_text(ID));
+    let commit = |app: &Opened| {
+        leak(format!(
             "batch-commit-{}",
             app.cx
                 .update(|cx| app.view.read(cx).batch_naming.armed_choice())
                 .expect("the person is armed")
-        ));
-        app.click(commit);
-        app.settle();
-        assert_eq!(summary(&app), "2 named · 2 with teaching to retry");
-        assert_eq!(held(&app, 0), held(&app, 1));
-        assert!(app.shown("retry-teaching-row-0"));
-        assert!(app.shown("retry-teaching-row-1"));
-        assert!(examples(&app).is_empty());
+        ))
+    };
 
-        // Retrying from either row saves one shared example for both.
-        unavailable.store(false, std::sync::atomic::Ordering::SeqCst);
-        app.click(leak(format!("retry-teaching-row-{retry_row}")));
-        app.settle();
-        assert_eq!(
-            held(&app, 0).as_deref(),
-            Some("Named alex. Voice example saved.")
-        );
-        assert_eq!(held(&app, 1), held(&app, 0));
-        assert!(!app.shown("retry-teaching-row-0"));
-        assert!(!app.shown("retry-teaching-row-1"));
-        assert_eq!(summary(&app), "2 named · 1 voice example");
-        assert_eq!(held(&app, 2).as_deref(), Some(unrelated.as_str()));
-        let saved = examples(&app);
-        assert_eq!(saved.len(), 1);
-        assert_eq!(saved[0].profile_id, "alex");
-        assert_eq!(saved[0].recording_id, ID);
+    // An unrelated turn keeps its own result outside the selected group.
+    seed_direct_naming(&app, 2, "sam");
+    app.click("review-select-row-0");
+    app.click("review-select-row-1");
+    app.click("review-selection");
+    assert!(app.shown("review-short-0"));
+    app.click("batch-person-alex");
+    app.click(commit(&app));
+    app.settle();
+    assert_eq!(named_and_taught(&app), (vec![None, None], vec![]));
+    assert_eq!(selected(&app), ["row-0", "row-1"]);
+    assert_eq!(
+        summary(&app).as_deref(),
+        Some("Nothing was saved: Voice teaching didn't finish. Retry this decision.")
+    );
+    assert!(app.shown("batch-summary"));
 
-        // The unrelated row still offers its own retry.
-        assert!(app.shown("review-back-to-queue"));
-        app.click("review-back-to-queue");
-        app.click_review_filter("review-filter-confirmed");
-        assert!(app.shown("naming-note-2"));
-        assert!(app.shown("retry-teaching-row-2"));
-        assert!(!app.shown("retry-teaching-row-0"));
-        assert!(!app.shown("retry-teaching-row-1"));
-    }
+    // The failed group left the picks selected; trying again teaches them as
+    // one joined example rather than one per short segment.
+    unavailable.store(false, std::sync::atomic::Ordering::SeqCst);
+    app.click("batch-person-alex");
+    app.click(commit(&app));
+    app.settle();
+    assert_eq!(
+        named_and_taught(&app),
+        (
+            vec![Some("alex".into()), Some("alex".into())],
+            vec!["alex".into()]
+        )
+    );
+    assert!(selected(&app).is_empty());
+    assert_eq!(
+        summary(&app).as_deref(),
+        Some("2 named as Alex. Voice teaching saved.")
+    );
+    assert!(app.shown("batch-summary"));
+    app.click("review-back-to-queue");
+    app.click_review_filter("review-filter-confirmed");
+    assert!(app.shown("naming-note-2"));
+    let runtime = app.cx.update(|cx| app.view.read(cx).runtime.clone());
+    let examples = runtime.block_on(async {
+        let path = app.fixture.path().join("jesinia.db");
+        let store = SqliteStore::new(open_existing(&path).await.unwrap());
+        store.examples(Some("alex")).await.unwrap()
+    });
+    assert_eq!(examples.len(), 1);
+    assert_eq!(examples[0].recording_id, ID);
 }
 
 #[test]
-fn a_detail_refresh_clears_a_shared_note_group_after_an_external_change() {
+fn a_detail_refresh_recounts_only_current_group_corrections() {
     use jesinia_application::speakers::CorrectSegmentInput;
-    for saved in [true, false] {
-        let unavailable = Arc::new(std::sync::atomic::AtomicBool::new(!saved));
-        let mut app = open_short_voices(unavailable);
-        let (library, speakers, runtime) = app.cx.update(|cx| {
-            let view = app.view.read(cx);
-            (
-                view.library.clone(),
-                view.speakers.clone(),
-                view.runtime.clone(),
-            )
+    let mut app = open_short_voices(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    wait_eligibility(&mut app);
+    let (library, speakers, runtime) = app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        (
+            view.library.clone(),
+            view.speakers.clone(),
+            view.runtime.clone(),
+        )
+    });
+    let summary = |app: &Opened| app.cx.update(|cx| app.view.read(cx).batch_summary_text(ID));
+    let refresh = |app: &Opened| {
+        let detail = runtime.block_on(library.show(ID)).unwrap();
+        app.cx.update(|cx| {
+            app.view.update(cx, |view, cx| {
+                view.receive_detail(crate::reader::Document::new(detail));
+                cx.notify();
+            })
         });
-        let held = |app: &Opened, row: usize| {
-            app.cx.update(|cx| {
-                let view = app.view.read(cx);
-                let segment = format!("row-{row}");
-                let note = view
-                    .detail
-                    .as_ref()
-                    .and_then(|detail| view.queue_note_text(detail, &segment));
-                note.map(|text| {
-                    if text.starts_with("Not saved") {
-                        "not saved".to_owned()
-                    } else {
-                        text
-                    }
-                })
-                .or_else(|| view.naming.held(ID, &segment))
-            })
-        };
-        let summary = |app: &Opened| {
-            app.cx.update(|cx| {
-                app.view
-                    .read(cx)
-                    .batch_summary_text(ID)
-                    .expect("the batch keeps its summary")
-            })
-        };
-        let refresh = |app: &Opened| {
-            let detail = runtime.block_on(library.show(ID)).unwrap();
-            app.cx.update(|cx| {
-                app.view.update(cx, |view, cx| {
-                    view.receive_detail(crate::reader::Document::new(detail));
-                    cx.notify();
-                })
-            });
-            app.settle();
-        };
-
-        // An unrelated turn on the same recording keeps its own result.
-        seed_direct_naming(&app, 2, "sam");
-        let unrelated = held(&app, 2).expect("the unrelated turn keeps its note");
-
-        // Name the adjacent pair together.
-        app.click("review-select-row-0");
-        app.click("review-select-row-1");
-        app.click("review-selection");
-        app.click("batch-person-alex");
-        let commit = leak(format!(
-            "batch-commit-{}",
-            app.cx
-                .update(|cx| app.view.read(cx).batch_naming.armed_choice())
-                .expect("the person is armed")
-        ));
-        app.click(commit);
         app.settle();
-        let before = held(&app, 0).expect("the first row holds the group's result");
-        assert_eq!(held(&app, 1), Some(before.clone()));
-        let initial_summary = if saved {
-            assert_eq!(before, "Named alex. Voice example saved.");
-            assert!(app.shown("naming-note-0"));
-            assert!(app.shown("naming-note-1"));
-            "2 named · 1 voice example".to_owned()
-        } else {
-            assert!(before.contains("Teaching didn't finish"));
-            assert!(app.shown("retry-teaching-row-0"));
-            assert!(app.shown("retry-teaching-row-1"));
-            "2 named · 2 with teaching to retry".to_owned()
-        };
-        assert_eq!(summary(&app), initial_summary);
+    };
 
-        // A text edit keeps the same speaker decision, so the group stays.
-        runtime
-            .block_on(speakers.correct(CorrectSegmentInput {
-                segment_id: "row-0".into(),
-                profile_id: None,
-                text: Some("Edited words".into()),
-                action: "text".into(),
-            }))
-            .unwrap();
-        refresh(&app);
-        assert_eq!(held(&app, 0).as_deref(), Some(before.as_str()));
-        assert_eq!(held(&app, 1).as_deref(), Some(before.as_str()));
-        assert_eq!(summary(&app), initial_summary);
-        assert_eq!(held(&app, 2).as_deref(), Some(unrelated.as_str()));
+    // An unrelated turn on the same recording keeps its own result.
+    seed_direct_naming(&app, 2, "sam");
 
-        // Another window reassigns the second contributor. The first row's
-        // decision is unchanged, but its shared note and count no longer hold.
-        runtime
-            .block_on(speakers.correct(CorrectSegmentInput {
-                segment_id: "row-1".into(),
-                profile_id: Some("sam".into()),
-                text: None,
-                action: "assign".into(),
-            }))
-            .unwrap();
-        refresh(&app);
-        assert_eq!(held(&app, 1), None);
-        assert_eq!(held(&app, 0), None);
-        assert!(!app.shown("naming-note-0"));
-        assert!(!app.shown("naming-note-1"));
-        assert!(!app.shown("retry-teaching-row-0"));
-        assert!(!app.shown("retry-teaching-row-1"));
-        assert_eq!(summary(&app), "2 named");
-        assert_eq!(held(&app, 2).as_deref(), Some(unrelated.as_str()));
+    // Name the adjacent pair together through the durable group queue.
+    app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
+    app.click("review-select-row-0");
+    app.click("review-select-row-1");
+    app.click("review-selection");
+    app.click("batch-person-alex");
+    let commit = leak(format!(
+        "batch-commit-{}",
+        app.cx
+            .update(|cx| app.view.read(cx).batch_naming.armed_choice())
+            .expect("the person is armed")
+    ));
+    app.click(commit);
+    app.settle();
+    assert_eq!(
+        summary(&app).as_deref(),
+        Some("2 named as Alex. Voice teaching saved.")
+    );
 
-        // The unrelated row is still reachable with its own note.
-        assert!(app.shown("review-back-to-queue"));
-        app.click("review-back-to-queue");
-        app.click_review_filter("review-filter-confirmed");
-        assert!(app.shown("naming-note-2"));
-    }
+    // A text edit keeps the same speaker decisions, so the group summary holds.
+    runtime
+        .block_on(speakers.correct(CorrectSegmentInput {
+            segment_id: "row-0".into(),
+            profile_id: None,
+            text: Some("Edited words".into()),
+            action: "text".into(),
+        }))
+        .unwrap();
+    refresh(&app);
+    assert_eq!(
+        summary(&app).as_deref(),
+        Some("2 named as Alex. Voice teaching saved.")
+    );
+
+    // Another window reassigns the second contributor, so only the first
+    // saved correction is still counted in the group's feedback.
+    runtime
+        .block_on(speakers.correct(CorrectSegmentInput {
+            segment_id: "row-1".into(),
+            profile_id: Some("sam".into()),
+            text: None,
+            action: "assign".into(),
+        }))
+        .unwrap();
+    refresh(&app);
+    assert_eq!(summary(&app).as_deref(), Some("1 named as Alex."));
+
+    // The unrelated row is still reachable with its own note.
+    assert!(app.shown("review-back-to-queue"));
+    app.click("review-back-to-queue");
+    app.click_review_filter("review-filter-confirmed");
+    assert!(app.shown("naming-note-2"));
 }
 
 #[test]

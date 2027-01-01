@@ -123,7 +123,6 @@ enum Update {
     Examples(u64, String, voice_examples::VoiceExamples),
     ExamplesChanged(String),
     TurnNamed(Box<naming::NamedTurn>),
-    BatchNamed(Box<batch_naming::FinishedBatch>),
     /// Recording, segment, the saved decision and what teaching came to.
     TeachingRetried(String, String, String, TeachingOutcome),
     ExampleCounts(u64, Result<Vec<VoiceExampleCount>, String>),
@@ -734,7 +733,6 @@ impl Workbench {
                                 }
                             }
                             Update::TurnNamed(named) => this.receive_named_turn(*named, cx),
-                            Update::BatchNamed(finished) => this.receive_batch(*finished, cx),
                             Update::TeachingRetried(recording, segment, decision, teaching) => {
                                 this.receive_teaching_retry(recording, segment, decision, teaching, cx)
                             }

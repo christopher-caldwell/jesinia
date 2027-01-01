@@ -89,6 +89,7 @@ impl Naming {
     }
 
     /// How these rows' teaching stands: saved, skipped and still to retry.
+    #[cfg(test)]
     pub(super) fn teaching_counts<'a>(
         &self,
         recording: &str,

@@ -553,27 +553,39 @@ impl SpeakerQueueController {
         Ok(RetrySpeakerDecisionOutcome::Enqueued)
     }
 
+    /// Build one exact selected-group assignment from the reviewed detail
+    /// without cloning the transcript/history into the background task.
+    pub(super) fn prepare_group(
+        &self,
+        detail: &RecordingDetail,
+        profile_id: &str,
+        segment_ids: &[String],
+    ) -> Result<EnqueueSpeakerDecision, DecisionQueueError> {
+        self.ensure_open()?;
+        let evidence = SpeakerDecisionEvidence::review(detail, segment_ids)?;
+        let item = EnqueueSpeakerDecision {
+            id: new_decision_id(),
+            recording_id: detail.recording.id.clone(),
+            decision: SpeakerDecisionKind::SelectedGroup {
+                profile_id: profile_id.to_owned(),
+                segment_ids: segment_ids.to_vec(),
+            },
+            evidence,
+            enqueued_at: timestamp(),
+        };
+        item.validate()?;
+        Ok(item)
+    }
+
     /// Queue one exact selected-group assignment from the reviewed detail.
-    #[allow(dead_code)] // Connected to selected-group UI in the next slice.
+    #[allow(dead_code)] // Used by queue integration tests and delegated callers.
     pub(super) async fn enqueue_group(
         &self,
         detail: &RecordingDetail,
         profile_id: String,
         segment_ids: Vec<String>,
     ) -> Result<EnqueueSpeakerDecisionOutcome, DecisionQueueError> {
-        self.ensure_open()?;
-        let evidence = SpeakerDecisionEvidence::review(detail, &segment_ids)?;
-        let item = EnqueueSpeakerDecision {
-            id: new_decision_id(),
-            recording_id: detail.recording.id.clone(),
-            decision: SpeakerDecisionKind::SelectedGroup {
-                profile_id,
-                segment_ids,
-            },
-            evidence,
-            enqueued_at: timestamp(),
-        };
-        item.validate()?;
+        let item = self.prepare_group(detail, &profile_id, &segment_ids)?;
         self.enqueue_prepared(item).await
     }
 

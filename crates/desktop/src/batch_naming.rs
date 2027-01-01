@@ -1,12 +1,14 @@
-//! Naming the picked segments as one person. Only segments the person picked are
-//! sent, as they were shown when the person was chosen. Each row's result is the
-//! shared naming note, so teaching is retried there without naming again.
+//! Naming the picked segments as one person through the durable speaker queue.
+//! Only segments the person picked are sent, exactly as they were shown. The
+//! panel follows the queue's pending and terminal group status without making
+//! the rest of the workbench busy.
 use super::*;
-use jesinia_domain::voice_samples::MIN_SAMPLE_MS;
-use std::{
-    collections::HashSet,
-    sync::atomic::{AtomicBool, Ordering},
+use jesinia_application::speakers::{
+    EnqueueSpeakerDecisionOutcome, SpeakerDecisionKind, SpeakerDecisionOutcome,
+    SpeakerDecisionQueueStatus,
 };
+use jesinia_domain::voice_samples::MIN_SAMPLE_MS;
+use std::collections::{HashMap, HashSet};
 
 /// A person chosen for the picks, not yet committed.
 struct Armed {
@@ -17,22 +19,41 @@ struct Armed {
     turns: Vec<ReviewedTurn>,
 }
 
-struct Running {
+/// A submitted selected-group decision followed by its durable queue ID.
+#[derive(Clone)]
+struct PendingGroup {
     recording: String,
-    count: usize,
-    cancel: Arc<AtomicBool>,
+    profile_id: String,
+    segment_ids: Vec<String>,
 }
 
-/// What the last batch did, until the selection is left or cleared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DoneOutcome {
+    Applied,
+    Cancelled,
+    NotSaved(String),
+}
+
+/// What the last group did, until the selection is left or cleared.
 struct Done {
     recording: String,
     /// Every row sent, so named ones stay in view with their results.
     rows: HashSet<String>,
+    profile_id: String,
     named: usize,
-    not_saved: usize,
-    not_attempted: usize,
-    /// Why nothing at all was saved.
-    refused: Option<String>,
+    /// Saved segment/correction pairs, checked again after detail refreshes.
+    corrections: Vec<(String, String)>,
+    /// Whether the group's saved teaching still covers every saved row.
+    teaching_saved: bool,
+    outcome: DoneOutcome,
+}
+
+#[derive(Clone)]
+struct PendingBatch {
+    id: String,
+    profile_id: String,
+    segment_ids: Vec<String>,
+    status: SpeakerDecisionQueueStatus,
 }
 
 #[derive(Default)]
@@ -40,23 +61,11 @@ pub(super) struct BatchNaming {
     armed: Option<Armed>,
     /// Counts every choice made, never reused.
     choices: u64,
-    running: Option<Running>,
     done: Option<Done>,
+    /// Submitted group decisions waiting for their durable terminal state.
+    tracked: HashMap<String, PendingGroup>,
     /// Why the chosen person was dropped.
     dropped: bool,
-    /// Holds a committed batch before its first row.
-    #[cfg(test)]
-    pub(super) hold: Option<Arc<tokio::sync::Semaphore>>,
-}
-
-/// One finished batch, with the recording as read afterwards.
-pub(super) struct FinishedBatch {
-    navigation: u64,
-    recording: String,
-    profile_id: String,
-    segments: Vec<String>,
-    result: Result<AssignAndTeachBatchResult, String>,
-    detail: Result<reader::Document, String>,
 }
 
 impl BatchNaming {
@@ -64,6 +73,13 @@ impl BatchNaming {
     #[cfg(test)]
     pub(super) fn armed_choice(&self) -> Option<u64> {
         self.armed.as_ref().map(|armed| armed.choice)
+    }
+
+    #[cfg(test)]
+    pub(super) fn tracked_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.tracked.keys().cloned().collect();
+        ids.sort();
+        ids
     }
 
     /// The rows the last batch sent from this recording.
@@ -87,7 +103,8 @@ impl BatchNaming {
     }
 
     /// A reload that changed a pick drops the chosen person, so nothing is
-    /// named that wasn't shown.
+    /// named that wasn't shown. Saved group feedback only counts corrections
+    /// that are still the current speaker decision.
     pub(super) fn detail_changed(&mut self, detail: &RecordingDetail) {
         let changed = self.armed.as_ref().is_some_and(|armed| {
             armed.recording == detail.recording.id
@@ -99,6 +116,28 @@ impl BatchNaming {
         if changed {
             self.armed = None;
             self.dropped = true;
+        }
+        if let Some(done) = self.done.as_mut()
+            && done.recording == detail.recording.id
+            && done.outcome == DoneOutcome::Applied
+        {
+            let current = done
+                .corrections
+                .iter()
+                .filter(|(segment, correction)| {
+                    jesinia_domain::corrections::speaker_decision(segment, &detail.corrections)
+                        .is_some_and(|current| &current.id == correction)
+                })
+                .count();
+            if current == 0 {
+                self.done = None;
+            } else {
+                if current < done.corrections.len() {
+                    // Reassigning a contributor can retire a joined example.
+                    done.teaching_saved = false;
+                }
+                done.named = current;
+            }
         }
     }
 }
@@ -154,9 +193,88 @@ impl Workbench {
             })
     }
 
+    /// Every durable group still waiting for this recording, in queue order,
+    /// including admitted submissions whose status snapshot has not arrived yet.
+    fn pending_batch_groups(&self, recording: &str) -> Vec<PendingBatch> {
+        let status = self.speaker_queue_view.status.as_ref().filter(|status| {
+            self.speaker_queue_view.recording.as_deref() == Some(recording)
+                && status.recording_id == recording
+        });
+        let mut pending = Vec::new();
+        if let Some(status) = status {
+            for entry in &status.entries {
+                let SpeakerDecisionKind::SelectedGroup {
+                    profile_id,
+                    segment_ids,
+                } = &entry.decision
+                else {
+                    continue;
+                };
+                if matches!(
+                    entry.status,
+                    SpeakerDecisionQueueStatus::Queued | SpeakerDecisionQueueStatus::Claimed
+                ) {
+                    pending.push(PendingBatch {
+                        id: entry.id.clone(),
+                        profile_id: profile_id.clone(),
+                        segment_ids: segment_ids.clone(),
+                        status: entry.status,
+                    });
+                }
+            }
+        }
+        for (id, group) in &self.batch_naming.tracked {
+            if group.recording != recording || pending.iter().any(|pending| &pending.id == id) {
+                continue;
+            }
+            let terminal = status.is_some_and(|status| {
+                status.entries.iter().any(|entry| {
+                    &entry.id == id
+                        && matches!(
+                            entry.status,
+                            SpeakerDecisionQueueStatus::Settled
+                                | SpeakerDecisionQueueStatus::Cancelled
+                        )
+                })
+            });
+            if !terminal {
+                pending.push(PendingBatch {
+                    id: id.clone(),
+                    profile_id: group.profile_id.clone(),
+                    segment_ids: group.segment_ids.clone(),
+                    status: SpeakerDecisionQueueStatus::Queued,
+                });
+            }
+        }
+        pending
+    }
+
+    fn receive_batch_admission(
+        &mut self,
+        item_id: String,
+        pending: PendingGroup,
+        result: Result<EnqueueSpeakerDecisionOutcome, ()>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(EnqueueSpeakerDecisionOutcome::Enqueued(entry))
+            | Ok(EnqueueSpeakerDecisionOutcome::Duplicate(entry)) => {
+                // A duplicate resolves to the existing durable entry's ID.
+                self.batch_naming.tracked.remove(&item_id);
+                self.batch_naming.tracked.insert(entry.id, pending);
+                self.batch_naming.done = None;
+                self.sync_batch_queue(cx);
+            }
+            Err(()) => {
+                self.batch_naming.tracked.remove(&item_id);
+            }
+        }
+        cx.notify();
+    }
+
     /// Names the picks for exactly the choice whose button was clicked.
     pub(super) fn commit_batch(&mut self, choice: u64, cx: &mut Context<Self>) {
-        if self.busy_blocker().is_some() || self.batch_naming.running.is_some() {
+        if self.busy_blocker().is_some() {
             return;
         }
         // A button from an earlier choice leaves the newer one alone.
@@ -173,146 +291,219 @@ impl Workbench {
             cx.notify();
             return;
         }
+        let recording = armed.recording.clone();
+        let profile_id = armed.profile_id.clone();
         let segments: Vec<String> = armed
             .turns
             .iter()
-            .map(|t| t.segment_id().to_owned())
+            .map(|turn| turn.segment_id().to_owned())
             .collect();
+        let pending_groups = self.pending_batch_groups(&recording);
+        if pending_groups.iter().any(|pending| {
+            pending
+                .segment_ids
+                .iter()
+                .any(|segment| segments.contains(segment))
+        }) {
+            cx.notify();
+            return;
+        }
         if self
-            .group_eligibility_blocker(&armed.profile_id, &segments)
+            .group_eligibility_blocker(&profile_id, &segments)
             .is_some()
         {
             cx.notify();
             return;
         }
-        let Some(Armed {
-            recording,
-            profile_id,
-            turns,
-            ..
-        }) = self.batch_naming.armed.take()
-        else {
-            return;
+        let stale = {
+            let Some(detail) = self
+                .detail
+                .as_ref()
+                .filter(|detail| detail.recording.id == recording)
+            else {
+                self.batch_naming.disarm();
+                cx.notify();
+                return;
+            };
+            self.batch_naming.armed.as_ref().is_some_and(|armed| {
+                armed
+                    .turns
+                    .iter()
+                    .any(|turn| detail.reviewed_turn(turn.segment_id()).as_ref() != Some(turn))
+            })
         };
+        if stale {
+            self.batch_naming.armed = None;
+            self.batch_naming.dropped = true;
+            cx.notify();
+            return;
+        }
+        let item = {
+            let Some(detail) = self.detail.as_ref() else {
+                return;
+            };
+            match self
+                .speaker_queue
+                .prepare_group(detail, &profile_id, &segments)
+            {
+                Ok(item) => item,
+                Err(error) => {
+                    self.report_failure(
+                        format!("Couldn’t prepare this batch. {error}"),
+                        "Check the selection and try again.",
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        self.batch_naming.armed = None;
         for segment in &segments {
             self.naming.forget(&recording, segment);
         }
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.batch_naming.done = None;
-        self.batch_naming.running = Some(Running {
-            recording: recording.clone(),
-            count: segments.len(),
-            cancel: cancel.clone(),
+        let item_id = item.id.clone();
+        let pending = PendingGroup {
+            recording,
+            profile_id,
+            segment_ids: segments,
+        };
+        self.queue_speaker_decision_with(item, cx, move |this, result, cx| {
+            this.receive_batch_admission(item_id, pending, result, cx);
         });
-        let navigation = self.navigation_generation;
-        let speakers = self.speakers.clone();
-        let library = self.library.clone();
-        #[cfg(test)]
-        let hold = self.batch_naming.hold.clone();
-        self.task(
-            "Naming the selected segments",
-            async move {
-                #[cfg(test)]
-                if let Some(hold) = hold {
-                    let _released = hold.acquire().await;
-                }
-                let result = speakers
-                    .assign_and_teach_batch(AssignAndTeachBatchInput {
-                        turns,
-                        profile_id: profile_id.clone(),
-                        confirmed: true,
-                        cancel,
-                    })
-                    .await
-                    .map_err(|error| error.to_string());
-                let detail = library
-                    .show(&recording)
-                    .await
-                    .map(reader::Document::new)
-                    .map_err(|error| error.to_string());
-                Ok(Update::BatchNamed(Box::new(FinishedBatch {
-                    navigation,
-                    recording,
-                    profile_id,
-                    segments,
-                    result,
-                    detail,
-                })))
-            },
-            cx,
-        );
-    }
-
-    /// The segment already started finishes; later ones are left alone.
-    fn cancel_batch(&mut self, cx: &mut Context<Self>) {
-        if let Some(running) = &self.batch_naming.running {
-            running.cancel.store(true, Ordering::SeqCst);
-        }
         cx.notify();
     }
 
-    pub(super) fn receive_batch(&mut self, finished: FinishedBatch, cx: &mut Context<Self>) {
-        let FinishedBatch {
-            navigation,
-            recording,
-            profile_id,
-            segments,
-            result,
-            detail,
-        } = finished;
-        self.batch_naming.running = None;
-        let anchor = self.review_anchor();
-        let mut done = Done {
-            recording: recording.clone(),
-            rows: segments.into_iter().collect(),
-            named: 0,
-            not_saved: 0,
-            not_attempted: 0,
-            refused: None,
+    /// Apply durable group outcomes to selection and concise batch feedback.
+    pub(super) fn sync_batch_queue(&mut self, cx: &mut Context<Self>) {
+        if self.batch_naming.tracked.is_empty() {
+            return;
+        }
+        let relevant: Vec<(
+            String,
+            SpeakerDecisionQueueStatus,
+            Option<SpeakerDecisionOutcome>,
+        )> = {
+            let Some(status) = self.speaker_queue_view.status.as_ref() else {
+                return;
+            };
+            if self.speaker_queue_view.recording.as_deref() != Some(status.recording_id.as_str()) {
+                return;
+            }
+            status
+                .entries
+                .iter()
+                .filter_map(|entry| {
+                    let pending = self.batch_naming.tracked.get(&entry.id)?;
+                    if pending.recording != status.recording_id {
+                        return None;
+                    }
+                    match entry.status {
+                        SpeakerDecisionQueueStatus::Queued
+                        | SpeakerDecisionQueueStatus::Claimed => None,
+                        SpeakerDecisionQueueStatus::Cancelled
+                        | SpeakerDecisionQueueStatus::Settled => {
+                            Some((entry.id.clone(), entry.status, entry.outcome.clone()))
+                        }
+                    }
+                })
+                .collect()
         };
-        let mut named = vec![];
-        match result {
-            Ok(result) => {
-                for row in result.rows {
-                    let outcome = match row.outcome {
-                        BatchTurnOutcome::Named(result) => {
-                            done.named += 1;
-                            named.push(row.segment_id.clone());
-                            Ok(*result)
-                        }
-                        BatchTurnOutcome::NotSaved(error) => {
-                            done.not_saved += 1;
-                            Err(error.to_string())
-                        }
-                        BatchTurnOutcome::NotAttempted => {
-                            done.not_attempted += 1;
-                            Err("Stopped before this segment was started.".into())
-                        }
-                    };
-                    self.receive_naming(&recording, &row.segment_id, profile_id.clone(), outcome);
+        if relevant.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        let mut changed_recording = None;
+        for (id, state, outcome) in relevant {
+            let Some(pending) = self.batch_naming.tracked.get(&id).cloned() else {
+                continue;
+            };
+            let (done, applied) = match state {
+                SpeakerDecisionQueueStatus::Cancelled => (
+                    Done {
+                        recording: pending.recording.clone(),
+                        rows: pending.segment_ids.iter().cloned().collect(),
+                        profile_id: pending.profile_id.clone(),
+                        named: 0,
+                        corrections: vec![],
+                        teaching_saved: false,
+                        outcome: DoneOutcome::Cancelled,
+                    },
+                    false,
+                ),
+                SpeakerDecisionQueueStatus::Settled => match outcome {
+                    Some(SpeakerDecisionOutcome::Applied { correction_ids }) => {
+                        let corrections = pending
+                            .segment_ids
+                            .iter()
+                            .cloned()
+                            .zip(correction_ids.iter().cloned())
+                            .collect();
+                        (
+                            Done {
+                                recording: pending.recording.clone(),
+                                rows: pending.segment_ids.iter().cloned().collect(),
+                                profile_id: pending.profile_id.clone(),
+                                named: correction_ids.len(),
+                                corrections,
+                                teaching_saved: true,
+                                outcome: DoneOutcome::Applied,
+                            },
+                            true,
+                        )
+                    }
+                    Some(SpeakerDecisionOutcome::Failed { reason })
+                    | Some(SpeakerDecisionOutcome::Skipped { reason })
+                    | Some(SpeakerDecisionOutcome::Conflict { reason }) => (
+                        Done {
+                            recording: pending.recording.clone(),
+                            rows: pending.segment_ids.iter().cloned().collect(),
+                            profile_id: pending.profile_id.clone(),
+                            named: 0,
+                            corrections: vec![],
+                            teaching_saved: false,
+                            outcome: DoneOutcome::NotSaved(reason),
+                        },
+                        false,
+                    ),
+                    None => (
+                        Done {
+                            recording: pending.recording.clone(),
+                            rows: pending.segment_ids.iter().cloned().collect(),
+                            profile_id: pending.profile_id.clone(),
+                            named: 0,
+                            corrections: vec![],
+                            teaching_saved: false,
+                            outcome: DoneOutcome::NotSaved(
+                                "The batch finished without an outcome.".into(),
+                            ),
+                        },
+                        false,
+                    ),
+                },
+                SpeakerDecisionQueueStatus::Queued | SpeakerDecisionQueueStatus::Claimed => {
+                    continue;
                 }
+            };
+            self.batch_naming.tracked.remove(&id);
+            if applied {
+                self.deselect_segments(&pending.recording, &pending.segment_ids);
             }
-            Err(error) => done.refused = Some(error),
+            changed_recording = Some(pending.recording);
+            self.batch_naming.done = Some(done);
+            changed = true;
         }
-        // Only saved names leave the selection; the rest can be tried again.
-        self.deselect_segments(&recording, &named);
-        self.batch_naming.done = Some(done);
-        match detail {
-            Ok(detail) if self.navigation_generation == navigation => {
-                self.receive_detail(detail);
-                self.refresh_transcript_review(&recording, cx);
-            }
-            Ok(_) if self.requested_recording.as_ref() == Some(&recording) => {
-                self.meeting_recording_changed(recording, cx);
-            }
-            Ok(_) => {}
-            Err(error) => {
+        if changed {
+            let recording = changed_recording.unwrap_or_default();
+            if self
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail.recording.id == recording)
+            {
+                let anchor = self.review_anchor();
                 self.refresh_review_rows(anchor);
-                self.report_failure(error, "Reopen the recording to see what was saved.");
             }
-        }
-        if !named.is_empty() {
-            self.speaker_evidence_changed(cx);
+            self.stop_hidden_row_playback(cx);
+            cx.notify();
         }
     }
 
@@ -334,37 +525,24 @@ impl Workbench {
     }
 
     fn batch_summary(&self, done: &Done) -> String {
-        if let Some(error) = &done.refused {
-            return format!("Nothing was saved: {error}");
-        }
-        let mut parts = vec![format!("{} named", done.named)];
-        // Read from the rows, so a retry is counted.
-        let (taught, skipped, unfinished) = self
-            .naming
-            .teaching_counts(&done.recording, done.rows.iter());
-        for (count, what) in [
-            (
-                taught,
-                if taught == 1 {
-                    "voice example"
+        match &done.outcome {
+            DoneOutcome::Applied => {
+                let name = self
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.id == done.profile_id)
+                    .map(|profile| profile.name.clone())
+                    .unwrap_or_else(|| "selected person".into());
+                let named = format!("{} named as {name}.", done.named);
+                if done.teaching_saved {
+                    format!("{named} Voice teaching saved.")
                 } else {
-                    "voice examples"
-                },
-            ),
-            (skipped, "not taught"),
-            (unfinished, "with teaching to retry"),
-            (done.not_saved, "not saved"),
-            (done.not_attempted, "not attempted"),
-        ] {
-            if count > 0 {
-                parts.push(format!("{count} {what}"));
+                    named
+                }
             }
+            DoneOutcome::Cancelled => "Nothing was saved. The batch was cancelled.".into(),
+            DoneOutcome::NotSaved(reason) => format!("Nothing was saved: {reason}"),
         }
-        let mut summary = parts.join(" · ");
-        if done.not_saved + done.not_attempted > 0 {
-            summary.push_str(". Segments not saved are still selected.");
-        }
-        summary
     }
 
     /// The summary shown for the last batch on this recording.
@@ -378,8 +556,82 @@ impl Workbench {
         Some(self.batch_summary(done))
     }
 
+    fn batch_pending_row(&self, index: usize, group: PendingBatch, cx: &mut Context<Self>) -> Div {
+        let name = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == group.profile_id)
+            .map(|profile| profile.name.clone())
+            .unwrap_or_else(|| "selected person".into());
+        let count = group.segment_ids.len();
+        let noun = if count == 1 { "segment" } else { "segments" };
+        let first = group.segment_ids.first().and_then(|id| {
+            self.detail
+                .as_ref()?
+                .segments
+                .iter()
+                .find(|row| &row.id == id)
+        });
+        let start = first
+            .and_then(|row| row.start_ms)
+            .map(|ms| format!(" from {}", library::time_label(Some(ms))))
+            .unwrap_or_default();
+        let state = if group.status == SpeakerDecisionQueueStatus::Queued {
+            "Queued"
+        } else {
+            "Working"
+        };
+        let text = format!("{name} · {count} {noun}{start} · {state}");
+        let cancel_label = format!("Cancel {count} {noun}{start} for {name}");
+        let decision_id = group.id.clone();
+        let button_id = format!("batch-cancel-{}", group.id);
+        let cancel = gated(
+            button_id.clone(),
+            button(button_id.clone(), "Cancel")
+                .accessibility_label(cancel_label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.cancel_speaker_queue_decision(decision_id.clone(), cx)
+                })),
+            self.shutdown_blocker(),
+        );
+        let index_selector = format!("batch-cancel-{index}");
+        let cancel = div()
+            .debug_selector(move || index_selector.clone())
+            .flex()
+            .flex_shrink_0()
+            .child(cancel);
+        let cancel = if index == 0 {
+            div()
+                .debug_selector(|| "batch-cancel".into())
+                .flex()
+                .flex_shrink_0()
+                .child(cancel)
+        } else {
+            cancel
+        };
+        let row_id = format!("batch-pending-{}", group.id);
+        let row = div()
+            .debug_selector(move || row_id.clone())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(caption(text).min_w_0().whitespace_normal())
+            .child(cancel);
+        let index_selector = format!("batch-pending-{index}");
+        div()
+            .debug_selector(move || index_selector.clone())
+            .child(row)
+    }
+
     /// Progress, the choice of person and the last result for the picks.
     pub(super) fn batch_panel(&self, recording: &str, cx: &mut Context<Self>) -> Stateful<Div> {
+        let pending = self.pending_batch_groups(recording);
+        let overlaps = self.selected_segments().is_some_and(|selected| {
+            pending
+                .iter()
+                .any(|group| group.segment_ids.iter().any(|id| selected.contains(id)))
+        });
         let batch = &self.batch_naming;
         let panel = div()
             .id("batch-naming")
@@ -391,30 +643,22 @@ impl Workbench {
             .flex_col()
             .gap_2()
             .px_5();
-        if let Some(running) = &batch.running {
-            if running.recording != recording {
-                return panel;
-            }
-            let stopping = running.cancel.load(Ordering::SeqCst);
-            return panel.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(caption(if stopping {
-                        "Stopping after the segment in progress…".into()
-                    } else {
-                        format!("Naming {} selected…", running.count)
-                    }))
-                    .child(gated(
-                        "batch-cancel",
-                        button("batch-cancel", "Stop")
-                            .on_click(cx.listener(|this, _, _, cx| this.cancel_batch(cx))),
-                        None,
-                    )),
-            );
-        }
+        let pending = (!pending.is_empty()).then(|| {
+            div()
+                .debug_selector(|| "batch-pending".into())
+                .flex()
+                .flex_wrap()
+                .gap_x_5()
+                .gap_y_2()
+                .flex_shrink_0()
+                .children(
+                    pending
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, group)| self.batch_pending_row(index, group, cx)),
+                )
+        });
+        let panel = panel.when_some(pending, |panel, pending| panel.child(pending));
         let short = self.short_window;
         let summary = batch
             .done
@@ -428,6 +672,12 @@ impl Workbench {
         let count = self.selected_segments().map_or(0, HashSet::len);
         if !self.speaker_review.selected_only || count == 0 {
             return panel.children(summary);
+        }
+        if overlaps {
+            return panel.child(
+                caption("Already queued. Clear the selection to pick another group.")
+                    .whitespace_normal(),
+            );
         }
         let armed = batch.armed.as_ref().filter(|a| a.recording == recording);
         let seen = self.meeting_work.reader_revision;

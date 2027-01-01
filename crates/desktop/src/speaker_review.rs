@@ -306,7 +306,7 @@ impl Workbench {
     }
 
     /// A row that left takes its Stop control with it, so its playback stops.
-    fn stop_hidden_row_playback(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn stop_hidden_row_playback(&mut self, cx: &mut Context<Self>) {
         if self
             .playing_segment()
             .is_some_and(|segment| self.review_row(segment).is_none())

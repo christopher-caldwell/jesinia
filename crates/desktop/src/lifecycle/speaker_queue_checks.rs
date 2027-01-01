@@ -12,9 +12,9 @@ use jesinia_application::{
         CancelSpeakerDecisionOutcome, CorrectSegmentInput, EnqueueSpeakerDecision,
         EnqueueSpeakerDecisionOutcome, RematchCandidate, RematchDependencies,
         RematchHistoryService, RematchInput, RematchReviewService, RematchService,
-        SpeakerDecisionEvidence, SpeakerDecisionKind, SpeakerDecisionQueueQueries,
-        SpeakerDecisionQueueStatus, SpeakerDecisionQueueWrites, SpeakerWrites,
-        SuggestionQueueAction,
+        SpeakerDecisionEvidence, SpeakerDecisionKind, SpeakerDecisionQueueEntry,
+        SpeakerDecisionQueueQueries, SpeakerDecisionQueueStatus, SpeakerDecisionQueueWrites,
+        SpeakerWrites, SuggestionQueueAction,
     },
 };
 use jesinia_domain::recognition::embedding_identity;
@@ -42,6 +42,7 @@ const WAIT: Duration = Duration::from_secs(10);
 #[derive(Default)]
 struct QueueVoices {
     calls: AtomicUsize,
+    completed: AtomicUsize,
     hold_next: AtomicBool,
     fail_next: AtomicBool,
     entered: Notify,
@@ -66,6 +67,7 @@ impl VoiceEmbeddings for QueueVoices {
             self.entered.notify_one();
             self.resume.notified().await;
         }
+        self.completed.fetch_add(1, Ordering::SeqCst);
         if self.fail_next.swap(false, Ordering::SeqCst) {
             return Err(CapabilityError::message("synthetic model failure"));
         }
@@ -1751,4 +1753,560 @@ fn quit_waits_for_the_active_queue_decision_and_rejects_new_queue_work() {
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].status, SpeakerDecisionQueueStatus::Settled);
+}
+
+fn batch_commit(desk: &mut Desk) -> &'static str {
+    click(desk, "batch-person-person");
+    let choice = desk.cx.update(|cx| {
+        desk.view
+            .read(cx)
+            .batch_naming
+            .armed_choice()
+            .expect("the batch person is armed")
+    });
+    Box::leak(format!("batch-commit-{choice}").into_boxed_str())
+}
+
+fn group_status(desk: &Desk, status: SpeakerDecisionQueueStatus) -> bool {
+    desk.cx.update(|cx| {
+        desk.view
+            .read(cx)
+            .speaker_queue_view
+            .status
+            .as_ref()
+            .is_some_and(|queue| {
+                queue.entries.iter().any(|entry| {
+                    matches!(entry.decision, SpeakerDecisionKind::SelectedGroup { .. })
+                        && entry.status == status
+                })
+            })
+    })
+}
+
+#[test]
+fn batch_group_queues_while_inference_held_cancels_without_busy_lock_and_keeps_draft() {
+    use jesinia_application::speakers::SpeakerQueries;
+    let mut desk = launch_desk(false, false);
+    open_first_ui(&mut desk);
+    click(&mut desk, "speaker-review-view");
+
+    // Keep an unsaved draft on a row outside the selection, then pick two.
+    click(&mut desk, "review-identify-first-2");
+    desk.visual.update(|window, cx| {
+        desk.view.update(cx, |view, cx| {
+            view.edit_text
+                .update(cx, |input, cx| input.set_value("Unsaved draft", window, cx));
+            cx.notify();
+        });
+    });
+    click(&mut desk, "review-select-first-0");
+    click(&mut desk, "review-select-first-1");
+    click(&mut desk, "review-selection");
+
+    let idle_before = desk
+        .cx
+        .update(|cx| desk.view.read(cx).speaker_queue.idle_events());
+    desk.voices.hold_next();
+    let commit = batch_commit(&mut desk);
+    click(&mut desk, commit);
+    desk.runtime
+        .block_on(async { tokio::time::timeout(WAIT, desk.voices.entered.notified()).await })
+        .expect("batch extraction was not held");
+    wait_ui(&mut desk, "batch group claimed", |desk| {
+        group_status(desk, SpeakerDecisionQueueStatus::Claimed)
+    });
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("batch-pending").is_some());
+    assert!(desk.visual.debug_bounds("batch-cancel").is_some());
+    assert!(desk.visual.debug_bounds("batch-summary").is_none());
+    desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        assert!(
+            !view.busy(),
+            "held batch inference must not lock the workbench"
+        );
+        assert_eq!(view.pending, 0);
+        assert_eq!(
+            view.selected_segments().map(|selected| selected.len()),
+            Some(2)
+        );
+        assert_eq!(view.editing_segment.as_deref(), Some("first-2"));
+        assert_eq!(view.edit_text.read(cx).value().as_ref(), "Unsaved draft");
+        let detail = view.detail.as_ref().unwrap();
+        for id in ["first-0", "first-1"] {
+            assert!(
+                !detail
+                    .corrections
+                    .iter()
+                    .any(|correction| correction.segment_id == id),
+                "held batch must not look saved"
+            );
+        }
+    });
+
+    // Cancel while the first extraction is still held.
+    click(&mut desk, "batch-cancel");
+    wait_ui(&mut desk, "batch cancelled", |desk| {
+        group_status(desk, SpeakerDecisionQueueStatus::Cancelled)
+    });
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("batch-pending").is_none());
+    assert!(desk.visual.debug_bounds("batch-summary").is_some());
+    desk.voices.release();
+    wait_for(&desk, "cancelled embedding exits", || {
+        desk.voices.completed.load(Ordering::SeqCst) >= 1
+    });
+    wait_ui(&mut desk, "cancelled runner goes idle", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.speaker_queue.idle_events() > idle_before && view.speaker_queue_view.settled()
+        })
+    });
+    desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        assert_eq!(
+            view.selected_segments().map(|selected| selected.len()),
+            Some(2)
+        );
+        assert_eq!(view.editing_segment.as_deref(), Some("first-2"));
+        assert_eq!(view.edit_text.read(cx).value().as_ref(), "Unsaved draft");
+        assert_eq!(
+            view.batch_summary_text(FIRST).as_deref(),
+            Some("Nothing was saved. The batch was cancelled.")
+        );
+        let detail = view.detail.as_ref().unwrap();
+        assert!(
+            !detail
+                .corrections
+                .iter()
+                .any(|correction| ["first-0", "first-1"].contains(&correction.segment_id.as_str()))
+        );
+    });
+
+    // The picks and draft survive the cancellation; trying again queues a new
+    // group and finishes without losing the draft.
+    let commit = batch_commit(&mut desk);
+    click(&mut desk, commit);
+    wait_ui(&mut desk, "batch retry applied", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            !view.busy()
+                && view.speaker_queue_view.settled()
+                && view
+                    .selected_segments()
+                    .is_none_or(|selected| selected.is_empty())
+                && view.detail.as_ref().is_some_and(|detail| {
+                    ["first-0", "first-1"].iter().all(|id| {
+                        detail.corrections.iter().any(|correction| {
+                            correction.segment_id == *id
+                                && correction.profile_id.as_deref() == Some(PERSON)
+                        })
+                    })
+                })
+                && view
+                    .batch_summary_text(FIRST)
+                    .is_some_and(|summary| summary.starts_with("2 named as"))
+        })
+    });
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("batch-summary").is_some());
+    desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        assert_eq!(view.editing_segment.as_deref(), Some("first-2"));
+        assert_eq!(view.edit_text.read(cx).value().as_ref(), "Unsaved draft");
+    });
+    let examples = desk
+        .runtime
+        .block_on(desk.store.examples(Some(PERSON)))
+        .unwrap();
+    assert_eq!(
+        examples
+            .iter()
+            .filter(|example| example.recording_id == FIRST)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn batch_group_failure_is_atomic_and_selection_can_retry() {
+    use jesinia_application::speakers::SpeakerQueries;
+    let mut desk = launch_desk(false, false);
+    open_first_ui(&mut desk);
+    click(&mut desk, "speaker-review-view");
+    click(&mut desk, "review-select-first-0");
+    click(&mut desk, "review-select-first-1");
+    click(&mut desk, "review-selection");
+
+    desk.voices.fail_next.store(true, Ordering::SeqCst);
+    let commit = batch_commit(&mut desk);
+    click(&mut desk, commit);
+    wait_ui(&mut desk, "batch failure settled", |desk| {
+        group_status(desk, SpeakerDecisionQueueStatus::Settled)
+    });
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("batch-pending").is_none());
+    assert!(desk.visual.debug_bounds("batch-summary").is_some());
+    desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        assert_eq!(
+            view.selected_segments().map(|selected| selected.len()),
+            Some(2)
+        );
+        let detail = view.detail.as_ref().unwrap();
+        assert!(!detail.corrections.iter().any(|correction| {
+            ["first-0", "first-1"].contains(&correction.segment_id.as_str())
+        }));
+        assert_eq!(
+            view.batch_summary_text(FIRST).as_deref(),
+            Some("Nothing was saved: Voice teaching didn't finish. Retry this decision.")
+        );
+    });
+    let examples = desk
+        .runtime
+        .block_on(desk.store.examples(Some(PERSON)))
+        .unwrap();
+    assert!(examples.iter().all(|example| example.recording_id != FIRST));
+
+    // Retry the exact same two picks.
+    let commit = batch_commit(&mut desk);
+    click(&mut desk, commit);
+    wait_ui(&mut desk, "batch failure retry applied", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            !view.busy()
+                && view.speaker_queue_view.settled()
+                && view
+                    .selected_segments()
+                    .is_none_or(|selected| selected.is_empty())
+                && view.detail.as_ref().is_some_and(|detail| {
+                    ["first-0", "first-1"].iter().all(|id| {
+                        detail.corrections.iter().any(|correction| {
+                            correction.segment_id == *id
+                                && correction.profile_id.as_deref() == Some(PERSON)
+                        })
+                    })
+                })
+        })
+    });
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("batch-summary").is_some());
+}
+
+fn group_entries(desk: &Desk) -> Vec<SpeakerDecisionQueueEntry> {
+    desk.cx.update(|cx| {
+        desk.view
+            .read(cx)
+            .speaker_queue_view
+            .status
+            .as_ref()
+            .map(|status| {
+                status
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        matches!(entry.decision, SpeakerDecisionKind::SelectedGroup { .. })
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+#[test]
+fn two_disjoint_batches_queue_while_first_held_and_cancel_is_targeted() {
+    let mut desk = launch_desk(false, false);
+    open_first_ui(&mut desk);
+    click(&mut desk, "speaker-review-view");
+
+    // First disjoint group: first-0 and first-1, held during extraction.
+    click(&mut desk, "review-select-first-0");
+    click(&mut desk, "review-select-first-1");
+    click(&mut desk, "review-selection");
+    desk.voices.hold_next();
+    let first_commit = batch_commit(&mut desk);
+    click(&mut desk, first_commit);
+    desk.runtime
+        .block_on(async { tokio::time::timeout(WAIT, desk.voices.entered.notified()).await })
+        .expect("first batch extraction was not held");
+    wait_ui(&mut desk, "first batch claimed", |desk| {
+        group_status(desk, SpeakerDecisionQueueStatus::Claimed)
+    });
+    let first_id = group_entries(&desk)
+        .into_iter()
+        .find(|entry| entry.status == SpeakerDecisionQueueStatus::Claimed)
+        .expect("the held group is durable")
+        .id;
+
+    // Clear starts a fresh selection without cancelling the first group.
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("batch-person-person").is_none());
+    click(&mut desk, "review-clear-selection");
+    click(&mut desk, "review-select-first-2");
+    click(&mut desk, "review-select-first-3");
+    click(&mut desk, "review-selection");
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("batch-pending").is_some());
+    assert!(desk.visual.debug_bounds("batch-pending-0").is_some());
+    assert!(desk.visual.debug_bounds("batch-disclosure").is_some());
+    let second_commit = batch_commit(&mut desk);
+    click(&mut desk, second_commit);
+    wait_ui(&mut desk, "second batch queued", |desk| {
+        group_status(desk, SpeakerDecisionQueueStatus::Queued)
+    });
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("batch-pending-0").is_some());
+    assert!(desk.visual.debug_bounds("batch-pending-1").is_some());
+    assert!(desk.visual.debug_bounds("batch-cancel-0").is_some());
+    assert!(desk.visual.debug_bounds("batch-cancel-1").is_some());
+    let second_id = group_entries(&desk)
+        .into_iter()
+        .find(|entry| entry.status == SpeakerDecisionQueueStatus::Queued)
+        .expect("the second group is durable")
+        .id;
+    desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        assert!(
+            !view.busy(),
+            "two pending batches must not lock the workbench"
+        );
+        assert_eq!(
+            view.selected_segments().map(|selected| selected.len()),
+            Some(2)
+        );
+        assert!(
+            view.selected_segments().is_some_and(
+                |selected| selected.contains("first-2") && selected.contains("first-3")
+            ),
+            "the newer disjoint picks stay selected"
+        );
+        let mut tracked = view.batch_naming.tracked_ids();
+        tracked.sort();
+        let mut ids = vec![first_id.clone(), second_id.clone()];
+        ids.sort();
+        assert_eq!(tracked, ids);
+    });
+
+    // Cancel only the second group by its durable ID; the first stays held.
+    let cancel_second = leak_selector(format!("batch-cancel-{second_id}"));
+    click(&mut desk, cancel_second);
+    wait_ui(&mut desk, "second batch cancelled", |desk| {
+        group_entries(desk).iter().any(|entry| {
+            entry.id == second_id && entry.status == SpeakerDecisionQueueStatus::Cancelled
+        })
+    });
+    draw(&mut desk);
+    assert_eq!(
+        group_entries(&desk)
+            .into_iter()
+            .find(|entry| entry.id == first_id)
+            .unwrap()
+            .status,
+        SpeakerDecisionQueueStatus::Claimed
+    );
+    assert_eq!(
+        group_entries(&desk)
+            .into_iter()
+            .find(|entry| entry.id == second_id)
+            .unwrap()
+            .status,
+        SpeakerDecisionQueueStatus::Cancelled
+    );
+    assert!(desk.visual.debug_bounds("batch-pending-0").is_some());
+    assert!(desk.visual.debug_bounds("batch-pending-1").is_none());
+    desk.cx.update(|cx| {
+        let tracked = desk.view.read(cx).batch_naming.tracked_ids();
+        assert_eq!(tracked.as_slice(), std::slice::from_ref(&first_id));
+    });
+    desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        assert_eq!(
+            view.selected_segments().map(|selected| selected.len()),
+            Some(2),
+            "cancelling one batch must not clear its selected turns"
+        );
+        assert!(
+            view.selected_segments().is_some_and(
+                |selected| selected.contains("first-2") && selected.contains("first-3")
+            )
+        );
+    });
+
+    // Releasing the first group finishes only the older group. Its completion
+    // must leave the newer disjoint picks untouched.
+    desk.voices.release();
+    wait_ui(&mut desk, "first batch applied", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            !view.busy()
+                && view.speaker_queue_view.settled()
+                && view.detail.as_ref().is_some_and(|detail| {
+                    ["first-0", "first-1"].iter().all(|id| {
+                        detail.corrections.iter().any(|correction| {
+                            correction.segment_id == *id
+                                && correction.profile_id.as_deref() == Some(PERSON)
+                        })
+                    })
+                })
+        })
+    });
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("batch-pending").is_none());
+    desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        assert_eq!(
+            view.selected_segments().map(|selected| selected.len()),
+            Some(2),
+            "an older group finishing must not clear newer picks"
+        );
+        assert!(
+            view.selected_segments().is_some_and(
+                |selected| selected.contains("first-2") && selected.contains("first-3")
+            )
+        );
+        let detail = view.detail.as_ref().unwrap();
+        assert!(!detail.corrections.iter().any(|correction| {
+            ["first-2", "first-3"].contains(&correction.segment_id.as_str())
+        }));
+        assert_eq!(
+            view.batch_summary_text(FIRST).as_deref(),
+            Some("2 named as Synthetic Person. Voice teaching saved.")
+        );
+    });
+}
+
+fn leak_selector(text: String) -> &'static str {
+    Box::leak(text.into_boxed_str())
+}
+
+#[test]
+fn batch_group_refused_admission_leaves_no_phantom_tracking_or_lost_picks() {
+    let mut desk = launch_desk(false, false);
+    open_first_ui(&mut desk);
+    click(&mut desk, "speaker-review-view");
+    click(&mut desk, "review-select-first-0");
+    click(&mut desk, "review-select-first-1");
+    click(&mut desk, "review-selection");
+    let commit = batch_commit(&mut desk);
+    desk.cx.update(|cx| {
+        desk.view.read(cx).speaker_queue.close_admission();
+    });
+    click(&mut desk, commit);
+    wait_ui(&mut desk, "queue refusal is reported", |desk| {
+        desk.cx.update(|cx| {
+            desk.view
+                .read(cx)
+                .last_error
+                .as_deref()
+                .is_some_and(|error| {
+                    error.contains("Couldn’t prepare this batch")
+                        || error.contains("Couldn’t queue this speaker choice")
+                })
+        })
+    });
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("batch-pending").is_none());
+    desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        assert!(view.batch_naming.tracked_ids().is_empty());
+        assert_eq!(
+            view.selected_segments().map(|selected| selected.len()),
+            Some(2)
+        );
+        assert!(view.detail.as_ref().is_some_and(|detail| {
+            !detail
+                .corrections
+                .iter()
+                .any(|correction| ["first-0", "first-1"].contains(&correction.segment_id.as_str()))
+        }));
+    });
+}
+
+#[test]
+fn duplicate_group_admission_tracks_the_existing_durable_id() {
+    use jesinia_application::speakers::SpeakerQueries;
+    let mut desk = launch_desk(false, false);
+    open_first_ui(&mut desk);
+    click(&mut desk, "speaker-review-view");
+    click(&mut desk, "review-select-first-0");
+    click(&mut desk, "review-select-first-1");
+    click(&mut desk, "review-selection");
+    batch_commit(&mut desk);
+
+    // Another session already queued the identical exact group.
+    desk.voices.hold_next();
+    let detail = desk
+        .runtime
+        .block_on(desk.store.detail(FIRST))
+        .unwrap()
+        .unwrap();
+    let item = controller(&desk)
+        .prepare_group(&detail, PERSON, &["first-0".into(), "first-1".into()])
+        .unwrap();
+    let existing_id = match desk
+        .runtime
+        .block_on(controller(&desk).enqueue_prepared(item))
+        .unwrap()
+    {
+        EnqueueSpeakerDecisionOutcome::Enqueued(entry) => entry.id,
+        EnqueueSpeakerDecisionOutcome::Duplicate(_) => panic!("the first admission must be new"),
+    };
+    // Submit locally before the status snapshot from the other session lands,
+    // so durable admission returns the existing entry's identity.
+    let choice = desk.cx.update(|cx| {
+        desk.view
+            .read(cx)
+            .batch_naming
+            .armed_choice()
+            .expect("the local person is armed")
+    });
+    desk.cx.update(|cx| {
+        desk.view.update(cx, |view, cx| {
+            view.speaker_queue_view.status = None;
+            view.commit_batch(choice, cx);
+            cx.notify();
+        });
+    });
+    wait_ui(&mut desk, "duplicate admission tracked", |desk| {
+        desk.cx
+            .update(|cx| desk.view.read(cx).batch_naming.tracked_ids() == [existing_id.clone()])
+    });
+    desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        let tracked = view.batch_naming.tracked_ids();
+        assert_eq!(tracked.as_slice(), std::slice::from_ref(&existing_id));
+        assert!(!view.busy());
+    });
+    desk.voices.release();
+    wait_ui(&mut desk, "duplicate group applied", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            !view.busy()
+                && view.speaker_queue_view.settled()
+                && view.batch_naming.tracked_ids().is_empty()
+                && view
+                    .selected_segments()
+                    .is_none_or(|selected| selected.is_empty())
+                && view.detail.as_ref().is_some_and(|detail| {
+                    ["first-0", "first-1"].iter().all(|id| {
+                        detail.corrections.iter().any(|correction| {
+                            correction.segment_id == *id
+                                && correction.profile_id.as_deref() == Some(PERSON)
+                        })
+                    })
+                })
+        })
+    });
+    let examples = desk
+        .runtime
+        .block_on(desk.store.examples(Some(PERSON)))
+        .unwrap();
+    assert_eq!(
+        examples
+            .iter()
+            .filter(|example| example.recording_id == FIRST)
+            .count(),
+        2
+    );
 }
