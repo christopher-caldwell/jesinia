@@ -1,7 +1,7 @@
 use super::*;
 use async_trait::async_trait;
 use jesinia_application::speakers::{
-    EnrollmentTransactions, EnrollmentUnit, ExampleSource, RecordedExample,
+    EnrollmentTransactions, EnrollmentUnit, ExampleAudioLink, ExampleSource, RecordedExample,
     RecordingEnrollmentStore, ReviewedCorrectionStore, SpeakerQueries, SpeakerSuggestion,
     SpeakerWrites, SuggestionDecisionStore, SuggestionResolution, VoiceExampleCount,
 };
@@ -61,6 +61,13 @@ impl SpeakerQueries for SqliteStore {
     async fn examples(&self, profile: Option<&str>) -> Result<Vec<VoiceExample>, PersistenceError> {
         let mut db = self.pool.acquire().await.map_err(PersistenceError::new)?;
         example_records(&mut db, profile).await
+    }
+    async fn example_audio_links(
+        &self,
+        recording_id: &str,
+    ) -> Result<Vec<ExampleAudioLink>, PersistenceError> {
+        let mut db = self.pool.acquire().await.map_err(PersistenceError::new)?;
+        example_audio_links(&mut db, recording_id).await
     }
     async fn segment(&self, id: &str) -> Result<Option<TranscriptSegment>, PersistenceError> {
         sqlx::query_file!("src/speakers/segment.sql", id)
@@ -210,6 +217,53 @@ async fn example_records(
         .iter()
         .map(|r| decode(&r.data))
         .collect()
+}
+
+fn malformed_example(id: &str, what: &str) -> PersistenceError {
+    PersistenceError::new(std::io::Error::other(format!(
+        "saved voice example {id} has invalid {what} metadata"
+    )))
+}
+
+async fn example_audio_links(
+    db: &mut sqlx::SqliteConnection,
+    recording_id: &str,
+) -> Result<Vec<ExampleAudioLink>, PersistenceError> {
+    let rows = sqlx::query_file!("src/speakers/example_audio_links.sql", recording_id)
+        .fetch_all(db)
+        .await
+        .map_err(PersistenceError::new)?;
+    let mut links: Vec<ExampleAudioLink> = Vec::new();
+    for row in rows {
+        if links.last().is_none_or(|link| link.id != row.id) {
+            let track_id = match (row.track_id, row.track_in_recording) {
+                (Some(id), true) if !id.trim().is_empty() => id,
+                _ => return Err(malformed_example(&row.id, "track")),
+            };
+            let (Some(start_ms), Some(end_ms)) = (row.start_ms, row.end_ms) else {
+                return Err(malformed_example(&row.id, "time"));
+            };
+            if start_ms < 0 || end_ms <= start_ms {
+                return Err(malformed_example(&row.id, "time"));
+            }
+            links.push(ExampleAudioLink {
+                id: row.id.clone(),
+                profile_id: row.profile_id.clone(),
+                recording_id: recording_id.to_owned(),
+                track_id,
+                start_ms,
+                end_ms,
+                contributors: vec![],
+            });
+        }
+        if let Some(contributor) = row.contributor.filter(|id| !id.trim().is_empty()) {
+            let link = links.last_mut().expect("example link was just appended");
+            if !link.contributors.contains(&contributor) {
+                link.contributors.push(contributor);
+            }
+        }
+    }
+    Ok(links)
 }
 
 pub(crate) async fn profile_records(
