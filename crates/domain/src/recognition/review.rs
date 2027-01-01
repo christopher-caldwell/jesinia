@@ -230,11 +230,11 @@ pub fn compare_for_review(
             usable.push(example.clone());
         }
     }
-    // With a single independent WeSpeaker clip there is no second voice
-    // or distinct sample to check a borderline match against. Repeated
-    // copies of the same clip must not relax this review-only safeguard.
-    let single = if candidate.model == WESPEAKER_SPACE && usable.len() == 1 {
-        single.max(0.75)
+    // A second clip of the same person adds evidence but no competing
+    // identity. Keep the lone-person guard across repeated review passes.
+    // Pinned scoring only applies this floor when no runner-up qualifies.
+    let single = if candidate.model == WESPEAKER_SPACE {
+        single.max(0.80)
     } else {
         single
     };
@@ -488,6 +488,15 @@ mod tests {
             );
             assert_eq!(named(&compare(voice(0.919, 0.), refs)), Some("alex"));
         }
+        // After a verified return in the second meeting, the caller
+        // averaged 0.763 across two distinct references for the same person.
+        let extra = perturbed(clip("alex", 0, "second", 0), "return", 0.02);
+        let repeated = [one[0].clone(), extra];
+        assert_eq!(
+            compare(voice(0.763, 0.), &repeated).unresolved,
+            Some(ReviewUnresolved::BelowScore)
+        );
+        assert_eq!(named(&compare(voice(0.919, 0.), &repeated)), Some("alex"));
         assert_eq!(
             compare(voice(0.68, 0.), &one).unresolved,
             Some(ReviewUnresolved::BelowScore)

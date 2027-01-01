@@ -780,11 +780,11 @@ impl Workbench {
             .map(|((filter, id, label), count)| {
                 let source = review.source.clone();
                 div().debug_selector(move || id.into()).child(
-                    choice(id, format!("{label} {count}"), review.filter == filter).on_click(
-                        cx.listener(move |this, _, _, cx| {
+                    choice(id, format!("{label} {count}"), review.filter == filter)
+                        .when(self.short_window, |button| button.px_1())
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_review_filter(filter, source.clone(), cx)
-                        }),
-                    ),
+                        })),
                 )
             })
             .collect();
@@ -859,6 +859,7 @@ impl Workbench {
                     .relative()
                     .child(
                         quiet("review-source-picker-control", full_label)
+                            .when(self.short_window, |button| button.px_1())
                             .accessibility_label("Choose a recording source")
                             .on_prepaint(move |bounds, _, _| paint_anchor.set(bounds))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1028,6 +1029,7 @@ impl Workbench {
                 view.child(
                     controls()
                         .debug_selector(|| "review-toolbar-filters".into())
+                        .px_3()
                         .children(primary_filters)
                         .when_some(source_choice, |row, picker| row.child(picker))
                         .child(
@@ -1037,6 +1039,7 @@ impl Workbench {
                                     more_label.clone(),
                                     review.more_filters_open,
                                 )
+                                .px_1()
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.speaker_review.more_filters_open =
