@@ -42,6 +42,7 @@ mod source_label_history;
 mod source_label_view;
 mod speaker_eligibility;
 mod speaker_queue;
+mod speaker_queue_view;
 mod speaker_review;
 mod speaker_view;
 mod startup;
@@ -239,6 +240,7 @@ struct Workbench {
     rematch_confirm_service: RematchConfirmService,
     rematch: rematch_view::Rematch,
     speaker_queue: speaker_queue::SpeakerQueueController,
+    speaker_queue_view: speaker_queue_view::View,
     queue_shutdown_started: bool,
     queue_shutdown_complete: bool,
     models: Arc<ModelService>,
@@ -1166,6 +1168,7 @@ impl Workbench {
         self.reset_reader_rows(true);
         self.revealed_segment = None;
         self.requested_recording = Some(id.clone());
+        self.bind_speaker_queue_recording(&id, cx);
         self.load_rematch_history(cx);
         self.forget_rematch_candidates();
         self.refresh_transcript_review(&id, cx);
@@ -2761,6 +2764,7 @@ fn prepare_desktop(
                             rematch_confirm_service,
                             rematch: Default::default(),
                             speaker_queue,
+                            speaker_queue_view: Default::default(),
                             queue_shutdown_started: false,
                             queue_shutdown_complete: false,
                             models,
@@ -3026,6 +3030,7 @@ fn prepare_desktop(
                             this.subscribe_assistance_model(cx);
                             this.subscribe_recognition_fields(cx);
                             this.watch_suggestion_summary(cx);
+                            this.start_speaker_queue_updates(cx);
                             this.recognition_outdated(cx);
                             // Read-only checks, so the status menu is right
                             // before the Dictation page has been opened.

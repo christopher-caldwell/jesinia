@@ -170,39 +170,37 @@ impl Workbench {
             cx.notify();
             return;
         }
+        let item = {
+            let Some(detail) = self.detail.as_ref() else {
+                return;
+            };
+            if detail.recording.id != recording
+                || detail.reviewed_turn(&segment).as_ref() != Some(&turn)
+            {
+                self.report_failure(
+                    "This turn changed after it was shown.".into(),
+                    "Review the turn and choose the speaker again.",
+                );
+                cx.notify();
+                return;
+            }
+            match self
+                .speaker_queue
+                .prepare_individual(detail, &segment, Some(&profile_id))
+            {
+                Ok(item) => item,
+                Err(error) => {
+                    self.report_failure(
+                        format!("Couldn’t prepare this speaker choice. {error}"),
+                        "Check the turn and try again.",
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+        };
         self.naming.forget(&recording, &segment);
-        let navigation = self.navigation_generation;
-        let speakers = self.speakers.clone();
-        let library = self.library.clone();
-        self.task(
-            "Naming the speaker",
-            async move {
-                let result = speakers
-                    .assign_and_teach(AssignAndTeachInput {
-                        turn,
-                        profile_id: profile_id.clone(),
-                        confirmed: true,
-                    })
-                    .await
-                    .map_err(|error| error.to_string());
-                // Read again even after a refusal, so the reader shows what
-                // the turn is now. A failed read must not lose the result.
-                let detail = library
-                    .show(&recording)
-                    .await
-                    .map(reader::Document::new)
-                    .map_err(|error| error.to_string());
-                Ok(Update::TurnNamed(Box::new(NamedTurn {
-                    navigation,
-                    recording,
-                    segment,
-                    profile_id,
-                    result,
-                    detail,
-                })))
-            },
-            cx,
-        );
+        self.queue_speaker_decision(item, cx);
     }
 
     /// The single entry for any route that names a turn and teaches from it.
@@ -343,6 +341,9 @@ impl Workbench {
         index: usize,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
+        if let Some(note) = self.queue_decision_note(detail, segment, index, cx) {
+            return Some(note);
+        }
         let recording = detail.recording.id.clone();
         let note = self
             .naming
@@ -397,7 +398,8 @@ impl Workbench {
     }
 }
 
-/// One finished naming, with the recording as read afterwards.
+/// One finished direct suggestion confirmation, with the recording as read
+/// afterwards. Individual transcript choices use the durable queue instead.
 pub(super) struct NamedTurn {
     pub(super) navigation: u64,
     pub(super) recording: String,

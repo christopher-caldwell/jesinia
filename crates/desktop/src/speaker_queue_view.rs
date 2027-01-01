@@ -1,0 +1,659 @@
+//! The workbench side of durable individual speaker choices.
+//!
+//! One subscription and one watched recording are kept at a time. A click
+//! prepares only its exact target evidence on the UI thread and queues on
+//! Tokio; the runner performs inference without making the workbench busy.
+//! Pending notes can be cancelled, durable outcomes refresh the current reader
+//! safely, and confirmed notes remain tied to their surviving correction.
+use super::*;
+use crate::speaker_queue::{QueueRefresh, QueueRefreshTicket, RecordingQueueStatus};
+use jesinia_application::speakers::{
+    CancelSpeakerDecisionOutcome, EnqueueSpeakerDecision, SpeakerDecisionKind,
+    SpeakerDecisionOutcome, SpeakerDecisionQueueEntry, SpeakerDecisionQueueStatus,
+};
+use jesinia_domain::corrections::speaker_decision;
+use tokio::sync::broadcast;
+
+#[derive(Default)]
+pub(super) struct View {
+    pub(super) recording: Option<String>,
+    pub(super) status: Option<RecordingQueueStatus>,
+    status_refreshing: bool,
+    status_failed: bool,
+    refresh_ticket: Option<QueueRefreshTicket>,
+    detail_refreshing: bool,
+    detail_generation: u64,
+}
+
+struct NoteSpec {
+    text: String,
+    color: u32,
+    pending: Option<String>,
+    retry: Option<Option<String>>,
+}
+
+impl View {
+    #[cfg(test)]
+    fn busy(&self) -> bool {
+        self.status_refreshing || self.detail_refreshing
+    }
+
+    #[cfg(test)]
+    pub(super) fn settled(&self) -> bool {
+        let Some(recording) = self.recording.as_deref() else {
+            return true;
+        };
+        if self.busy() {
+            return false;
+        }
+        if self.status_failed {
+            return true;
+        }
+        self.status.as_ref().is_some_and(|status| {
+            status.recording_id == recording
+                && status.entries.iter().all(|entry| {
+                    !matches!(
+                        entry.status,
+                        SpeakerDecisionQueueStatus::Queued | SpeakerDecisionQueueStatus::Claimed
+                    )
+                })
+        })
+    }
+}
+
+impl Workbench {
+    /// Start the workbench's one bounded status subscription.
+    pub(super) fn start_speaker_queue_updates(&mut self, cx: &mut Context<Self>) {
+        let mut updates = self.speaker_queue.subscribe();
+        cx.spawn(async move |this, cx| {
+            loop {
+                match updates.recv().await {
+                    Ok(status) => {
+                        if this
+                            .update(cx, |this, cx| {
+                                this.receive_speaker_queue_status(status, cx);
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let Ok((controller, runtime, recording, snapshot)) =
+                            this.update(cx, |this, _| {
+                                let recording = this.speaker_queue_view.recording.clone();
+                                let snapshot = recording
+                                    .as_deref()
+                                    .and_then(|recording| this.speaker_queue.snapshot(recording));
+                                (
+                                    this.speaker_queue.clone(),
+                                    this.runtime.clone(),
+                                    recording,
+                                    snapshot,
+                                )
+                            })
+                        else {
+                            return;
+                        };
+                        let Some(recording) = recording else {
+                            continue;
+                        };
+                        if let Some(snapshot) = snapshot
+                            && this
+                                .update(cx, |this, cx| {
+                                    this.receive_speaker_queue_status(snapshot, cx);
+                                })
+                                .is_err()
+                        {
+                            return;
+                        }
+                        let handle = runtime
+                            .spawn(async move { controller.refresh_recording(&recording).await });
+                        let result = handle.await;
+                        if this
+                            .update(cx, |this, cx| {
+                                if let Ok(Ok(QueueRefresh::Current(status))) = result {
+                                    this.receive_speaker_queue_status(status, cx);
+                                }
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Bind queue status to the current recording, evicting any previous
+    /// recording's snapshot and reading the durable rows once.
+    pub(super) fn bind_speaker_queue_recording(
+        &mut self,
+        recording_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.speaker_queue_view.recording.as_deref() == Some(recording_id) {
+            return;
+        }
+        if let Some(old) = self.speaker_queue_view.recording.take() {
+            self.speaker_queue.unwatch_recording(&old);
+        }
+        self.speaker_queue_view = View {
+            recording: Some(recording_id.to_owned()),
+            ..Default::default()
+        };
+        let ticket = self.speaker_queue.watch_recording(recording_id);
+        self.spawn_speaker_queue_refresh(ticket, cx);
+    }
+
+    /// Leave the current recording: evict its snapshot and make late reads
+    /// stale so they cannot resurrect it.
+    pub(super) fn unbind_speaker_queue_recording(&mut self, recording_id: &str) {
+        if self.speaker_queue_view.recording.as_deref() != Some(recording_id) {
+            return;
+        }
+        self.speaker_queue.unwatch_recording(recording_id);
+        self.speaker_queue_view = View::default();
+    }
+
+    fn spawn_speaker_queue_refresh(&mut self, ticket: QueueRefreshTicket, cx: &mut Context<Self>) {
+        self.speaker_queue_view.status_refreshing = true;
+        self.speaker_queue_view.status_failed = false;
+        self.speaker_queue_view.refresh_ticket = Some(ticket.clone());
+        let controller = self.speaker_queue.clone();
+        let task_ticket = ticket.clone();
+        let handle = self
+            .runtime
+            .spawn(async move { controller.read_refresh(task_ticket).await });
+        cx.spawn(async move |this, cx| {
+            let result = handle.await;
+            let recording = ticket.recording_id().to_owned();
+            let _ = this.update(cx, |this, cx| {
+                if this.speaker_queue_view.recording.as_deref() != Some(recording.as_str()) {
+                    return;
+                }
+                if this.speaker_queue_view.refresh_ticket.as_ref() == Some(&ticket) {
+                    this.speaker_queue_view.status_refreshing = false;
+                }
+                match result {
+                    Ok(Ok(QueueRefresh::Current(status))) => {
+                        this.receive_speaker_queue_status(status, cx);
+                    }
+                    Ok(Ok(QueueRefresh::Stale)) => {}
+                    Ok(Err(error)) => {
+                        this.speaker_queue_view.status_failed = true;
+                        this.report_failure(
+                            format!("Couldn’t read pending speaker choices. {error}"),
+                            "Reopen the recording or try again.",
+                        );
+                    }
+                    Err(error) => {
+                        this.speaker_queue_view.status_failed = true;
+                        this.report_failure(
+                            format!("Reading pending speaker choices stopped. {error}"),
+                            "Reopen the recording or try again.",
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn receive_speaker_queue_status(
+        &mut self,
+        status: RecordingQueueStatus,
+        cx: &mut Context<Self>,
+    ) {
+        if self.speaker_queue_view.recording.as_deref() != Some(status.recording_id.as_str())
+            || self
+                .requested_recording
+                .as_deref()
+                .is_some_and(|id| id != status.recording_id)
+        {
+            return;
+        }
+        if self
+            .detail
+            .as_ref()
+            .is_some_and(|detail| detail.recording.id != status.recording_id)
+        {
+            return;
+        }
+        if self
+            .speaker_queue_view
+            .status
+            .as_ref()
+            .is_some_and(|current| current.generation >= status.generation)
+        {
+            return;
+        }
+        if self
+            .speaker_queue_view
+            .refresh_ticket
+            .as_ref()
+            .is_some_and(|ticket| status.generation < ticket.generation())
+        {
+            return;
+        }
+        let recording = status.recording_id.clone();
+        let previous = self.speaker_queue_view.status.replace(status.clone());
+        let mut newly_applied = false;
+        let mut needs_detail = false;
+        let mut missing_corrections = Vec::new();
+        for entry in &status.entries {
+            let old = previous
+                .as_ref()
+                .and_then(|previous| previous.entries.iter().find(|old| old.id == entry.id));
+            let newly_terminal = entry.status == SpeakerDecisionQueueStatus::Settled
+                && old.is_none_or(|old| {
+                    old.status != SpeakerDecisionQueueStatus::Settled
+                        || old.outcome != entry.outcome
+                });
+            match &entry.outcome {
+                Some(SpeakerDecisionOutcome::Applied { correction_ids })
+                    if entry.status == SpeakerDecisionQueueStatus::Settled =>
+                {
+                    if newly_terminal {
+                        newly_applied = true;
+                    }
+                    if let Some(detail) = self
+                        .detail
+                        .as_ref()
+                        .filter(|detail| detail.recording.id == recording)
+                    {
+                        for id in correction_ids {
+                            if !detail
+                                .corrections
+                                .iter()
+                                .any(|correction| &correction.id == id)
+                            {
+                                missing_corrections.push(id.clone());
+                            }
+                        }
+                    }
+                }
+                Some(SpeakerDecisionOutcome::Conflict { .. }) if newly_terminal => {
+                    needs_detail = true;
+                }
+                _ => {}
+            }
+        }
+        if newly_applied {
+            self.speaker_evidence_changed(cx);
+        }
+        if !missing_corrections.is_empty() || needs_detail {
+            self.refresh_speaker_detail(recording, missing_corrections, cx);
+        }
+        cx.notify();
+    }
+
+    fn refresh_speaker_detail(
+        &mut self,
+        recording: String,
+        expected_corrections: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.speaker_queue_view.detail_generation += 1;
+        let generation = self.speaker_queue_view.detail_generation;
+        self.speaker_queue_view.detail_refreshing = true;
+        let expected_revision = self.meeting_work.reader_revision;
+        let library = self.library.clone();
+        let target = recording.clone();
+        let handle = self
+            .runtime
+            .spawn(async move { library.show(&target).await.map(reader::Document::new) });
+        cx.spawn(async move |this, cx| {
+            let result = handle.await;
+            let _ = this.update(cx, |this, cx| {
+                if generation != this.speaker_queue_view.detail_generation {
+                    return;
+                }
+                this.speaker_queue_view.detail_refreshing = false;
+                if this.requested_recording.as_deref() != Some(recording.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok(Ok(detail)) => {
+                        if this.meeting_work.reader_revision != expected_revision {
+                            let missing = expected_corrections.iter().any(|id| {
+                                !this.detail.as_ref().is_some_and(|detail| {
+                                    detail.corrections.iter().any(|correction| {
+                                        &correction.id == id
+                                    })
+                                })
+                            });
+                            if missing {
+                                this.refresh_speaker_detail(
+                                    recording,
+                                    expected_corrections,
+                                    cx,
+                                );
+                            }
+                            return;
+                        }
+                        this.receive_detail(detail);
+                        this.refresh_transcript_review(&recording, cx);
+                    }
+                    Ok(Err(error)) => this.report_failure(
+                        format!("The speaker choice was saved, but this transcript couldn’t reload. {error}"),
+                        "Reopen the recording to see the saved speaker.",
+                    ),
+                    Err(error) => this.report_failure(
+                        format!("Reloading this transcript stopped. {error}"),
+                        "Reopen the recording to see the saved speaker.",
+                    ),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Queue one prepared decision without waiting for execution or making the
+    /// rest of the workbench busy.
+    pub(super) fn queue_speaker_decision(
+        &mut self,
+        item: EnqueueSpeakerDecision,
+        cx: &mut Context<Self>,
+    ) {
+        let recording = item.recording_id.clone();
+        self.bind_speaker_queue_recording(&recording, cx);
+        let controller = self.speaker_queue.clone();
+        let handle = self
+            .runtime
+            .spawn(async move { controller.enqueue_prepared(item).await });
+        cx.spawn(async move |this, cx| {
+            let result = handle.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => this.report_failure(
+                        format!("Couldn’t queue this speaker choice. {error}"),
+                        "Check this turn and try again.",
+                    ),
+                    Err(error) => this.report_failure(
+                        format!("Queueing this speaker choice stopped. {error}"),
+                        "Check this turn and try again.",
+                    ),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Cancel one pending individual decision without waiting for in-flight
+    /// extraction to finish.
+    pub(super) fn cancel_speaker_queue_decision(
+        &mut self,
+        decision_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let controller = self.speaker_queue.clone();
+        let handle = self
+            .runtime
+            .spawn(async move { controller.cancel_decision(&decision_id).await });
+        cx.spawn(async move |this, cx| {
+            let result = handle.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(CancelSpeakerDecisionOutcome::Cancelled(_)))
+                    | Ok(Ok(CancelSpeakerDecisionOutcome::AlreadyCancelled(_))) => {
+                        this.status = "Cancelled the pending speaker choice.".into();
+                    }
+                    Ok(Ok(CancelSpeakerDecisionOutcome::AlreadySettled(_))) => {
+                        this.status = "That speaker choice was already saved.".into();
+                    }
+                    Ok(Ok(CancelSpeakerDecisionOutcome::NotFound)) => this.report_failure(
+                        "That pending speaker choice is no longer in the queue.".into(),
+                        "The row will refresh to its current state.",
+                    ),
+                    Ok(Err(error)) => this.report_failure(
+                        format!("Couldn’t cancel the pending speaker choice. {error}"),
+                        "The choice may still run. Check the row before choosing again.",
+                    ),
+                    Err(error) => this.report_failure(
+                        format!("Cancelling the pending speaker choice stopped. {error}"),
+                        "Check the row before choosing again.",
+                    ),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn individual_entry<'a>(
+        &'a self,
+        detail: &RecordingDetail,
+        segment: &str,
+    ) -> Option<&'a SpeakerDecisionQueueEntry> {
+        let status = self.speaker_queue_view.status.as_ref()?;
+        if self.speaker_queue_view.recording.as_deref() != Some(detail.recording.id.as_str())
+            || status.recording_id != detail.recording.id
+        {
+            return None;
+        }
+        let is_target = |entry: &&SpeakerDecisionQueueEntry| {
+            matches!(
+                &entry.decision,
+                SpeakerDecisionKind::Individual { segment_id, .. } if segment_id == segment
+            )
+        };
+        let active = status.entries.iter().rev().find(|entry| {
+            is_target(entry)
+                && matches!(
+                    entry.status,
+                    SpeakerDecisionQueueStatus::Queued | SpeakerDecisionQueueStatus::Claimed
+                )
+        });
+        active.or_else(|| status.entries.iter().rev().find(is_target))
+    }
+
+    fn queue_note_spec(&self, detail: &RecordingDetail, segment: &str) -> Option<NoteSpec> {
+        let entry = self.individual_entry(detail, segment)?;
+        let SpeakerDecisionKind::Individual { profile_id, .. } = &entry.decision else {
+            return None;
+        };
+        let name = profile_id.as_deref().and_then(|id| {
+            self.profiles
+                .iter()
+                .find(|profile| profile.id == id)
+                .map(|profile| profile.name.as_str())
+        });
+        match entry.status {
+            SpeakerDecisionQueueStatus::Queued | SpeakerDecisionQueueStatus::Claimed => {
+                let (action, text) = match profile_id {
+                    Some(_) => (
+                        format!("Naming {}", name.unwrap_or("selected person")),
+                        if entry.status == SpeakerDecisionQueueStatus::Queued {
+                            "queued"
+                        } else {
+                            "working"
+                        },
+                    ),
+                    None => (
+                        "Marking Unknown".to_owned(),
+                        if entry.status == SpeakerDecisionQueueStatus::Queued {
+                            "queued"
+                        } else {
+                            "working"
+                        },
+                    ),
+                };
+                Some(NoteSpec {
+                    text: if text == "queued" {
+                        format!("{action} · queued")
+                    } else {
+                        format!("{action}…")
+                    },
+                    color: ACCENT,
+                    pending: Some(entry.id.clone()),
+                    retry: None,
+                })
+            }
+            SpeakerDecisionQueueStatus::Cancelled => None,
+            SpeakerDecisionQueueStatus::Settled => match &entry.outcome {
+                Some(SpeakerDecisionOutcome::Applied { correction_ids }) => {
+                    let name = name?;
+                    let [correction_id] = correction_ids.as_slice() else {
+                        return None;
+                    };
+                    let current = speaker_decision(segment, &detail.corrections)
+                        .map(|correction| correction.id.as_str());
+                    if current != Some(correction_id.as_str()) {
+                        return None;
+                    }
+                    Some(NoteSpec {
+                        text: format!("Named {name}. Voice example saved."),
+                        color: SUCCESS,
+                        pending: None,
+                        retry: None,
+                    })
+                }
+                Some(SpeakerDecisionOutcome::Failed { reason }) => Some(NoteSpec {
+                    text: format!("Not saved: {reason}"),
+                    color: WARNING,
+                    pending: None,
+                    retry: Some(profile_id.clone()),
+                }),
+                Some(SpeakerDecisionOutcome::Skipped { reason })
+                | Some(SpeakerDecisionOutcome::Conflict { reason }) => Some(NoteSpec {
+                    text: format!("Not saved: {reason}"),
+                    color: WARNING,
+                    pending: None,
+                    retry: None,
+                }),
+                None => None,
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn queue_note_text(
+        &self,
+        detail: &RecordingDetail,
+        segment: &str,
+    ) -> Option<String> {
+        self.queue_note_spec(detail, segment).map(|note| note.text)
+    }
+
+    /// The pending or durable result for one segment, shown in both Segments
+    /// and Speaker review. Pending choices offer cancellation.
+    pub(super) fn queue_decision_note(
+        &self,
+        detail: &reader::Document,
+        segment: &str,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let note = self.queue_note_spec(detail, segment)?;
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .debug_selector(move || format!("naming-note-{index}"));
+        if let Some(decision_id) = note.pending {
+            row = row.child(
+                div()
+                    .debug_selector(move || format!("queue-pending-{index}"))
+                    .child(
+                        caption(note.text)
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_color(rgb(note.color)),
+                    ),
+            );
+            let selector = format!("queue-cancel-{segment}");
+            let control = self
+                .showing_review()
+                .then(|| self.review_control(segment, selector.clone(), cx));
+            let action =
+                button(selector.clone(), "Cancel").on_click(cx.listener(move |this, _, _, cx| {
+                    this.cancel_speaker_queue_decision(decision_id.clone(), cx)
+                }));
+            let action = match &control {
+                Some(control) => Self::tracked_review_control(control, action),
+                None => action,
+            };
+            row = row.child(gated(selector, action, self.shutdown_blocker()));
+        } else {
+            row = row.child(
+                div()
+                    .debug_selector(move || format!("queue-outcome-{index}"))
+                    .child(
+                        caption(note.text)
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_color(rgb(note.color)),
+                    ),
+            );
+        }
+        if let Some(profile_id) = note.retry {
+            let selector = format!("retry-queue-{segment}");
+            let blocker = self.busy_blocker().or_else(|| {
+                profile_id
+                    .as_deref()
+                    .and_then(|profile_id| self.naming_eligibility_blocker(profile_id, segment))
+            });
+            let control = self
+                .showing_review()
+                .then(|| self.review_control(segment, selector.clone(), cx));
+            let retry_segment = segment.to_owned();
+            let action = button(selector.clone(), "Try again").on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.retry_individual_choice(retry_segment.clone(), profile_id.clone(), cx);
+                },
+            ));
+            let action = match &control {
+                Some(control) => Self::tracked_review_control(control, action),
+                None => action,
+            };
+            row = row.child(gated(selector, action, blocker));
+        }
+        Some(row)
+    }
+
+    fn retry_individual_choice(
+        &mut self,
+        segment: String,
+        profile_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy_blocker().is_some()
+            || self.requested_recording.as_deref().is_none_or(|recording| {
+                self.detail
+                    .as_ref()
+                    .is_none_or(|detail| detail.recording.id != recording)
+            })
+            || profile_id
+                .as_deref()
+                .is_some_and(|profile| self.naming_eligibility_blocker(profile, &segment).is_some())
+        {
+            cx.notify();
+            return;
+        }
+        let item = match self.detail.as_ref().map(|detail| {
+            self.speaker_queue
+                .prepare_individual(detail, &segment, profile_id.as_deref())
+        }) {
+            Some(Ok(item)) => item,
+            Some(Err(error)) => {
+                self.report_failure(
+                    format!("Couldn’t prepare this speaker choice. {error}"),
+                    "Check the turn and try again.",
+                );
+                cx.notify();
+                return;
+            }
+            None => return,
+        };
+        self.queue_speaker_decision(item, cx);
+    }
+}

@@ -226,7 +226,10 @@ impl Desk {
 
     fn settle(&self) {
         until(&self.cx, |_| {
-            !self.cx.update(|cx| self.view.read(cx).busy())
+            self.cx.update(|cx| {
+                let view = self.view.read(cx);
+                !view.busy() && view.speaker_queue_view.settled()
+            })
         });
     }
 

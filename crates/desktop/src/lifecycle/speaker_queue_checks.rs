@@ -3,7 +3,7 @@
 use super::*;
 use crate::speaker_queue::{DecisionQueueError, QueueRefresh, SpeakerQueueController};
 use crate::{AudioTrack, ImportBundle, Recording, TrackKind, TranscriptSegment};
-use gpui::TestAppContext;
+use gpui::{TestAppContext, VisualTestContext};
 use jesinia_application::{
     AudioPlayback, CapabilityError, LibraryQueries, LibraryWrites, LocalModels, ModelInfo,
     ModelSelection,
@@ -42,6 +42,7 @@ const WAIT: Duration = Duration::from_secs(10);
 struct QueueVoices {
     calls: AtomicUsize,
     hold_next: AtomicBool,
+    fail_next: AtomicBool,
     entered: Notify,
     resume: Notify,
 }
@@ -63,6 +64,9 @@ impl VoiceEmbeddings for QueueVoices {
         if self.hold_next.swap(false, Ordering::SeqCst) {
             self.entered.notify_one();
             self.resume.notified().await;
+        }
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            return Err(CapabilityError::message("synthetic model failure"));
         }
         let (model, revision) = embedding_identity(&request.model, "1").expect("supported model");
         Ok(EmbeddingOutput {
@@ -280,6 +284,7 @@ struct Desk {
     fixture: tempfile::TempDir,
     cx: TestAppContext,
     view: Entity<Workbench>,
+    visual: VisualTestContext,
     runtime: Arc<Runtime>,
     store: Arc<SqliteStore>,
     voices: Arc<QueueVoices>,
@@ -368,16 +373,64 @@ fn launch_desk(extra_many: bool, restart_claim: bool) -> Desk {
     let release = release_on_drop(&cx);
     cx.update(|cx| launch(cx, false));
     cx.run_until_parked();
-    let view = cx.update(|cx| cx.global::<Desktop>().view.clone());
+    let (window, view) = cx.update(|cx| {
+        let desktop = cx.global::<Desktop>();
+        (desktop.window, desktop.view.clone())
+    });
+    let visual = VisualTestContext::from_window(window, &cx);
+    visual.simulate_resize(gpui::size(gpui::px(1100.), gpui::px(1800.)));
     Desk {
         fixture,
         cx,
         view,
+        visual,
         runtime,
         store,
         voices,
         _release: release,
     }
+}
+
+fn draw(desk: &mut Desk) {
+    desk.visual.update(|window, cx| window.draw(cx).clear(cx));
+}
+
+fn click(desk: &mut Desk, selector: &'static str) {
+    super::transcript_review_checks::click(&mut desk.visual, selector);
+    desk.visual.run_until_parked();
+}
+
+fn wait_ui(desk: &mut Desk, what: &str, mut ready: impl FnMut(&mut Desk) -> bool) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        desk.cx.run_until_parked();
+        draw(desk);
+        desk.visual.run_until_parked();
+        if ready(desk) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn open_first_ui(desk: &mut Desk) {
+    wait_ui(desk, "library rows", |desk| {
+        desk.cx
+            .update(|cx| desk.view.read(cx).records.iter().any(|row| row.id == FIRST))
+    });
+    click(desk, "recording-row:queue-first");
+    wait_ui(desk, "first recording eligible", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.detail
+                .as_ref()
+                .is_some_and(|detail| detail.recording.id == FIRST)
+                && !view.busy()
+                && view.speaker_queue_view.settled()
+                && view.speaker_eligibility_settled()
+        })
+    });
 }
 
 fn wait_for(desk: &Desk, what: &str, mut ready: impl FnMut() -> bool) {
@@ -402,14 +455,34 @@ fn refresh(
     controller: &SpeakerQueueController,
     recording: &str,
 ) -> crate::speaker_queue::RecordingQueueStatus {
-    match desk
-        .runtime
-        .block_on(controller.refresh_recording(recording))
-        .unwrap()
-    {
-        QueueRefresh::Current(status) => status,
-        QueueRefresh::Stale => panic!("a fresh refresh was stale"),
+    for _ in 0..200 {
+        let result = if controller.snapshot(recording).is_some() {
+            desk.runtime
+                .block_on(controller.refresh_recording(recording))
+                .unwrap()
+        } else {
+            let ticket = controller.watch_recording(recording);
+            desk.runtime
+                .block_on(controller.read_refresh(ticket))
+                .unwrap()
+        };
+        match result {
+            QueueRefresh::Current(status) => return status,
+            QueueRefresh::Stale => std::thread::sleep(Duration::from_millis(2)),
+        }
     }
+    panic!("a fresh refresh was repeatedly stale");
+}
+
+fn enqueue_individual(
+    desk: &Desk,
+    controller: &SpeakerQueueController,
+    detail: &jesinia_application::RecordingDetail,
+    segment: &str,
+    profile: Option<&str>,
+) -> Result<EnqueueSpeakerDecisionOutcome, DecisionQueueError> {
+    let item = controller.prepare_individual(detail, segment, profile)?;
+    desk.runtime.block_on(controller.enqueue_prepared(item))
 }
 
 fn open_first(desk: &Desk) {
@@ -466,6 +539,459 @@ fn rematch_candidates(desk: &Desk, recording: &str) -> Vec<RematchCandidate> {
 }
 
 #[test]
+fn speaker_review_slow_first_choice_queues_second_cancels_and_keeps_draft_on_completion() {
+    let mut desk = launch_desk(false, false);
+    open_first_ui(&mut desk);
+    click(&mut desk, "speaker-review-view");
+
+    // First choice is held during extraction.
+    desk.voices.hold_next();
+    click(&mut desk, "review-identify-first-0");
+    click(&mut desk, "assign-first-0-person");
+    desk.runtime
+        .block_on(async { tokio::time::timeout(WAIT, desk.voices.entered.notified()).await })
+        .expect("first extraction was not held");
+    wait_ui(&mut desk, "first choice pending", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.speaker_queue_view
+                .status
+                .as_ref()
+                .is_some_and(|status| {
+                    status.entries.iter().any(|entry| {
+                        matches!(
+                            &entry.decision,
+                            SpeakerDecisionKind::Individual { segment_id, profile_id }
+                                if segment_id == "first-0" && profile_id.as_deref() == Some(PERSON)
+                        ) && entry.status == SpeakerDecisionQueueStatus::Claimed
+                    })
+                })
+        })
+    });
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("queue-pending-0").is_some());
+    assert!(desk.visual.debug_bounds("queue-cancel-first-0").is_some());
+    assert!(
+        desk.visual
+            .debug_bounds("review-state-0-Unresolved")
+            .is_some()
+    );
+    desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        assert!(
+            !view.busy(),
+            "held inference must not disable other choices"
+        );
+        assert_eq!(view.pending, 0);
+        assert!(
+            !view
+                .detail
+                .as_ref()
+                .unwrap()
+                .corrections
+                .iter()
+                .any(|correction| correction.segment_id == "first-0"),
+            "pending must not look confirmed"
+        );
+    });
+    for width in [560., 720., 1100.] {
+        desk.visual
+            .simulate_resize(gpui::size(gpui::px(width), gpui::px(900.)));
+        draw(&mut desk);
+        let reader =
+            super::transcript_review_checks::bounds(&mut desk.visual, "current-reader-body");
+        for selector in ["queue-pending-0", "queue-cancel-first-0"] {
+            let rect = super::transcript_review_checks::bounds(&mut desk.visual, selector);
+            assert!(
+                rect.left() >= reader.left() - gpui::px(1.)
+                    && rect.right() <= reader.right() + gpui::px(1.),
+                "{width}: {selector} {rect:?} leaves {reader:?}"
+            );
+        }
+    }
+    desk.visual
+        .simulate_resize(gpui::size(gpui::px(1100.), gpui::px(1800.)));
+
+    // The second choice queues while the first is held.
+    click(&mut desk, "review-identify-first-1");
+    click(&mut desk, "assign-first-1-person");
+    wait_ui(&mut desk, "second choice queued", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.speaker_queue_view
+                .status
+                .as_ref()
+                .is_some_and(|status| {
+                    status.entries.iter().any(|entry| {
+                        matches!(
+                            &entry.decision,
+                            SpeakerDecisionKind::Individual { segment_id, .. }
+                                if segment_id == "first-1"
+                        ) && entry.status == SpeakerDecisionQueueStatus::Queued
+                    })
+                })
+        })
+    });
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("queue-pending-1").is_some());
+    click(&mut desk, "queue-cancel-first-1");
+    wait_ui(&mut desk, "second choice cancelled", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.speaker_queue_view
+                .status
+                .as_ref()
+                .is_some_and(|status| {
+                    status.entries.iter().any(|entry| {
+                        matches!(
+                            &entry.decision,
+                            SpeakerDecisionKind::Individual { segment_id, .. }
+                                if segment_id == "first-1"
+                        ) && entry.status == SpeakerDecisionQueueStatus::Cancelled
+                    })
+                })
+        })
+    });
+    assert_eq!(
+        desk.cx.update(|cx| desk.view.read(cx).status.clone()),
+        "Cancelled the pending speaker choice."
+    );
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("naming-note-1").is_none());
+
+    // Keep an unsaved draft and a review position while navigating away and back.
+    desk.visual.update(|window, cx| {
+        desk.view.update(cx, |view, cx| {
+            view.edit_text
+                .update(cx, |input, cx| input.set_value("Unsaved draft", window, cx));
+            cx.notify();
+        });
+    });
+    desk.cx.update(|cx| {
+        desk.view.update(cx, |view, cx| {
+            view.show_review_row(1);
+            cx.notify();
+        });
+    });
+    let before_top = desk.cx.update(|cx| {
+        desk.view
+            .read(cx)
+            .speaker_review
+            .list
+            .logical_scroll_top()
+            .item_ix
+    });
+    desk.cx.update(|cx| {
+        desk.view.update(cx, |view, cx| {
+            view.navigate(Area::Speakers, cx);
+            view.navigate(Area::Library, cx);
+            view.library_list_only = false;
+            cx.notify();
+        });
+    });
+    wait_ui(&mut desk, "returned to the review", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.detail.is_some()
+                && !view.busy()
+                && view.editing_segment.as_deref() == Some("first-1")
+                && view.edit_text.read(cx).value().as_ref() == "Unsaved draft"
+        })
+    });
+    assert_eq!(
+        desk.cx.update(|cx| desk
+            .view
+            .read(cx)
+            .speaker_review
+            .list
+            .logical_scroll_top()
+            .item_ix),
+        before_top
+    );
+    let top_segment = |desk: &Desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            let detail = view.detail.as_ref()?;
+            let index = *view
+                .speaker_review
+                .rows
+                .get(view.speaker_review.list.logical_scroll_top().item_ix)?;
+            detail.segments.get(index).map(|segment| segment.id.clone())
+        })
+    };
+    assert_eq!(top_segment(&desk).as_deref(), Some("first-0"));
+
+    // Completion refreshes current detail and confirms only the first choice.
+    desk.voices.release();
+    wait_ui(&mut desk, "first choice confirmed", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.speaker_queue_view.settled()
+                && view.detail.as_ref().is_some_and(|detail| {
+                    detail.corrections.iter().any(|correction| {
+                        correction.segment_id == "first-0"
+                            && correction.profile_id.as_deref() == Some(PERSON)
+                    }) && detail
+                        .corrections
+                        .iter()
+                        .all(|correction| correction.segment_id != "first-1")
+                })
+        })
+    });
+    desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        assert_eq!(view.editing_segment.as_deref(), Some("first-1"));
+        assert_eq!(view.edit_text.read(cx).value().as_ref(), "Unsaved draft");
+        assert!(
+            view.speaker_queue_view
+                .status
+                .as_ref()
+                .is_some_and(|status| {
+                    status.entries.iter().any(|entry| {
+                        matches!(
+                            &entry.decision,
+                            SpeakerDecisionKind::Individual { segment_id, .. }
+                                if segment_id == "first-0"
+                        ) && entry.status == SpeakerDecisionQueueStatus::Settled
+                    })
+                })
+        );
+    });
+    // The confirmed row left To review, and the next turn stays at the top.
+    assert_eq!(top_segment(&desk).as_deref(), Some("first-1"));
+    click(&mut desk, "review-filter-confirmed");
+    draw(&mut desk);
+    assert!(
+        desk.visual
+            .debug_bounds("review-state-0-Confirmed")
+            .is_some()
+    );
+    assert!(desk.visual.debug_bounds("queue-outcome-0").is_some());
+    for width in [560., 1100.] {
+        desk.visual
+            .simulate_resize(gpui::size(gpui::px(width), gpui::px(900.)));
+        draw(&mut desk);
+        let reader =
+            super::transcript_review_checks::bounds(&mut desk.visual, "current-reader-body");
+        let rect = super::transcript_review_checks::bounds(&mut desk.visual, "queue-outcome-0");
+        assert!(
+            rect.left() >= reader.left() - gpui::px(1.)
+                && rect.right() <= reader.right() + gpui::px(1.),
+            "{width}: confirmed note {rect:?} leaves {reader:?}"
+        );
+    }
+    desk.runtime.block_on(controller(&desk).shutdown()).unwrap();
+}
+
+#[test]
+fn segments_choices_cancel_pending_and_confirm_unknown_through_the_queue() {
+    let mut desk = launch_desk(false, false);
+    open_first_ui(&mut desk);
+    click(&mut desk, "edit-segment-first-0");
+
+    // Queue and cancel an individual name while the runner holds extraction.
+    desk.voices.hold_next();
+    click(&mut desk, "assign-first-0-person");
+    desk.runtime
+        .block_on(async { tokio::time::timeout(WAIT, desk.voices.entered.notified()).await })
+        .expect("first extraction was not held");
+    wait_ui(&mut desk, "segments pending note", |desk| {
+        desk.cx.update(|cx| {
+            desk.view
+                .read(cx)
+                .speaker_queue_view
+                .status
+                .as_ref()
+                .is_some_and(|status| {
+                    status.entries.iter().any(|entry| {
+                        matches!(
+                            &entry.decision,
+                            SpeakerDecisionKind::Individual { segment_id, .. }
+                                if segment_id == "first-0"
+                        ) && entry.status == SpeakerDecisionQueueStatus::Claimed
+                    })
+                })
+        })
+    });
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("queue-pending-0").is_some());
+    click(&mut desk, "queue-cancel-first-0");
+    wait_ui(&mut desk, "segments cancellation", |desk| {
+        desk.cx.update(|cx| {
+            desk.view
+                .read(cx)
+                .speaker_queue_view
+                .status
+                .as_ref()
+                .is_some_and(|status| {
+                    status.entries.iter().any(|entry| {
+                        matches!(
+                            &entry.decision,
+                            SpeakerDecisionKind::Individual { segment_id, .. }
+                                if segment_id == "first-0"
+                        ) && entry.status == SpeakerDecisionQueueStatus::Cancelled
+                    })
+                })
+        })
+    });
+    desk.voices.release();
+    let detail = desk
+        .runtime
+        .block_on(desk.store.detail(FIRST))
+        .unwrap()
+        .unwrap();
+    assert!(detail.corrections.is_empty());
+
+    // Unknown uses the same durable controller and leaves the editor open.
+    click(&mut desk, "unknown-first-0");
+    wait_ui(&mut desk, "unknown confirmed", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.speaker_queue_view.settled()
+                && view.detail.as_ref().is_some_and(|detail| {
+                    detail.corrections.iter().any(|correction| {
+                        correction.segment_id == "first-0" && correction.action == "unknown"
+                    })
+                })
+        })
+    });
+    desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        assert_eq!(view.editing_segment.as_deref(), Some("first-0"));
+        assert!(
+            view.speaker_queue_view
+                .status
+                .as_ref()
+                .is_some_and(|status| {
+                    let entries: Vec<_> = status
+                        .entries
+                        .iter()
+                        .filter(|entry| {
+                            matches!(
+                                &entry.decision,
+                                SpeakerDecisionKind::Individual { segment_id, .. }
+                                    if segment_id == "first-0"
+                            )
+                        })
+                        .collect();
+                    entries.len() == 2
+                        && entries[0].status == SpeakerDecisionQueueStatus::Cancelled
+                        && entries[1].status == SpeakerDecisionQueueStatus::Settled
+                })
+        );
+    });
+    desk.runtime.block_on(controller(&desk).shutdown()).unwrap();
+}
+
+#[test]
+fn switching_recordings_evicts_old_status_until_the_old_recording_is_opened_again() {
+    let mut desk = launch_desk(false, false);
+    open_first_ui(&mut desk);
+    click(&mut desk, "speaker-review-view");
+    desk.voices.hold_next();
+    click(&mut desk, "review-identify-first-0");
+    click(&mut desk, "assign-first-0-person");
+    desk.runtime
+        .block_on(async { tokio::time::timeout(WAIT, desk.voices.entered.notified()).await })
+        .expect("first extraction was not held");
+    wait_ui(&mut desk, "first claimed", |desk| {
+        desk.cx.update(|cx| {
+            desk.view
+                .read(cx)
+                .speaker_queue_view
+                .status
+                .as_ref()
+                .is_some_and(|status| status.count(SpeakerDecisionQueueStatus::Claimed) == 1)
+        })
+    });
+
+    // Open the second recording while the first decision is still held.
+    desk.cx.update(|cx| {
+        desk.view.update(cx, |view, cx| {
+            view.navigate(Area::Library, cx);
+            view.library_list_only = false;
+            view.open_recording(SECOND.into(), cx);
+        });
+    });
+    wait_ui(&mut desk, "second recording current", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.detail
+                .as_ref()
+                .is_some_and(|detail| detail.recording.id == SECOND)
+                && !view.busy()
+                && view.speaker_queue_view.settled()
+                && view.speaker_queue_view.recording.as_deref() == Some(SECOND)
+        })
+    });
+    assert!(controller(&desk).snapshot(FIRST).is_none());
+    assert!(desk.cx.update(|cx| {
+        desk.view
+            .read(cx)
+            .speaker_queue_view
+            .status
+            .as_ref()
+            .is_some_and(|status| status.recording_id == SECOND && status.entries.is_empty())
+    }));
+
+    // The first completes in the background without appearing on the second.
+    desk.voices.release();
+    wait_for(&desk, "first durable correction", || {
+        let detail = desk
+            .runtime
+            .block_on(desk.store.detail(FIRST))
+            .unwrap()
+            .unwrap();
+        detail
+            .corrections
+            .iter()
+            .any(|correction| correction.segment_id == "first-0")
+    });
+    wait_ui(&mut desk, "second unaffected status", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.speaker_queue_view.recording.as_deref() == Some(SECOND)
+                && view
+                    .speaker_queue_view
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| {
+                        status.recording_id == SECOND && status.entries.is_empty()
+                    })
+        })
+    });
+    assert!(controller(&desk).snapshot(FIRST).is_none());
+
+    // Reopening the first refreshes its durable completed row.
+    desk.cx.update(|cx| {
+        desk.view.update(cx, |view, cx| {
+            view.open_recording(FIRST.into(), cx);
+        });
+    });
+    wait_ui(&mut desk, "first status restored", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.detail
+                .as_ref()
+                .is_some_and(|detail| detail.recording.id == FIRST)
+                && view.speaker_queue_view.settled()
+                && view
+                    .speaker_queue_view
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| {
+                        status.recording_id == FIRST
+                            && status
+                                .entries
+                                .iter()
+                                .any(|entry| entry.status == SpeakerDecisionQueueStatus::Settled)
+                    })
+        })
+    });
+    desk.runtime.block_on(controller(&desk).shutdown()).unwrap();
+}
+
+#[test]
 fn queue_runs_beside_navigation_reading_and_playback_while_first_job_is_held() {
     let desk = launch_desk(false, false);
     let controller = controller(&desk);
@@ -478,18 +1004,13 @@ fn queue_runs_beside_navigation_reading_and_playback_while_first_job_is_held() {
     refresh(&desk, &controller, FIRST);
 
     desk.voices.hold_next();
-    let first_id = match desk
-        .runtime
-        .block_on(controller.enqueue_individual(
-            &first_detail,
-            "first-0".into(),
-            Some(PERSON.into()),
-        ))
-        .unwrap()
-    {
-        EnqueueSpeakerDecisionOutcome::Enqueued(entry) => entry.id,
-        EnqueueSpeakerDecisionOutcome::Duplicate(_) => panic!("first decision duplicated"),
-    };
+    let first_id =
+        match enqueue_individual(&desk, &controller, &first_detail, "first-0", Some(PERSON))
+            .unwrap()
+        {
+            EnqueueSpeakerDecisionOutcome::Enqueued(entry) => entry.id,
+            EnqueueSpeakerDecisionOutcome::Duplicate(_) => panic!("first decision duplicated"),
+        };
     desk.runtime
         .block_on(async { tokio::time::timeout(WAIT, desk.voices.entered.notified()).await })
         .expect("first extraction was not held");
@@ -517,30 +1038,20 @@ fn queue_runs_beside_navigation_reading_and_playback_while_first_job_is_held() {
         EnqueueSpeakerDecisionOutcome::Enqueued(entry) => entry.id,
         EnqueueSpeakerDecisionOutcome::Duplicate(_) => panic!("group duplicated"),
     };
-    let extra_id = match desk
-        .runtime
-        .block_on(controller.enqueue_individual(
-            &first_detail,
-            "first-3".into(),
-            Some(PERSON.into()),
-        ))
-        .unwrap()
-    {
-        EnqueueSpeakerDecisionOutcome::Enqueued(entry) => entry.id,
-        EnqueueSpeakerDecisionOutcome::Duplicate(_) => panic!("extra decision duplicated"),
-    };
-    let cancelled_id = match desk
-        .runtime
-        .block_on(controller.enqueue_individual(
-            &first_detail,
-            "first-4".into(),
-            Some(PERSON.into()),
-        ))
-        .unwrap()
-    {
-        EnqueueSpeakerDecisionOutcome::Enqueued(entry) => entry.id,
-        EnqueueSpeakerDecisionOutcome::Duplicate(_) => panic!("cancel target duplicated"),
-    };
+    let extra_id =
+        match enqueue_individual(&desk, &controller, &first_detail, "first-3", Some(PERSON))
+            .unwrap()
+        {
+            EnqueueSpeakerDecisionOutcome::Enqueued(entry) => entry.id,
+            EnqueueSpeakerDecisionOutcome::Duplicate(_) => panic!("extra decision duplicated"),
+        };
+    let cancelled_id =
+        match enqueue_individual(&desk, &controller, &first_detail, "first-4", Some(PERSON))
+            .unwrap()
+        {
+            EnqueueSpeakerDecisionOutcome::Enqueued(entry) => entry.id,
+            EnqueueSpeakerDecisionOutcome::Duplicate(_) => panic!("cancel target duplicated"),
+        };
     assert!(matches!(
         desk.runtime
             .block_on(controller.cancel_decision(&cancelled_id))
@@ -644,6 +1155,79 @@ fn queue_runs_beside_navigation_reading_and_playback_while_first_job_is_held() {
             .all(|correction| correction.segment_id != "first-4")
     );
     desk.runtime.block_on(controller.shutdown()).unwrap();
+}
+
+#[test]
+fn queue_failure_in_segments_is_actionable_and_can_be_retried_by_click() {
+    let mut desk = launch_desk(false, false);
+    open_first_ui(&mut desk);
+    click(&mut desk, "edit-segment-first-0");
+    desk.voices.fail_next.store(true, Ordering::SeqCst);
+    click(&mut desk, "assign-first-0-person");
+    wait_ui(&mut desk, "actionable failure note", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.speaker_queue_view.settled()
+                && view.speaker_queue_view.status.as_ref().is_some_and(|status| {
+                    status.entries.iter().any(|entry| {
+                        matches!(
+                            &entry.decision,
+                            SpeakerDecisionKind::Individual { segment_id, .. }
+                                if segment_id == "first-0"
+                        ) && matches!(
+                            entry.outcome,
+                            Some(jesinia_application::speakers::SpeakerDecisionOutcome::Failed { .. })
+                        )
+                    })
+                })
+        })
+    });
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("queue-outcome-0").is_some());
+    assert!(desk.visual.debug_bounds("retry-queue-first-0").is_some());
+    for width in [560., 1100.] {
+        desk.visual
+            .simulate_resize(gpui::size(gpui::px(width), gpui::px(900.)));
+        draw(&mut desk);
+        let reader =
+            super::transcript_review_checks::bounds(&mut desk.visual, "current-reader-body");
+        for selector in ["naming-note-0", "retry-queue-first-0"] {
+            let rect = super::transcript_review_checks::bounds(&mut desk.visual, selector);
+            assert!(
+                rect.left() >= reader.left() - gpui::px(1.)
+                    && rect.right() <= reader.right() + gpui::px(1.),
+                "{width}: {selector} {rect:?} leaves {reader:?}"
+            );
+        }
+    }
+    desk.visual
+        .simulate_resize(gpui::size(gpui::px(1100.), gpui::px(1800.)));
+    let note = desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        view.detail
+            .as_ref()
+            .and_then(|detail| view.queue_note_text(detail, "first-0"))
+            .unwrap()
+    });
+    assert!(note.contains("Not saved"));
+    assert!(note.contains("Voice teaching didn't finish"));
+    click(&mut desk, "retry-queue-first-0");
+    wait_ui(&mut desk, "retry confirms the name", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.speaker_queue_view.settled()
+                && view.detail.as_ref().is_some_and(|detail| {
+                    detail.corrections.iter().any(|correction| {
+                        correction.segment_id == "first-0"
+                            && correction.profile_id.as_deref() == Some(PERSON)
+                    })
+                })
+        })
+    });
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("retry-queue-first-0").is_none());
+    assert!(desk.visual.debug_bounds("queue-outcome-0").is_some());
+    desk.runtime.block_on(controller(&desk).shutdown()).unwrap();
 }
 
 #[test]
@@ -757,15 +1341,12 @@ fn exact_suggestion_enqueue_cancel_and_settlement_use_the_reviewed_candidate() {
 }
 
 #[test]
-fn recording_status_refresh_guards_stale_generations_and_scopes_updates() {
+fn recording_status_refresh_guards_stale_generations_and_evicts_old_meetings() {
     let desk = launch_desk(false, false);
     let controller = controller(&desk);
     let mut updates = controller.subscribe();
-    let old = controller.begin_refresh(FIRST);
-    let new = controller.begin_refresh(FIRST);
-    let other = controller.begin_refresh(SECOND);
-    assert!(!controller.is_current_refresh(&old));
-    assert!(controller.is_current_refresh(&new));
+    let old = controller.watch_recording(FIRST);
+    let new = controller.watch_recording(FIRST);
     assert_eq!(
         desk.runtime.block_on(controller.read_refresh(old)).unwrap(),
         QueueRefresh::Stale
@@ -782,18 +1363,71 @@ fn recording_status_refresh_guards_stale_generations_and_scopes_updates() {
     assert_eq!(current.generation, new.generation());
     assert_eq!(controller.snapshot(FIRST), Some(current.clone()));
     assert_eq!(updates.try_recv().unwrap().recording_id, FIRST);
-    assert!(controller.snapshot(SECOND).is_none());
 
+    let late_first = controller.watch_recording(FIRST);
+    let second_ticket = controller.watch_recording(SECOND);
+    assert_eq!(controller.snapshot(FIRST), None, "old snapshot was evicted");
+    assert_eq!(
+        desk.runtime
+            .block_on(controller.read_refresh(late_first))
+            .unwrap(),
+        QueueRefresh::Stale,
+        "late first refresh must not resurrect it"
+    );
+    assert_eq!(
+        desk.runtime
+            .block_on(controller.refresh_recording(FIRST))
+            .unwrap(),
+        QueueRefresh::Stale,
+        "unwatched recording must not be reread"
+    );
+    assert_eq!(controller.snapshot(FIRST), None);
     let QueueRefresh::Current(second) = desk
         .runtime
-        .block_on(controller.read_refresh(other))
+        .block_on(controller.read_refresh(second_ticket))
         .unwrap()
     else {
         panic!("second recording refresh was stale");
     };
     assert_eq!(second.recording_id, SECOND);
-    assert_eq!(controller.snapshot(FIRST), Some(current));
+    assert!(controller.snapshot(FIRST).is_none());
     assert_eq!(controller.snapshot(SECOND), Some(second));
+    assert!(updates.try_recv().unwrap().recording_id == SECOND);
+    desk.runtime.block_on(controller.shutdown()).unwrap();
+}
+
+#[test]
+fn idle_and_lag_refresh_only_the_watched_recording() {
+    let desk = launch_desk(false, false);
+    let controller = controller(&desk);
+    let first = refresh(&desk, &controller, FIRST);
+    assert_eq!(first.recording_id, FIRST);
+    let other = desk
+        .runtime
+        .block_on(desk.store.detail(SECOND))
+        .unwrap()
+        .unwrap();
+    refresh(&desk, &controller, SECOND);
+    let _ = controller.take_refresh_log();
+    let item = controller
+        .prepare_individual(&other, "second-0", None)
+        .unwrap();
+    desk.runtime
+        .block_on(controller.enqueue_prepared(item))
+        .unwrap();
+    wait_for(&desk, "second row settles", || {
+        controller.snapshot(SECOND).is_some_and(|status| {
+            status.entries.len() == 1
+                && status.entries[0].status == SpeakerDecisionQueueStatus::Settled
+        })
+    });
+    wait_for(&desk, "idle event handled", || controller.idle_events() > 0);
+    let log = controller.take_refresh_log();
+    assert!(
+        log.iter().all(|recording| recording == SECOND),
+        "idle reread an old meeting: {log:?}"
+    );
+    assert!(controller.snapshot(FIRST).is_none());
     desk.runtime.block_on(controller.shutdown()).unwrap();
 }
 
@@ -808,19 +1442,14 @@ fn runner_broadcast_lag_recovers_durable_recording_status() {
         .unwrap();
     refresh(&desk, &controller, MANY);
     controller.pause_runner_events();
-    let first = "many-00".to_owned();
-    desk.runtime
-        .block_on(controller.enqueue_individual(&detail, first, None))
-        .unwrap();
+    enqueue_individual(&desk, &controller, &detail, "many-00", None).unwrap();
     desk.runtime
         .block_on(async {
             tokio::time::timeout(WAIT, controller.wait_runner_events_paused()).await
         })
         .expect("event watcher did not pause");
     for i in 1..80 {
-        desk.runtime
-            .block_on(controller.enqueue_individual(&detail, format!("many-{i:02}"), None))
-            .unwrap();
+        enqueue_individual(&desk, &controller, &detail, &format!("many-{i:02}"), None).unwrap();
     }
     wait_for(
         &desk,
@@ -904,21 +1533,14 @@ fn quit_waits_for_the_active_queue_decision_and_rejects_new_queue_work() {
         .unwrap();
     refresh(&desk, &controller, FIRST);
     desk.voices.hold_next();
-    desk.runtime
-        .block_on(controller.enqueue_individual(&detail, "first-0".into(), Some(PERSON.into())))
-        .unwrap();
+    enqueue_individual(&desk, &controller, &detail, "first-0", Some(PERSON)).unwrap();
     desk.runtime
         .block_on(async { tokio::time::timeout(WAIT, desk.voices.entered.notified()).await })
         .expect("first extraction was not held");
     window_action(&desk.cx, Control::Quit);
     desk.cx.run_until_parked();
-    assert!(controller.admission_closed());
     assert!(matches!(
-        desk.runtime.block_on(controller.enqueue_individual(
-            &detail,
-            "first-1".into(),
-            Some(PERSON.into())
-        )),
+        enqueue_individual(&desk, &controller, &detail, "first-1", Some(PERSON)),
         Err(DecisionQueueError::ShuttingDown)
     ));
     desk.cx.run_until_parked();
