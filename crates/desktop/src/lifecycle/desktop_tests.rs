@@ -3040,6 +3040,7 @@ fn desktop_imports_and_follows_conversation_until_manual_scroll_and_stop() {
 
 #[test]
 fn desktop_delete_recording_and_transcript_for_meeting_and_dictation() {
+    use availability_checks::shown;
     use jesinia_application::{LibraryQueries, dictation::DictationQueries};
     use recording_audio_fixture::{WORDS, seed};
     use transcript_review_checks::{click, compact, context, open_actions};
@@ -3170,12 +3171,12 @@ fn desktop_delete_recording_and_transcript_for_meeting_and_dictation() {
     wait();
     click(&mut visual, "open-recording-deletion");
     wait();
-    click(&mut visual, "review-transcript-deletion");
-    wait();
+    assert!(shown(&mut visual, "confirm-transcript-deletion"));
     click(&mut visual, "cancel-transcript-deletion");
     wait();
     assert!(meeting.files[0].exists());
-    click(&mut visual, "review-transcript-deletion");
+    open_actions(&mut visual, "delete-recording");
+    click(&mut visual, "delete-recording");
     wait();
     click(&mut visual, "confirm-transcript-deletion");
     wait();
@@ -3230,8 +3231,7 @@ fn desktop_delete_recording_and_transcript_for_meeting_and_dictation() {
     wait();
     click(&mut visual, "open-recording-deletion");
     wait();
-    click(&mut visual, "review-transcript-deletion");
-    wait();
+    assert!(shown(&mut visual, "confirm-transcript-deletion"));
     click(&mut visual, "confirm-transcript-deletion");
     wait();
     assert!(

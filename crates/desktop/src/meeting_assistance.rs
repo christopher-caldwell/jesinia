@@ -100,7 +100,7 @@ fn connection_status<'a>(
                 display::capability_detail(&cli.detail),
             ),
             _ if result == Some(&Connection::Ready) => {
-                ("✓ Ready", SUCCESS, "Connection test passed.")
+                ("Ready", SUCCESS, "Connection test passed.")
             }
             Some(_) => (
                 "Not tested",
@@ -1293,8 +1293,8 @@ mod tests {
         let check = (draft.clone(), Connection::Ready);
         assert_eq!(connection_status(None, &draft, Some(&cli)).0, "Not tested");
         assert_eq!(
-            connection_status(Some(&check), &draft, Some(&cli)).1,
-            SUCCESS
+            connection_status(Some(&check), &draft, Some(&cli)),
+            ("Ready", SUCCESS, "Connection test passed.")
         );
         draft.model = "other".into();
         assert_eq!(

@@ -115,7 +115,7 @@ fn direct_deletion_entries_bind_their_recording_and_keep_the_review() {
     wait();
     assert!(!shown(&mut visual, "confirm-transcript-deletion"));
     assert!(exists(&other.recording) && other.files[0].is_file());
-    click(&mut visual, "close-transcript-deletion");
+    assert_eq!(target(), None);
     assert_eq!(selected(), Some(open.recording.clone()));
 
     // Protection blocks the direct entry too.
@@ -125,6 +125,7 @@ fn direct_deletion_entries_bind_their_recording_and_keep_the_review() {
     wait();
     assert!(!shown(&mut visual, "confirm-transcript-deletion"));
     assert!(shown(&mut visual, "review-transcript-deletion"));
+    assert!(shown(&mut visual, "manage-deletion-audio"));
     assert!(exists(&other.recording) && other.files[0].is_file());
     click(&mut visual, "close-transcript-deletion");
     protect(false, 1);
@@ -254,6 +255,6 @@ fn deletion_review_tells_same_title_same_minute_recordings_apart() {
         assert!(!shown(&mut visual, expected[other]));
         click(&mut visual, "cancel-transcript-deletion");
         wait();
-        click(&mut visual, "close-transcript-deletion");
+        assert!(!shown(&mut visual, "close-transcript-deletion"));
     }
 }
