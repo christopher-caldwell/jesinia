@@ -2533,6 +2533,106 @@ fn reachable(app: &mut Opened, selector: &'static str) {
 }
 
 #[test]
+fn wide_review_rows_pair_content_and_actions_while_narrow_rows_wrap() {
+    let mut app = open_voices(true, true);
+    assert_eq!(
+        crate::speaker_review::review_anonymous_voice("anonymous-0"),
+        "Speaker 1"
+    );
+    assert_eq!(
+        crate::speaker_review::review_anonymous_voice("SPEAKER_01"),
+        "Speaker 2"
+    );
+    assert_eq!(
+        crate::speaker_review::review_anonymous_voice("a"),
+        "Speaker A"
+    );
+    assert_eq!(
+        crate::speaker_review::review_anonymous_voice("b"),
+        "Speaker B"
+    );
+
+    // Native 1240 px with the expanded navigation and library sidebars.
+    app.visual.simulate_resize(gpui::size(px(1240.), px(900.)));
+    app.visual.run_until_parked();
+    let wide_row = bounds(&mut app.visual, "review-row-0");
+    let metadata = bounds(&mut app.visual, "review-row-meta-0");
+    let source = bounds(&mut app.visual, "review-row-source-0-System audio");
+    let speaker = bounds(&mut app.visual, "review-speaker-0");
+    let state = bounds(&mut app.visual, "review-state-0-Unresolved");
+    let text = bounds(&mut app.visual, "review-row-text-0");
+    let actions = bounds(&mut app.visual, "review-row-actions-0");
+    let controls = [
+        bounds(&mut app.visual, "review-select-row-0"),
+        bounds(&mut app.visual, "review-play-row-0"),
+        bounds(&mut app.visual, "review-identify-row-0"),
+        bounds(&mut app.visual, "review-next-row-0"),
+    ];
+    for part in [source, speaker, state] {
+        assert!(
+            (part.center().y - metadata.center().y).abs() <= px(2.),
+            "metadata should stay on one compact line: {metadata:?}, {part:?}"
+        );
+    }
+    assert!(source.right() <= speaker.left() + px(1.));
+    assert!(speaker.right() <= state.left() + px(1.));
+    assert!(text.top() >= metadata.bottom() - px(1.));
+    assert!(
+        (actions.top() - text.top()).abs() <= px(2.),
+        "actions should sit beside the transcript: {actions:?} {text:?}"
+    );
+    assert!(actions.left() >= text.right() - px(1.));
+    assert!(actions.right() <= wide_row.right() + px(1.));
+    for control in controls {
+        assert!(control.left() >= actions.left() - px(1.));
+        assert!(control.right() <= actions.right() + px(1.));
+        assert!(control.top() >= wide_row.top() - px(1.));
+        assert!(control.bottom() <= wide_row.bottom() + px(1.));
+        assert!((control.top() - actions.top()).abs() <= px(2.));
+    }
+
+    // Narrower widths keep every capability and wrap the controls below.
+    for width in [560., 700., 850.] {
+        app.visual.simulate_resize(gpui::size(px(width), px(900.)));
+        app.visual.run_until_parked();
+        let row = bounds(&mut app.visual, "review-row-0");
+        let metadata = bounds(&mut app.visual, "review-row-meta-0");
+        let text = bounds(&mut app.visual, "review-row-text-0");
+        let actions = bounds(&mut app.visual, "review-row-actions-0");
+        assert!(
+            text.top() >= metadata.bottom() - px(1.),
+            "{width}: transcript should follow metadata"
+        );
+        assert!(
+            actions.top() >= text.bottom() - px(1.),
+            "{width}: actions should wrap below the transcript: {actions:?} {text:?}"
+        );
+        assert!(actions.left() >= row.left() - px(1.));
+        assert!(actions.right() <= row.right() + px(1.));
+        for selector in [
+            "review-select-row-0",
+            "review-play-row-0",
+            "review-identify-row-0",
+            "review-next-row-0",
+        ] {
+            let control = bounds(&mut app.visual, selector);
+            assert!(
+                control.left() >= row.left() - px(1.)
+                    && control.right() <= row.right() + px(1.)
+                    && control.top() >= row.top() - px(1.)
+                    && control.bottom() <= row.bottom() + px(1.),
+                "{width}: {selector} {control:?} leaves row {row:?}"
+            );
+        }
+    }
+    let narrow_row = bounds(&mut app.visual, "review-row-0");
+    assert!(
+        wide_row.size.height < narrow_row.size.height,
+        "wide rows should be more compact than stacked rows: {wide_row:?} {narrow_row:?}"
+    );
+}
+
+#[test]
 fn short_and_narrow_review_keeps_controls_and_rows_reachable() {
     let mut app = open_voices(true, true);
     suggested(&mut app);

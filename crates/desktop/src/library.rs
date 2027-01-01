@@ -2475,7 +2475,7 @@ impl Workbench {
         let disclosure = if segments {
             "Choosing a name teaches Jesinia that voice."
         } else {
-            naming::DISCLOSURE
+            "Names save here and teach the voice when the audio is clear enough. Unknown teaches nothing."
         };
         let undo_id = id.clone();
         let editor_selector = format!("segment-editor-{id}");
@@ -2510,7 +2510,7 @@ impl Workbench {
             }
         } else {
             editor = editor
-                .child(tools.child(caption("Plays only this segment from its original source.")))
+                .child(tools.child(caption("Plays this turn only.")))
                 .child(
                     caption(disclosure)
                         .whitespace_normal()
