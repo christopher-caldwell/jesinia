@@ -144,6 +144,7 @@ pub(super) struct SpeakerReview {
     /// The queue shows only the selection.
     pub(super) selected_only: bool,
     more_filters_open: bool,
+    source_picker_open: bool,
     /// Where the queue was when the selection was opened on its own.
     queue_place: Option<ReviewAnchor>,
     /// Selected segments that the rows don't currently include.
@@ -174,6 +175,7 @@ impl SpeakerReview {
             selections: Default::default(),
             selected_only: false,
             more_filters_open: false,
+            source_picker_open: false,
             queue_place: None,
             selected_hidden: 0,
             selected_dropped: 0,
@@ -231,6 +233,15 @@ impl SpeakerReview {
 }
 
 impl Workbench {
+    pub(super) fn close_review_source_picker(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.speaker_review.source_picker_open {
+            return false;
+        }
+        self.speaker_review.source_picker_open = false;
+        cx.notify();
+        true
+    }
+
     /// The open recording's selected segments.
     pub(super) fn selected_segments(&self) -> Option<&HashSet<String>> {
         let detail = self.detail.as_ref()?;
@@ -529,6 +540,7 @@ impl Workbench {
         let anchor = self.review_anchor();
         self.speaker_review.filter = filter;
         self.speaker_review.source = source;
+        self.speaker_review.source_picker_open = false;
         self.speaker_review.current = None;
         self.speaker_review.kept = None;
         self.refresh_review_rows(anchor);
@@ -601,53 +613,86 @@ impl Workbench {
             .map(|(_, row)| row)
             .collect::<Vec<_>>();
         let source_choice = if sources.len() > 1 {
-            let options = std::iter::once(None)
-                .chain(sources.iter().map(|track| Some(track.id.clone())))
-                .collect::<Vec<_>>();
-            let next = options
-                .iter()
-                .position(|source| *source == review.source)
-                .unwrap_or(0)
-                .wrapping_add(1)
-                % options.len();
-            let next_source = options[next].clone();
-            let label = review.source.as_ref().map_or_else(
-                || "All".to_owned(),
-                |id| {
-                    let index = sources
+            let options = std::iter::once((None, "All sources".to_owned()))
+                .chain(
+                    sources
                         .iter()
-                        .position(|track| &track.id == id)
-                        .unwrap_or(0)
-                        + 1;
-                    format!("Source {index}")
-                },
-            );
+                        .map(|track| (Some(track.id.clone()), detail.source_name(Some(&track.id)))),
+                )
+                .collect::<Vec<_>>();
             let full_label = review
                 .source
                 .as_deref()
                 .map(|id| detail.source_name(Some(id)))
                 .unwrap_or_else(|| "All sources".to_owned());
+            let picker_open = review.source_picker_open;
+            let menu_options = options
+                .iter()
+                .enumerate()
+                .map(|(index, (source, label))| {
+                    let selected = review.source == *source;
+                    let source = source.clone();
+                    div()
+                        .debug_selector(move || format!("review-source-option-{index}"))
+                        .child(
+                            quiet(("review-source-option", index), label.clone())
+                                .w_full()
+                                .justify_start()
+                                .when(selected, |button| button.bg(rgb(ELEVATED)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_review_filter(
+                                        this.speaker_review.filter,
+                                        source.clone(),
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .into_any_element()
+                })
+                .collect::<Vec<_>>();
             Some(
                 div()
                     .debug_selector(|| "review-source-picker".into())
                     .border_l_1()
                     .border_color(rgb(BORDER))
                     .pl_1()
+                    .relative()
                     .child(
-                        choice(
-                            "review-source-picker-control",
-                            label,
-                            review.source.is_some(),
+                        quiet("review-source-picker-control", full_label)
+                            .accessibility_label("Choose a recording source")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.speaker_review.source_picker_open =
+                                    !this.speaker_review.source_picker_open;
+                                cx.notify();
+                            })),
+                    )
+                    .when(picker_open, |picker| {
+                        picker.child(
+                            div()
+                                .debug_selector(|| "review-source-picker-menu".into())
+                                .absolute()
+                                .top(px(30.))
+                                .left(px(0.))
+                                .occlude()
+                                .w(px(200.))
+                                .p_1()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .bg(rgb(PANEL))
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .rounded_md()
+                                .shadow_lg()
+                                .on_mouse_down_out(cx.listener(
+                                    |this, _: &MouseDownEvent, _, cx| {
+                                        this.speaker_review.source_picker_open = false;
+                                        cx.notify();
+                                    },
+                                ))
+                                .children(menu_options),
                         )
-                        .accessibility_label(format!("Source: {full_label}"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_review_filter(
-                                this.speaker_review.filter,
-                                next_source.clone(),
-                                cx,
-                            )
-                        })),
-                    ),
+                    }),
             )
         } else {
             None

@@ -258,17 +258,36 @@ fn long_queue_scrolls_filters_steps_and_keeps_its_place_across_modes() {
 
     app.click("review-more-filters");
     assert!(app.shown("review-filter-confirmed"));
-    let initial_source = app
-        .cx
-        .update(|cx| app.view.read(cx).speaker_review.source.clone());
     app.click("review-source-picker");
-    assert_ne!(
+    assert!(app.shown("review-source-picker-menu"));
+    app.click("review-source-option-1");
+    assert_eq!(
         app.cx
-            .update(|cx| app.view.read(cx).speaker_review.source.clone()),
-        initial_source
+            .update(|cx| app.view.read(cx).speaker_review.source.clone())
+            .as_deref(),
+        Some("source-a")
     );
     app.click("review-source-picker");
+    app.click("review-source-option-2");
+    assert_eq!(
+        app.cx
+            .update(|cx| app.view.read(cx).speaker_review.source.clone())
+            .as_deref(),
+        Some("source-b")
+    );
     app.click("review-source-picker");
+    app.click("review-source-option-0");
+    assert!(
+        app.cx
+            .update(|cx| app.view.read(cx).speaker_review.source.is_none())
+    );
+    app.click("review-source-picker");
+    assert!(app.shown("review-source-picker-menu"));
+    press(&mut app.visual, "escape");
+    assert!(!app.shown("review-source-picker-menu"));
+    app.click("review-source-picker");
+    click(&mut app.visual, "recording-title");
+    assert!(!app.shown("review-source-picker-menu"));
 
     // One continuous list: the wheel advances row by row.
     let body = app

@@ -1505,6 +1505,14 @@ impl Render for Workbench {
                     && this.editing_segment.is_none()
                     && !this.show_media_import
                     && !this.show_import_path
+                    && this.close_review_source_picker(cx)
+                {
+                    return;
+                }
+                if !this.editing_title
+                    && this.editing_segment.is_none()
+                    && !this.show_media_import
+                    && !this.show_import_path
                     && this.close_recording_actions(window, cx)
                 {
                     return;
