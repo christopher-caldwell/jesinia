@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::RecordingDetail;
 use async_trait::async_trait;
 use jesinia_domain::corrections::{SpeakerOverride, resolve};
 use jesinia_domain::meeting_assistance::MeetingRoute;
@@ -16,7 +17,7 @@ use jesinia_domain::transcript_cleanup::{
     TRANSCRIPT_CLEANUP_PROMPT_VERSION, cleanup_prompt_key, parse_cleanup_output,
     validate_cleanup_source,
 };
-use jesinia_domain::{RecordingDetail, SpeakerProfile, ValidationError};
+use jesinia_domain::{SpeakerProfile, ValidationError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -748,7 +749,10 @@ mod tests {
         })
     }
 
-    async fn input(service: &TranscriptCleanupService, recording_id: &str) -> GenerateCleanupInput {
+    async fn generate_input(
+        service: &TranscriptCleanupService,
+        recording_id: &str,
+    ) -> GenerateCleanupInput {
         let source = service.source(recording_id).await.unwrap();
         GenerateCleanupInput {
             recording_id: recording_id.into(),
@@ -764,7 +768,7 @@ mod tests {
         store.state.lock().unwrap().consent = TranscriptCleanupConsent::default();
         let model = model(&store, Behavior::Output(clean_output()));
         let service = TranscriptCleanupService::new(store.clone(), store.clone(), model.clone());
-        let input = input(&service, "rec-1").await;
+        let input = generate_input(&service, "rec-1").await;
         let error = service.generate(input).await.unwrap_err();
         assert_eq!(error.kind(), "cleanup_disabled");
         assert!(model.calls.lock().unwrap().is_empty());
@@ -774,7 +778,7 @@ mod tests {
             authorized: true,
             route: None,
         };
-        let input = input(&service, "rec-1").await;
+        let input = generate_input(&service, "rec-1").await;
         let error = service.generate(input).await.unwrap_err();
         assert_eq!(error.kind(), "invalid_input");
         assert!(model.calls.lock().unwrap().is_empty());
@@ -893,7 +897,7 @@ mod tests {
         let store = fixture();
         let model = model(&store, Behavior::EditThenOutput(clean_output()));
         let service = TranscriptCleanupService::new(store.clone(), store.clone(), model.clone());
-        let input = input(&service, "rec-1").await;
+        let input = generate_input(&service, "rec-1").await;
         let error = service.generate(input).await.unwrap_err();
         assert!(
             matches!(error, TranscriptCleanupError::Stale { actual: 8 }),
@@ -909,7 +913,7 @@ mod tests {
         store.state.lock().unwrap().reject_append = true;
         let model = model(&store, Behavior::Output(clean_output()));
         let service = TranscriptCleanupService::new(store.clone(), store.clone(), model.clone());
-        let input = input(&service, "rec-1").await;
+        let input = generate_input(&service, "rec-1").await;
         let error = service.generate(input).await.unwrap_err();
         assert!(matches!(error, TranscriptCleanupError::Stale { actual: 7 }));
         assert!(store.state.lock().unwrap().versions.is_empty());
@@ -920,7 +924,7 @@ mod tests {
         let store = fixture();
         let model = model(&store, Behavior::Output(clean_output()));
         let service = TranscriptCleanupService::new(store.clone(), store.clone(), model.clone());
-        let input = input(&service, "rec-1").await;
+        let input = generate_input(&service, "rec-1").await;
         let first = service.generate(input).await.unwrap();
         let fresh = service.compare("rec-1", &first.id).await.unwrap();
         assert!(!fresh.stale);
@@ -991,7 +995,7 @@ mod tests {
             let model = model(&store, behavior);
             let service =
                 TranscriptCleanupService::new(store.clone(), store.clone(), model.clone());
-            let input = input(&service, "rec-1").await;
+            let input = generate_input(&service, "rec-1").await;
             let error = service.generate(input).await.unwrap_err();
             assert_eq!(error.kind(), expected_kind);
             assert!(store.state.lock().unwrap().versions.is_empty());
@@ -1014,7 +1018,7 @@ mod tests {
         }
         let model = model(&store, Behavior::Output(clean_output()));
         let service = TranscriptCleanupService::new(store.clone(), store.clone(), model.clone());
-        let input = input(&service, "rec-1").await;
+        let input = generate_input(&service, "rec-1").await;
         assert_eq!(
             service.generate(input).await.unwrap_err().kind(),
             "no_transcript"
@@ -1026,7 +1030,7 @@ mod tests {
             Some("a".repeat(600 * 1024));
         let model = model(&store, Behavior::Output(clean_output()));
         let service = TranscriptCleanupService::new(store.clone(), store.clone(), model.clone());
-        let input = input(&service, "rec-1").await;
+        let input = generate_input(&service, "rec-1").await;
         assert_eq!(
             service.generate(input).await.unwrap_err().kind(),
             "transcript_too_long"

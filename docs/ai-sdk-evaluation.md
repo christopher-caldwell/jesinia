@@ -1,6 +1,6 @@
 # Evaluation: local `rust_ai_sdk` / `another-ai-sdk`
 
-Inspected read-only checkout `/Users/christophercaldwell/Code/projects/rust/rust_ai_sdk` at commit `72a3f44` (`main`, clean), package `another-ai-sdk` version `0.0.7`. No dependency or provider route was added. This is source inspection only; no build, network call, API key or real provider was exercised.
+Inspected the user's local read-only `rust_ai_sdk` checkout at commit `72a3f44` (`main`, clean), package `another-ai-sdk` version `0.0.7`. No dependency or provider route was added. This is source inspection only; no build, network call, API key or real provider was exercised.
 
 ## What Jesinia uses today
 
