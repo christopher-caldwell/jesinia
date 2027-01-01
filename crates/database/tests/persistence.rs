@@ -1368,6 +1368,7 @@ async fn dictation_forwards_the_configured_backup_and_refreshes_it_for_each_hold
     struct RecordingCapture {
         calls: AtomicUsize,
         backups: Mutex<Vec<Option<String>>>,
+        requests: Mutex<Vec<(Option<String>, Option<String>)>>,
     }
     #[async_trait::async_trait]
     impl AudioCapture for RecordingCapture {
@@ -1389,6 +1390,10 @@ async fn dictation_forwards_the_configured_backup_and_refreshes_it_for_each_hold
                 .lock()
                 .unwrap()
                 .push(request.backup_microphone_uid.clone());
+            self.requests.lock().unwrap().push((
+                request.microphone_uid.clone(),
+                request.backup_microphone_uid.clone(),
+            ));
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             let mut b = bundle();
             b.tracks[0].available = true;
@@ -1483,6 +1488,54 @@ async fn dictation_forwards_the_configured_backup_and_refreshes_it_for_each_hold
     assert_eq!(
         capture.backups.lock().unwrap().last().cloned().flatten(),
         None
+    );
+    // A saved hold reads the primary and backup from one preference snapshot.
+    let target = || jesinia_domain::gestures::InsertionTarget {
+        bundle_id: "com.example.fixture".into(),
+        process_id: 1,
+        element_token: "fixture".into(),
+    };
+    let mut missing_primary = store.audio_preferences().await.unwrap();
+    missing_primary.microphone_uid = None;
+    missing_primary.meeting_backup_microphone_uid = Some("backup-mic".into());
+    store
+        .save_audio_preferences(&missing_primary)
+        .await
+        .unwrap()
+        .unwrap();
+    let control = DictationControl::default();
+    control.stop.store(true, Ordering::SeqCst);
+    control.insert_before.set(110.0).unwrap();
+    service.dictate_saved(target(), control).await.unwrap();
+    let mut both = store.audio_preferences().await.unwrap();
+    both.microphone_uid = Some("primary-mic".into());
+    both.meeting_backup_microphone_uid = Some("backup-mic".into());
+    store.save_audio_preferences(&both).await.unwrap().unwrap();
+    let control = DictationControl::default();
+    control.stop.store(true, Ordering::SeqCst);
+    control.insert_before.set(110.0).unwrap();
+    service.dictate_saved(target(), control).await.unwrap();
+    let mut primary_only = store.audio_preferences().await.unwrap();
+    primary_only.meeting_backup_microphone_uid = None;
+    store
+        .save_audio_preferences(&primary_only)
+        .await
+        .unwrap()
+        .unwrap();
+    let control = DictationControl::default();
+    control.stop.store(true, Ordering::SeqCst);
+    control.insert_before.set(110.0).unwrap();
+    service.dictate_saved(target(), control).await.unwrap();
+    assert_eq!(
+        *capture.requests.lock().unwrap(),
+        [
+            (Some("desktop-mic".into()), Some("backup-mic".into())),
+            (Some("other-mic".into()), None),
+            (Some("desktop-mic".into()), None),
+            (Some("backup-mic".into()), None),
+            (Some("primary-mic".into()), Some("backup-mic".into())),
+            (Some("primary-mic".into()), None),
+        ]
     );
 }
 

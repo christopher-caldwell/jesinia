@@ -153,8 +153,9 @@ impl Workbench {
     }
 
     /// Dictation prefers the chosen microphone and can use the configured
-    /// backup when only it is available. An input list that hasn't been read
-    /// blocks nothing; enabling checks it natively.
+    /// backup when only it is available, including when no preferred UID was
+    /// saved. An input list that hasn't been read blocks nothing; enabling
+    /// checks it natively.
     pub(super) fn dictation_microphone_blocker(&self) -> Option<Blocker> {
         let devices = self.devices["devices"]
             .as_array()
@@ -162,9 +163,12 @@ impl Workbench {
         if devices.is_some_and(Vec::is_empty) {
             return Some(Blocker::NoMicrophoneFound);
         }
-        // A backup belongs to a chosen preferred input, which the listener and
-        // capture request both carry.
-        if self.audio_preferences.microphone_uid.is_none() {
+        let configured = self.audio_preferences.microphone_uid.is_some()
+            || self
+                .audio_preferences
+                .meeting_backup_microphone_uid
+                .is_some();
+        if !configured {
             return Some(Blocker::NoMicrophoneChosen);
         }
         let Some(devices) = devices else {

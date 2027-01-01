@@ -166,13 +166,37 @@ fn dictation_setup_leads_from_first_launch_to_ready_and_back() {
         .block_on(store.save_audio_preferences(&with_backup))
         .unwrap()
         .unwrap();
-    change(&cx, &view, |view| view.audio_preferences = saved);
+    change(&cx, &view, |view| view.audio_preferences = saved.clone());
     change(&cx, &view, |view| {
         view.devices =
             serde_json::json!({"devices":[{"uid":"fixture-backup","name":"Fixture backup"}]});
     });
+    // Disconnected primary: preferred UID is saved, device is absent.
     assert!(!shown(&mut visual, "setup-microphone"));
     assert_eq!(read(&cx).enable_dictation, Some(Blocker::ModelNotReady));
+    // Missing primary UID: only the configured backup is selected.
+    let mut backup_only = saved.clone();
+    backup_only.microphone_uid = None;
+    change(&cx, &view, |view| {
+        view.audio_preferences = backup_only.clone();
+    });
+    assert!(!shown(&mut visual, "setup-microphone"));
+    assert_eq!(read(&cx).enable_dictation, Some(Blocker::ModelNotReady));
+    change(&cx, &view, |view| {
+        view.devices =
+            serde_json::json!({"devices":[{"uid":"other-mic","name":"Other microphone"}]});
+    });
+    assert!(shown(&mut visual, "setup-microphone"));
+    assert_eq!(
+        read(&cx).enable_dictation,
+        Some(Blocker::DictationMicrophoneUnavailable)
+    );
+    change(&cx, &view, |view| {
+        view.devices =
+            serde_json::json!({"devices":[{"uid":"fixture-backup","name":"Fixture backup"}]});
+        view.audio_preferences = saved.clone();
+    });
+    assert!(!shown(&mut visual, "setup-microphone"));
     change(&cx, &view, |view| {
         view.devices =
             serde_json::json!({"devices":[{"uid":"other-mic","name":"Other microphone"}]});
@@ -216,6 +240,22 @@ fn dictation_setup_leads_from_first_launch_to_ready_and_back() {
     // Permissions don't stop Enable, which is how macOS learns of the app.
     assert_eq!(read(&cx).enable_dictation, None);
     assert_eq!(label(&cx), "Dictation: Not set up");
+    // Backup-only, including a missing primary UID, enables dictation.
+    let mut backup_only = saved.clone();
+    backup_only.microphone_uid = None;
+    change(&cx, &view, |view| {
+        view.audio_preferences = backup_only;
+        view.devices =
+            serde_json::json!({"devices":[{"uid":"fixture-backup","name":"Fixture backup"}]});
+    });
+    assert!(!shown(&mut visual, "setup-microphone"));
+    assert_eq!(read(&cx).enable_dictation, None);
+    change(&cx, &view, |view| {
+        view.audio_preferences = saved.clone();
+        view.devices =
+            serde_json::json!({"devices":[{"uid":"fixture-mic","name":"Fixture microphone"}]});
+    });
+    assert_eq!(read(&cx).enable_dictation, None);
 
     // A failed permission check says so instead of claiming all is well.
     fs::remove_file(root.join("denied-all")).unwrap();

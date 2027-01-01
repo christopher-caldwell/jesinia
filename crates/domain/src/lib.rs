@@ -394,6 +394,27 @@ mod tests {
             Some("backup")
         );
         assert_eq!(unchosen.dictation_backup_microphone("backup"), None);
+        assert_eq!(
+            unchosen.dictation_capture_microphones(),
+            Some(("backup".into(), None))
+        );
+        assert_eq!(
+            prefs.dictation_capture_microphones(),
+            Some(("primary".into(), Some("backup".into())))
+        );
+        let primary_only = AudioPreferences {
+            microphone_uid: Some("primary".into()),
+            meeting_backup_microphone_uid: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            primary_only.dictation_capture_microphones(),
+            Some(("primary".into(), None))
+        );
+        assert_eq!(
+            AudioPreferences::default().dictation_capture_microphones(),
+            None
+        );
     }
     #[test]
     fn configured_dictation_app_profiles_validate_custom_instructions_without_a_cli() {
@@ -524,6 +545,23 @@ impl AudioPreferences {
             .then_some(self.meeting_backup_microphone_uid.as_deref())
             .flatten()
             .filter(|backup| *backup != preferred)
+    }
+
+    /// Resolve the capture pair from one saved preference snapshot. A missing
+    /// preferred UID uses the configured backup as the input; a configured
+    /// preferred input keeps the backup as its startup fallback.
+    pub fn dictation_capture_microphones(&self) -> Option<(String, Option<String>)> {
+        match (
+            self.microphone_uid.as_deref(),
+            self.meeting_backup_microphone_uid.as_deref(),
+        ) {
+            (Some(primary), Some(backup)) if primary != backup => {
+                Some((primary.to_owned(), Some(backup.to_owned())))
+            }
+            (Some(primary), _) => Some((primary.to_owned(), None)),
+            (None, Some(backup)) => Some((backup.to_owned(), None)),
+            (None, None) => None,
+        }
     }
 
     fn configured_microphone(&self, mut available: impl FnMut(&str) -> bool) -> Option<&str> {

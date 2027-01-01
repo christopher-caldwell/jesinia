@@ -1739,14 +1739,15 @@ async fn execute(
         Command::Dictation {
             command: Dictation::Listen { microphone_uid, .. },
         } => {
-            let microphone_uid = match microphone_uid {
-                Some(uid) => uid,
-                None => AudioSettingsService::new(store.clone(), store.clone())
+            let explicit_microphone = microphone_uid;
+            if explicit_microphone.is_none() {
+                let preferences = AudioSettingsService::new(store.clone(), store.clone())
                     .get()
-                    .await?
-                    .microphone_uid
-                    .ok_or_else(|| ValidationError("Choose a microphone first".into()))?,
-            };
+                    .await?;
+                if preferences.dictation_capture_microphones().is_none() {
+                    return Err(ValidationError("Choose a microphone first".into()).into());
+                }
+            }
             let dictation = Arc::new(jesinia_application::dictation::DictationService::new(
                 capture,
                 processing.clone(),
@@ -1767,7 +1768,10 @@ async fn execute(
                 let _ = tokio::signal::ctrl_c().await;
                 signal.store(true, std::sync::atomic::Ordering::SeqCst);
             });
-            listener.run(microphone_uid, stop).await?;
+            match explicit_microphone {
+                Some(uid) => listener.run(uid, stop).await?,
+                None => listener.run_saved(stop).await?,
+            }
             task.abort();
             Ok(json!({"stopped":true}))
         }

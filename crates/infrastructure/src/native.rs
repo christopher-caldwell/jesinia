@@ -888,6 +888,17 @@ esac
         .unwrap();
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "backup-mic");
         drop(stream);
+        // A missing preferred UID resolves directly to the configured backup.
+        let backup_only = jesinia_application::dictation::GlobalShortcuts::listen_without_prompt(
+            &bridge,
+            &bindings,
+            "backup-mic",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "backup-mic");
+        drop(backup_only);
         let unavailable = jesinia_application::dictation::GlobalShortcuts::listen_without_prompt(
             &bridge,
             &bindings,
