@@ -419,7 +419,6 @@ where
                 },
             ));
         };
-        drop(lease);
         self.discard_preview(reviewed).await?;
         let receipt = match self.save_confirmed(reviewed, at_ms).await? {
             SaveContentRemovalReviewOutcome::Saved(receipt) => receipt,
@@ -427,6 +426,10 @@ where
                 return Ok(RecordingDeletionOutcome::Blocked { report });
             }
         };
+        // The exclusive recording-work lease fences shared writers through the
+        // preview discard and saved review. Release it before run_deletion
+        // acquires its own exclusive lease for transcript erasure.
+        drop(lease);
         let selected = ContentRemovalIntentSelection {
             operation_id: reviewed.operation_id,
             review: reviewed.selection.clone(),

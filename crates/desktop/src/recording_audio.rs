@@ -52,6 +52,11 @@ pub(super) struct View {
     generation: u64,
     close_focus: FocusHandle,
     deletion_stop_timeout: Duration,
+    /// Test hook to hold execution after the atomic commit transition.
+    #[cfg(test)]
+    deletion_commit_gate: Option<Arc<tokio::sync::Semaphore>>,
+    #[cfg(test)]
+    deletion_repaint_signals: u64,
 }
 
 struct Panel {
@@ -104,6 +109,10 @@ impl View {
             generation: 0,
             close_focus: cx.focus_handle(),
             deletion_stop_timeout: RECORDING_DELETION_STOP_TIMEOUT,
+            #[cfg(test)]
+            deletion_commit_gate: None,
+            #[cfg(test)]
+            deletion_repaint_signals: 0,
         }
     }
 
@@ -136,6 +145,21 @@ impl View {
     #[cfg(test)]
     pub(super) fn set_deletion_stop_timeout(&mut self, timeout: Duration) {
         self.deletion_stop_timeout = timeout;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_deletion_commit_gate(&mut self, gate: Arc<tokio::sync::Semaphore>) {
+        self.deletion_commit_gate = Some(gate);
+    }
+
+    #[cfg(test)]
+    pub(super) fn note_deletion_repaint(&mut self) {
+        self.deletion_repaint_signals += 1;
+    }
+
+    #[cfg(test)]
+    pub(super) fn deletion_repaint_signals(&self) -> u64 {
+        self.deletion_repaint_signals
     }
 
     #[cfg(test)]
@@ -182,6 +206,9 @@ struct TranscriptActionState {
     deletion_review: Option<Box<RecordingDeletionReview>>,
     control: Arc<AtomicU8>,
     stop_timeout: Duration,
+    commit_signal: Option<tokio::sync::oneshot::Sender<()>>,
+    #[cfg(test)]
+    commit_gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 enum Request {
@@ -354,6 +381,8 @@ impl Workbench {
         panel.message = None;
         let mut confirm_review = None;
         let mut deletion_control = None;
+        let mut commit_signal = None;
+        let mut commit_repaint = None;
         if let Request::DeleteContent(action, scope) = request {
             if matches!(action, TranscriptRequest::Status)
                 && scope == ContentInventoryScope::WholeRecording
@@ -369,11 +398,14 @@ impl Workbench {
                 } else {
                     panel.busy_note = Some("Resuming the reviewed deletion…".into());
                 }
-                let control = Arc::new(AtomicU8::new(if resumed {
-                    DELETION_COMMITTING
+                let control = if resumed {
+                    Arc::new(AtomicU8::new(DELETION_COMMITTING))
                 } else {
-                    DELETION_CANCELLABLE
-                }));
+                    let (signal, receiver) = tokio::sync::oneshot::channel();
+                    commit_signal = Some(signal);
+                    commit_repaint = Some(receiver);
+                    Arc::new(AtomicU8::new(DELETION_CANCELLABLE))
+                };
                 panel.deletion_control = Some(control.clone());
                 deletion_control = Some(control);
                 confirm_review = panel.deletion_review.take();
@@ -402,6 +434,8 @@ impl Workbench {
         let control =
             deletion_control.unwrap_or_else(|| Arc::new(AtomicU8::new(DELETION_CANCELLABLE)));
         let stop_timeout = self.recording_audio.deletion_stop_timeout;
+        #[cfg(test)]
+        let commit_gate = self.recording_audio.deletion_commit_gate.clone();
         let generation = self.recording_audio.generation;
         let refresh_reader = matches!(
             request,
@@ -422,6 +456,9 @@ impl Workbench {
                                 deletion_review: confirm_review,
                                 control,
                                 stop_timeout,
+                                commit_signal,
+                                #[cfg(test)]
+                                commit_gate,
                             },
                             at,
                         )
@@ -480,6 +517,21 @@ impl Workbench {
             },
             cx,
         );
+        if let Some(receiver) = commit_repaint {
+            cx.spawn(async move |this, cx| {
+                if receiver.await.is_ok() {
+                    let _ = this.update(cx, |view, cx| {
+                        if view.recording_audio.generation != generation {
+                            return;
+                        }
+                        #[cfg(test)]
+                        view.recording_audio.note_deletion_repaint();
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
     fn clear_dictation_notice(&mut self, recording: &str, cx: &mut Context<Self>) {
@@ -1062,6 +1114,9 @@ impl TranscriptActions {
             deletion_review,
             control,
             stop_timeout,
+            mut commit_signal,
+            #[cfg(test)]
+            commit_gate,
         } = state;
         let scope = self
             .scope
@@ -1217,6 +1272,17 @@ impl TranscriptActions {
                                 .is_err()
                             {
                                 return Ok(ResultData::RecordingDeletionCancelled);
+                            }
+                            if let Some(signal) = commit_signal.take() {
+                                let _ = signal.send(());
+                            }
+                            #[cfg(test)]
+                            if let Some(gate) = &commit_gate {
+                                tokio::time::timeout(Duration::from_secs(10), gate.acquire())
+                                    .await
+                                    .expect("test did not release deletion commit")
+                                    .unwrap()
+                                    .forget();
                             }
                             let mut commit_delay = Duration::from_millis(100);
                             loop {

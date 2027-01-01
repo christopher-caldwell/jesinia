@@ -617,6 +617,115 @@ fn direct_deletion_resume_is_noncancellable_and_blocks_dismissal() {
 }
 
 #[test]
+fn direct_deletion_commit_transition_repaints_without_input_while_held() {
+    use jesinia_application::transcripts::{
+        CreateTranscriptCandidate, TranscriptCandidateQueries, TranscriptCandidateWrites,
+        TranscriptSelectionQueries,
+    };
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let bridge = helper(&root);
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    fixture_library(&root, &runtime);
+    fs::write(root.join("capture.lock"), []).unwrap();
+    let database = root.join("jesinia.db");
+    let (store, seeded) = runtime.block_on(async {
+        let store = Arc::new(SqliteStore::new(open_existing(&database).await.unwrap()));
+        let seeded = recording_audio_fixture::seed(&store, &root, "meeting", false, None).await;
+        let detail = store.detail(&seeded.recording).await.unwrap().unwrap();
+        let revision = store
+            .transcript_selection(&seeded.recording)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+        store
+            .create_transcript_candidate(&CreateTranscriptCandidate {
+                recording_id: seeded.recording.clone(),
+                expected_revision: revision,
+                track_ids: vec![detail.tracks[0].id.clone()],
+                model: "fixture".into(),
+                model_revision: "1".into(),
+            })
+            .await
+            .unwrap();
+        (store, seeded)
+    });
+    let reservation =
+        jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, &root)
+            .unwrap();
+    let (_events, launch) = prepare_desktop(
+        root.clone(),
+        runtime.clone(),
+        reservation,
+        #[cfg(feature = "performance")]
+        None,
+        #[cfg(not(feature = "performance"))]
+        (),
+        bridge.into(),
+        None,
+        false,
+    )
+    .unwrap();
+    let cx = context();
+    let _release = crate::lifecycle::desktop_tests::release_on_drop(&cx);
+    cx.update(|cx| launch(cx, false));
+    let (window, view) = cx.update(|cx| {
+        let desktop = cx.global::<Desktop>();
+        (desktop.window, desktop.view.clone())
+    });
+    let mut visual = VisualTestContext::from_window(window, &cx);
+    let wait = || until(&cx, |_| cx.update(|cx| !view.read(cx).busy()));
+    let target = || cx.update(|cx| view.read(cx).recording_audio.open_for().map(str::to_owned));
+    let exists = || {
+        runtime
+            .block_on(store.detail(&seeded.recording))
+            .unwrap()
+            .is_some()
+    };
+    let has_preview = || {
+        runtime
+            .block_on(store.transcript_candidate(&seeded.recording))
+            .unwrap()
+            .is_some()
+    };
+    visual.simulate_resize(gpui::size(gpui::px(1240.), gpui::px(900.)));
+    wait();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.recording_audio.set_deletion_commit_gate(gate.clone());
+            cx.notify();
+        })
+    });
+    let row = format!("recording-row:{}", seeded.recording).leak();
+    right_click(&mut visual, row);
+    click(&mut visual, "context-delete-recording");
+    wait();
+    click(&mut visual, "confirm-transcript-deletion");
+
+    // The phase-change watcher repaints without any user input while the
+    // committed execution is deliberately held.
+    until(&cx, |_| {
+        cx.update(|cx| view.read(cx).recording_audio.deletion_repaint_signals() > 0)
+    });
+    assert_eq!(target(), Some(seeded.recording.clone()));
+    assert!(exists() && seeded.files[0].is_file() && has_preview());
+    assert!(shown(&mut visual, "deletion-committing-status"));
+    assert!(!shown(&mut visual, "deletion-busy-status"));
+    assert!(!shown(&mut visual, "cancel-transcript-deletion"));
+    assert!(!shown(&mut visual, "close-transcript-deletion"));
+
+    gate.add_permits(1);
+    until(&cx, |_| {
+        cx.update(|cx| !view.read(cx).busy() && view.read(cx).recording_audio.open_for().is_none())
+    });
+    assert!(!exists() && !seeded.files[0].exists() && !has_preview());
+    assert_eq!(target(), None);
+}
+
+#[test]
 fn direct_deletion_times_out_waiting_for_unresponsive_work_without_deleting() {
     use jesinia_application::{
         jobs::{OWNERSHIP_PROTOCOL, ProcessingOwnership, ProcessingQueries},
