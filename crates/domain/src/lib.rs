@@ -378,12 +378,15 @@ mod tests {
         assert_eq!(prefs.dictation_microphone(available(&[])), None);
         assert_eq!(prefs.dictation_backup_microphone("primary"), Some("backup"));
         assert_eq!(prefs.dictation_backup_microphone("other"), None);
-        let backup_only = AudioPreferences {
+        let primary_without_backup = AudioPreferences {
             microphone_uid: Some("primary".into()),
             meeting_backup_microphone_uid: None,
             ..Default::default()
         };
-        assert_eq!(backup_only.dictation_backup_microphone("primary"), None);
+        assert_eq!(
+            primary_without_backup.dictation_backup_microphone("primary"),
+            None
+        );
         let unchosen = AudioPreferences {
             microphone_uid: None,
             meeting_backup_microphone_uid: Some("backup".into()),
@@ -394,6 +397,7 @@ mod tests {
             Some("backup")
         );
         assert_eq!(unchosen.dictation_backup_microphone("backup"), None);
+        unchosen.validate().unwrap();
         assert_eq!(
             unchosen.dictation_capture_microphones(),
             Some(("backup".into(), None))

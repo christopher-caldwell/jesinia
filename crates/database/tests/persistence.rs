@@ -1498,11 +1498,22 @@ async fn dictation_forwards_the_configured_backup_and_refreshes_it_for_each_hold
     let mut missing_primary = store.audio_preferences().await.unwrap();
     missing_primary.microphone_uid = None;
     missing_primary.meeting_backup_microphone_uid = Some("backup-mic".into());
-    store
-        .save_audio_preferences(&missing_primary)
+    // Validation and persistence both accept a backup-only preference.
+    let saved_backup_only = AudioSettingsService::new(store.clone(), store.clone())
+        .save(&missing_primary)
         .await
-        .unwrap()
         .unwrap();
+    assert_eq!(saved_backup_only.microphone_uid, None);
+    assert_eq!(
+        saved_backup_only.meeting_backup_microphone_uid.as_deref(),
+        Some("backup-mic")
+    );
+    let reloaded = store.audio_preferences().await.unwrap();
+    assert_eq!(reloaded.microphone_uid, None);
+    assert_eq!(
+        reloaded.meeting_backup_microphone_uid.as_deref(),
+        Some("backup-mic")
+    );
     let control = DictationControl::default();
     control.stop.store(true, Ordering::SeqCst);
     control.insert_before.set(110.0).unwrap();
