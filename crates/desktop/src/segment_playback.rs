@@ -5,6 +5,7 @@
 //! application playback service, so existing source offsets, leases,
 //! cancellation and end-of-clip stopping apply.
 use super::*;
+use crate::speaker_review::ReviewControl;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SegmentPlayback {
@@ -67,6 +68,7 @@ impl Workbench {
         detail: &reader::Document,
         segment: &TranscriptSegment,
         id: String,
+        tracked: Option<&ReviewControl>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let recording = detail.recording.id.clone();
@@ -85,7 +87,7 @@ impl Workbench {
         };
         let play_recording = recording.clone();
         let play_segment = segment_id;
-        let control = button(id.clone(), label)
+        let action = button(id.clone(), label)
             .accessibility_label(accessibility_label)
             .on_click(cx.listener(move |this, _, _, cx| {
                 if playing {
@@ -94,7 +96,11 @@ impl Workbench {
                     this.play_segment_from_source(play_recording.clone(), play_segment.clone(), cx);
                 }
             }));
-        gated(id, control, blocker)
+        let action = match tracked {
+            Some(tracked) => Self::tracked_review_control(tracked, action),
+            None => action,
+        };
+        gated(id, action, blocker)
     }
 
     fn play_segment_from_source(

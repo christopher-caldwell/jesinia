@@ -2301,6 +2301,7 @@ impl Workbench {
                     detail,
                     segment,
                     format!("hear-segment-{id}"),
+                    None,
                     cx,
                 ))
             })
@@ -2425,6 +2426,7 @@ impl Workbench {
                         detail,
                         segment,
                         format!("play-segment-{id}"),
+                        None,
                         cx,
                     ))
                     .child(caption("Plays only this segment from its original source.")),

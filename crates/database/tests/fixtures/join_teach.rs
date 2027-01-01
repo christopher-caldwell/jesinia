@@ -130,6 +130,27 @@ async fn adjacent_short_turns_teach_one_shared_example() {
 }
 
 #[tokio::test]
+async fn a_pause_with_no_detected_voice_between_same_speaker_turns_still_joins() {
+    let scene = short_scene(&PAIR, |_| {}).await;
+    scene
+        .publish(
+            "detection",
+            "track",
+            json!([
+                {"start_ms":4000,"end_ms":6000,"speaker":"a","track_id":"track"},
+                {"start_ms":6500,"end_ms":8500,"speaker":"a","track_id":"track"}
+            ]),
+        )
+        .await;
+    let result = run(&scene, &[TURN, "next"]).await;
+    let example = saved_id(teaching(&result, TURN));
+    assert_eq!(saved_id(teaching(&result, "next")), example);
+    assert_eq!(result.joined.len(), 1);
+    assert_eq!(result.joined[0].segment_ids, [TURN, "next"]);
+    assert_eq!(links(&scene).await, ["next", TURN].map(String::from));
+}
+
+#[tokio::test]
 async fn a_join_never_runs_past_thirty_seconds() {
     let ids: Vec<String> = (0..11).map(|i| format!("turn-{i:02}")).collect();
     let turns: Vec<(&str, i64, i64)> = ids
@@ -171,8 +192,15 @@ async fn assert_not_joined(scene: &Scene, case: &str) {
 }
 
 async fn total_named(scene: &Scene) -> usize {
-    scene.store.corrections(TURN).await.unwrap().len()
-        + scene.store.corrections("next").await.unwrap().len()
+    named_count(scene, &[TURN, "next"]).await
+}
+
+async fn named_count(scene: &Scene, ids: &[&str]) -> usize {
+    let mut total = 0;
+    for id in ids {
+        total += scene.store.corrections(id).await.unwrap().len();
+    }
+    total
 }
 
 #[tokio::test]
@@ -250,6 +278,91 @@ async fn interruptions_and_unproven_audio_are_never_joined() {
         .unwrap();
     *scene.engine.calls.lock().unwrap() = 0;
     assert_not_joined(&scene, "someone else").await;
+}
+
+#[tokio::test]
+async fn untimed_other_turns_skip_a_join_only_when_overlap_cannot_be_ruled_out() {
+    async fn blocked(
+        second_offset: Option<Option<i64>>,
+        track: Option<&str>,
+        evidence: serde_json::Value,
+    ) {
+        let scene = short_scene(&PAIR, |fixture| {
+            if let Some(offset) = second_offset {
+                second_source(offset)(fixture);
+            }
+            let mut untimed = fixture.segments[0].clone();
+            untimed.id = "untimed".into();
+            untimed.ordinal = 2;
+            untimed.track_id = track.map(str::to_owned);
+            untimed.start_ms = None;
+            untimed.end_ms = None;
+            untimed.evidence = evidence;
+            fixture.segments.push(untimed);
+        })
+        .await;
+        scene
+            .publish("detection", "track", voice(3000, 60_000, "track"))
+            .await;
+        assert_not_joined(&scene, "untimed other turn").await;
+    }
+
+    // No source to locate, a source without local bounds, local bounds that
+    // overlap, and an unaligned other source that cannot be placed in time.
+    blocked(None, None, json!({"timing_space":"unknown"})).await;
+    blocked(None, Some("track"), json!({})).await;
+    blocked(
+        None,
+        Some("track"),
+        json!({
+            "local_start_ms":2000,
+            "local_end_ms":3000,
+            "timing_space":"track_local_only"
+        }),
+    )
+    .await;
+    blocked(
+        Some(None),
+        Some("second"),
+        json!({
+            "local_start_ms":1000,
+            "local_end_ms":2000,
+            "timing_space":"track_local_only"
+        }),
+    )
+    .await;
+
+    // Reliable local bounds away from the joined interval do not block other
+    // untimed rows on this source or an aligned source.
+    let scene = short_scene(&PAIR, |fixture| {
+        second_source(Some(2800))(fixture);
+        for (id, track, local_start, local_end) in [
+            ("untimed-same", "track", 20_000, 21_000),
+            ("untimed-other", "second", 30_000, 31_000),
+        ] {
+            let mut untimed = fixture.segments[0].clone();
+            untimed.id = id.into();
+            untimed.ordinal = fixture.segments.len();
+            untimed.track_id = Some(track.into());
+            untimed.start_ms = None;
+            untimed.end_ms = None;
+            untimed.evidence = json!({
+                "local_start_ms":local_start,
+                "local_end_ms":local_end,
+                "timing_space":"track_local_only"
+            });
+            fixture.segments.push(untimed);
+        }
+    })
+    .await;
+    scene
+        .publish("detection", "track", voice(3000, 60_000, "track"))
+        .await;
+    let result = run(&scene, &[TURN, "next"]).await;
+    let example = saved_id(teaching(&result, TURN));
+    assert_eq!(saved_id(teaching(&result, "next")), example);
+    assert_eq!(scene.examples().await, 1);
+    assert_eq!(links(&scene).await, ["next", TURN].map(String::from));
 }
 
 #[tokio::test]
@@ -367,6 +480,109 @@ async fn text_edits_and_unrelated_decisions_keep_a_joined_retry() {
     assert_eq!(scene.examples().await, 1);
     assert_eq!(links(&scene).await, ["next", TURN].map(String::from));
     assert_eq!(scene.store.examples(None).await.unwrap()[0].id, example);
+}
+
+#[tokio::test]
+async fn join_read_failures_keep_names_and_retry_only_adjacent_groups() {
+    for failure in ["detail", "examples"] {
+        let scene = detected(&[PAIR[0], PAIR[1], ("far", 20_000, 22_000)]).await;
+        let raw_error = match failure {
+            "detail" => {
+                scene.faults.fail_detail_at(4);
+                "synthetic detail read failure"
+            }
+            _ => {
+                scene.faults.fail_examples_at(1);
+                "synthetic examples read failure"
+            }
+        };
+        let result = run(&scene, &["far", TURN, "next"]).await;
+        let ids = [TURN, "next", "far"];
+        assert_eq!(named_count(&scene, &ids).await, 3, "{failure}");
+        assert_eq!(scene.examples().await, 0, "{failure}");
+        assert_eq!(*scene.engine.calls.lock().unwrap(), 0, "{failure}");
+        assert!(result.joined.is_empty(), "{failure}");
+        for segment in [TURN, "next"] {
+            match teaching(&result, segment) {
+                TeachingOutcome::Retryable { reason, .. } => {
+                    assert!(reason.contains("Retry teaching"), "{failure}: {reason}");
+                    assert!(!reason.contains(raw_error), "{failure}: {reason}");
+                    assert!(!reason.contains("persistence"), "{failure}: {reason}");
+                }
+                other => panic!("{failure}: {segment}: {other:?}"),
+            }
+        }
+        assert!(
+            matches!(
+                teaching(&result, "far"),
+                TeachingOutcome::Skipped(TeachingSkip::TooShort)
+            ),
+            "{failure}"
+        );
+
+        let example = saved_id(
+            scene
+                .service
+                .retry_teaching(&retry_for(&result, TURN))
+                .await,
+        );
+        assert_eq!(named_count(&scene, &ids).await, 3, "{failure}");
+        assert_eq!(scene.examples().await, 1, "{failure}");
+        assert_eq!(
+            links(&scene).await,
+            ["next", TURN].map(String::from),
+            "{failure}"
+        );
+        assert!(matches!(
+            scene
+                .service
+                .retry_teaching(&retry_for(&result, "next"))
+                .await,
+            TeachingOutcome::AlreadyPresent(found) if found.id == example
+        ));
+        assert_eq!(named_count(&scene, &ids).await, 3, "{failure}");
+        assert_eq!(scene.examples().await, 1, "{failure}");
+    }
+
+    // Two adjacent turns whose whole span is under three seconds are definitely
+    // too short, so they keep the original skip and offer no retry.
+    let scene = detected(&[("tiny-a", 4_000, 4_800), ("tiny-b", 5_000, 5_800)]).await;
+    scene.faults.fail_detail_at(3);
+    let result = run(&scene, &["tiny-a", "tiny-b"]).await;
+    for segment in ["tiny-a", "tiny-b"] {
+        assert!(
+            matches!(
+                teaching(&result, segment),
+                TeachingOutcome::Skipped(TeachingSkip::TooShort)
+            ),
+            "{segment}"
+        );
+    }
+    assert_eq!(named_count(&scene, &["tiny-a", "tiny-b"]).await, 2);
+    assert_eq!(scene.examples().await, 0);
+
+    // A retry after the read failure still checks the saved decisions.
+    let scene = detected(&PAIR).await;
+    scene.faults.fail_detail_at(3);
+    let result = run(&scene, &[TURN, "next"]).await;
+    scene
+        .service
+        .correct(CorrectSegmentInput {
+            segment_id: "next".into(),
+            profile_id: Some(scene.other.clone()),
+            text: None,
+            action: "assign".into(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        scene
+            .service
+            .retry_teaching(&retry_for(&result, TURN))
+            .await,
+        TeachingOutcome::Skipped(TeachingSkip::AssignmentChanged)
+    ));
+    assert_eq!(scene.examples().await, 0);
 }
 
 #[tokio::test]

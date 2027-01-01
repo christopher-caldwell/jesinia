@@ -4,6 +4,7 @@ use super::*;
 mod batch;
 use jesinia_application::processing::{EmbeddingOutput, EmbeddingRequest, VoiceEmbeddings};
 use jesinia_application::speakers::*;
+use jesinia_application::{LibraryQueries, PersistenceError, RecordingDetail};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -56,11 +57,105 @@ impl VoiceEmbeddings for Engine {
 
 const TURN: &str = "segment";
 
+/// Fails one named read call, counting from one, after names are saved.
+#[derive(Default)]
+struct ReadFaults {
+    detail: Mutex<Option<usize>>,
+    examples: Mutex<Option<usize>>,
+    detail_calls: Mutex<usize>,
+    examples_calls: Mutex<usize>,
+}
+
+impl ReadFaults {
+    fn fail_detail_at(&self, call: usize) {
+        *self.detail.lock().unwrap() = Some(call);
+    }
+
+    fn fail_examples_at(&self, call: usize) {
+        *self.examples.lock().unwrap() = Some(call);
+    }
+}
+
+struct FaultyReads {
+    store: Arc<SqliteStore>,
+    faults: Arc<ReadFaults>,
+}
+
+#[async_trait::async_trait]
+impl LibraryQueries for FaultyReads {
+    async fn list(&self, search: Option<&str>) -> Result<Vec<Recording>, PersistenceError> {
+        self.store.list(search).await
+    }
+
+    async fn detail(&self, id: &str) -> Result<Option<RecordingDetail>, PersistenceError> {
+        let call = {
+            let mut calls = self.faults.detail_calls.lock().unwrap();
+            *calls += 1;
+            *calls
+        };
+        if *self.faults.detail.lock().unwrap() == Some(call) {
+            return Err(PersistenceError::new(std::io::Error::other(
+                "synthetic detail read failure",
+            )));
+        }
+        self.store.detail(id).await
+    }
+}
+
+#[async_trait::async_trait]
+impl SpeakerQueries for FaultyReads {
+    async fn example_counts(&self) -> Result<Vec<VoiceExampleCount>, PersistenceError> {
+        self.store.example_counts().await
+    }
+
+    async fn profiles(&self) -> Result<Vec<SpeakerProfile>, PersistenceError> {
+        self.store.profiles().await
+    }
+
+    async fn examples(&self, profile: Option<&str>) -> Result<Vec<VoiceExample>, PersistenceError> {
+        let call = {
+            let mut calls = self.faults.examples_calls.lock().unwrap();
+            *calls += 1;
+            *calls
+        };
+        if *self.faults.examples.lock().unwrap() == Some(call) {
+            return Err(PersistenceError::new(std::io::Error::other(
+                "synthetic examples read failure",
+            )));
+        }
+        self.store.examples(profile).await
+    }
+
+    async fn me(&self) -> Result<Option<String>, PersistenceError> {
+        self.store.me().await
+    }
+
+    async fn segment(&self, id: &str) -> Result<Option<TranscriptSegment>, PersistenceError> {
+        self.store.segment(id).await
+    }
+
+    async fn corrections(&self, segment_id: &str) -> Result<Vec<Correction>, PersistenceError> {
+        self.store.corrections(segment_id).await
+    }
+
+    async fn suggestions(
+        &self,
+        recording_id: Option<&str>,
+    ) -> Result<Vec<SpeakerSuggestion>, PersistenceError> {
+        self.store.suggestions(recording_id).await
+    }
+
+    async fn suggestion(&self, id: &str) -> Result<Option<SpeakerSuggestion>, PersistenceError> {
+        self.store.suggestion(id).await
+    }
+}
+
 struct Scene {
     tmp: tempfile::TempDir,
     store: Arc<SqliteStore>,
     service: SpeakerService,
     engine: Arc<Engine>,
+    faults: Arc<ReadFaults>,
     person: String,
     other: String,
 }
@@ -84,11 +179,16 @@ impl Scene {
         change(&mut fixture);
         store.import(&fixture).await.unwrap();
         let store = Arc::new(store);
+        let faults = Arc::new(ReadFaults::default());
+        let reads = Arc::new(FaultyReads {
+            store: store.clone(),
+            faults: faults.clone(),
+        });
         let engine = Arc::new(Engine::default());
         let service = SpeakerService::new(
+            reads.clone(),
             store.clone(),
-            store.clone(),
-            store.clone(),
+            reads,
             engine.clone(),
             Arc::new(FixtureModels),
             store.clone(),
@@ -106,6 +206,7 @@ impl Scene {
             store,
             service,
             engine,
+            faults,
             person,
             other,
         }

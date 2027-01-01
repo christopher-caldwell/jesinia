@@ -432,38 +432,43 @@ impl Workbench {
 
         let selector = format!("review-confirm-{segment}");
         let confirmed = candidate.clone();
+        let control = self.review_control(&segment, selector.clone(), cx);
+        let action = primary(format!("{selector}-{shown_as}"), format!("Confirm {name}"))
+            .accessibility_label(format!(
+                "Confirm {name} and teach their voice if the audio is clear enough"
+            ))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let person = confirmed.profile_id.clone();
+                this.confirm_rematch(confirmed.clone(), person, cx)
+            }));
         let confirm = gated(
             selector.clone(),
-            primary(format!("{selector}-{shown_as}"), format!("Confirm {name}"))
-                .accessibility_label(format!(
-                    "Confirm {name} and teach their voice if the audio is clear enough"
-                ))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let person = confirmed.profile_id.clone();
-                    this.confirm_rematch(confirmed.clone(), person, cx)
-                })),
+            Self::tracked_review_control(&control, action),
             self.busy_blocker(),
         );
         let selector = format!("review-other-{segment}");
         let toggled = (segment.clone(), candidate.pass_id.clone());
+        let control = self.review_control(&segment, selector.clone(), cx);
+        let action = button(format!("{selector}-{shown_as}"), "Someone else…").on_click(
+            cx.listener(move |this, _, _, cx| {
+                this.rematch.choosing = (!choosing).then(|| toggled.clone());
+                this.reset_review_list(false);
+                cx.notify();
+            }),
+        );
         let other = gated(
             selector.clone(),
-            button(format!("{selector}-{shown_as}"), "Someone else…").on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.rematch.choosing = (!choosing).then(|| toggled.clone());
-                    this.reset_review_list(false);
-                    cx.notify();
-                },
-            )),
+            Self::tracked_review_control(&control, action),
             self.busy_blocker(),
         );
         let selector = format!("review-reject-{segment}");
         let rejected = candidate.clone();
+        let control = self.review_control(&segment, selector.clone(), cx);
+        let action = button(format!("{selector}-{shown_as}"), "Reject suggestion")
+            .on_click(cx.listener(move |this, _, _, cx| this.reject_rematch(rejected.clone(), cx)));
         let reject = gated(
             selector.clone(),
-            button(format!("{selector}-{shown_as}"), "Reject suggestion").on_click(
-                cx.listener(move |this, _, _, cx| this.reject_rematch(rejected.clone(), cx)),
-            ),
+            Self::tracked_review_control(&control, action),
             self.busy_blocker(),
         );
         let mut actions = div().flex().flex_col().gap_1().child(
@@ -488,15 +493,17 @@ impl Workbench {
                 let picked = candidate.clone();
                 let id = person.id.clone();
                 let me = self.marks_me(&person.id, &person.name);
+                let control = self.review_control(&segment, selector.clone(), cx);
+                let action = button(format!("{selector}-{shown_as}"), person.name.clone())
+                    .accessibility_label(me_view::spoken_name(&person.name, me))
+                    .gap_1()
+                    .children(me.then(|| me_view::me_mark(format!("{selector}-me"))))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.confirm_rematch(picked.clone(), id.clone(), cx)
+                    }));
                 people = people.child(gated(
                     selector.clone(),
-                    button(format!("{selector}-{shown_as}"), person.name.clone())
-                        .accessibility_label(me_view::spoken_name(&person.name, me))
-                        .gap_1()
-                        .children(me.then(|| me_view::me_mark(format!("{selector}-me"))))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.confirm_rematch(picked.clone(), id.clone(), cx)
-                        })),
+                    Self::tracked_review_control(&control, action),
                     self.busy_blocker(),
                 ));
             }
@@ -590,6 +597,11 @@ impl Workbench {
             correction_id: newest.id.clone(),
         };
         let id = format!("review-undo-reject-{segment}");
+        let control = self.review_control(segment, id.clone(), cx);
+        let action =
+            button(id.clone(), "Undo rejection").on_click(cx.listener(move |this, _, _, cx| {
+                this.undo_rematch_rejection(rejection.clone(), cx)
+            }));
         Some(
             card.debug_selector(move || format!("review-rejected-{index}"))
                 .child(
@@ -599,16 +611,20 @@ impl Workbench {
                     .whitespace_normal(),
                 )
                 .child(gated(
-                    id.clone(),
-                    button(id, "Undo rejection").on_click(cx.listener(move |this, _, _, cx| {
-                        this.undo_rematch_rejection(rejection.clone(), cx)
-                    })),
+                    id,
+                    Self::tracked_review_control(&control, action),
                     self.busy_blocker(),
                 )),
         )
     }
 
-    pub(super) fn rematch_panel(&self, detail: &reader::Document, cx: &mut Context<Self>) -> Div {
+    /// The Re-identify controls, and what earlier passes found. Only the first
+    /// takes input, so the second may scroll when the window is short.
+    pub(super) fn rematch_panel(
+        &self,
+        detail: &reader::Document,
+        cx: &mut Context<Self>,
+    ) -> (Div, Option<Stateful<Div>>) {
         let recording = &detail.recording.id;
         let mut actions = div().flex().flex_wrap().items_center().gap_2();
         actions = match &self.rematch.running {
@@ -690,14 +706,17 @@ impl Workbench {
         });
         let snapshots: Vec<_> = snapshots.collect();
         let saved = !snapshots.is_empty();
-        div()
-            .flex_shrink_0()
+        let shown = note.is_some() || !next.is_empty() || saved;
+        let details = div()
+            .id("rematch-details")
+            .debug_selector(|| "rematch-details".into())
+            .min_h(px(32.))
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_1()
             .px_5()
-            .py_1()
-            .child(actions)
+            .pb_1()
             .children(note)
             .children(next.into_iter().map(|(selector, step)| {
                 div()
@@ -709,6 +728,7 @@ impl Workbench {
                 panel.child(caption(
                     "Snapshots from when each comparison ran. Later changes aren't shown, and nothing was assigned.",
                 ))
-            })
+            });
+        (actions, shown.then_some(details))
     }
 }

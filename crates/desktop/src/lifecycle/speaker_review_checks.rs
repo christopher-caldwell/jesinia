@@ -2337,3 +2337,127 @@ fn a_stale_batch_button_names_neither_another_person_nor_another_selection() {
     assert_eq!(saved(), 0);
     assert_eq!(armed(&app), None);
 }
+
+/// The selector is inside the window and within the review column.
+fn reachable(app: &mut Opened, selector: &'static str) {
+    let review = bounds(&mut app.visual, "speaker-review");
+    let viewport = app.visual.update(|window, _| window.viewport_size());
+    let rect = bounds(&mut app.visual, selector);
+    assert!(
+        rect.left() >= review.left()
+            && rect.right() <= review.right() + px(1.)
+            && rect.top() >= review.top()
+            && rect.bottom() <= review.bottom().min(viewport.height) + px(1.),
+        "{viewport:?}: {selector} {rect:?} leaves {review:?}"
+    );
+}
+
+#[test]
+fn short_and_narrow_review_keeps_controls_and_rows_reachable() {
+    let mut app = open_voices(true, true);
+    suggested(&mut app);
+    // A second pass gives both snapshots and the repeated suggestion is no
+    // longer new.
+    reidentify(&mut app);
+    wait_live(&mut app, &[("row-0", false)]);
+    app.click("review-select-row-0");
+    app.click("review-select-row-1");
+
+    for (width, height) in [(560., 420.), (560., 600.), (900., 420.)] {
+        app.visual
+            .simulate_resize(gpui::size(px(width), px(height)));
+        app.visual.run_until_parked();
+        for selector in [
+            "rematch-start",
+            "review-filter-open",
+            "review-filter-unknown",
+            "review-selection",
+            "review-clear-selection",
+            "rematch-details",
+        ] {
+            reachable(&mut app, selector);
+        }
+        let rows = bounds(&mut app.visual, "review-list");
+        assert!(rows.size.height >= px(47.), "{width}x{height}: {rows:?}");
+        if width == 560. && height == 420. {
+            let row = bounds(&mut app.visual, "review-row-0");
+            assert!(
+                row.size.height > rows.size.height,
+                "{width}x{height}: tall row {row:?} is not taller than {rows:?}"
+            );
+        }
+
+        // Tabbing through the window in both directions brings the actual
+        // focused button, not just the row's bottom edge, into the list.
+        for forward in [true, false] {
+            let direction = if forward { "Tab" } else { "Shift-Tab" };
+            app.click("review-filter-open");
+            let mut visited = std::collections::HashSet::new();
+            for _ in 0..80 {
+                if forward {
+                    app.visual.dispatch_action(crate::NextFocus);
+                } else {
+                    app.visual.dispatch_action(crate::PreviousFocus);
+                }
+                app.visual.update(|window, cx| window.draw(cx).clear(cx));
+                let focused = app.visual.update(|window, cx| {
+                    let focused = window.focused(cx)?;
+                    let view = app.view.read(cx);
+                    let review = &view.speaker_review;
+                    let controls = review.row_controls.borrow();
+                    review.rows.iter().enumerate().find_map(|(item, &index)| {
+                        let id = &view.detail.as_ref()?.segments.get(index)?.id;
+                        let control = controls
+                            .get(id)?
+                            .iter()
+                            .find(|control| control.focus == focused)?;
+                        Some((item, control.selector.clone()))
+                    })
+                });
+                let Some((item, selector)) = focused else {
+                    continue;
+                };
+                visited.insert(item);
+                let selector = leak(selector);
+                let button = bounds(&mut app.visual, selector);
+                let list = app
+                    .cx
+                    .update(|cx| app.view.read(cx).speaker_review.list.viewport_bounds());
+                assert!(
+                    button.top() >= list.top() - px(1.)
+                        && button.bottom() <= list.bottom() + px(1.)
+                        && button.left() >= list.left() - px(1.)
+                        && button.right() <= list.right() + px(1.),
+                    "{width}x{height} {direction}: focused {selector} {button:?} is outside {list:?}"
+                );
+            }
+            assert_eq!(
+                visited.len(),
+                2,
+                "{width}x{height} {direction}: visited {visited:?}"
+            );
+        }
+    }
+
+    // The selection alone at the short, narrow size: choosing and confirming
+    // stay in the window.
+    app.visual.simulate_resize(gpui::size(px(560.), px(420.)));
+    app.visual.run_until_parked();
+    app.click("review-selection");
+    reachable(&mut app, "batch-person-person");
+    app.click("batch-person-person");
+    let commit = leak(format!(
+        "batch-commit-{}",
+        app.cx
+            .update(|cx| app.view.read(cx).batch_naming.armed_choice())
+            .unwrap()
+    ));
+    for selector in [
+        "review-back-to-queue",
+        "review-clear-selection",
+        "batch-person-person",
+        commit,
+    ] {
+        reachable(&mut app, selector);
+    }
+}

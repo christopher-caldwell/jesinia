@@ -1394,8 +1394,12 @@ impl Render for Workbench {
             .role(Role::Application)
             .aria_label("Jesinia")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|_, _: &NextFocus, window, cx| window.focus_next(cx)))
-            .on_action(cx.listener(|_, _: &PreviousFocus, window, cx| window.focus_prev(cx)))
+            .on_action(cx.listener(|this, _: &NextFocus, window, cx| {
+                this.focus_step(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PreviousFocus, window, cx| {
+                this.focus_step(false, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &SearchLibrary, window, cx| {
                 this.focus_library_search(window, cx);
             }))

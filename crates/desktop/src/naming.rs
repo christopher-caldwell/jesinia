@@ -373,15 +373,19 @@ impl Workbench {
                 )
                 .when(retry, |row| {
                     let id = format!("retry-teaching-{segment}");
-                    row.child(gated(
-                        id.clone(),
-                        button(id, "Retry teaching").on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                this.retry_naming_teaching(recording.clone(), segment.clone(), cx)
-                            },
-                        )),
-                        self.busy_blocker(),
-                    ))
+                    let control = self
+                        .showing_review()
+                        .then(|| self.review_control(&segment, id.clone(), cx));
+                    let action = button(id.clone(), "Retry teaching").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.retry_naming_teaching(recording.clone(), segment.clone(), cx)
+                        },
+                    ));
+                    let action = match &control {
+                        Some(control) => Self::tracked_review_control(control, action),
+                        None => action,
+                    };
+                    row.child(gated(id, action, self.busy_blocker()))
                 }),
         )
     }

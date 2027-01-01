@@ -18,6 +18,10 @@ impl ReviewedTurn {
     pub(super) fn source(&self) -> Option<&AudioTrack> {
         self.source.as_ref()
     }
+    /// The turn's transcript position and timing as it was shown.
+    pub(super) fn segment(&self) -> &TranscriptSegment {
+        &self.segment
+    }
     /// The words, timing and source are as they were shown.
     pub(super) fn still_shows(
         &self,

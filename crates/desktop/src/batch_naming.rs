@@ -370,9 +370,10 @@ impl Workbench {
     /// Progress, the choice of person and the last result for the picks.
     pub(super) fn batch_panel(&self, recording: &str, cx: &mut Context<Self>) -> Stateful<Div> {
         let batch = &self.batch_naming;
-        let mut panel = div()
+        let panel = div()
             .id("batch-naming")
-            .flex_shrink_0()
+            .debug_selector(|| "batch-naming".into())
+            .min_h_0()
             .max_h(px(200.))
             .overflow_y_scroll()
             .flex()
@@ -403,73 +404,81 @@ impl Workbench {
                     )),
             );
         }
-        if let Some(done) = batch.done.as_ref().filter(|d| d.recording == recording) {
-            panel = panel.child(
+        let short = self.short_window;
+        let summary = batch
+            .done
+            .as_ref()
+            .filter(|d| d.recording == recording)
+            .map(|done| {
                 div()
                     .debug_selector(|| "batch-summary".into())
-                    .child(caption(self.batch_summary(done)).whitespace_normal()),
-            );
-        }
+                    .child(caption(self.batch_summary(done)).whitespace_normal())
+            });
         let count = self.selected_segments().map_or(0, HashSet::len);
         if !self.speaker_review.selected_only || count == 0 {
-            return panel;
+            return panel.children(summary);
         }
         let armed = batch.armed.as_ref().filter(|a| a.recording == recording);
         let seen = self.meeting_work.reader_revision;
         let noun = if count == 1 { "segment" } else { "segments" };
-        panel = panel.child(
-            div().debug_selector(|| "batch-disclosure".into()).child(
-                caption(format!(
-                    "Choose one person for the {count} selected {noun}. Clear audio teaches their voice. Adjacent short segments may share one example."
-                ))
-                .whitespace_normal(),
-            ),
+        let disclosure = div().debug_selector(|| "batch-disclosure".into()).child(
+            caption(format!(
+                "Choose one person for the {count} selected {noun}. Clear audio teaches their voice. Adjacent short segments may share one example."
+            ))
+            .whitespace_normal(),
         );
-        if batch.dropped {
-            panel = panel.child(caption(
-                "A selected segment changed. Look again, then choose the person.",
-            ));
-        }
-        panel = panel.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .children(self.profiles.iter().map(|profile| {
-                    let id = format!("batch-person-{}", profile.id);
-                    let profile_id = profile.id.clone();
-                    let chosen = armed.is_some_and(|armed| armed.profile_id == profile.id);
-                    let me = self.marks_me(&profile.id, &profile.name);
-                    let mark = me.then(|| me_view::me_mark(format!("batch-me-{}", profile.id)));
-                    gated(
-                        id.clone(),
-                        choice(id, profile.name.clone(), chosen)
-                            .accessibility_label(me_view::spoken_name(&profile.name, me))
-                            .gap_1()
-                            .children(mark)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.arm_batch(seen, profile_id.clone(), cx)
-                            })),
-                        self.busy_blocker(),
-                    )
-                })),
-        );
-        let Some((armed, person)) = armed.and_then(|armed| {
+        let dropped = batch
+            .dropped
+            .then(|| caption("A selected segment changed. Look again, then choose the person."));
+        let people = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .children(self.profiles.iter().map(|profile| {
+                let id = format!("batch-person-{}", profile.id);
+                let profile_id = profile.id.clone();
+                let chosen = armed.is_some_and(|armed| armed.profile_id == profile.id);
+                let me = self.marks_me(&profile.id, &profile.name);
+                let mark = me.then(|| me_view::me_mark(format!("batch-me-{}", profile.id)));
+                gated(
+                    id.clone(),
+                    choice(id, profile.name.clone(), chosen)
+                        .accessibility_label(me_view::spoken_name(&profile.name, me))
+                        .gap_1()
+                        .children(mark)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.arm_batch(seen, profile_id.clone(), cx)
+                        })),
+                    self.busy_blocker(),
+                )
+            }));
+        let commit = armed.and_then(|armed| {
             let person = self.profiles.iter().find(|p| p.id == armed.profile_id)?;
-            Some((armed, person))
-        }) else {
-            return panel;
-        };
-        let id = format!("batch-commit-{}", armed.choice);
-        let shown = armed.choice;
-        let name = self.named_with_me(&person.id, &person.name);
-        panel.child(
-            div().flex().child(gated(
+            let id = format!("batch-commit-{}", armed.choice);
+            let shown = armed.choice;
+            let name = self.named_with_me(&person.id, &person.name);
+            Some(gated(
                 id.clone(),
                 primary(id, format!("Name {} {noun} as {name}", armed.turns.len()))
                     .on_click(cx.listener(move |this, _, _, cx| this.commit_batch(shown, cx))),
                 self.busy_blocker(),
-            )),
-        )
+            ))
+        });
+        // The panel scrolls, so a short window shows what takes input first.
+        if short {
+            panel
+                .children(commit)
+                .child(people)
+                .children(dropped)
+                .child(disclosure)
+                .children(summary)
+        } else {
+            panel
+                .children(summary)
+                .child(disclosure)
+                .children(dropped)
+                .child(people)
+                .children(commit.map(|commit| div().flex().child(commit)))
+        }
     }
 }
