@@ -1,12 +1,15 @@
 //! Durable reviewed speaker decision queue over synthetic transcript rows.
 use super::*;
-use jesinia_application::RecordingDetail;
 use jesinia_application::speakers::{
-    CancelSpeakerDecisionOutcome, EnqueueSpeakerDecision, EnqueueSpeakerDecisionOutcome,
-    SettleSpeakerDecisionInput, SettleSpeakerDecisionOutcome, SpeakerDecisionEvidence,
-    SpeakerDecisionKind, SpeakerDecisionOutcome, SpeakerDecisionQueueQueries,
-    SpeakerDecisionQueueStatus, SpeakerDecisionQueueWrites, SuggestionQueueAction,
+    CancelSpeakerDecisionOutcome, CompleteSpeakerDecisionInput, CompleteSpeakerDecisionOutcome,
+    EnqueueSpeakerDecision, EnqueueSpeakerDecisionOutcome, EnrollmentTransactions, EnrollmentUnit,
+    QueuedRematchCandidate, RematchEvidence, ReviewedCorrectionStore, SavedRematchPass,
+    SavedRematchResult, SettleSpeakerDecisionInput, SettleSpeakerDecisionOutcome,
+    SpeakerDecisionEvidence, SpeakerDecisionKind, SpeakerDecisionOutcome, SpeakerDecisionPreflight,
+    SpeakerDecisionQueueQueries, SpeakerDecisionQueueStatus, SpeakerDecisionQueueStore,
+    SpeakerDecisionQueueWrites, SpeakerDecisionSettlement, SuggestionQueueAction,
 };
+use jesinia_application::{PlayAudioInput, RecordingDetail};
 use uuid::Uuid;
 
 fn queue_bundle() -> ImportBundle {
@@ -32,6 +35,37 @@ fn queue_bundle() -> ImportBundle {
     fixture
 }
 
+fn suggestion_candidate(i: usize) -> QueuedRematchCandidate {
+    let segment_id = format!("row-{i:02}-a");
+    let start_ms = 4_000 + (i as i64) * 2_000;
+    let end_ms = start_ms + 400;
+    QueuedRematchCandidate {
+        pass_id: "pass-01".into(),
+        segment_id,
+        proposed_profile_id: "person".into(),
+        evidence: RematchEvidence {
+            id: format!("evidence-{i:02}"),
+            recording_id: "r".into(),
+            track_id: "track".into(),
+            start_ms,
+            end_ms,
+            source_sha256: format!("synthetic-sha-{i:02}"),
+            transcription_run_id: "import:r".into(),
+            speaker_run_id: "speakers-track".into(),
+            model: "wespeaker-voxceleb-resnet34".into(),
+            revision: "1".into(),
+            reference_fingerprint: "synthetic-references".into(),
+        },
+        interval: PlayAudioInput {
+            recording_id: "r".into(),
+            track_id: "track".into(),
+            start_ms,
+            duration_ms: end_ms - start_ms,
+        },
+        decisions: 0,
+    }
+}
+
 async fn queue_scene() -> (tempfile::TempDir, std::path::PathBuf, SqliteStore) {
     let (tmp, store) = database().await;
     let path = tmp.path().join("test.db");
@@ -47,11 +81,35 @@ async fn queue_scene() -> (tempfile::TempDir, std::path::PathBuf, SqliteStore) {
             .unwrap();
     }
     let pool = open_existing(&path).await.unwrap();
+    let pass = SavedRematchPass {
+        pass_id: "pass-01".into(),
+        recording_id: "r".into(),
+        completed_at: "2026-01-01T00:00:00Z".into(),
+        transcript_revision: 0,
+        voice: None,
+        unplaced_human_decisions: vec![],
+        outcomes: vec![],
+    };
+    sqlx::query("INSERT INTO rematch_passes(id, recording_id, data) VALUES ('pass-01', 'r', ?1)")
+        .bind(serde_json::to_string(&pass).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
     for i in (0..50).filter(|i| i % 3 == 2) {
+        let candidate = suggestion_candidate(i);
+        let result = SavedRematchResult::Suggested {
+            newly: false,
+            evidence: candidate.evidence,
+            score: Some(0.9),
+            margin: Some(0.1),
+        };
         sqlx::query(
-            "INSERT INTO speaker_suggestions(id, recording_id, data) VALUES (?1, 'r', '{}')",
+            "INSERT INTO rematch_outcomes(pass_id, ordinal, segment_id, profile_id, data)
+             VALUES ('pass-01', ?1, ?2, 'person', ?3)",
         )
-        .bind(format!("suggestion-{i:02}"))
+        .bind(i as i64)
+        .bind(&candidate.segment_id)
+        .bind(serde_json::to_string(&result).unwrap())
         .execute(&pool)
         .await
         .unwrap();
@@ -68,14 +126,13 @@ fn decision_item(
 ) -> EnqueueSpeakerDecision {
     let a = format!("row-{i:02}-a");
     let b = format!("row-{i:02}-b");
-    let (decision, targets, resolution_count) = match i % 3 {
+    let (decision, targets) = match i % 3 {
         0 => (
             SpeakerDecisionKind::Individual {
                 segment_id: a.clone(),
                 profile_id: Some("person".into()),
             },
             vec![a],
-            None,
         ),
         1 => (
             SpeakerDecisionKind::SelectedGroup {
@@ -83,21 +140,21 @@ fn decision_item(
                 segment_ids: vec![a.clone(), b.clone()],
             },
             vec![a, b],
-            None,
         ),
-        _ => (
-            SpeakerDecisionKind::Suggestion {
-                suggestion_id: format!("suggestion-{i:02}"),
-                review_revision: format!("review-{i:02}"),
-                action: SuggestionQueueAction::Accept,
-                segment_id: Some(a.clone()),
-                profile_id: Some("person".into()),
-            },
-            vec![a],
-            Some(0),
-        ),
+        _ => {
+            let candidate = suggestion_candidate(i);
+            let target = candidate.segment_id.clone();
+            (
+                SpeakerDecisionKind::Suggestion {
+                    candidate,
+                    action: SuggestionQueueAction::Accept,
+                    replacement_profile_id: None,
+                },
+                vec![target],
+            )
+        }
     };
-    let evidence = SpeakerDecisionEvidence::review(detail, &targets, resolution_count).unwrap();
+    let evidence = SpeakerDecisionEvidence::review(detail, &targets).unwrap();
     EnqueueSpeakerDecision {
         id: id.into(),
         recording_id: "r".into(),
@@ -105,6 +162,35 @@ fn decision_item(
         evidence,
         enqueued_at: enqueued_at.into(),
     }
+}
+
+async fn write_correction<U>(
+    store: &SqliteStore,
+    unit: &mut U,
+    id: &str,
+    segment_id: &str,
+    profile_id: Option<&str>,
+    action: &str,
+    expected: usize,
+) where
+    U: EnrollmentUnit,
+    SqliteStore: ReviewedCorrectionStore<U>,
+{
+    let correction = Correction {
+        id: id.into(),
+        segment_id: segment_id.into(),
+        profile_id: profile_id.map(str::to_owned),
+        replacement_text: None,
+        action: action.into(),
+        created_at: "2026-01-01T00:00:00Z".into(),
+        batch: None,
+    };
+    assert!(
+        store
+            .insert_held_correction(unit, &correction, expected, profile_id)
+            .await
+            .unwrap()
+    );
 }
 
 async fn prepare_deletion(pool: &sqlx::SqlitePool, recording: &str, scope: &str) -> String {
@@ -184,7 +270,7 @@ async fn mixed_speaker_decisions_queue_orders_dedupes_recovers_and_guards_settle
     };
     assert_eq!(first.status, SpeakerDecisionQueueStatus::Queued);
     let claimed = store
-        .claim_next_speaker_decision("worker-a", "2026-01-01T00:01:00Z")
+        .claim_next_speaker_decision("worker-a", "2026-01-01T00:01:00Z", "2026-01-01T01:00:00Z")
         .await
         .unwrap()
         .expect("first decision can be claimed");
@@ -239,6 +325,28 @@ async fn mixed_speaker_decisions_queue_orders_dedupes_recovers_and_guards_settle
             .count(),
         16
     );
+    // The stored suggestion keeps the proposed person and exact candidate.
+    let stored_suggestion = queue
+        .iter()
+        .find(|entry| entry.id == "decision-02")
+        .unwrap();
+    let SpeakerDecisionKind::Suggestion {
+        candidate,
+        action,
+        replacement_profile_id,
+    } = &stored_suggestion.decision
+    else {
+        panic!("suggestion kind did not persist");
+    };
+    assert_eq!(candidate.pass_id, "pass-01");
+    assert_eq!(candidate.proposed_profile_id, "person");
+    assert_eq!(candidate.decisions, 0);
+    assert_eq!(
+        (candidate.interval.start_ms, candidate.interval.duration_ms),
+        (candidate.evidence.start_ms, 400)
+    );
+    assert_eq!(*action, SuggestionQueueAction::Accept);
+    assert!(replacement_profile_id.is_none());
 
     // Reopening keeps the claimed entry and every queued row in order.
     let reopened = SqliteStore::new(open_existing(&path).await.unwrap());
@@ -279,9 +387,31 @@ async fn mixed_speaker_decisions_queue_orders_dedupes_recovers_and_guards_settle
         50
     );
 
+    // Invalid target/evidence shapes and duplicate targets are refused before insert.
+    let mut bad = items[1].clone();
+    bad.id = "bad-shape".into();
+    bad.decision = SpeakerDecisionKind::SelectedGroup {
+        profile_id: "person".into(),
+        segment_ids: vec!["row-01-a".into(), "row-01-a".into()],
+    };
+    assert!(reopened.enqueue_speaker_decision(&bad).await.is_err());
+    let mut mismatched = items[0].clone();
+    mismatched.id = "mismatched-evidence".into();
+    mismatched.evidence = items[1].evidence.clone();
+    assert!(
+        reopened
+            .enqueue_speaker_decision(&mismatched)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        reopened.speaker_decision_queue("r").await.unwrap().len(),
+        50
+    );
+
     // Ordered claim resumes after the already claimed first row.
     let second = reopened
-        .claim_next_speaker_decision("worker-b", "2026-01-01T00:02:00Z")
+        .claim_next_speaker_decision("worker-b", "2026-01-01T00:02:00Z", "2026-01-01T01:00:00Z")
         .await
         .unwrap()
         .expect("second decision claims");
@@ -289,9 +419,46 @@ async fn mixed_speaker_decisions_queue_orders_dedupes_recovers_and_guards_settle
     assert_eq!(second.status, SpeakerDecisionQueueStatus::Claimed);
     assert_eq!(second.attempts, 1);
 
-    // Restart recovery requeues both claims and invalidates their old tokens.
+    // A live concurrent owner cannot recover the first owner's unexpired claim
+    // or settle it with the other claim token.
     assert_eq!(
-        reopened.recover_claimed_speaker_decisions().await.unwrap(),
+        reopened
+            .recover_claimed_speaker_decisions("2026-01-01T00:30:00Z")
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        reopened
+            .settle_speaker_decision(&SettleSpeakerDecisionInput {
+                id: "decision-00".into(),
+                claim_token: second.claim.as_ref().unwrap().token.clone(),
+                settled_at: "2026-01-01T00:02:10Z".into(),
+                outcome: SpeakerDecisionSettlement::Conflict {
+                    reason: "wrong owner".into(),
+                },
+            })
+            .await
+            .unwrap(),
+        SettleSpeakerDecisionOutcome::ClaimLost
+    );
+    assert_eq!(
+        reopened
+            .speaker_decision_entry("decision-00")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        SpeakerDecisionQueueStatus::Claimed
+    );
+
+    // After the lease expires, restart recovery requeues both claims and
+    // invalidates their old tokens.
+    assert_eq!(
+        reopened
+            .recover_claimed_speaker_decisions("2026-01-01T01:00:00Z")
+            .await
+            .unwrap(),
         2
     );
     let recovered = reopened
@@ -305,9 +472,8 @@ async fn mixed_speaker_decisions_queue_orders_dedupes_recovers_and_guards_settle
         id: "decision-00".into(),
         claim_token: first_token.clone(),
         settled_at: "2026-01-01T00:02:30Z".into(),
-        outcome: SpeakerDecisionOutcome::Applied {
-            correction_ids: vec!["stale-completion".into()],
-            suggestion_resolution_id: None,
+        outcome: SpeakerDecisionSettlement::Conflict {
+            reason: "late completion".into(),
         },
     };
     assert_eq!(
@@ -319,7 +485,7 @@ async fn mixed_speaker_decisions_queue_orders_dedupes_recovers_and_guards_settle
     );
 
     let reclaimed = reopened
-        .claim_next_speaker_decision("worker-c", "2026-01-01T00:03:00Z")
+        .claim_next_speaker_decision("worker-c", "2026-01-01T00:03:00Z", "2026-01-01T02:00:00Z")
         .await
         .unwrap()
         .expect("recovered row reclaims first");
@@ -328,8 +494,8 @@ async fn mixed_speaker_decisions_queue_orders_dedupes_recovers_and_guards_settle
     let reclaimed_token = reclaimed.claim.as_ref().unwrap().token.clone();
     assert_ne!(reclaimed_token, first_token);
 
-    // A correction after claim makes the reviewed target stale. Completion is
-    // retained as a conflict and never recorded as applied.
+    // A correction after claim makes the reviewed target stale. Preflight and
+    // completion refuse it, and standalone settlement can only record conflict.
     store
         .correct(
             &Correction {
@@ -346,20 +512,43 @@ async fn mixed_speaker_decisions_queue_orders_dedupes_recovers_and_guards_settle
         )
         .await
         .unwrap();
+    let mut stale_unit = reopened.begin_enrollment().await.unwrap();
+    assert_eq!(
+        reopened
+            .preflight_speaker_decision(&mut stale_unit, "decision-00", &reclaimed_token)
+            .await
+            .unwrap(),
+        SpeakerDecisionPreflight::StaleTarget
+    );
+    assert_eq!(
+        reopened
+            .complete_speaker_decision(
+                &mut stale_unit,
+                &CompleteSpeakerDecisionInput {
+                    id: "decision-00".into(),
+                    claim_token: reclaimed_token.clone(),
+                    settled_at: "2026-01-01T00:04:10Z".into(),
+                    correction_ids: vec!["correction-00".into()],
+                }
+            )
+            .await
+            .unwrap(),
+        CompleteSpeakerDecisionOutcome::UnlinkedResult
+    );
+    drop(stale_unit);
     let stale = reopened
         .settle_speaker_decision(&SettleSpeakerDecisionInput {
             id: "decision-00".into(),
             claim_token: reclaimed_token,
             settled_at: "2026-01-01T00:04:30Z".into(),
-            outcome: SpeakerDecisionOutcome::Applied {
-                correction_ids: vec!["must-not-apply".into()],
-                suggestion_resolution_id: None,
+            outcome: SpeakerDecisionSettlement::Conflict {
+                reason: "target changed".into(),
             },
         })
         .await
         .unwrap();
-    let SettleSpeakerDecisionOutcome::StaleTarget(stale) = stale else {
-        panic!("stale target settled as current");
+    let SettleSpeakerDecisionOutcome::Settled(stale) = stale else {
+        panic!("stale decision did not settle as conflict");
     };
     assert_eq!(stale.status, SpeakerDecisionQueueStatus::Settled);
     assert!(matches!(
@@ -397,7 +586,7 @@ async fn mixed_speaker_decisions_queue_orders_dedupes_recovers_and_guards_settle
 
     // A claimed decision can also be cancelled; its old completion is refused.
     let claimed_second = reopened
-        .claim_next_speaker_decision("worker-d", "2026-01-01T00:06:00Z")
+        .claim_next_speaker_decision("worker-d", "2026-01-01T00:06:00Z", "2026-01-01T02:00:00Z")
         .await
         .unwrap()
         .expect("decision-01 claims next");
@@ -421,9 +610,8 @@ async fn mixed_speaker_decisions_queue_orders_dedupes_recovers_and_guards_settle
                 id: "decision-01".into(),
                 claim_token: claimed_second_token,
                 settled_at: "2026-01-01T00:06:45Z".into(),
-                outcome: SpeakerDecisionOutcome::Applied {
-                    correction_ids: vec!["cancelled".into()],
-                    suggestion_resolution_id: None,
+                outcome: SpeakerDecisionSettlement::Conflict {
+                    reason: "cancelled".into(),
                 },
             })
             .await
@@ -431,91 +619,276 @@ async fn mixed_speaker_decisions_queue_orders_dedupes_recovers_and_guards_settle
         SettleSpeakerDecisionOutcome::Cancelled
     );
 
-    // Claim order skips settled and cancelled rows, then a fresh target settles.
+    // Unrelated edit elsewhere does not stale the job's exact target.
+    store
+        .correct(
+            &Correction {
+                id: "unrelated-40".into(),
+                segment_id: "row-40-a".into(),
+                profile_id: Some("person".into()),
+                replacement_text: None,
+                action: "assign".into(),
+                created_at: "2026-01-01T00:06:50Z".into(),
+                batch: None,
+            },
+            0,
+            None,
+        )
+        .await
+        .unwrap();
     let third = reopened
-        .claim_next_speaker_decision("worker-e", "2026-01-01T00:07:00Z")
+        .claim_next_speaker_decision("worker-e", "2026-01-01T00:07:00Z", "2026-01-01T02:00:00Z")
         .await
         .unwrap()
         .expect("decision-03 claims next");
     assert_eq!(third.id, "decision-03");
     let third_token = third.claim.as_ref().unwrap().token.clone();
+    let mut third_unit = reopened.begin_enrollment().await.unwrap();
+    assert!(matches!(
+        reopened
+            .preflight_speaker_decision(&mut third_unit, "decision-03", &third_token)
+            .await
+            .unwrap(),
+        SpeakerDecisionPreflight::Ready(_)
+    ));
+    // Fabricated Applied completion is refused without an actual correction.
+    assert_eq!(
+        reopened
+            .complete_speaker_decision(
+                &mut third_unit,
+                &CompleteSpeakerDecisionInput {
+                    id: "decision-03".into(),
+                    claim_token: third_token.clone(),
+                    settled_at: "2026-01-01T00:07:10Z".into(),
+                    correction_ids: vec!["fabricated-03".into()],
+                }
+            )
+            .await
+            .unwrap(),
+        CompleteSpeakerDecisionOutcome::UnlinkedResult
+    );
+    write_correction(
+        &reopened,
+        &mut third_unit,
+        "correction-03",
+        "row-03-a",
+        Some("person"),
+        "assign",
+        0,
+    )
+    .await;
+    assert_eq!(
+        reopened
+            .complete_speaker_decision(
+                &mut third_unit,
+                &CompleteSpeakerDecisionInput {
+                    id: "decision-03".into(),
+                    claim_token: third_token.clone(),
+                    settled_at: "2026-01-01T00:07:15Z".into(),
+                    correction_ids: vec!["fabricated-03".into()],
+                }
+            )
+            .await
+            .unwrap(),
+        CompleteSpeakerDecisionOutcome::UnlinkedResult
+    );
     let settled = reopened
-        .settle_speaker_decision(&SettleSpeakerDecisionInput {
-            id: "decision-03".into(),
-            claim_token: third_token,
-            settled_at: "2026-01-01T00:07:30Z".into(),
-            outcome: SpeakerDecisionOutcome::Applied {
+        .complete_speaker_decision(
+            &mut third_unit,
+            &CompleteSpeakerDecisionInput {
+                id: "decision-03".into(),
+                claim_token: third_token,
+                settled_at: "2026-01-01T00:07:30Z".into(),
                 correction_ids: vec!["correction-03".into()],
-                suggestion_resolution_id: None,
             },
-        })
+        )
         .await
         .unwrap();
-    let SettleSpeakerDecisionOutcome::Settled(settled) = settled else {
-        panic!("fresh decision did not settle");
+    let CompleteSpeakerDecisionOutcome::Settled(settled) = settled else {
+        panic!("own write did not complete");
     };
     assert_eq!(settled.status, SpeakerDecisionQueueStatus::Settled);
-    assert!(matches!(
+    assert_eq!(
         settled.outcome,
-        Some(SpeakerDecisionOutcome::Applied { .. })
-    ));
+        Some(SpeakerDecisionOutcome::Applied {
+            correction_ids: vec!["correction-03".into()]
+        })
+    );
+    third_unit.commit().await.unwrap();
+    assert_eq!(
+        reopened
+            .speaker_decision_entry("decision-03")
+            .await
+            .unwrap()
+            .unwrap()
+            .outcome,
+        Some(SpeakerDecisionOutcome::Applied {
+            correction_ids: vec!["correction-03".into()]
+        })
+    );
 
-    // Fresh selected-group and suggestion targets settle through their own
-    // reviewed evidence checks.
+    // A selected group needs each target's actual linked correction.
     let group = reopened
-        .claim_next_speaker_decision("worker-e", "2026-01-01T00:08:00Z")
+        .claim_next_speaker_decision("worker-e", "2026-01-01T00:08:00Z", "2026-01-01T02:00:00Z")
         .await
         .unwrap()
         .expect("decision-04 claims next");
     assert_eq!(group.id, "decision-04");
     let group_token = group.claim.as_ref().unwrap().token.clone();
+    // A correction for the wrong person is not a linked completion and the
+    // caller's transaction can roll it back without touching the claim.
+    let mut wrong_unit = reopened.begin_enrollment().await.unwrap();
+    assert!(matches!(
+        reopened
+            .preflight_speaker_decision(&mut wrong_unit, "decision-04", &group_token)
+            .await
+            .unwrap(),
+        SpeakerDecisionPreflight::Ready(_)
+    ));
+    write_correction(
+        &reopened,
+        &mut wrong_unit,
+        "wrong-04-a",
+        "row-04-a",
+        Some("other"),
+        "assign",
+        0,
+    )
+    .await;
+    write_correction(
+        &reopened,
+        &mut wrong_unit,
+        "wrong-04-b",
+        "row-04-b",
+        Some("other"),
+        "assign",
+        0,
+    )
+    .await;
+    assert_eq!(
+        reopened
+            .complete_speaker_decision(
+                &mut wrong_unit,
+                &CompleteSpeakerDecisionInput {
+                    id: "decision-04".into(),
+                    claim_token: group_token.clone(),
+                    settled_at: "2026-01-01T00:08:10Z".into(),
+                    correction_ids: vec!["wrong-04-a".into(), "wrong-04-b".into()],
+                },
+            )
+            .await
+            .unwrap(),
+        CompleteSpeakerDecisionOutcome::UnlinkedResult
+    );
+    drop(wrong_unit);
+    assert_eq!(
+        reopened
+            .speaker_decision_entry("decision-04")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        SpeakerDecisionQueueStatus::Claimed
+    );
+    let mut group_unit = reopened.begin_enrollment().await.unwrap();
+    assert!(matches!(
+        reopened
+            .preflight_speaker_decision(&mut group_unit, "decision-04", &group_token)
+            .await
+            .unwrap(),
+        SpeakerDecisionPreflight::Ready(_)
+    ));
+    write_correction(
+        &reopened,
+        &mut group_unit,
+        "correction-04-a",
+        "row-04-a",
+        Some("person"),
+        "assign",
+        0,
+    )
+    .await;
+    write_correction(
+        &reopened,
+        &mut group_unit,
+        "correction-04-b",
+        "row-04-b",
+        Some("person"),
+        "assign",
+        0,
+    )
+    .await;
     let group_settled = reopened
-        .settle_speaker_decision(&SettleSpeakerDecisionInput {
-            id: "decision-04".into(),
-            claim_token: group_token,
-            settled_at: "2026-01-01T00:08:30Z".into(),
-            outcome: SpeakerDecisionOutcome::Applied {
-                correction_ids: vec!["correction-04-a".into(), "correction-04-b".into()],
-                suggestion_resolution_id: None,
+        .complete_speaker_decision(
+            &mut group_unit,
+            &CompleteSpeakerDecisionInput {
+                id: "decision-04".into(),
+                claim_token: group_token,
+                settled_at: "2026-01-01T00:08:30Z".into(),
+                correction_ids: vec!["correction-04-b".into(), "correction-04-a".into()],
             },
-        })
+        )
         .await
         .unwrap();
-    assert!(matches!(
-        group_settled,
-        SettleSpeakerDecisionOutcome::Settled(entry)
-            if entry.status == SpeakerDecisionQueueStatus::Settled
-    ));
+    let CompleteSpeakerDecisionOutcome::Settled(group_settled) = group_settled else {
+        panic!("group own write did not complete");
+    };
+    assert_eq!(
+        group_settled.outcome,
+        Some(SpeakerDecisionOutcome::Applied {
+            correction_ids: vec!["correction-04-a".into(), "correction-04-b".into()]
+        })
+    );
+    group_unit.commit().await.unwrap();
+
+    // A suggestion completes only with the actual correction for the reviewed
+    // pass outcome and chosen person.
     let suggestion = reopened
-        .claim_next_speaker_decision("worker-e", "2026-01-01T00:09:00Z")
+        .claim_next_speaker_decision("worker-e", "2026-01-01T00:09:00Z", "2026-01-01T02:00:00Z")
         .await
         .unwrap()
         .expect("decision-05 claims next");
     assert_eq!(suggestion.id, "decision-05");
     let suggestion_token = suggestion.claim.as_ref().unwrap().token.clone();
+    let mut suggestion_unit = reopened.begin_enrollment().await.unwrap();
+    assert!(matches!(
+        reopened
+            .preflight_speaker_decision(&mut suggestion_unit, "decision-05", &suggestion_token)
+            .await
+            .unwrap(),
+        SpeakerDecisionPreflight::Ready(_)
+    ));
+    write_correction(
+        &reopened,
+        &mut suggestion_unit,
+        "correction-05",
+        "row-05-a",
+        Some("person"),
+        "assign",
+        0,
+    )
+    .await;
     let suggestion_settled = reopened
-        .settle_speaker_decision(&SettleSpeakerDecisionInput {
-            id: "decision-05".into(),
-            claim_token: suggestion_token,
-            settled_at: "2026-01-01T00:09:30Z".into(),
-            outcome: SpeakerDecisionOutcome::Applied {
+        .complete_speaker_decision(
+            &mut suggestion_unit,
+            &CompleteSpeakerDecisionInput {
+                id: "decision-05".into(),
+                claim_token: suggestion_token,
+                settled_at: "2026-01-01T00:09:30Z".into(),
                 correction_ids: vec!["correction-05".into()],
-                suggestion_resolution_id: Some("resolution-05".into()),
             },
-        })
+        )
         .await
         .unwrap();
     assert!(matches!(
         suggestion_settled,
-        SettleSpeakerDecisionOutcome::Settled(entry)
-            if matches!(
-                entry.outcome,
-                Some(SpeakerDecisionOutcome::Applied {
-                    suggestion_resolution_id: Some(_),
-                    ..
+        CompleteSpeakerDecisionOutcome::Settled(entry)
+            if entry.outcome
+                == Some(SpeakerDecisionOutcome::Applied {
+                    correction_ids: vec!["correction-05".into()]
                 })
-            )
     ));
+    suggestion_unit.commit().await.unwrap();
 }
 
 #[tokio::test]
@@ -576,7 +949,7 @@ async fn speaker_decision_queue_retires_with_transcript_and_recording_deletion()
             segment_id: "gone-segment".into(),
             profile_id: Some("person".into()),
         },
-        evidence: SpeakerDecisionEvidence::review(&gone_detail, &["gone-segment".to_owned()], None)
+        evidence: SpeakerDecisionEvidence::review(&gone_detail, &["gone-segment".to_owned()])
             .unwrap(),
         enqueued_at: "2026-01-01T00:00:00Z".into(),
     };

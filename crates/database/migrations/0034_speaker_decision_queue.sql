@@ -13,17 +13,25 @@ CREATE TABLE speaker_decision_queue (
     claim_owner TEXT,
     claim_token TEXT,
     claimed_at TEXT,
+    claim_expires_at TEXT,
     cancelled_at TEXT,
     settled_at TEXT,
     outcome TEXT CHECK(outcome IS NULL OR json_valid(outcome)),
     data TEXT NOT NULL CHECK(json_valid(data)),
     CHECK (
-        (claim_owner IS NULL AND claim_token IS NULL AND claimed_at IS NULL)
+        (
+            claim_owner IS NULL
+            AND claim_token IS NULL
+            AND claimed_at IS NULL
+            AND claim_expires_at IS NULL
+        )
         OR (
             status = 'claimed'
             AND claim_owner IS NOT NULL
             AND claim_token IS NOT NULL
             AND claimed_at IS NOT NULL
+            AND claim_expires_at IS NOT NULL
+            AND claim_expires_at > claimed_at
         )
     ),
     CHECK ((status = 'claimed') = (claim_token IS NOT NULL)),

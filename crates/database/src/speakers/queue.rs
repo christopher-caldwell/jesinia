@@ -2,14 +2,16 @@
 use super::*;
 use jesinia_application::new_id;
 use jesinia_application::speakers::{
-    CancelSpeakerDecisionOutcome, EnqueueSpeakerDecision, EnqueueSpeakerDecisionOutcome,
+    CancelSpeakerDecisionOutcome, CompleteSpeakerDecisionInput, CompleteSpeakerDecisionOutcome,
+    EnqueueSpeakerDecision, EnqueueSpeakerDecisionOutcome, SavedRematchResult,
     SettleSpeakerDecisionInput, SettleSpeakerDecisionOutcome, SpeakerDecisionClaim,
-    SpeakerDecisionEvidence, SpeakerDecisionKind, SpeakerDecisionOutcome,
+    SpeakerDecisionEvidence, SpeakerDecisionKind, SpeakerDecisionOutcome, SpeakerDecisionPreflight,
     SpeakerDecisionQueueEntry, SpeakerDecisionQueueQueries, SpeakerDecisionQueueStatus,
-    SpeakerDecisionQueueWrites,
+    SpeakerDecisionQueueStore, SpeakerDecisionQueueWrites,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
+use std::collections::BTreeSet;
 
 #[derive(Serialize, Deserialize)]
 struct QueuePayload {
@@ -26,6 +28,7 @@ fn build_entry(
     claim_owner: Option<String>,
     claim_token: Option<String>,
     claimed_at: Option<String>,
+    claim_expires_at: Option<String>,
     cancelled_at: Option<String>,
     settled_at: Option<String>,
     outcome: Option<String>,
@@ -43,15 +46,16 @@ fn build_entry(
             ))));
         }
     };
-    let claim = match (claim_owner, claim_token, claimed_at) {
-        (None, None, None) => None,
-        (Some(owner), Some(token), Some(claimed_at))
+    let claim = match (claim_owner, claim_token, claimed_at, claim_expires_at) {
+        (None, None, None, None) => None,
+        (Some(owner), Some(token), Some(claimed_at), Some(expires_at))
             if status == SpeakerDecisionQueueStatus::Claimed =>
         {
             Some(SpeakerDecisionClaim {
                 owner,
                 token,
                 claimed_at,
+                expires_at,
             })
         }
         _ => {
@@ -96,12 +100,44 @@ async fn load_entry(
         row.claim_owner,
         row.claim_token,
         row.claimed_at,
+        row.claim_expires_at,
         row.cancelled_at,
         row.settled_at,
         row.outcome,
         row.data,
     )
     .map(Some)
+}
+
+async fn rematch_candidate_matches(
+    db: &mut SqliteConnection,
+    entry: &SpeakerDecisionQueueEntry,
+) -> Result<bool, PersistenceError> {
+    let SpeakerDecisionKind::Suggestion { candidate, .. } = &entry.decision else {
+        return Ok(true);
+    };
+    let row = sqlx::query_file!(
+        "src/speakers/queue_rematch_candidate_state.sql",
+        entry.recording_id,
+        candidate.pass_id,
+        candidate.segment_id
+    )
+    .fetch_one(&mut *db)
+    .await
+    .map_err(PersistenceError::new)?;
+    if row.latest_pass_id.as_deref() != Some(candidate.pass_id.as_str())
+        || row.proposed_profile_id.as_deref() != Some(candidate.proposed_profile_id.as_str())
+    {
+        return Ok(false);
+    }
+    let Some(data) = row.outcome_data else {
+        return Ok(false);
+    };
+    let result: SavedRematchResult = decode(&data)?;
+    Ok(matches!(
+        &result,
+        SavedRematchResult::Suggested { evidence, .. } if evidence == &candidate.evidence
+    ))
 }
 
 async fn target_is_current(
@@ -134,21 +170,8 @@ async fn target_is_current(
             }
         }
     }
-    if let SpeakerDecisionKind::Suggestion { suggestion_id, .. } = &entry.decision {
-        let Some(expected) = entry.evidence.suggestion_resolution_count else {
-            return Ok(false);
-        };
-        let row = sqlx::query_file!(
-            "src/speakers/queue_suggestion_state.sql",
-            suggestion_id,
-            entry.recording_id
-        )
-        .fetch_one(&mut *db)
-        .await
-        .map_err(PersistenceError::new)?;
-        if !row.present || row.resolutions != expected {
-            return Ok(false);
-        }
+    if !rematch_candidate_matches(db, entry).await? {
+        return Ok(false);
     }
     if let Some(profile_id) = entry.decision.target_profile_id() {
         let present = sqlx::query_file_scalar!("src/speakers/queue_profile_exists.sql", profile_id)
@@ -160,6 +183,174 @@ async fn target_is_current(
         }
     }
     Ok(true)
+}
+
+async fn target_identities_current(
+    db: &mut SqliteConnection,
+    entry: &SpeakerDecisionQueueEntry,
+) -> Result<bool, PersistenceError> {
+    let targets = encode(&entry.evidence.targets)?;
+    let rows = sqlx::query_file!(
+        "src/speakers/queue_target_identity.sql",
+        entry.recording_id,
+        targets
+    )
+    .fetch_all(&mut *db)
+    .await
+    .map_err(PersistenceError::new)?;
+    if rows.len() != entry.evidence.targets.len() {
+        return Ok(false);
+    }
+    Ok(entry.evidence.targets.iter().all(|target| {
+        rows.iter()
+            .find(|row| row.segment_id == target.segment_id)
+            .is_some_and(|row| row.is_current)
+    }))
+}
+
+async fn load_target_history(
+    db: &mut SqliteConnection,
+    segment_id: &str,
+) -> Result<Vec<Correction>, PersistenceError> {
+    sqlx::query_file!("src/speakers/queue_target_history.sql", segment_id)
+        .fetch_all(&mut *db)
+        .await
+        .map_err(PersistenceError::new)?
+        .into_iter()
+        .map(|row| {
+            let mut correction: Correction = decode(&row.data)?;
+            correction.profile_id = row.profile_id;
+            Ok(correction)
+        })
+        .collect()
+}
+
+fn expected_correction(decision: &SpeakerDecisionKind) -> Option<(&'static str, Option<&str>)> {
+    match decision {
+        SpeakerDecisionKind::Individual { profile_id, .. } => match profile_id.as_deref() {
+            Some(profile) if !profile.is_empty() => Some(("assign", Some(profile))),
+            None => Some(("unknown", None)),
+            Some(_) => None,
+        },
+        SpeakerDecisionKind::SelectedGroup { profile_id, .. } if !profile_id.is_empty() => {
+            Some(("assign", Some(profile)))
+        }
+        SpeakerDecisionKind::SelectedGroup { .. } => None,
+        SpeakerDecisionKind::Suggestion {
+            candidate,
+            action,
+            replacement_profile_id,
+        } => match action {
+            jesinia_application::speakers::SuggestionQueueAction::Accept => {
+                Some(("assign", Some(candidate.proposed_profile_id.as_str())))
+            }
+            jesinia_application::speakers::SuggestionQueueAction::Replace => replacement_profile_id
+                .as_deref()
+                .filter(|profile| !profile.is_empty())
+                .map(|profile| ("assign", Some(profile))),
+            jesinia_application::speakers::SuggestionQueueAction::Reject => Some(("reject", None)),
+        },
+    }
+}
+
+enum CorrectionProof {
+    Owned(Vec<String>),
+    StaleTarget,
+    UnlinkedResult,
+}
+
+async fn verify_completion_corrections(
+    db: &mut SqliteConnection,
+    entry: &SpeakerDecisionQueueEntry,
+    correction_ids: &[String],
+) -> Result<CorrectionProof, PersistenceError> {
+    if !target_identities_current(db, entry).await? || !rematch_candidate_matches(db, entry).await?
+    {
+        return Ok(CorrectionProof::StaleTarget);
+    }
+    let mut supplied = BTreeSet::new();
+    for id in correction_ids {
+        if id.trim().is_empty() || !supplied.insert(id.as_str()) {
+            return Ok(CorrectionProof::UnlinkedResult);
+        }
+    }
+    if supplied.len() != entry.evidence.targets.len() {
+        return Ok(CorrectionProof::UnlinkedResult);
+    }
+    let Some((action, expected_profile)) = expected_correction(&entry.decision) else {
+        return Ok(CorrectionProof::UnlinkedResult);
+    };
+    let mut actual = Vec::with_capacity(entry.evidence.targets.len());
+    for target in &entry.evidence.targets {
+        let history = load_target_history(db, &target.segment_id).await?;
+        let prior_count = usize::try_from(target.correction_count).map_err(|_| {
+            PersistenceError::new(std::io::Error::other("negative target correction count"))
+        })?;
+        if history.len() < prior_count {
+            return Ok(CorrectionProof::StaleTarget);
+        }
+        if prior_count > 0
+            && target.correction_id.as_deref() != Some(history[prior_count - 1].id.as_str())
+        {
+            return Ok(CorrectionProof::StaleTarget);
+        }
+        if let Some(decision_id) = &target.decision_id {
+            let matches = history[..prior_count]
+                .iter()
+                .find(|correction| &correction.id == decision_id)
+                .is_some_and(|correction| correction.profile_id == target.decision_profile_id);
+            if !matches {
+                return Ok(CorrectionProof::StaleTarget);
+            }
+        } else if target.decision_profile_id.is_some() {
+            return Ok(CorrectionProof::StaleTarget);
+        }
+        if history.len() == prior_count {
+            return Ok(CorrectionProof::UnlinkedResult);
+        }
+        if history.len() != prior_count + 1 {
+            return Ok(CorrectionProof::StaleTarget);
+        }
+        let new = &history[prior_count];
+        if new.action != action
+            || new.profile_id.as_deref() != expected_profile
+            || !supplied.contains(new.id.as_str())
+        {
+            return Ok(CorrectionProof::UnlinkedResult);
+        }
+        actual.push(new.id.clone());
+    }
+    Ok(CorrectionProof::Owned(actual))
+}
+
+enum CurrentClaim {
+    Ready(SpeakerDecisionQueueEntry),
+    ClaimLost,
+    Cancelled,
+    AlreadySettled,
+    NotFound,
+}
+
+fn require_claim(entry: Option<SpeakerDecisionQueueEntry>, claim_token: &str) -> CurrentClaim {
+    let Some(entry) = entry else {
+        return CurrentClaim::NotFound;
+    };
+    match entry.status {
+        SpeakerDecisionQueueStatus::Cancelled => CurrentClaim::Cancelled,
+        SpeakerDecisionQueueStatus::Settled => CurrentClaim::AlreadySettled,
+        SpeakerDecisionQueueStatus::Queued => CurrentClaim::ClaimLost,
+        SpeakerDecisionQueueStatus::Claimed => {
+            if entry
+                .claim
+                .as_ref()
+                .is_some_and(|claim| claim.token == claim_token)
+            {
+                CurrentClaim::Ready(entry)
+            } else {
+                CurrentClaim::ClaimLost
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -190,6 +381,7 @@ impl SpeakerDecisionQueueQueries for SqliteStore {
                     row.claim_owner,
                     row.claim_token,
                     row.claimed_at,
+                    row.claim_expires_at,
                     row.cancelled_at,
                     row.settled_at,
                     row.outcome,
@@ -206,7 +398,9 @@ impl SpeakerDecisionQueueWrites for SqliteStore {
         &self,
         item: &EnqueueSpeakerDecision,
     ) -> Result<EnqueueSpeakerDecisionOutcome, PersistenceError> {
+        item.validate().map_err(PersistenceError::new)?;
         let dedupe_key = item.dedupe_key().map_err(PersistenceError::new)?;
+        let kind = item.decision.kind_label();
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -229,6 +423,7 @@ impl SpeakerDecisionQueueWrites for SqliteStore {
                 row.claim_owner,
                 row.claim_token,
                 row.claimed_at,
+                row.claim_expires_at,
                 row.cancelled_at,
                 row.settled_at,
                 row.outcome,
@@ -248,7 +443,7 @@ impl SpeakerDecisionQueueWrites for SqliteStore {
             item.id,
             item.recording_id,
             dedupe_key,
-            item.decision.kind_label(),
+            kind,
             data
         )
         .execute(&mut *tx)
@@ -267,6 +462,7 @@ impl SpeakerDecisionQueueWrites for SqliteStore {
         &self,
         owner: &str,
         claimed_at: &str,
+        expires_at: &str,
     ) -> Result<Option<SpeakerDecisionQueueEntry>, PersistenceError> {
         let token = new_id();
         let mut tx = self
@@ -278,7 +474,8 @@ impl SpeakerDecisionQueueWrites for SqliteStore {
             "src/speakers/queue_claim_next.sql",
             owner,
             token,
-            claimed_at
+            claimed_at,
+            expires_at
         )
         .fetch_optional(&mut *tx)
         .await
@@ -293,6 +490,7 @@ impl SpeakerDecisionQueueWrites for SqliteStore {
                     row.claim_owner,
                     row.claim_token,
                     row.claimed_at,
+                    row.claim_expires_at,
                     row.cancelled_at,
                     row.settled_at,
                     row.outcome,
@@ -304,8 +502,11 @@ impl SpeakerDecisionQueueWrites for SqliteStore {
         Ok(entry)
     }
 
-    async fn recover_claimed_speaker_decisions(&self) -> Result<usize, PersistenceError> {
-        let count = sqlx::query_file!("src/speakers/queue_recover_claimed.sql")
+    async fn recover_claimed_speaker_decisions(
+        &self,
+        now: &str,
+    ) -> Result<usize, PersistenceError> {
+        let count = sqlx::query_file!("src/speakers/queue_recover_claimed.sql", now)
             .execute(&self.pool)
             .await
             .map_err(PersistenceError::new)?
@@ -365,41 +566,29 @@ impl SpeakerDecisionQueueWrites for SqliteStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(PersistenceError::new)?;
-        let Some(entry) = load_entry(&mut *tx, &settlement.id).await? else {
-            tx.rollback().await.map_err(PersistenceError::new)?;
-            return Ok(SettleSpeakerDecisionOutcome::NotFound);
-        };
-        match entry.status {
-            SpeakerDecisionQueueStatus::Cancelled => {
+        match require_claim(
+            load_entry(&mut *tx, &settlement.id).await?,
+            &settlement.claim_token,
+        ) {
+            CurrentClaim::Ready(_) => {}
+            CurrentClaim::NotFound => {
                 tx.rollback().await.map_err(PersistenceError::new)?;
-                return Ok(SettleSpeakerDecisionOutcome::Cancelled);
+                return Ok(SettleSpeakerDecisionOutcome::NotFound);
             }
-            SpeakerDecisionQueueStatus::Settled => {
-                tx.rollback().await.map_err(PersistenceError::new)?;
-                return Ok(SettleSpeakerDecisionOutcome::AlreadySettled);
-            }
-            SpeakerDecisionQueueStatus::Queued => {
+            CurrentClaim::ClaimLost => {
                 tx.rollback().await.map_err(PersistenceError::new)?;
                 return Ok(SettleSpeakerDecisionOutcome::ClaimLost);
             }
-            SpeakerDecisionQueueStatus::Claimed => {}
+            CurrentClaim::Cancelled => {
+                tx.rollback().await.map_err(PersistenceError::new)?;
+                return Ok(SettleSpeakerDecisionOutcome::Cancelled);
+            }
+            CurrentClaim::AlreadySettled => {
+                tx.rollback().await.map_err(PersistenceError::new)?;
+                return Ok(SettleSpeakerDecisionOutcome::AlreadySettled);
+            }
         }
-        let Some(claim) = entry.claim.as_ref() else {
-            tx.rollback().await.map_err(PersistenceError::new)?;
-            return Ok(SettleSpeakerDecisionOutcome::ClaimLost);
-        };
-        if claim.token != settlement.claim_token {
-            tx.rollback().await.map_err(PersistenceError::new)?;
-            return Ok(SettleSpeakerDecisionOutcome::ClaimLost);
-        }
-        let mut outcome = settlement.outcome.clone();
-        let mut stale = false;
-        if outcome.requires_fresh_target() && !target_is_current(&mut *tx, &entry).await? {
-            stale = true;
-            outcome = SpeakerDecisionOutcome::Conflict {
-                reason: "The reviewed turn or speaker decision changed before completion.".into(),
-            };
-        }
+        let outcome: SpeakerDecisionOutcome = settlement.outcome.clone().into();
         let outcome_json = encode(&outcome)?;
         let changed = sqlx::query_file!(
             "src/speakers/queue_settle.sql",
@@ -420,10 +609,93 @@ impl SpeakerDecisionQueueWrites for SqliteStore {
             PersistenceError::new(std::io::Error::other("settled speaker decision is missing"))
         })?;
         tx.commit().await.map_err(PersistenceError::new)?;
-        Ok(if stale {
-            SettleSpeakerDecisionOutcome::StaleTarget(updated)
-        } else {
-            SettleSpeakerDecisionOutcome::Settled(updated)
-        })
+        Ok(SettleSpeakerDecisionOutcome::Settled(updated))
+    }
+}
+
+#[async_trait]
+impl SpeakerDecisionQueueStore<SqliteEnrollmentUnit> for SqliteStore {
+    async fn held_speaker_decision_entry(
+        &self,
+        unit: &mut SqliteEnrollmentUnit,
+        id: &str,
+    ) -> Result<Option<SpeakerDecisionQueueEntry>, PersistenceError> {
+        load_entry(&mut unit.transaction, id).await
+    }
+
+    async fn preflight_speaker_decision(
+        &self,
+        unit: &mut SqliteEnrollmentUnit,
+        id: &str,
+        claim_token: &str,
+    ) -> Result<SpeakerDecisionPreflight, PersistenceError> {
+        match require_claim(load_entry(&mut unit.transaction, id).await?, claim_token) {
+            CurrentClaim::NotFound => Ok(SpeakerDecisionPreflight::NotFound),
+            CurrentClaim::ClaimLost => Ok(SpeakerDecisionPreflight::ClaimLost),
+            CurrentClaim::Cancelled => Ok(SpeakerDecisionPreflight::Cancelled),
+            CurrentClaim::AlreadySettled => Ok(SpeakerDecisionPreflight::AlreadySettled),
+            CurrentClaim::Ready(entry) => {
+                if !target_is_current(&mut unit.transaction, &entry).await? {
+                    return Ok(SpeakerDecisionPreflight::StaleTarget);
+                }
+                Ok(SpeakerDecisionPreflight::Ready(entry))
+            }
+        }
+    }
+
+    async fn complete_speaker_decision(
+        &self,
+        unit: &mut SqliteEnrollmentUnit,
+        completion: &CompleteSpeakerDecisionInput,
+    ) -> Result<CompleteSpeakerDecisionOutcome, PersistenceError> {
+        let entry = match require_claim(
+            load_entry(&mut unit.transaction, &completion.id).await?,
+            &completion.claim_token,
+        ) {
+            CurrentClaim::NotFound => return Ok(CompleteSpeakerDecisionOutcome::NotFound),
+            CurrentClaim::ClaimLost => return Ok(CompleteSpeakerDecisionOutcome::ClaimLost),
+            CurrentClaim::Cancelled => return Ok(CompleteSpeakerDecisionOutcome::Cancelled),
+            CurrentClaim::AlreadySettled => {
+                return Ok(CompleteSpeakerDecisionOutcome::AlreadySettled);
+            }
+            CurrentClaim::Ready(entry) => entry,
+        };
+        let correction_ids = match verify_completion_corrections(
+            &mut unit.transaction,
+            &entry,
+            &completion.correction_ids,
+        )
+        .await?
+        {
+            CorrectionProof::Owned(ids) => ids,
+            CorrectionProof::StaleTarget => {
+                return Ok(CompleteSpeakerDecisionOutcome::StaleTarget);
+            }
+            CorrectionProof::UnlinkedResult => {
+                return Ok(CompleteSpeakerDecisionOutcome::UnlinkedResult);
+            }
+        };
+        let outcome = SpeakerDecisionOutcome::Applied { correction_ids };
+        let outcome_json = encode(&outcome)?;
+        let changed = sqlx::query_file!(
+            "src/speakers/queue_settle.sql",
+            completion.id,
+            completion.claim_token,
+            completion.settled_at,
+            outcome_json
+        )
+        .execute(&mut unit.transaction)
+        .await
+        .map_err(PersistenceError::new)?
+        .rows_affected();
+        if changed != 1 {
+            return Ok(CompleteSpeakerDecisionOutcome::ClaimLost);
+        }
+        let updated = load_entry(&mut unit.transaction, &completion.id)
+            .await?
+            .ok_or_else(|| {
+                PersistenceError::new(std::io::Error::other("settled speaker decision is missing"))
+            })?;
+        Ok(CompleteSpeakerDecisionOutcome::Settled(updated))
     }
 }

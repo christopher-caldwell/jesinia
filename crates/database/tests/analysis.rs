@@ -4320,6 +4320,136 @@ async fn rematch_review_refuses_stale_choices_and_protects_later_edits() {
 }
 
 #[tokio::test]
+async fn rematch_candidate_queue_keeps_candidate_identity_and_rejects_replaced_pass() {
+    let (f, voices) = rematch_review_fixture().await;
+    let candidates = rematch_review(&f).candidates("r").await.unwrap();
+    let candidate = candidates
+        .into_iter()
+        .find(|candidate| candidate.segment_id == "first")
+        .unwrap();
+    f.store
+        .create_profile(&SpeakerProfile {
+            id: "replacement-person".into(),
+            name: "Replacement".into(),
+            created_at: now(),
+        })
+        .await
+        .unwrap();
+    let detail = f.store.detail("r").await.unwrap().unwrap();
+    let item = EnqueueSpeakerDecision::from_rematch_candidate(
+        "rematch-queue-1".into(),
+        "r".into(),
+        &candidate,
+        SuggestionQueueAction::Replace,
+        Some("replacement-person".into()),
+        &detail,
+        "2026-01-01T00:00:00Z".into(),
+    )
+    .unwrap();
+    let EnqueueSpeakerDecisionOutcome::Enqueued(stored) =
+        f.store.enqueue_speaker_decision(&item).await.unwrap()
+    else {
+        panic!("candidate was not queued");
+    };
+    let SpeakerDecisionKind::Suggestion {
+        candidate: queued,
+        action,
+        replacement_profile_id,
+    } = &stored.decision
+    else {
+        panic!("candidate kind did not persist");
+    };
+    assert_eq!(queued, &QueuedRematchCandidate::from_reviewed(&candidate));
+    assert_eq!(queued.pass_id, candidate.pass_id);
+    assert_eq!(queued.proposed_profile_id, "fixture-person");
+    assert_eq!(queued.evidence, candidate.evidence);
+    assert_eq!(queued.interval, candidate.interval);
+    assert_eq!(queued.decisions, 0);
+    assert_eq!(*action, SuggestionQueueAction::Replace);
+    assert_eq!(
+        replacement_profile_id.as_deref(),
+        Some("replacement-person")
+    );
+    assert_ne!(
+        replacement_profile_id.as_deref(),
+        Some(queued.proposed_profile_id.as_str())
+    );
+
+    let mut missing_replacement = item.clone();
+    missing_replacement.id = "rematch-queue-missing-replacement".into();
+    missing_replacement.decision = SpeakerDecisionKind::Suggestion {
+        candidate: queued.clone(),
+        action: SuggestionQueueAction::Replace,
+        replacement_profile_id: None,
+    };
+    assert!(
+        f.store
+            .enqueue_speaker_decision(&missing_replacement)
+            .await
+            .is_err()
+    );
+    let mut same_replacement = missing_replacement;
+    same_replacement.id = "rematch-queue-same-replacement".into();
+    same_replacement.decision = SpeakerDecisionKind::Suggestion {
+        candidate: queued.clone(),
+        action: SuggestionQueueAction::Replace,
+        replacement_profile_id: Some(queued.proposed_profile_id.clone()),
+    };
+    assert!(
+        f.store
+            .enqueue_speaker_decision(&same_replacement)
+            .await
+            .is_err()
+    );
+
+    let claimed = f
+        .store
+        .claim_next_speaker_decision("worker-a", "2026-01-01T00:01:00Z", "2026-01-01T00:10:00Z")
+        .await
+        .unwrap()
+        .expect("rematch decision claimed");
+    assert_eq!(claimed.id, "rematch-queue-1");
+    let token = claimed.claim.as_ref().unwrap().token.clone();
+    let mut unit = f.store.begin_enrollment().await.unwrap();
+    assert!(matches!(
+        f.store
+            .preflight_speaker_decision(&mut unit, "rematch-queue-1", &token)
+            .await
+            .unwrap(),
+        SpeakerDecisionPreflight::Ready(_)
+    ));
+    drop(unit);
+
+    // A newer saved pass supersedes the reviewed candidate, even if it suggests
+    // the same person again. No completion may claim Applied from the old pass.
+    saved_pass(&f, &voices).await;
+    let mut unit = f.store.begin_enrollment().await.unwrap();
+    assert_eq!(
+        f.store
+            .preflight_speaker_decision(&mut unit, "rematch-queue-1", &token)
+            .await
+            .unwrap(),
+        SpeakerDecisionPreflight::StaleTarget
+    );
+    assert_eq!(
+        f.store
+            .complete_speaker_decision(
+                &mut unit,
+                &CompleteSpeakerDecisionInput {
+                    id: "rematch-queue-1".into(),
+                    claim_token: token,
+                    settled_at: "2026-01-01T00:02:00Z".into(),
+                    correction_ids: vec!["fabricated".into()],
+                },
+            )
+            .await
+            .unwrap(),
+        CompleteSpeakerDecisionOutcome::StaleTarget
+    );
+    drop(unit);
+}
+
+#[tokio::test]
 async fn rematch_review_hides_suggestions_whose_support_changed() {
     let (f, voices) = rematch_review_fixture().await;
     edit_turn(&f, "first", "assign", None).await;
