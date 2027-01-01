@@ -230,6 +230,14 @@ pub fn compare_for_review(
             usable.push(example.clone());
         }
     }
+    // With a single independent WeSpeaker clip there is no second voice
+    // or distinct sample to check a borderline match against. Repeated
+    // copies of the same clip must not relax this review-only safeguard.
+    let single = if candidate.model == WESPEAKER_SPACE && usable.len() == 1 {
+        single.max(0.75)
+    } else {
+        single
+    };
     let mut decision = suggest_pinned(
         candidate.vector,
         candidate.model,
@@ -471,7 +479,15 @@ mod tests {
         let sam = clip("sam", 1, "now", 5000);
         let one = [alex.clone()];
         let two = [alex, sam];
-        assert_eq!(named(&compare(voice(0.71, 0.), &one)), Some("alex"));
+        // Local Core ML comparison of synthetic voices gave 0.716 for a
+        // caller and 0.919 for returning speech. These are not probabilities.
+        for refs in [&one[..], &[one[0].clone(), one[0].clone()][..]] {
+            assert_eq!(
+                compare(voice(0.716, 0.), refs).unresolved,
+                Some(ReviewUnresolved::BelowScore)
+            );
+            assert_eq!(named(&compare(voice(0.919, 0.), refs)), Some("alex"));
+        }
         assert_eq!(
             compare(voice(0.68, 0.), &one).unresolved,
             Some(ReviewUnresolved::BelowScore)
