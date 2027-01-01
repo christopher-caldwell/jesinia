@@ -9,11 +9,12 @@ use jesinia_application::{
     ModelSelection,
     processing::{EmbeddingOutput, EmbeddingRequest, RunWrites, VoiceEmbeddings},
     speakers::{
-        CancelSpeakerDecisionOutcome, EnqueueSpeakerDecision, EnqueueSpeakerDecisionOutcome,
-        RematchCandidate, RematchDependencies, RematchHistoryService, RematchInput,
-        RematchReviewService, RematchService, SpeakerDecisionEvidence, SpeakerDecisionKind,
-        SpeakerDecisionQueueQueries, SpeakerDecisionQueueStatus, SpeakerDecisionQueueWrites,
-        SpeakerWrites, SuggestionQueueAction,
+        CancelSpeakerDecisionOutcome, CorrectSegmentInput, EnqueueSpeakerDecision,
+        EnqueueSpeakerDecisionOutcome, RematchCandidate, RematchDependencies,
+        RematchHistoryService, RematchInput, RematchReviewService, RematchService,
+        SpeakerDecisionEvidence, SpeakerDecisionKind, SpeakerDecisionQueueQueries,
+        SpeakerDecisionQueueStatus, SpeakerDecisionQueueWrites, SpeakerWrites,
+        SuggestionQueueAction,
     },
 };
 use jesinia_domain::recognition::embedding_identity;
@@ -988,6 +989,185 @@ fn switching_recordings_evicts_old_status_until_the_old_recording_is_opened_agai
                     })
         })
     });
+    desk.runtime.block_on(controller(&desk).shutdown()).unwrap();
+}
+
+fn fail_first_individual(desk: &mut Desk) {
+    click(desk, "edit-segment-first-0");
+    desk.voices.fail_next.store(true, Ordering::SeqCst);
+    click(desk, "assign-first-0-person");
+    wait_ui(desk, "failed first choice", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.speaker_queue_view.settled()
+                && view.speaker_queue_view.status.as_ref().is_some_and(|status| {
+                    status.entries.iter().any(|entry| {
+                        matches!(
+                            &entry.decision,
+                            SpeakerDecisionKind::Individual { segment_id, .. }
+                                if segment_id == "first-0"
+                        ) && matches!(
+                            entry.outcome,
+                            Some(jesinia_application::speakers::SpeakerDecisionOutcome::Failed { .. })
+                        )
+                    })
+                })
+        })
+    });
+    draw(desk);
+    assert!(desk.visual.debug_bounds("retry-queue-first-0").is_some());
+}
+
+fn write_later_unknown(desk: &Desk) {
+    let speakers = desk.cx.update(|cx| desk.view.read(cx).speakers.clone());
+    desk.runtime
+        .block_on(speakers.correct(CorrectSegmentInput {
+            segment_id: "first-0".into(),
+            profile_id: None,
+            text: None,
+            action: "unknown".into(),
+        }))
+        .unwrap();
+}
+
+#[test]
+fn failed_retry_is_suppressed_after_a_later_manual_decision() {
+    let mut desk = launch_desk(false, false);
+    open_first_ui(&mut desk);
+    fail_first_individual(&mut desk);
+    write_later_unknown(&desk);
+    let library = desk.cx.update(|cx| desk.view.read(cx).library.clone());
+    let detail = desk.runtime.block_on(library.show(FIRST)).unwrap();
+    desk.cx.update(|cx| {
+        desk.view.update(cx, |view, cx| {
+            view.receive_detail(crate::reader::Document::new(detail));
+            view.speaker_evidence_changed(cx);
+            cx.notify();
+        })
+    });
+    wait_ui(&mut desk, "later decision shown", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.detail.as_ref().is_some_and(|detail| {
+                detail.corrections.iter().any(|correction| {
+                    correction.segment_id == "first-0" && correction.action == "unknown"
+                })
+            })
+        })
+    });
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("naming-note-0").is_none());
+    assert!(desk.visual.debug_bounds("retry-queue-first-0").is_none());
+    let note = desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        view.detail
+            .as_ref()
+            .and_then(|detail| view.queue_note_text(detail, "first-0"))
+    });
+    assert!(note.is_none());
+    let rows = desk
+        .runtime
+        .block_on(desk.store.speaker_decision_queue(FIRST))
+        .unwrap();
+    assert_eq!(rows.len(), 1, "suppression must not enqueue a retry");
+    desk.runtime.block_on(controller(&desk).shutdown()).unwrap();
+}
+
+#[test]
+fn mid_click_later_decision_prevents_stale_retry_from_overwriting_it() {
+    let mut desk = launch_desk(false, false);
+    open_first_ui(&mut desk);
+    fail_first_individual(&mut desk);
+
+    // The later decision lands after the retry button was drawn, before click.
+    write_later_unknown(&desk);
+    assert!(desk.visual.debug_bounds("retry-queue-first-0").is_some());
+    click(&mut desk, "retry-queue-first-0");
+    wait_ui(&mut desk, "stale retry refused", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.detail.as_ref().is_some_and(|detail| {
+                detail.corrections.iter().any(|correction| {
+                    correction.segment_id == "first-0" && correction.action == "unknown"
+                })
+            }) && view
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("was not retried"))
+        })
+    });
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("retry-queue-first-0").is_none());
+    assert!(desk.visual.debug_bounds("naming-note-0").is_none());
+    let rows = desk
+        .runtime
+        .block_on(desk.store.speaker_decision_queue(FIRST))
+        .unwrap();
+    assert_eq!(rows.len(), 1, "stale retry must not reach the queue");
+    let detail = desk
+        .runtime
+        .block_on(desk.store.detail(FIRST))
+        .unwrap()
+        .unwrap();
+    let correction = detail
+        .corrections
+        .iter()
+        .find(|correction| correction.segment_id == "first-0")
+        .unwrap();
+    assert_eq!(correction.action, "unknown");
+    assert_eq!(correction.profile_id, None);
+    desk.runtime.block_on(controller(&desk).shutdown()).unwrap();
+}
+
+#[test]
+fn retry_keeps_original_evidence_and_conflicts_if_turn_changes_during_execution() {
+    let mut desk = launch_desk(false, false);
+    open_first_ui(&mut desk);
+    fail_first_individual(&mut desk);
+    desk.voices.hold_next();
+    click(&mut desk, "retry-queue-first-0");
+    desk.runtime
+        .block_on(async { tokio::time::timeout(WAIT, desk.voices.entered.notified()).await })
+        .expect("retry extraction was not held");
+    let rows = desk
+        .runtime
+        .block_on(desk.store.speaker_decision_queue(FIRST))
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(matches!(
+        rows[0].outcome,
+        Some(jesinia_application::speakers::SpeakerDecisionOutcome::Failed { .. })
+    ));
+    assert_eq!(rows[1].status, SpeakerDecisionQueueStatus::Claimed);
+    assert_eq!(rows[1].evidence, rows[0].evidence);
+    assert_eq!(rows[1].decision, rows[0].decision);
+
+    write_later_unknown(&desk);
+    desk.voices.release();
+    wait_for(&desk, "retry conflicts without overwriting", || {
+        let rows = desk
+            .runtime
+            .block_on(desk.store.speaker_decision_queue(FIRST))
+            .unwrap();
+        rows.len() == 2
+            && rows[1].status == SpeakerDecisionQueueStatus::Settled
+            && matches!(
+                rows[1].outcome,
+                Some(jesinia_application::speakers::SpeakerDecisionOutcome::Conflict { .. })
+            )
+    });
+    let detail = desk
+        .runtime
+        .block_on(desk.store.detail(FIRST))
+        .unwrap()
+        .unwrap();
+    let correction = detail
+        .corrections
+        .iter()
+        .find(|correction| correction.segment_id == "first-0")
+        .unwrap();
+    assert_eq!(correction.action, "unknown");
+    assert_eq!(correction.profile_id, None);
     desk.runtime.block_on(controller(&desk).shutdown()).unwrap();
 }
 

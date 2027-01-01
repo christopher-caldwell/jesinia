@@ -8,11 +8,13 @@
 //! queue events never reread every prior meeting.
 use super::*;
 use chrono::{SecondsFormat, Utc};
+use jesinia_application::LibraryQueries;
 use jesinia_application::speakers::{
     CancelSpeakerDecisionOutcome, EnqueueSpeakerDecision, EnqueueSpeakerDecisionOutcome,
     RematchCandidate, SpeakerDecisionEvidence, SpeakerDecisionExecutor, SpeakerDecisionKind,
-    SpeakerDecisionQueueEntry, SpeakerDecisionQueueRunner, SpeakerDecisionQueueRunnerConfig,
-    SpeakerDecisionQueueRunnerError, SpeakerDecisionQueueRunnerEvent, SuggestionQueueAction,
+    SpeakerDecisionOutcome, SpeakerDecisionQueueEntry, SpeakerDecisionQueueRunner,
+    SpeakerDecisionQueueRunnerConfig, SpeakerDecisionQueueRunnerError,
+    SpeakerDecisionQueueRunnerEvent, SpeakerDecisionQueueStatus, SuggestionQueueAction,
 };
 use jesinia_domain::ValidationError;
 use std::sync::{
@@ -76,6 +78,14 @@ impl RecordingQueueStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum QueueRefresh {
     Current(RecordingQueueStatus),
+    Stale,
+}
+
+/// A retry is only queued while its exact failed row is still current and its
+/// original reviewed evidence still matches the recording.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RetrySpeakerDecisionOutcome {
+    Enqueued,
     Stale,
 }
 
@@ -480,6 +490,69 @@ impl SpeakerQueueController {
         Ok(outcome)
     }
 
+    /// Retry one exact failed individual row with its original reviewed
+    /// evidence. Before enqueue, recheck that this failed row is still the
+    /// latest individual decision for its turn and that its exact target still
+    /// matches the current recording. The original evidence stays on the retry
+    /// row, so writer-time preflight still rejects any later replacement.
+    pub(super) async fn retry_failed_individual(
+        &self,
+        failed_id: &str,
+        expected_recording_id: &str,
+    ) -> Result<RetrySpeakerDecisionOutcome, DecisionQueueError> {
+        self.ensure_open()?;
+        let Some(entry) = self.queue.store.speaker_decision_entry(failed_id).await? else {
+            return Ok(RetrySpeakerDecisionOutcome::Stale);
+        };
+        if entry.recording_id != expected_recording_id
+            || entry.status != SpeakerDecisionQueueStatus::Settled
+            || !matches!(entry.outcome, Some(SpeakerDecisionOutcome::Failed { .. }))
+        {
+            return Ok(RetrySpeakerDecisionOutcome::Stale);
+        }
+        let SpeakerDecisionKind::Individual { segment_id, .. } = &entry.decision else {
+            return Ok(RetrySpeakerDecisionOutcome::Stale);
+        };
+        let queue = self
+            .queue
+            .store
+            .speaker_decision_queue(&entry.recording_id)
+            .await?;
+        let latest = queue.iter().rev().find(|candidate| {
+            candidate
+                .evidence
+                .targets
+                .iter()
+                .any(|target| target.segment_id == *segment_id)
+        });
+        if latest.is_none_or(|latest| latest.id != entry.id) {
+            return Ok(RetrySpeakerDecisionOutcome::Stale);
+        }
+        let Some(detail) = self.queue.store.detail(&entry.recording_id).await? else {
+            return Ok(RetrySpeakerDecisionOutcome::Stale);
+        };
+        if detail.recording.id != entry.recording_id
+            || entry.evidence.targets.is_empty()
+            || !entry
+                .evidence
+                .targets
+                .iter()
+                .all(|target| target.matches_detail(&detail))
+        {
+            return Ok(RetrySpeakerDecisionOutcome::Stale);
+        }
+        let item = EnqueueSpeakerDecision {
+            id: new_decision_id(),
+            recording_id: entry.recording_id.clone(),
+            decision: entry.decision.clone(),
+            evidence: entry.evidence.clone(),
+            enqueued_at: timestamp(),
+        };
+        item.validate()?;
+        self.enqueue_prepared(item).await?;
+        Ok(RetrySpeakerDecisionOutcome::Enqueued)
+    }
+
     /// Queue one exact selected-group assignment from the reviewed detail.
     #[allow(dead_code)] // Connected to selected-group UI in the next slice.
     pub(super) async fn enqueue_group(
@@ -723,7 +796,6 @@ fn timestamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jesinia_application::speakers::SpeakerDecisionQueueStatus;
 
     #[::core::prelude::v1::test]
     fn status_counts_and_terminal_state_follow_durable_rows() {

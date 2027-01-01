@@ -6,12 +6,15 @@
 //! Pending notes can be cancelled, durable outcomes refresh the current reader
 //! safely, and confirmed notes remain tied to their surviving correction.
 use super::*;
-use crate::speaker_queue::{QueueRefresh, QueueRefreshTicket, RecordingQueueStatus};
+use crate::speaker_queue::{
+    QueueRefresh, QueueRefreshTicket, RecordingQueueStatus, RetrySpeakerDecisionOutcome,
+};
 use jesinia_application::speakers::{
     CancelSpeakerDecisionOutcome, EnqueueSpeakerDecision, SpeakerDecisionKind,
     SpeakerDecisionOutcome, SpeakerDecisionQueueEntry, SpeakerDecisionQueueStatus,
 };
 use jesinia_domain::corrections::speaker_decision;
+use std::collections::{HashMap, HashSet};
 use tokio::sync::broadcast;
 
 #[derive(Default)]
@@ -23,13 +26,23 @@ pub(super) struct View {
     refresh_ticket: Option<QueueRefreshTicket>,
     detail_refreshing: bool,
     detail_generation: u64,
+    pending_detail_corrections: Vec<String>,
+    pending_detail_conflict: bool,
+}
+
+#[derive(Clone)]
+struct RetryBinding {
+    decision_id: String,
+    recording_id: String,
+    segment_id: String,
+    profile_id: Option<String>,
 }
 
 struct NoteSpec {
     text: String,
     color: u32,
     pending: Option<String>,
-    retry: Option<Option<String>>,
+    retry: Option<RetryBinding>,
 }
 
 impl View {
@@ -241,14 +254,35 @@ impl Workbench {
             return;
         }
         let recording = status.recording_id.clone();
-        let previous = self.speaker_queue_view.status.replace(status.clone());
+        let previous = self.speaker_queue_view.status.take();
+        let previous_entries: HashMap<&str, &SpeakerDecisionQueueEntry> = previous
+            .as_ref()
+            .map(|previous| {
+                previous
+                    .entries
+                    .iter()
+                    .map(|entry| (entry.id.as_str(), entry))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let current_detail = self
+            .detail
+            .as_ref()
+            .filter(|detail| detail.recording.id == recording);
+        let current_corrections: HashSet<&str> = current_detail
+            .map(|detail| {
+                detail
+                    .corrections
+                    .iter()
+                    .map(|correction| correction.id.as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut newly_applied = false;
         let mut needs_detail = false;
         let mut missing_corrections = Vec::new();
         for entry in &status.entries {
-            let old = previous
-                .as_ref()
-                .and_then(|previous| previous.entries.iter().find(|old| old.id == entry.id));
+            let old = previous_entries.get(entry.id.as_str()).copied();
             let newly_terminal = entry.status == SpeakerDecisionQueueStatus::Settled
                 && old.is_none_or(|old| {
                     old.status != SpeakerDecisionQueueStatus::Settled
@@ -261,17 +295,9 @@ impl Workbench {
                     if newly_terminal {
                         newly_applied = true;
                     }
-                    if let Some(detail) = self
-                        .detail
-                        .as_ref()
-                        .filter(|detail| detail.recording.id == recording)
-                    {
+                    if current_detail.is_some() {
                         for id in correction_ids {
-                            if !detail
-                                .corrections
-                                .iter()
-                                .any(|correction| &correction.id == id)
-                            {
+                            if !current_corrections.contains(id.as_str()) {
                                 missing_corrections.push(id.clone());
                             }
                         }
@@ -283,16 +309,42 @@ impl Workbench {
                 _ => {}
             }
         }
+        self.speaker_queue_view.status = Some(status);
         if newly_applied {
             self.speaker_evidence_changed(cx);
         }
         if !missing_corrections.is_empty() || needs_detail {
-            self.refresh_speaker_detail(recording, missing_corrections, cx);
+            self.request_speaker_detail_refresh(recording, missing_corrections, needs_detail, cx);
         }
         cx.notify();
     }
 
-    fn refresh_speaker_detail(
+    /// Coalesce detail reads while one is in flight. Repeated status updates
+    /// only extend the pending correction set instead of spawning another read.
+    fn request_speaker_detail_refresh(
+        &mut self,
+        recording: String,
+        expected_corrections: Vec<String>,
+        needs_conflict_refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.speaker_queue_view.detail_refreshing {
+            self.speaker_queue_view.pending_detail_conflict |= needs_conflict_refresh;
+            for id in expected_corrections {
+                if !self
+                    .speaker_queue_view
+                    .pending_detail_corrections
+                    .contains(&id)
+                {
+                    self.speaker_queue_view.pending_detail_corrections.push(id);
+                }
+            }
+            return;
+        }
+        self.start_speaker_detail_refresh(recording, expected_corrections, cx);
+    }
+
+    fn start_speaker_detail_refresh(
         &mut self,
         recording: String,
         expected_corrections: Vec<String>,
@@ -322,22 +374,24 @@ impl Workbench {
                         if this.meeting_work.reader_revision != expected_revision {
                             let missing = expected_corrections.iter().any(|id| {
                                 !this.detail.as_ref().is_some_and(|detail| {
-                                    detail.corrections.iter().any(|correction| {
-                                        &correction.id == id
-                                    })
+                                    detail
+                                        .corrections
+                                        .iter()
+                                        .any(|correction| &correction.id == id)
                                 })
                             });
                             if missing {
-                                this.refresh_speaker_detail(
+                                this.start_speaker_detail_refresh(
                                     recording,
                                     expected_corrections,
                                     cx,
                                 );
+                                return;
                             }
-                            return;
+                        } else {
+                            this.receive_detail(detail);
+                            this.refresh_transcript_review(&recording, cx);
                         }
-                        this.receive_detail(detail);
-                        this.refresh_transcript_review(&recording, cx);
                     }
                     Ok(Err(error)) => this.report_failure(
                         format!("The speaker choice was saved, but this transcript couldn’t reload. {error}"),
@@ -347,6 +401,27 @@ impl Workbench {
                         format!("Reloading this transcript stopped. {error}"),
                         "Reopen the recording to see the saved speaker.",
                     ),
+                }
+                let pending: Vec<String> = std::mem::take(
+                    &mut this
+                        .speaker_queue_view
+                        .pending_detail_corrections,
+                )
+                .into_iter()
+                .filter(|id| {
+                    !this.detail.as_ref().is_some_and(|detail| {
+                        detail
+                            .corrections
+                            .iter()
+                            .any(|correction| &correction.id == id)
+                    })
+                })
+                .collect();
+                let pending_conflict = std::mem::take(
+                    &mut this.speaker_queue_view.pending_detail_conflict,
+                );
+                if !pending.is_empty() || pending_conflict {
+                    this.start_speaker_detail_refresh(recording, pending, cx);
                 }
                 cx.notify();
             });
@@ -440,10 +515,11 @@ impl Workbench {
             return None;
         }
         let is_target = |entry: &&SpeakerDecisionQueueEntry| {
-            matches!(
-                &entry.decision,
-                SpeakerDecisionKind::Individual { segment_id, .. } if segment_id == segment
-            )
+            entry
+                .evidence
+                .targets
+                .iter()
+                .any(|target| target.segment_id == segment)
         };
         let active = status.entries.iter().rev().find(|entry| {
             is_target(entry)
@@ -516,12 +592,29 @@ impl Workbench {
                         retry: None,
                     })
                 }
-                Some(SpeakerDecisionOutcome::Failed { reason }) => Some(NoteSpec {
-                    text: format!("Not saved: {reason}"),
-                    color: WARNING,
-                    pending: None,
-                    retry: Some(profile_id.clone()),
-                }),
+                Some(SpeakerDecisionOutcome::Failed { reason }) => {
+                    // A later decision or turn change supersedes this failed
+                    // row; do not keep offering a retry that could overwrite it.
+                    if !entry
+                        .evidence
+                        .targets
+                        .iter()
+                        .all(|target| target.matches_detail(detail))
+                    {
+                        return None;
+                    }
+                    Some(NoteSpec {
+                        text: format!("Not saved: {reason}"),
+                        color: WARNING,
+                        pending: None,
+                        retry: Some(RetryBinding {
+                            decision_id: entry.id.clone(),
+                            recording_id: entry.recording_id.clone(),
+                            segment_id: segment.to_owned(),
+                            profile_id: profile_id.clone(),
+                        }),
+                    })
+                }
                 Some(SpeakerDecisionOutcome::Skipped { reason })
                 | Some(SpeakerDecisionOutcome::Conflict { reason }) => Some(NoteSpec {
                     text: format!("Not saved: {reason}"),
@@ -595,20 +688,20 @@ impl Workbench {
                     ),
             );
         }
-        if let Some(profile_id) = note.retry {
+        if let Some(binding) = note.retry {
             let selector = format!("retry-queue-{segment}");
             let blocker = self.busy_blocker().or_else(|| {
-                profile_id
+                binding
+                    .profile_id
                     .as_deref()
                     .and_then(|profile_id| self.naming_eligibility_blocker(profile_id, segment))
             });
             let control = self
                 .showing_review()
                 .then(|| self.review_control(segment, selector.clone(), cx));
-            let retry_segment = segment.to_owned();
             let action = button(selector.clone(), "Try again").on_click(cx.listener(
                 move |this, _, _, cx| {
-                    this.retry_individual_choice(retry_segment.clone(), profile_id.clone(), cx);
+                    this.retry_failed_choice(binding.clone(), cx);
                 },
             ));
             let action = match &control {
@@ -620,40 +713,80 @@ impl Workbench {
         Some(row)
     }
 
-    fn retry_individual_choice(
-        &mut self,
-        segment: String,
-        profile_id: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
+    fn failed_retry_is_current(&self, binding: &RetryBinding, detail: &RecordingDetail) -> bool {
+        let Some(status) = self.speaker_queue_view.status.as_ref() else {
+            return false;
+        };
+        if self.speaker_queue_view.recording.as_deref() != Some(binding.recording_id.as_str())
+            || status.recording_id != binding.recording_id
+            || detail.recording.id != binding.recording_id
+        {
+            return false;
+        }
+        let Some(entry) = self.individual_entry(detail, &binding.segment_id) else {
+            return false;
+        };
+        entry.id == binding.decision_id
+            && entry.recording_id == binding.recording_id
+            && entry.status == SpeakerDecisionQueueStatus::Settled
+            && matches!(entry.outcome, Some(SpeakerDecisionOutcome::Failed { .. }))
+            && entry
+                .evidence
+                .targets
+                .iter()
+                .all(|target| target.matches_detail(detail))
+    }
+
+    fn retry_failed_choice(&mut self, binding: RetryBinding, cx: &mut Context<Self>) {
+        let current = self
+            .detail
+            .as_ref()
+            .filter(|detail| detail.recording.id == binding.recording_id)
+            .is_some_and(|detail| self.failed_retry_is_current(&binding, detail));
         if self.busy_blocker().is_some()
-            || self.requested_recording.as_deref().is_none_or(|recording| {
-                self.detail
-                    .as_ref()
-                    .is_none_or(|detail| detail.recording.id != recording)
+            || self.requested_recording.as_deref() != Some(binding.recording_id.as_str())
+            || !current
+            || binding.profile_id.as_deref().is_some_and(|profile| {
+                self.naming_eligibility_blocker(profile, &binding.segment_id)
+                    .is_some()
             })
-            || profile_id
-                .as_deref()
-                .is_some_and(|profile| self.naming_eligibility_blocker(profile, &segment).is_some())
         {
             cx.notify();
             return;
         }
-        let item = match self.detail.as_ref().map(|detail| {
-            self.speaker_queue
-                .prepare_individual(detail, &segment, profile_id.as_deref())
-        }) {
-            Some(Ok(item)) => item,
-            Some(Err(error)) => {
-                self.report_failure(
-                    format!("Couldn’t prepare this speaker choice. {error}"),
-                    "Check the turn and try again.",
-                );
+        let controller = self.speaker_queue.clone();
+        let failed_id = binding.decision_id.clone();
+        let recording_id = binding.recording_id.clone();
+        let handle = self.runtime.spawn(async move {
+            controller
+                .retry_failed_individual(&failed_id, &recording_id)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = handle.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(RetrySpeakerDecisionOutcome::Enqueued)) => {}
+                    Ok(Ok(RetrySpeakerDecisionOutcome::Stale)) => {
+                        let recording = binding.recording_id.clone();
+                        this.report_failure(
+                            "That speaker choice was not retried because the turn changed.".into(),
+                            "Review the turn and choose a speaker again.",
+                        );
+                        this.request_speaker_detail_refresh(recording, Vec::new(), false, cx);
+                    }
+                    Ok(Err(error)) => this.report_failure(
+                        format!("Couldn’t retry this speaker choice. {error}"),
+                        "Check the turn and try again.",
+                    ),
+                    Err(error) => this.report_failure(
+                        format!("Retrying this speaker choice stopped. {error}"),
+                        "Check the turn and try again.",
+                    ),
+                }
                 cx.notify();
-                return;
-            }
-            None => return,
-        };
-        self.queue_speaker_decision(item, cx);
+            });
+        })
+        .detach();
     }
 }
