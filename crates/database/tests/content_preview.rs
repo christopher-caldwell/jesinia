@@ -525,11 +525,16 @@ async fn playback_processing_enrollment_and_saved_text_dependencies_are_scoped()
                 batch: None,
             },
             0,
+            None,
         )
         .await
         .unwrap();
     sqlx::query("INSERT INTO meeting_notes_revisions(id, recording_id, data) VALUES ('saved-notes', ?1, '{}')")
         .bind(&seed.id).execute(&library.pool).await.unwrap();
+    sqlx::query("INSERT INTO transcript_cleanup_versions(id, recording_id, data) VALUES ('saved-cleanup', ?1, ?2)")
+        .bind(&seed.id)
+        .bind(json!({"id":"saved-cleanup","recording_id":seed.id,"rows":[]}).to_string())
+        .execute(&library.pool).await.unwrap();
     let preview = service.page(input()).await.unwrap();
     assert_eq!(preview.totals.audio_candidate_files, 1);
     assert_eq!(preview.totals.transcript_candidate_recordings, 0);
@@ -544,6 +549,12 @@ async fn playback_processing_enrollment_and_saved_text_dependencies_are_scoped()
             .transcript
             .blockers
             .contains(&ContentPreviewBlocker::SavedNotes)
+    );
+    assert!(
+        preview.recordings[0]
+            .transcript
+            .blockers
+            .contains(&ContentPreviewBlocker::SavedCleanup)
     );
 }
 
@@ -764,6 +775,20 @@ async fn scoped_transcript_and_enrollment_queries_use_indexes() {
             "{plan}"
         );
     }
+    let cleanup = format!(
+        "EXPLAIN QUERY PLAN {}",
+        include_str!("../src/storage/cleanup_count.sql")
+    );
+    let rows = sqlx::query(&cleanup)
+        .bind("fixture")
+        .bind(2_i64)
+        .fetch_all(&library.pool)
+        .await
+        .unwrap();
+    assert!(rows.iter().any(|row| {
+        let line = row.get::<String, _>("detail");
+        line.contains("SEARCH") && line.contains("transcript_cleanup_versions_recording")
+    }));
     let uncertain = format!(
         "EXPLAIN QUERY PLAN {}",
         include_str!("../src/storage/content_preview_enrollment.sql")
@@ -1007,3 +1032,6 @@ mod bulk_carry_approval;
 mod bulk_content_removal_review;
 #[path = "fixtures/bulk_execution.rs"]
 mod bulk_execution;
+
+#[path = "fixtures/recording_deletion.rs"]
+mod recording_deletion;

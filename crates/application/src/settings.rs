@@ -1,10 +1,11 @@
 use super::*;
 use jesinia_domain::{
     gestures::Shortcut,
+    meeting_assistance::MeetingRoute,
     recognition::{AnalysisModel, MatchPolicy, RecognitionConfig},
 };
 operation_error!(ListPromptsError,sources{Persistence:PersistenceError=>"persistence"},values{});
-operation_error!(SavePromptError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence"},values{});
+operation_error!(SavePromptError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence"},values{Conflict=>"conflict"});
 operation_error!(RevokePromptError,sources{Persistence:PersistenceError=>"persistence"},values{NotFound=>"not_found"});
 operation_error!(ListShortcutsError,sources{Persistence:PersistenceError=>"persistence"},values{});
 operation_error!(SaveShortcutsError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence"},values{Conflict=>"conflict"});
@@ -13,6 +14,9 @@ operation_error!(ReadAudioPreferencesError,sources{Persistence:PersistenceError=
 operation_error!(SaveAudioPreferencesError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence"},values{Stale=>"conflict"});
 const STALE_PREFERENCES: &str =
     "Recording settings changed since they were loaded. Reload them and try again";
+/// Product wording for per-app dictation rewriting.
+pub const DICTATION_REWRITE_DESCRIPTION: &str =
+    "Rewrite your dictation in targeted apps using custom instructions";
 #[derive(Debug, Clone)]
 pub struct TransformTextInput {
     pub bundle_id: String,
@@ -23,6 +27,10 @@ pub struct TransformTextInput {
 pub trait SettingsQueries: Send + Sync {
     async fn prompts(&self) -> Result<Vec<PromptProfile>, PersistenceError>;
     async fn shortcuts(&self) -> Result<Vec<Shortcut>, PersistenceError>;
+    async fn read_audio_preferences(&self) -> Result<AudioPreferences, PersistenceError>;
+    /// The already-authorized meeting provider/model, reused only by an
+    /// explicitly authorized per-app dictation rewrite.
+    async fn configured_rewrite_route(&self) -> Result<Option<MeetingRoute>, PersistenceError>;
 }
 #[async_trait]
 pub trait SettingsWrites: Send + Sync {
@@ -36,6 +44,32 @@ pub trait TextTransformation: Send + Sync {
         profile: &PromptProfile,
         raw: &str,
     ) -> Result<String, CapabilityError>;
+
+    /// Rewrite through the configured provider/model instead of a per-app CLI.
+    async fn transform_configured(
+        &self,
+        _route: &MeetingRoute,
+        _instructions: &str,
+        _raw: &str,
+    ) -> Result<String, CapabilityError> {
+        Err(CapabilityError::message(
+            "Rewriting through the configured provider is unavailable.",
+        ))
+    }
+}
+
+/// Per-app dictation rewrite input from the app picker and instruction field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DictationAppInput {
+    pub id: Option<String>,
+    pub bundle_id: String,
+    pub application_name: String,
+    pub instructions: String,
+    /// Explicit consent to send this app's dictation to the configured provider.
+    pub authorized: bool,
+    /// The provider and model shown at authorization time. Stored with the
+    /// consent so a later meeting destination change cannot redirect dictation.
+    pub route: Option<MeetingRoute>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TransformResult {
@@ -70,6 +104,91 @@ impl SettingsService {
         self.writes.save_prompt(profile).await?;
         Ok(())
     }
+    pub async fn configured_rewrite_route(&self) -> Result<Option<MeetingRoute>, PersistenceError> {
+        self.queries.configured_rewrite_route().await
+    }
+    /// Save one per-app dictation rewrite. The app comes from the platform app
+    /// picker; instructions are custom, and the configured provider/model is
+    /// reused without exposing per-app CLI fields.
+    pub async fn save_dictation_app(
+        &self,
+        input: DictationAppInput,
+    ) -> Result<PromptProfile, SavePromptError> {
+        let DictationAppInput {
+            id,
+            bundle_id,
+            application_name,
+            instructions,
+            authorized,
+            route,
+        } = input;
+        let bundle_id = bundle_id.trim();
+        let application_name = application_name.trim();
+        if bundle_id.is_empty()
+            || application_name.is_empty()
+            || bundle_id
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+            || application_name.chars().count() > 200
+            || application_name.chars().any(char::is_control)
+        {
+            return Err(ValidationError(
+                "Choose an application before saving its dictation rewrite.".into(),
+            )
+            .into());
+        }
+        let id = id.unwrap_or_else(crate::new_id);
+        let profiles = self.queries.prompts().await?;
+        if profiles
+            .iter()
+            .any(|profile| profile.id != id && profile.bundle_id == bundle_id)
+        {
+            return Err(SavePromptError::Conflict(
+                "This app already has a dictation rewrite setting. Edit that app instead.".into(),
+            ));
+        }
+        if let Some(route) = &route {
+            route.validate()?;
+        }
+        let authorized_route = if authorized {
+            let Some(current) = self.queries.configured_rewrite_route().await? else {
+                return Err(ValidationError(
+                    "Choose and authorize a provider and model for meeting writing assistance before allowing dictation rewriting.".into(),
+                )
+                .into());
+            };
+            let Some(shown) = route else {
+                return Err(ValidationError(
+                    "Review the meeting provider and model before authorizing dictation rewriting for this app.".into(),
+                )
+                .into());
+            };
+            if current != shown {
+                return Err(SavePromptError::Conflict(
+                    "The meeting writing destination changed. Review the provider and model and authorize this app again.".into(),
+                ));
+            }
+            Some(shown)
+        } else {
+            route
+        };
+        let profile = PromptProfile {
+            id,
+            bundle_id: bundle_id.to_owned(),
+            application_name: application_name.to_owned(),
+            enabled: authorized,
+            prompt: instructions.trim().to_owned(),
+            executable: String::new(),
+            arguments: vec![],
+            route: PromptProfile::CONFIGURED_PROVIDER_ROUTE.into(),
+            authorized,
+            timeout_seconds: 60,
+            authorized_route,
+        };
+        profile.validate()?;
+        self.writes.save_prompt(&profile).await?;
+        Ok(profile)
+    }
     pub async fn revoke(&self, id: &str) -> Result<PromptProfile, RevokePromptError> {
         let mut profile = self
             .queries
@@ -80,11 +199,15 @@ impl SettingsService {
             .ok_or_else(|| RevokePromptError::NotFound(id.into()))?;
         profile.authorized = false;
         profile.enabled = false;
+        profile.authorized_route = None;
         self.writes.save_prompt(&profile).await?;
         Ok(profile)
     }
     pub async fn shortcuts(&self) -> Result<Vec<Shortcut>, ListShortcutsError> {
         Ok(self.queries.shortcuts().await?)
+    }
+    pub async fn audio_preferences(&self) -> Result<AudioPreferences, PersistenceError> {
+        self.queries.read_audio_preferences().await
     }
     pub async fn save_shortcuts(&self, bindings: &[Shortcut]) -> Result<(), SaveShortcutsError> {
         Self::validate_shortcuts(bindings)?;
@@ -136,7 +259,28 @@ impl SettingsService {
             result.route = Some(profile.route.clone());
             result.profile_id = Some(profile.id.clone());
             if !dry_run {
-                match self.transformer.transform(profile, raw).await {
+                let transformed = if profile.uses_configured_provider() {
+                    match self.queries.configured_rewrite_route().await? {
+                        Some(route) => {
+                            route.validate()?;
+                            if profile.authorized_route.as_ref() != Some(&route) {
+                                Err(CapabilityError::message(
+                                    "The meeting writing destination changed since this app was authorized. Review the provider and model and authorize rewriting for this app again.",
+                                ))
+                            } else {
+                                self.transformer
+                                    .transform_configured(&route, &profile.prompt, raw)
+                                    .await
+                            }
+                        }
+                        None => Err(CapabilityError::message(
+                            "Choose and authorize a provider and model for meeting writing assistance before rewriting dictation, or turn off rewriting for this app.",
+                        )),
+                    }
+                } else {
+                    self.transformer.transform(profile, raw).await
+                };
+                match transformed {
                     Ok(s) if !s.trim().is_empty() => result.enhanced = Some(s),
                     Ok(_) => result.failure = Some("transformation returned empty text".into()),
                     Err(e) => result.failure = Some(e.to_string()),
@@ -289,7 +433,7 @@ impl MeetingRecognitionSettingsService {
                 .audio_preferences()
                 .await
                 .map_err(SaveAudioPreferencesError::Persistence)?;
-            preferences.meeting_recognition = None;
+            preferences.turn_recognition_off();
             if let Some(saved) = self.writes.save_audio_preferences(&preferences).await? {
                 return Ok(saved);
             }

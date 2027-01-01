@@ -1,0 +1,4 @@
+interface:
+  display_name: "Jesinia UI Review"
+  short_description: "Exercise native workflows and inspect responsive layouts"
+  default_prompt: "Use $jesinia-ui-review to exercise the changed workflow in a disposable Jesinia window and report any friction."

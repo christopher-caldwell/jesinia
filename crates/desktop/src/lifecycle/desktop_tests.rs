@@ -12,6 +12,8 @@ mod dictation_setup_checks;
 mod folder_action_checks;
 #[path = "header_checks.rs"]
 mod header_checks;
+#[path = "loop_checks.rs"]
+mod loop_checks;
 #[path = "model_assistance_checks.rs"]
 mod model_assistance_checks;
 #[path = "people_checks.rs"]
@@ -32,6 +34,12 @@ mod selection_checks;
 mod source_label_checks;
 #[path = "source_label_history_checks.rs"]
 mod source_label_history_checks;
+#[path = "speaker_queue_checks.rs"]
+mod speaker_queue_checks;
+#[path = "speaker_review_checks.rs"]
+mod speaker_review_checks;
+#[path = "status_feedback_checks.rs"]
+mod status_feedback_checks;
 #[path = "title_edit_checks.rs"]
 mod title_edit_checks;
 #[path = "transcript_review_checks.rs"]
@@ -59,6 +67,36 @@ use std::{
 };
 
 pub(crate) struct OfflineAssistance(pub std::path::PathBuf);
+
+#[async_trait::async_trait]
+impl jesinia_application::transcripts::TranscriptCleanupGeneration for OfflineAssistance {
+    async fn clean(
+        &self,
+        _: &jesinia_domain::meeting_assistance::MeetingRoute,
+        _: &str,
+        data: &serde_json::Value,
+        _: &serde_json::Value,
+    ) -> Result<serde_json::Value, crate::CapabilityError> {
+        let segments = data["segments"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| {
+                        serde_json::json!({
+                            "id": row["id"],
+                            "text": row["text"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .replace(" uh", "")
+                                .trim()
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Ok(serde_json::json!({ "segments": segments }))
+    }
+}
 
 #[async_trait::async_trait]
 impl jesinia_application::meeting_assistance::MeetingTextGeneration for OfflineAssistance {
@@ -121,6 +159,10 @@ case "$1" in
             echo '{"microphone_status":3,"accessibility":true,"input_monitoring":true}'
         fi
         ;;
+    play-interval)
+        echo "$2 $3 $4" >> "$root/interval-plays"
+        while [ -e "$root/hold-playback" ]; do /bin/sleep 0.02; done
+        ;;
     hotkeys-silent)
         test "$3" = fixture-mic
         echo start >> "$root/silent-listeners"
@@ -175,6 +217,12 @@ case "$1" in
         echo '{"event":"first_buffer","source":"microphone","microphone":{"is_receiving":true}}'
         read -r command
         test "$command" = stop
+        remaining=500
+        while [ -e "$root/hold-meeting-save" ]; do
+            test "$remaining" -gt 0 || exit 1
+            remaining=$((remaining - 1))
+            /bin/sleep 0.02
+        done
         cp "$root/fixture.wav" "$dir/microphone-raw.caf"
         printf '{"schema":"com.parakeet.local.capture","schemaVersion":1,"meeting":{"id":"%s"}}\n' "$(basename "$dir")" > "$dir/manifest.json"
         echo '{"requestedMicrophoneUID":"fixture-mic","effectiveMicrophoneUID":"fixture-mic","effectiveMicrophoneName":"Saved synthetic microphone","requestedSystemAudio":false,"sourceAlignment":{"microphone":{"startOffsetMs":0,"sampleRate":16000,"writtenFrameCount":16000,"timelineFrameCount":16000,"droppedBuffers":0,"gaps":[],"errors":[],"firstBufferReceived":true}}}' > "$dir/meeting-recording-metadata.json"
@@ -1421,7 +1469,8 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
     }
 
     use transcript_review_checks::{
-        bounds, capture, click, compact, context, current_matches_cli, open_actions, press,
+        bounds, capture, click, close_actions, compact, context, current_matches_cli, open_actions,
+        press,
     };
 
     const RECORDING: &str = "source-fixture";
@@ -1575,7 +1624,8 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                         created_at: jesinia_application::now(),
                         batch: None,
                     },
-                    0
+                    0,
+                    None
                 )
                 .await
                 .unwrap()
@@ -1832,6 +1882,7 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
         "blocked:next-preview"
     ));
     header_checks::actions_hold_still(&mut visual);
+    header_checks::play_button_is_outside_the_scrubber(&mut visual);
     header_checks::restore_waits_for_preview(&cx, &view, &mut visual);
     compact(&mut visual, &view, 560., false, 76.);
     // An enabled hint stays, and gives way to the reason while blocked.
@@ -1846,11 +1897,14 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
         })
     };
     loading(true);
-    for control in [
+    availability_checks::hover_explains(
+        &mut visual,
         "refresh-transcript-options",
-        "accept-preview",
-        "next-preview",
-    ] {
+        "reason:LoadingTranscript",
+    );
+    assert!(!availability_checks::shown(&mut visual, "text-tooltip"));
+    close_actions(&mut visual);
+    for control in ["accept-preview", "next-preview"] {
         availability_checks::hover_explains(&mut visual, control, "reason:LoadingTranscript");
         assert!(!availability_checks::shown(&mut visual, "text-tooltip"));
     }
@@ -1859,7 +1913,6 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
         &mut visual,
         "blocked:accept-preview"
     ));
-    open_actions(&mut visual, "next-preview");
     click(&mut visual, "next-preview");
     query(&|view| {
         view.transcript_review
@@ -2087,7 +2140,8 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                             created_at: jesinia_application::now(),
                             batch: None,
                         },
-                        sequence
+                        sequence,
+                        None
                     )
                     .await
                     .unwrap()
@@ -2106,7 +2160,8 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                             created_at: jesinia_application::now(),
                             batch: None,
                         },
-                        sequence
+                        sequence,
+                        None
                     )
                     .await
                     .unwrap()
@@ -2125,7 +2180,8 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                             created_at: jesinia_application::now(),
                             batch: None,
                         },
-                        0
+                        0,
+                        None
                     )
                     .await
                     .unwrap()
@@ -2393,7 +2449,8 @@ fn desktop_transcript_preview_decisions_preserve_current_drafts_and_notes() {
                         created_at: jesinia_application::now(),
                         batch: None,
                     },
-                    1
+                    1,
+                    None
                 )
                 .await
                 .unwrap()
@@ -2971,6 +3028,16 @@ fn desktop_imports_and_follows_conversation_until_manual_scroll_and_stop() {
         gpui::Modifiers::none(),
     );
     query(&|view| view.conversation.running && view.conversation.progress.position_ms > 5300);
+    // Pause retains the seek, and Play resumes from that position.
+    click(&mut visual, "play-conversation");
+    query(&|view| !view.conversation.running && !view.busy());
+    let retained = cx.update(|cx| view.read(cx).conversation.seek.read(cx).value().end());
+    assert!(
+        retained > 750.,
+        "the seek should keep the paused position: {retained}"
+    );
+    click(&mut visual, "play-conversation");
+    query(&|view| view.conversation.running && view.conversation.progress.position_ms > 5000);
 
     cx.update(|cx| view.update(cx, |view, cx| view.navigate(Area::Dictation, cx)));
     click(&mut visual, "stop-playback");
@@ -3011,6 +3078,7 @@ fn desktop_imports_and_follows_conversation_until_manual_scroll_and_stop() {
 
 #[test]
 fn desktop_delete_recording_and_transcript_for_meeting_and_dictation() {
+    use availability_checks::shown;
     use jesinia_application::{LibraryQueries, dictation::DictationQueries};
     use recording_audio_fixture::{WORDS, seed};
     use transcript_review_checks::{click, compact, context, open_actions};
@@ -3141,12 +3209,12 @@ fn desktop_delete_recording_and_transcript_for_meeting_and_dictation() {
     wait();
     click(&mut visual, "open-recording-deletion");
     wait();
-    click(&mut visual, "review-transcript-deletion");
-    wait();
+    assert!(shown(&mut visual, "confirm-transcript-deletion"));
     click(&mut visual, "cancel-transcript-deletion");
     wait();
     assert!(meeting.files[0].exists());
-    click(&mut visual, "review-transcript-deletion");
+    open_actions(&mut visual, "delete-recording");
+    click(&mut visual, "delete-recording");
     wait();
     click(&mut visual, "confirm-transcript-deletion");
     wait();
@@ -3201,8 +3269,7 @@ fn desktop_delete_recording_and_transcript_for_meeting_and_dictation() {
     wait();
     click(&mut visual, "open-recording-deletion");
     wait();
-    click(&mut visual, "review-transcript-deletion");
-    wait();
+    assert!(shown(&mut visual, "confirm-transcript-deletion"));
     click(&mut visual, "confirm-transcript-deletion");
     wait();
     assert!(

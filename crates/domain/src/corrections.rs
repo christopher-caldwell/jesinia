@@ -89,6 +89,36 @@ pub fn surviving<'a>(
         .filter(move |revision| scan.visit(revision) == CorrectionEventState::Kept)
 }
 
+/// The surviving edit that currently says who is speaking.
+pub fn speaker_decision<'a>(
+    segment_id: &'a str,
+    history: &'a [Correction],
+) -> Option<&'a Correction> {
+    surviving(segment_id, history).find(|revision| {
+        matches!(
+            revision.action.as_str(),
+            "assign" | "unknown" | "reject" | "group"
+        )
+    })
+}
+
+/// The person `next`'s segment is attributed to once `next` follows `history`.
+pub fn profile_after(history: &[Correction], next: &Correction) -> Option<String> {
+    let mut resolved = CorrectionHistory::default();
+    resolved.visit(next);
+    for revision in history
+        .iter()
+        .rev()
+        .filter(|revision| revision.segment_id == next.segment_id)
+    {
+        resolved.visit(revision);
+    }
+    match resolved.finish().speaker {
+        Some(SpeakerOverride::Profile(id)) => Some(id),
+        _ => None,
+    }
+}
+
 pub fn resolve(segment_id: &str, history: &[Correction]) -> CorrectionState {
     let mut resolved = CorrectionHistory::default();
     for revision in history

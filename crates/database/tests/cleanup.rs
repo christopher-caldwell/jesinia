@@ -294,6 +294,7 @@ async fn fresh_policy_references_and_missing_sources_block_stale_reviews() {
                             batch: None,
                         },
                         0,
+                        None,
                     )
                     .await
                     .unwrap();

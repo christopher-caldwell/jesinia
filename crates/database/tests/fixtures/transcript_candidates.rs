@@ -290,7 +290,7 @@ async fn mixed_import_and_inflight_correction_survive_experiment_empty_and_stale
         "text",
         Some("my accepted words"),
     );
-    assert!(store.correct(&correction, 0).await.unwrap());
+    assert!(store.correct(&correction, 0, None).await.unwrap());
     assert!(store.rename("saved", "My saved title").await.unwrap());
     assert_eq!(
         finish_text(&store, &sys, &second).await,

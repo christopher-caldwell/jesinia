@@ -166,6 +166,7 @@ fn saved_source_labels_are_undone_only_whole_and_on_confirmation() {
                     batch: None,
                 },
                 1,
+                None
             ))
             .unwrap()
     );

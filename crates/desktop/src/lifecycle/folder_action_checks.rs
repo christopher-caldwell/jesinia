@@ -1,6 +1,6 @@
 //! Exercise the real Actions controls and native snapshot writer with platform spies.
 use super::availability_checks::{hover_explains, shown};
-use super::transcript_review_checks::{click, context, open_actions};
+use super::transcript_review_checks::{click, close_actions, context, open_actions};
 use super::*;
 use crate::{availability::Blocker, folder_actions::FolderAction};
 use jesinia_application::transcript_snapshot::{
@@ -149,12 +149,15 @@ fn explicit_library_folder_actions_publish_and_guard_platform_effects() {
                         action: "text".into(),
                         created_at: jesinia_application::now(),
                     },
-                    0
+                    0,
+                    None
                 )
                 .await
                 .unwrap()
         );
     });
+    open_actions(&mut visual, "show-recording-folder");
+    ready(&mut visual);
     click(&mut visual, "show-recording-folder");
     until(&cx, |_| effects.borrow().len() == 2);
     assert_eq!(effects.borrow()[1], (FolderAction::Reveal, folder.clone()));
@@ -162,9 +165,11 @@ fn explicit_library_folder_actions_publish_and_guard_platform_effects() {
     assert!(cx.update(|cx| view.read(cx).status.contains("has no readable text")));
     assert_eq!(fs::read_to_string(&snapshot).unwrap().lines().count(), 2);
 
-    // Searching and navigating with Actions open check again, without writing a
-    // snapshot or reaching the platform.
+    // Searching and navigating dismiss Actions and check again when reopened,
+    // without writing a snapshot or reaching the platform.
     let act = |visual: &mut VisualTestContext, control, action| {
+        open_actions(visual, control);
+        ready(visual);
         let done = effects.borrow().len();
         click(visual, control);
         until(&cx, |_| effects.borrow().len() == done + 1);
@@ -188,6 +193,7 @@ fn explicit_library_folder_actions_publish_and_guard_platform_effects() {
     for search in [true, false] {
         let before = effects.borrow().len();
         let published = fs::read(&snapshot).unwrap();
+        open_actions(&mut visual, "copy-recording-path");
         update(&|view, window, cx| {
             if search {
                 view.focus_library_search(window, cx);
@@ -195,7 +201,7 @@ fn explicit_library_folder_actions_publish_and_guard_platform_effects() {
                 view.navigate(crate::Area::Library, cx);
             }
         });
-        ready(&mut visual);
+        visual.update(|window, cx| window.draw(cx).clear(cx));
         assert!(!shown(&mut visual, "blocked:show-recording-folder"));
         assert_eq!(effects.borrow().len(), before);
         assert_eq!(fs::read(&snapshot).unwrap(), published);
@@ -218,9 +224,8 @@ fn explicit_library_folder_actions_publish_and_guard_platform_effects() {
     until(&cx, |_| cx.update(|cx| !view.read(cx).busy()));
     assert!(!shown(&mut visual, "recording-actions"));
     assert!(unchecked());
-    // Widening brings the reader and its still open Actions back.
+    // Widening brings the reader back; opening Actions checks again.
     visual.simulate_resize(gpui::size(gpui::px(1240.), gpui::px(900.)));
-    ready(&mut visual);
     assert_eq!(effects.borrow().len(), done);
     act(&mut visual, "copy-recording-path", FolderAction::CopyPath);
     // A narrow window showing the reader works too.
@@ -237,6 +242,8 @@ fn explicit_library_folder_actions_publish_and_guard_platform_effects() {
 
     // An unexpected entry appearing after the read-only check blocks the
     // explicit action. Neither platform effect sees a path.
+    open_actions(&mut visual, "copy-recording-path");
+    ready(&mut visual);
     let foreign = folder.join("notes.txt");
     fs::write(&foreign, "Synthetic unrelated file").unwrap();
     click(&mut visual, "copy-recording-path");
@@ -248,6 +255,7 @@ fn explicit_library_folder_actions_publish_and_guard_platform_effects() {
                 .is_some_and(|s| s.contains("can’t safely use"))
         })
     });
+    open_actions(&mut visual, "copy-recording-path");
     wait_for_blocker(Blocker::UnrecognizedRecordingFolder);
     hover_explains(
         &mut visual,
@@ -263,7 +271,7 @@ fn explicit_library_folder_actions_publish_and_guard_platform_effects() {
     fs::remove_file(foreign).unwrap();
 
     // Reopening Actions refreshes availability after a repair.
-    click(&mut visual, "recording-actions");
+    close_actions(&mut visual);
     open_actions(&mut visual, "copy-recording-path");
     ready(&mut visual);
     let gate = Arc::new(StagingGate {
@@ -296,6 +304,8 @@ fn explicit_library_folder_actions_publish_and_guard_platform_effects() {
     assert_eq!(effects.borrow().len(), done + 2);
     assert_eq!(fs::read(&snapshot).unwrap(), previous);
     assert!(cx.update(|cx| view.read(cx).last_error.is_none()));
+    open_actions(&mut visual, "copy-recording-path");
+    ready(&mut visual);
     click(&mut visual, "copy-recording-path");
     until(&cx, |_| temporary.exists());
     select(&imported.recording);

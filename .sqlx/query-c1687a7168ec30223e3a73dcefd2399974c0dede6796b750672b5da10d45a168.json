@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO rematch_passes(id,recording_id,data) VALUES(?1,?2,?3)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "c1687a7168ec30223e3a73dcefd2399974c0dede6796b750672b5da10d45a168"
+}

@@ -9,6 +9,7 @@ pub mod meeting_assistance;
 pub mod recognition;
 pub mod source_labels;
 pub mod speaker_wer;
+pub mod transcript_cleanup;
 pub mod voice_samples;
 pub mod word_timing;
 
@@ -259,24 +260,59 @@ pub struct PromptProfile {
     pub prompt: String,
     pub executable: String,
     pub arguments: Vec<String>,
-    /// "local" and "remote" are explicit user declarations, never inferred from executable names.
+    /// "local" and "remote" are explicit user declarations, never inferred from
+    /// executable names. "configured" reuses the authorized provider/model.
     pub route: String,
     pub authorized: bool,
     pub timeout_seconds: u64,
+    /// The meeting provider and model shown when this app was authorized.
+    /// Changing the meeting destination never silently redirects dictation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorized_route: Option<crate::meeting_assistance::MeetingRoute>,
 }
 impl PromptProfile {
+    /// Reuse the already-authorized provider/model instead of a per-app CLI.
+    pub const CONFIGURED_PROVIDER_ROUTE: &'static str = "configured";
+    pub const MAX_CUSTOM_INSTRUCTIONS_CHARS: usize = 4000;
+
+    pub fn uses_configured_provider(&self) -> bool {
+        self.route == Self::CONFIGURED_PROVIDER_ROUTE
+    }
+
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if self.bundle_id.is_empty()
-            || !["local", "remote"].contains(&self.route.as_str())
+        if self.bundle_id.trim().is_empty()
+            || !["local", "remote", Self::CONFIGURED_PROVIDER_ROUTE].contains(&self.route.as_str())
             || self.timeout_seconds == 0
             || self.timeout_seconds > 600
         {
             return Err(ValidationError(
-                "profile needs a bundle ID, explicit local/remote route, and 1–600 second timeout"
+                "profile needs a bundle ID, an explicit configured/local/remote route, and 1–600 second timeout"
                     .into(),
             ));
         }
-        if !self.executable.starts_with('/') {
+        if let Some(route) = &self.authorized_route {
+            route.validate()?;
+        }
+        if self.uses_configured_provider() && self.authorized && self.authorized_route.is_none() {
+            return Err(ValidationError(
+                "configured app rewriting needs the provider and model shown when it was authorized"
+                    .into(),
+            ));
+        }
+        if self.uses_configured_provider() {
+            let instructions = self.prompt.trim();
+            if instructions.is_empty()
+                || self.prompt.chars().count() > Self::MAX_CUSTOM_INSTRUCTIONS_CHARS
+                || self.prompt.chars().any(|character| {
+                    (character.is_control() && !matches!(character, '\n' | '\t'))
+                        || matches!(character, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                })
+            {
+                return Err(ValidationError(
+                    "custom instructions must be 1–4,000 characters of plain text".into(),
+                ));
+            }
+        } else if !self.executable.starts_with('/') {
             return Err(ValidationError(
                 "AI executable must be an absolute path".into(),
             ));
@@ -336,6 +372,109 @@ mod tests {
         assert_eq!(r.title(), "mine");
         assert!(Recording::validate_title(" ").is_err());
     }
+    #[test]
+    fn dictation_prefers_primary_and_falls_back_to_its_configured_backup() {
+        let available = |devices: &'static [&'static str]| move |uid: &str| devices.contains(&uid);
+        let prefs = AudioPreferences {
+            microphone_uid: Some("primary".into()),
+            meeting_backup_microphone_uid: Some("backup".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            prefs.dictation_microphone(available(&["backup", "primary"])),
+            Some("primary")
+        );
+        assert_eq!(
+            prefs.dictation_microphone(available(&["backup"])),
+            Some("backup")
+        );
+        assert_eq!(prefs.dictation_microphone(available(&[])), None);
+        assert_eq!(prefs.dictation_backup_microphone("primary"), Some("backup"));
+        assert_eq!(prefs.dictation_backup_microphone("other"), None);
+        let primary_without_backup = AudioPreferences {
+            microphone_uid: Some("primary".into()),
+            meeting_backup_microphone_uid: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            primary_without_backup.dictation_backup_microphone("primary"),
+            None
+        );
+        let unchosen = AudioPreferences {
+            microphone_uid: None,
+            meeting_backup_microphone_uid: Some("backup".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            unchosen.dictation_microphone(available(&["backup"])),
+            Some("backup")
+        );
+        assert_eq!(unchosen.dictation_backup_microphone("backup"), None);
+        unchosen.validate().unwrap();
+        assert_eq!(
+            unchosen.dictation_capture_microphones(),
+            Some(("backup".into(), None))
+        );
+        assert_eq!(
+            prefs.dictation_capture_microphones(),
+            Some(("primary".into(), Some("backup".into())))
+        );
+        let primary_only = AudioPreferences {
+            microphone_uid: Some("primary".into()),
+            meeting_backup_microphone_uid: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            primary_only.dictation_capture_microphones(),
+            Some(("primary".into(), None))
+        );
+        assert_eq!(
+            AudioPreferences::default().dictation_capture_microphones(),
+            None
+        );
+    }
+    #[test]
+    fn configured_dictation_app_profiles_validate_custom_instructions_without_a_cli() {
+        let profile = PromptProfile {
+            id: "p".into(),
+            bundle_id: "com.example.mail".into(),
+            application_name: "Mail".into(),
+            enabled: true,
+            prompt: "Keep it short.\nKeep names.".into(),
+            executable: String::new(),
+            arguments: vec![],
+            route: PromptProfile::CONFIGURED_PROVIDER_ROUTE.into(),
+            authorized: true,
+            timeout_seconds: 60,
+            authorized_route: Some(crate::meeting_assistance::MeetingRoute {
+                provider: crate::meeting_assistance::MeetingProvider::Claude,
+                model: "sonnet".into(),
+            }),
+        };
+        assert!(profile.uses_configured_provider());
+        profile.validate().unwrap();
+        assert!(profile.permits("com.example.mail"));
+        let mut unbound = profile.clone();
+        unbound.authorized_route = None;
+        assert!(unbound.validate().is_err());
+        unbound.authorized = false;
+        unbound.validate().unwrap();
+        let mut invalid = profile.clone();
+        invalid.prompt.clear();
+        assert!(invalid.validate().is_err());
+        let mut invalid = profile.clone();
+        invalid.prompt = "a".repeat(PromptProfile::MAX_CUSTOM_INSTRUCTIONS_CHARS + 1);
+        assert!(invalid.validate().is_err());
+        let mut invalid = profile.clone();
+        invalid.prompt = "line\0break".into();
+        assert!(invalid.validate().is_err());
+        let mut legacy = profile;
+        legacy.route = "remote".into();
+        assert!(!legacy.uses_configured_provider());
+        assert!(legacy.validate().is_err());
+        legacy.executable = "/absolute/cli".into();
+        legacy.validate().unwrap();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -375,6 +514,18 @@ pub struct AudioPreferences {
     /// Voice recognition opted into for future meetings; absent is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meeting_recognition: Option<recognition::RecognitionConfig>,
+    /// What recognition last used, per voice model and revision, before it was
+    /// turned off. It only fills the form and never turns recognition on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_recognition: Vec<recognition::RecognitionConfig>,
+    /// The last values per model and revision that were not a named choice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_recognition: Vec<recognition::RecognitionConfig>,
+}
+/// One entry per embedding space: scores never carry between them.
+fn keep(saved: &mut Vec<recognition::RecognitionConfig>, config: recognition::RecognitionConfig) {
+    saved.retain(|earlier| earlier.embedding != config.embedding);
+    saved.push(config);
 }
 fn is_unsaved(revision: &u64) -> bool {
     *revision == 0
@@ -386,13 +537,60 @@ impl AudioPreferences {
         self.transcribe_meetings_after_stop = transcribe;
         self.analyze_meetings_after_stop = analyze;
         if !analyze {
-            self.meeting_recognition = None;
+            self.turn_recognition_off();
         }
+    }
+
+    /// Turns recognition off, keeping its values for a later explicit opt-in.
+    pub fn turn_recognition_off(&mut self) {
+        let Some(config) = self.meeting_recognition.take() else {
+            return;
+        };
+        if recognition::SuggestionStrictness::of(&config).is_none() {
+            keep(&mut self.custom_recognition, config.clone());
+        }
+        keep(&mut self.last_recognition, config);
     }
 
     /// Resolve a meeting input from the devices visible at start. Keep the
     /// resolved UID for the entire recording.
-    pub fn meeting_microphone(&self, mut available: impl FnMut(&str) -> bool) -> Option<&str> {
+    pub fn meeting_microphone(&self, available: impl FnMut(&str) -> bool) -> Option<&str> {
+        self.configured_microphone(available)
+    }
+
+    /// Resolve the input dictation can use now. The preferred microphone wins
+    /// when present; the configured backup is used when only it is available.
+    pub fn dictation_microphone(&self, available: impl FnMut(&str) -> bool) -> Option<&str> {
+        self.configured_microphone(available)
+    }
+
+    /// The configured backup to try if dictation's preferred input fails to
+    /// start. It belongs only to the saved preferred microphone.
+    pub fn dictation_backup_microphone(&self, preferred: &str) -> Option<&str> {
+        (self.microphone_uid.as_deref() == Some(preferred))
+            .then_some(self.meeting_backup_microphone_uid.as_deref())
+            .flatten()
+            .filter(|backup| *backup != preferred)
+    }
+
+    /// Resolve the capture pair from one saved preference snapshot. A missing
+    /// preferred UID uses the configured backup as the input; a configured
+    /// preferred input keeps the backup as its startup fallback.
+    pub fn dictation_capture_microphones(&self) -> Option<(String, Option<String>)> {
+        match (
+            self.microphone_uid.as_deref(),
+            self.meeting_backup_microphone_uid.as_deref(),
+        ) {
+            (Some(primary), Some(backup)) if primary != backup => {
+                Some((primary.to_owned(), Some(backup.to_owned())))
+            }
+            (Some(primary), _) => Some((primary.to_owned(), None)),
+            (None, Some(backup)) => Some((backup.to_owned(), None)),
+            (None, None) => None,
+        }
+    }
+
+    fn configured_microphone(&self, mut available: impl FnMut(&str) -> bool) -> Option<&str> {
         [
             self.microphone_uid.as_deref(),
             self.meeting_backup_microphone_uid.as_deref(),

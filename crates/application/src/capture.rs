@@ -49,7 +49,7 @@ impl CaptureStopReason {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptureRecordingInput {
     pub microphone_uid: Option<String>,
-    /// A meeting's configured second input, tried once if `microphone_uid` fails to start.
+    /// A configured second input, tried once if `microphone_uid` fails to start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_microphone_uid: Option<String>,
     pub system_audio: bool,
@@ -80,12 +80,9 @@ impl CaptureRecordingInput {
             if backup.trim().is_empty() {
                 return Err(ValidationError("microphone UID cannot be empty".into()));
             }
-            if self.microphone_uid.is_none()
-                || self.microphone_uid.as_ref() == Some(backup)
-                || self.duration == CaptureDuration::Dictation
-            {
+            if self.microphone_uid.is_none() || self.microphone_uid.as_ref() == Some(backup) {
                 return Err(ValidationError(
-                    "a backup microphone needs a different preferred meeting input".into(),
+                    "a backup microphone needs a different preferred input".into(),
                 ));
             }
         }
@@ -252,6 +249,9 @@ mod tests {
         request.system_audio = false;
         request.duration = CaptureDuration::Dictation;
         request.release = Some(ReleaseTime::default());
+        // Dictation has the same one-backup-at-start rule as a meeting.
+        assert!(request.validate().is_ok());
+        request.backup_microphone_uid = Some("fixture".into());
         assert!(request.validate().is_err());
         request.backup_microphone_uid = None;
         request.release = None;

@@ -248,6 +248,7 @@ impl Workbench {
     /// Saved examples were added or removed, so every sample is judged again
     /// and must be played again.
     pub(super) fn voice_examples_changed(&mut self, cx: &mut Context<Self>) {
+        self.speaker_eligibility.reset();
         if self.voice_samples.open.is_some() {
             self.voice_samples
                 .invalidate("Voice examples changed. Play a clip again before saving it.");
@@ -457,6 +458,7 @@ impl Workbench {
                     Ok(()) => {
                         self.status = format!("Saved a verified voice example for {name}");
                         self.voice_examples_changed(cx);
+                        self.load_example_counts(cx);
                         self.load_examples(cx);
                     }
                     Err((stale, message)) => {

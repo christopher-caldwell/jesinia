@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT data FROM transcript_cleanup_versions WHERE recording_id = ?1 AND id = ?2\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "data",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ddc3ff22a954eec4a0d8c20a7ae7c8127554ea0a4765a6a81e02557ea945ff28"
+}

@@ -114,8 +114,9 @@ where
                 batch: Some(membership.clone()),
             };
             let history = history_len(&detail, &turn.segment_id);
+            let attributed = corrections::profile_after(&detail.corrections, &correction);
             if !self
-                .insert_held_correction(&mut unit, &correction, history)
+                .insert_held_correction(&mut unit, &correction, history, attributed.as_deref())
                 .await?
             {
                 return Err(ApplySourceLabelError::Conflict(
@@ -163,8 +164,9 @@ where
                 batch: None,
             };
             let history = history_len(&detail, &turn.segment_id);
+            let attributed = corrections::profile_after(&detail.corrections, &correction);
             if !self
-                .insert_held_correction(&mut unit, &correction, history)
+                .insert_held_correction(&mut unit, &correction, history, attributed.as_deref())
                 .await?
             {
                 return Err(UndoSourceLabelError::Conflict(

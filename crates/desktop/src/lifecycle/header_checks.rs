@@ -1,11 +1,12 @@
-//! The recording header: opening Actions moves neither playback nor the reader,
-//! and a waiting Preview still guards Restore.
+//! The recording header: one actions menu sits immediately after Export,
+//! opening it moves neither playback nor the reader, and a waiting Preview
+//! still guards Restore.
 use super::availability_checks::{hover_explains, shown};
-use super::transcript_review_checks::{bounds, click, open_actions, press};
+use super::transcript_review_checks::{bounds, click, close_actions, open_actions, press};
 use super::*;
 use gpui::{Bounds, Entity, Pixels, px, size};
 
-const ACTIONS: [&str; 7] = [
+const ACTIONS: [&str; 8] = [
     "show-recording-folder",
     "copy-recording-path",
     "restore-original",
@@ -13,13 +14,16 @@ const ACTIONS: [&str; 7] = [
     "refresh-transcript-options",
     "review-restore-edits",
     "review-retained-edits",
+    "delete-recording",
 ];
 
 /// Everything that must stay where it is.
 fn fixed(visual: &mut VisualTestContext) -> Vec<Bounds<Pixels>> {
     [
+        "recording-title",
+        "rename-recording",
+        "export-transcript",
         "recording-actions",
-        "recording-actions-row",
         "play-conversation",
         "current-transcript-tab",
     ]
@@ -35,7 +39,7 @@ fn on_screen(visual: &mut VisualTestContext) -> Vec<&'static str> {
         .collect()
 }
 
-/// Wide and narrow, tall and short. Leaves the actions closed.
+/// Wide and narrow, tall and short. Leaves the menu closed.
 pub(super) fn actions_hold_still(visual: &mut VisualTestContext) {
     for (width, height) in [
         (1600., 900.),
@@ -47,64 +51,95 @@ pub(super) fn actions_hold_still(visual: &mut VisualTestContext) {
     ] {
         let case = format!("{width}x{height}");
         visual.simulate_resize(size(px(width), px(height)));
-        if !on_screen(visual).is_empty() || shown(visual, "more-actions") {
-            click(visual, "recording-actions");
-        }
+        close_actions(visual);
         let closed = fixed(visual);
         assert_eq!(on_screen(visual), Vec::<&str>::new(), "{case}");
 
+        // The one trigger sits immediately after Export on the title row.
+        let export = bounds(visual, "export-transcript");
+        let trigger = bounds(visual, "recording-actions");
+        assert!(trigger.left() >= export.right(), "{case} {trigger:?}");
+        assert!(
+            trigger.left() - export.right() <= px(16.),
+            "{case} {trigger:?} {export:?}"
+        );
+        assert!(
+            trigger.top() < export.bottom() && trigger.bottom() > export.top(),
+            "{case} {trigger:?} {export:?}"
+        );
+
+        let title = bounds(visual, "recording-title");
+        hover_explains(visual, "recording-title", "text-tooltip");
         click(visual, "recording-actions");
         assert_eq!(fixed(visual), closed, "{case} open");
-        let row = bounds(visual, "recording-actions-row");
-        let inline = on_screen(visual);
-        assert!(inline.contains(&"recording-audio-actions") || shown(visual, "more-actions"));
-        let mut right = bounds(visual, "recording-actions").right();
-        for action in inline
-            .iter()
-            .chain(shown(visual, "more-actions").then_some(&"more-actions"))
-        {
+        assert!(
+            visual.debug_bounds("text-tooltip").is_none(),
+            "{case} title tooltip remained visible under Actions"
+        );
+        visual.simulate_mouse_move(title.center(), None, gpui::Modifiers::none());
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        visual.run_until_parked();
+        assert!(
+            !shown(visual, "text-tooltip"),
+            "{case} hovering the title obscured the menu"
+        );
+        let menu = bounds(visual, "recording-actions-menu");
+        assert!(
+            menu.left() >= px(0.) && menu.right() <= px(width),
+            "{case} menu horizontally {menu:?}"
+        );
+        assert!(
+            menu.top() >= px(0.) && menu.bottom() <= px(height),
+            "{case} menu vertically {menu:?}"
+        );
+        assert!(
+            menu.top() >= trigger.bottom() && menu.top() <= trigger.bottom() + px(8.),
+            "{case} menu is not below its trigger: {menu:?} {trigger:?}"
+        );
+        let listed = on_screen(visual);
+        for required in [
+            "show-recording-folder",
+            "copy-recording-path",
+            "recording-audio-actions",
+            "refresh-transcript-options",
+            "delete-recording",
+        ] {
+            assert!(
+                listed.contains(&required),
+                "{case} missing {required}: {listed:?}"
+            );
+        }
+        let leading = bounds(visual, "show-recording-folder").left();
+        for action in listed {
             let rect = bounds(visual, action);
-            // One horizontal line, in order, inside the reader.
-            assert!(rect.left() >= right, "{case} {action} overlaps");
-            assert!(rect.right() <= row.right(), "{case} {action} spills");
-            assert!(rect.top() >= row.top() && rect.bottom() <= row.bottom() + px(1.));
-            right = rect.right();
+            assert_eq!(rect.left(), leading, "{case} {action} left edge");
+            assert!(
+                rect.left() >= menu.left()
+                    && rect.right() <= menu.right()
+                    && rect.top() >= menu.top()
+                    && rect.bottom() <= menu.bottom(),
+                "{case} {action} is outside the menu: {rect:?} in {menu:?}"
+            );
         }
-
-        let mut all = inline;
-        if shown(visual, "more-actions") {
-            click(visual, "more-actions");
-            assert_eq!(fixed(visual), closed, "{case} more");
-            let list = bounds(visual, "more-actions-list");
-            assert!(list.left() >= px(0.) && list.right() <= px(width), "{case}");
-            assert!(list.bottom() <= px(height), "{case} {list:?}");
-            all = on_screen(visual);
-            // Escape closes the list first, then the actions.
-            press(visual, "escape");
-            assert!(!shown(visual, "more-actions-list"), "{case}");
-            assert!(shown(visual, "more-actions"), "{case}");
-        }
-        // Whatever fits or not, the same actions are reachable.
-        assert!(all.contains(&"show-recording-folder"));
-        assert!(all.contains(&"copy-recording-path"));
-        assert!(all.contains(&"recording-audio-actions"), "{case} {all:?}");
-        assert!(
-            all.contains(&"refresh-transcript-options"),
-            "{case} {all:?}"
-        );
-
+        // Escape closes the menu and returns focus to the trigger, so the
+        // keyboard reopens it.
         press(visual, "escape");
+        assert!(!shown(visual, "recording-actions-menu"), "{case}");
         assert!(on_screen(visual).is_empty(), "{case}");
-        assert!(!shown(visual, "more-actions"), "{case}");
-        // Focus returned to the toggle, so the keyboard reopens it.
+        assert_eq!(fixed(visual), closed, "{case} closed");
         press(visual, "enter");
-        assert!(shown(visual, "recording-actions-row"));
-        assert!(
-            !on_screen(visual).is_empty() || shown(visual, "more-actions"),
-            "{case}"
-        );
+        assert!(shown(visual, "recording-actions-menu"), "{case}");
+        assert_eq!(fixed(visual), closed, "{case} keyboard open");
+        // Clicking outside also dismisses it.
+        let title = bounds(visual, "recording-title");
+        visual.simulate_click(title.center(), gpui::Modifiers::none());
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(!shown(visual, "recording-actions-menu"), "{case} outside");
         click(visual, "recording-actions");
-        assert_eq!(fixed(visual), closed, "{case} closed again");
+        assert_eq!(fixed(visual), closed, "{case} reopened");
+        close_actions(visual);
     }
 }
 
@@ -120,5 +155,19 @@ pub(super) fn restore_waits_for_preview(
     click(visual, "restore-original");
     cx.run_until_parked();
     assert!(cx.update(|cx| view.read(cx).confirm_action.is_none()));
-    click(visual, "recording-actions");
+    close_actions(visual);
+}
+
+/// The play/pause icon is a separate control, not part of the scrubber.
+pub(super) fn play_button_is_outside_the_scrubber(visual: &mut VisualTestContext) {
+    let play = bounds(visual, "play-conversation");
+    let scrubber = bounds(visual, "conversation-scrubber");
+    assert!(
+        play.right() <= scrubber.left(),
+        "play {play:?} overlaps scrubber {scrubber:?}"
+    );
+    assert!(
+        play.top() < scrubber.bottom() && play.bottom() > scrubber.top(),
+        "play {play:?} is not on the playback row with {scrubber:?}"
+    );
 }

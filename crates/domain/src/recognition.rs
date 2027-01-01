@@ -1,6 +1,9 @@
 use crate::{ValidationError, VoiceExample};
 use serde::{Deserialize, Serialize};
 
+mod review;
+pub use review::*;
+
 pub fn cosine(a: &[f32], b: &[f32]) -> Option<f64> {
     if a.len() != b.len() || a.is_empty() || a.iter().chain(b).any(|x| !x.is_finite()) {
         return None;
@@ -144,6 +147,59 @@ impl RecognitionConfig {
         }
     }
 }
+/// Shorter references are never compared.
+pub const MINIMUM_REFERENCE_MS: i64 = 3000;
+/// Named starting points for opting in to suggestions, most careful first. Each
+/// value is a cut-off on a model's similarity score. None is a probability, and
+/// none is calibrated for any person or microphone. See
+/// `docs/speaker-recognition.md` for the evidence behind them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SuggestionStrictness {
+    /// The initial choice.
+    #[default]
+    Cautious,
+    Balanced,
+    Frequent,
+}
+impl SuggestionStrictness {
+    pub const ALL: [Self; 3] = [Self::Cautious, Self::Balanced, Self::Frequent];
+    /// The matching policy and lone-candidate floor for a model, or `None` where
+    /// the model has no such choice. Every choice needs two recordings per person.
+    pub fn rules(self, model: &str) -> Option<(MatchPolicy, f64)> {
+        use SuggestionStrictness::{Balanced, Cautious, Frequent};
+        // Minimum score, separation and lone-candidate floor. WeSpeaker has no
+        // `Frequent`: its minimum score must stay above 0.558, a recorded
+        // unfamiliar speaker, which leaves no useful step below `Balanced`.
+        let (minimum_score, minimum_margin, single) = match (model, self) {
+            (REDIMNET2_B2, Cautious) => (0.60, 0.10, 0.65),
+            (REDIMNET2_B2, Balanced) => (0.55, 0.05, 0.60),
+            (REDIMNET2_B2, Frequent) => (0.525, 0.05, 0.55),
+            ("speakrs-community-1-coreml" | "speakrs-community-1-cpu", Cautious) => {
+                (0.65, 0.10, 0.70)
+            }
+            ("speakrs-community-1-coreml" | "speakrs-community-1-cpu", Balanced) => {
+                (0.575, 0.075, 0.625)
+            }
+            _ => return None,
+        };
+        let policy = MatchPolicy {
+            minimum_score,
+            minimum_margin,
+            minimum_examples: 2,
+        };
+        Some((policy, single))
+    }
+    /// The choice a configuration is exactly, or `None` for values of its own.
+    pub fn of(config: &RecognitionConfig) -> Option<Self> {
+        Self::ALL.into_iter().find(|choice| {
+            choice
+                .rules(&config.embedding.id)
+                .is_some_and(|(policy, single)| {
+                    policy == config.policy && config.single_candidate_minimum_score == Some(single)
+                })
+        })
+    }
+}
 /// Whether a reference can count as evidence for this embedding space and domain.
 pub fn is_comparable(
     reference: &VoiceExample,
@@ -156,7 +212,7 @@ pub fn is_comparable(
         && reference.capture_domain == capture_domain
         && !reference.verified_at.is_empty()
         && reference.start_ms >= 0
-        && reference.end_ms - reference.start_ms >= 3000
+        && reference.end_ms - reference.start_ms >= MINIMUM_REFERENCE_MS
 }
 /// Suggestions never modify verified examples. Different model versions or capture domains are excluded.
 pub fn suggest(
@@ -792,5 +848,141 @@ mod tests {
     fn invalid_vectors_are_rejected() {
         assert!(cosine(&[f32::NAN], &[1.]).is_none());
         assert!(cosine(&[0.], &[0.]).is_none());
+    }
+
+    const MODELS: [&str; 3] = [
+        REDIMNET2_B2,
+        "speakrs-community-1-coreml",
+        "speakrs-community-1-cpu",
+    ];
+    /// Unit references on separate axes, so each score is chosen independently.
+    fn references(model: &str, people: &[&str], recordings: usize) -> Vec<VoiceExample> {
+        people
+            .iter()
+            .enumerate()
+            .flat_map(|(axis, person)| {
+                (0..recordings).map(move |recording| {
+                    let mut vector = vec![0.; 3];
+                    vector[axis] = 1.;
+                    let mut example = e(person, "system");
+                    example.id = format!("{person}-{recording}");
+                    example.recording_id = format!("recording-{recording}");
+                    example.model = model.into();
+                    example.vector = vector;
+                    example
+                })
+            })
+            .collect()
+    }
+    /// The suggestion for a voice with these similarities to the first two people.
+    fn suggested(
+        model: &str,
+        choice: SuggestionStrictness,
+        examples: &[VoiceExample],
+        first: f32,
+        second: f32,
+    ) -> Option<String> {
+        let (policy, single) = choice.rules(model).unwrap();
+        let probe = [first, second, (1. - first * first - second * second).sqrt()];
+        let rules = PinnedRules {
+            policy: &policy,
+            scoring: if model == REDIMNET2_B2 {
+                ReferenceScoring::StrongestIndependent
+            } else {
+                ReferenceScoring::Mean
+            },
+            single_candidate_minimum_score: Some(single),
+        };
+        suggest_pinned(&probe, model, "1", "system", examples, rules)
+            .unwrap()
+            .suggested_profile
+    }
+    #[test]
+    fn strictness_choices_are_valid_guarded_and_ordered() {
+        assert_eq!(
+            SuggestionStrictness::default(),
+            SuggestionStrictness::Cautious
+        );
+        for model in MODELS {
+            let rules: Vec<_> = offered(model)
+                .map(|choice| (choice, choice.rules(model).unwrap()))
+                .collect();
+            for (choice, (policy, single)) in &rules {
+                assert!(*single > policy.minimum_score && policy.minimum_margin > 0.);
+                assert_eq!(policy.minimum_examples, 2);
+                let config = RecognitionConfig::new(
+                    AnalysisModel {
+                        id: model.into(),
+                        revision: "1".into(),
+                    },
+                    policy.clone(),
+                    Some(*single),
+                );
+                config.validate().unwrap();
+                assert_eq!(SuggestionStrictness::of(&config), Some(*choice));
+                let mut own = config;
+                own.single_candidate_minimum_score = None;
+                assert_eq!(SuggestionStrictness::of(&own), None);
+            }
+            for pair in rules.windows(2) {
+                let ((_, (strict, strict_single)), (_, (loose, loose_single))) =
+                    (&pair[0], &pair[1]);
+                assert!(strict.minimum_score > loose.minimum_score);
+                assert!(strict.minimum_margin >= loose.minimum_margin);
+                assert!(strict_single > loose_single);
+            }
+        }
+        assert!(SuggestionStrictness::Cautious.rules("unchecked").is_none());
+    }
+    #[test]
+    fn strictness_choices_hold_at_their_boundaries_and_leave_ambiguity_unknown() {
+        for model in MODELS {
+            let one = references(model, &["alex"], 2);
+            let two = references(model, &["alex", "sam"], 2);
+            let single_recording = references(model, &["alex"], 1);
+            for choice in offered(model) {
+                let (_, floor) = choice.rules(model).unwrap();
+                let floor = floor as f32;
+                let name = Some("alex".to_owned());
+                assert_eq!(suggested(model, choice, &one, floor + 0.002, 0.), name);
+                assert_eq!(suggested(model, choice, &one, floor - 0.002, 0.), None);
+                assert_eq!(suggested(model, choice, &two, 0.70, 0.30), name);
+                assert_eq!(suggested(model, choice, &two, 0.70, 0.68), None);
+                assert_eq!(suggested(model, choice, &single_recording, 0.99, 0.), None);
+            }
+        }
+    }
+    #[test]
+    fn strictness_choices_against_recorded_public_scores() {
+        // Scores from the public desktop replay: a familiar and an unfamiliar
+        // speaker for each model. These are not a calibration.
+        for model in ["speakrs-community-1-coreml", "speakrs-community-1-cpu"] {
+            assert_eq!(
+                offered(model).collect::<Vec<_>>(),
+                [
+                    SuggestionStrictness::Cautious,
+                    SuggestionStrictness::Balanced
+                ]
+            );
+            let one = references(model, &["alex"], 2);
+            let two = references(model, &["alex", "sam"], 2);
+            assert!(suggested(model, SuggestionStrictness::Cautious, &one, 0.777, 0.).is_some());
+            for choice in offered(model) {
+                assert!(suggested(model, choice, &one, 0.558, 0.).is_none());
+                for weaker in [0., 0.30, 0.45] {
+                    assert!(suggested(model, choice, &two, 0.558, weaker).is_none());
+                }
+            }
+        }
+        let one = references(REDIMNET2_B2, &["alex"], 2);
+        for choice in offered(REDIMNET2_B2) {
+            assert!(suggested(REDIMNET2_B2, choice, &one, 0.663, 0.).is_some());
+            assert!(suggested(REDIMNET2_B2, choice, &one, 0.049, 0.).is_none());
+        }
+    }
+    fn offered(model: &str) -> impl Iterator<Item = SuggestionStrictness> + '_ {
+        SuggestionStrictness::ALL
+            .into_iter()
+            .filter(move |choice| choice.rules(model).is_some())
     }
 }

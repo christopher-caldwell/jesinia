@@ -233,6 +233,22 @@ async fn long_nested_evidence(library: &Library, seed: &Seed) {
             .execute(&mut *tx)
             .await
             .unwrap();
+        sqlx::query(
+            "INSERT INTO transcript_cleanup_versions(id,recording_id,data) VALUES (?1,?2,?3)",
+        )
+        .bind(format!("cleanup-{suffix}"))
+        .bind(&seed.id)
+        .bind(
+            json!({
+                "id": format!("cleanup-{suffix}"),
+                "recording_id": seed.id,
+                "rows": [{"cleaned_text": "long-cleanup-marker"}],
+            })
+            .to_string(),
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
         sqlx::query("INSERT INTO dictations(id,recording_id,data) VALUES (?1,?2,?3)")
             .bind(format!("receipt-{suffix}"))
             .bind(&seed.id)
@@ -365,6 +381,7 @@ async fn complete_inventory_counts_late_scoped_evidence_and_distinguishes_true_z
                     batch: None,
                 },
                 offset,
+                None,
             )
             .await
             .unwrap();
@@ -461,6 +478,8 @@ async fn complete_inventory_counts_late_scoped_evidence_and_distinguishes_true_z
     assert!(!q.derived.notes_template_reference);
     assert!(e.derived.notes_template_reference);
     assert_eq!(e.derived.note_revisions, HISTORICAL_ROWS as u64);
+    assert_eq!(q.derived.cleanup_versions, CONTENT_INVENTORY_LOOKAHEAD);
+    assert_eq!(e.derived.cleanup_versions, HISTORICAL_ROWS as u64);
     assert_eq!(e.derived.assistance_claims, HISTORICAL_ROWS as u64);
     assert_eq!(e.derived.dictation_receipts, HISTORICAL_ROWS as u64);
     assert_eq!(q.derived.dictation_raw_copies, 0);
@@ -490,6 +509,7 @@ async fn complete_inventory_counts_late_scoped_evidence_and_distinguishes_true_z
     assert_eq!(other.snapshot.transcript.segments, 1);
     assert_eq!(other.snapshot.transcript.corrections, 0);
     assert_eq!(other.snapshot.derived.note_revisions, 0);
+    assert_eq!(other.snapshot.derived.cleanup_versions, 0);
     assert_eq!(other.snapshot.audio_journals.reviewed_plans, 0);
     assert!(other.dependencies.is_empty());
     let encoded = serde_json::to_string(&exact).unwrap();
@@ -545,6 +565,10 @@ async fn inventory_queries_use_scoped_parent_and_child_indexes() {
                 "meeting_notes_revisions_recording",
                 "dictations_recording_id",
             ],
+        ),
+        (
+            include_str!("../src/storage/cleanup_count.sql"),
+            &["transcript_cleanup_versions_recording"],
         ),
         (
             include_str!("../src/storage/content_inventory_journals.sql"),

@@ -1,7 +1,11 @@
 use super::*;
 use crate::voice_examples::VoiceExamples;
 use gpui_base::{Tabs, input::InputEvent};
+use jesinia_presentation::people;
 use std::collections::HashMap;
+
+/// A shorter list of people is quicker to scan than to search.
+pub(super) const FILTER_FROM: usize = 8;
 
 #[derive(Clone)]
 pub(super) enum PersonForm {
@@ -16,6 +20,8 @@ impl Workbench {
         self.selected_profile = id;
         self.examples.clear();
         self.example_recordings.clear();
+        self.example_groups.clear();
+        self.show_example_details = false;
         self.examples_generation += 1;
         self.cancel_example_jump();
     }
@@ -23,6 +29,10 @@ impl Workbench {
     /// Keeps the selection while that person exists, otherwise takes the first.
     fn show_people(&mut self, profiles: Vec<SpeakerProfile>) {
         self.profiles = profiles;
+        self.rematch_candidates_stale();
+        // Who counts as confirmed depends on who still has a profile.
+        let anchor = self.review_anchor();
+        self.refresh_review_rows(anchor);
         let profiles = &self.profiles;
         let gone = |id: &String| !profiles.iter().any(|person| person.id == *id);
         if self.replacement_profile.as_ref().is_some_and(gone) {
@@ -61,15 +71,79 @@ impl Workbench {
         }
     }
 
+    pub(super) fn subscribe_person_filter(&mut self, cx: &mut Context<Self>) {
+        cx.subscribe(&self.person_filter.clone(), |_, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn refresh_profiles(&mut self, cx: &mut Context<Self>) {
         self.profiles_generation += 1;
         let generation = self.profiles_generation;
+        self.load_example_counts(cx);
+        self.load_me(cx);
         let service = self.speakers.clone();
         self.task(
             "Loading speaker profiles",
             async move { Ok(Update::Profiles(generation, service.profiles().await?)) },
             cx,
         );
+    }
+
+    /// Whether this person is known to have saved examples, even while their
+    /// clips are still loading for the detail page.
+    pub(super) fn person_has_examples(&self, profile_id: &str) -> bool {
+        (self.selected_profile.as_deref() == Some(profile_id) && !self.examples.is_empty())
+            || self
+                .voice_counts
+                .as_ref()
+                .and_then(|counts| counts.get(profile_id))
+                .is_some_and(|count| count.examples > 0)
+    }
+
+    /// Recounts everyone. A count still on its way no longer applies.
+    pub(super) fn load_example_counts(&mut self, cx: &mut Context<Self>) {
+        self.counts_generation += 1;
+        let generation = self.counts_generation;
+        let service = self.speakers.clone();
+        self.quiet_task(
+            async move {
+                let counts = service.example_counts().await;
+                Ok(Update::ExampleCounts(
+                    generation,
+                    counts.map_err(|error| error.to_string()),
+                ))
+            },
+            cx,
+        );
+    }
+
+    /// Totals that could not be read again are not shown.
+    pub(super) fn receive_example_counts(
+        &mut self,
+        generation: u64,
+        counts: Result<Vec<VoiceExampleCount>, String>,
+    ) {
+        if generation != self.counts_generation {
+            return;
+        }
+        match counts {
+            Ok(counts) => {
+                self.voice_counts = Some(
+                    counts
+                        .into_iter()
+                        .map(|count| (count.profile_id.clone(), count))
+                        .collect(),
+                );
+            }
+            Err(error) => {
+                self.voice_counts = None;
+                self.last_error = Some(error);
+            }
+        }
     }
 
     pub(super) fn receive_profiles(
@@ -93,6 +167,9 @@ impl Workbench {
     ) {
         if let Some(id) = added {
             self.person_form = None;
+            if self.inline_person_segment.take().is_some() {
+                self.reset_reader_rows(false);
+            }
             self.replacement_profile = Some(id.clone());
             self.select_person(Some(id));
             self.speaker_list_only = false;
@@ -217,6 +294,11 @@ impl Workbench {
                 .map(|p| p.name.clone())
                 .unwrap_or_default(),
         };
+        if matches!(form, PersonForm::Add) {
+            self.person_filter
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.inline_person_segment = None;
         self.person_form = Some(form);
         self.person_name.update(cx, |input, cx| {
             input.set_value(name, window, cx);
@@ -324,6 +406,8 @@ impl Workbench {
                     cx.notify();
                 }));
             return view
+                .w_full()
+                .min_w_0()
                 .child(
                     div()
                         .self_start()
@@ -354,7 +438,7 @@ impl Workbench {
         )
     }
 
-    fn person_form_view(&self, form: &PersonForm, cx: &mut Context<Self>) -> Div {
+    pub(super) fn person_form_view(&self, form: &PersonForm, cx: &mut Context<Self>) -> Div {
         let title = match form {
             PersonForm::Add => "Create person",
             PersonForm::Rename(_) => "Save name",
@@ -371,12 +455,19 @@ impl Workbench {
                     .gap_2()
                     .child(
                         primary("save-person", title)
+                            .debug_selector(|| "save-person".into())
                             .on_click(cx.listener(|this, _, _, cx| this.save_person(cx))),
                     )
                     .child(div().debug_selector(|| "cancel-person".into()).child(
                         quiet("cancel-person", "Cancel").on_click(cx.listener(
                             |this, _, window, cx| {
-                                this.return_person_focus(window, cx);
+                                if this.inline_person_open() {
+                                    this.edit_text.focus_handle(cx).focus(window, cx);
+                                    this.reset_reader_rows(false);
+                                } else {
+                                    this.return_person_focus(window, cx);
+                                }
+                                this.inline_person_segment = None;
                                 this.person_form = None;
                                 cx.notify();
                             },
@@ -415,18 +506,71 @@ impl Workbench {
                 "Give a speaker a name to label transcripts. You can add voice examples later.",
             ));
         }
+        let query = self.person_filter.read(cx).value().trim().to_lowercase();
+        if self.profiles.len() >= FILTER_FROM || !query.is_empty() {
+            list = list.child(
+                div()
+                    .debug_selector(|| "person-filter".into())
+                    .child(field(&self.person_filter).w_full()),
+            );
+        }
+        // Rows keep their place in the full list while a search hides others.
+        let shown: Vec<_> = self
+            .profiles
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.name.to_lowercase().contains(&query))
+            .collect();
+        if shown.is_empty() {
+            return list.child(supporting("No one has a name like that."));
+        }
         list.child(
             div()
                 .flex()
                 .flex_col()
                 .gap_1()
-                .children(self.profiles.iter().enumerate().map(|(index, p)| {
+                .children(shown.into_iter().map(|(index, p)| {
                     let id = p.id.clone();
+                    let brief = self.voice_counts.as_ref().map(|people| {
+                        let count = people.get(&p.id);
+                        people::brief(
+                            count.map_or(0, |c| c.examples),
+                            count.map_or(0, |c| c.recordings),
+                        )
+                    });
+                    let me = self.marks_me(&p.id, &p.name);
+                    let named = me_view::spoken_name(&p.name, me);
+                    let spoken = match &brief {
+                        Some(brief) => format!("{named}, {brief}"),
+                        None => named,
+                    };
                     let row = choice(id.clone(), "", self.selected_profile.as_ref() == Some(&id))
-                        .accessibility_label(p.name.clone())
+                        .accessibility_label(spoken)
                         .w_full()
                         .justify_start()
-                        .child(div().min_w_0().truncate().child(p.name.clone()))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_start()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .max_w_full()
+                                        .child(div().min_w_0().truncate().child(p.name.clone()))
+                                        .when(me, |line| {
+                                            line.child(me_view::me_mark(format!(
+                                                "person-row-me-{index}"
+                                            )))
+                                        }),
+                                )
+                                .when_some(brief, |column, brief| {
+                                    column.child(caption(brief).max_w_full().truncate())
+                                }),
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.person_form = None;
                             this.replacement_profile = Some(id.clone());
@@ -447,7 +591,10 @@ impl Workbench {
         let delete = person.id.clone();
         let actions = div()
             .flex()
+            .flex_wrap()
+            .items_center()
             .gap_1()
+            .min_w_0()
             .child(
                 div().debug_selector(|| "rename-person".into()).child(
                     quiet("rename-person", "Rename")
@@ -466,27 +613,61 @@ impl Workbench {
                         cx.notify();
                     })),
             );
-        let mut profile = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(section_header(person.name.clone(), actions));
+        let mut profile = div().w_full().min_w_0().flex().flex_col().gap_2().child(
+            div()
+                .debug_selector(|| "person-detail-header".into())
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(section_heading(person.name.clone()).min_w_0())
+                .child(actions),
+        );
         if let Some(form @ PersonForm::Rename(_)) = &self.person_form {
             profile = profile.child(self.person_form_view(form, cx));
         }
+        profile = profile.child(self.me_panel(person, cx));
+        let me = self.is_me(&person.id);
+        let has_examples = self.person_has_examples(&person.id);
+        // Saved examples come first when they exist, so marking Me cannot push
+        // the evidence and its clips out of the narrow view.
+        let clip_first = me && !has_examples;
+        if clip_first {
+            profile = profile.child(self.voice_clip(&person.name, cx));
+        }
+        let evidence = VoiceEvidence::of(&self.examples);
         profile = profile
-            .child(supporting(match self.examples.len() {
-                0 => "No verified voice examples yet.".to_owned(),
-                1 => "1 verified voice example".to_owned(),
-                n => format!("{n} verified voice examples"),
-            }))
+            .child(supporting(evidence.summary()).debug_selector(|| "evidence-summary".into()))
+            .children(
+                evidence
+                    .limits()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, limit)| {
+                        supporting(limit)
+                            .whitespace_normal()
+                            .debug_selector(move || format!("evidence-limit-{index}"))
+                    }),
+            )
+            .child(
+                supporting(evidence.next_step())
+                    .whitespace_normal()
+                    .debug_selector(|| "evidence-next-step".into()),
+            )
             .child(self.verified_examples(cx));
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_6()
             .child(profile)
-            .child(self.voice_clip(&person.name, cx))
+            .when(!clip_first, |page| {
+                page.child(self.voice_clip(&person.name, cx))
+            })
     }
 
     fn voice_clip(&self, name: &str, cx: &mut Context<Self>) -> Div {
@@ -495,6 +676,7 @@ impl Workbench {
             quiet("open-example-library", "Choose recording")
                 .on_click(cx.listener(|this, _, _, cx| this.navigate(Area::Library, cx))),
         ));
+        card = card.debug_selector(|| "voice-clip".into());
         let Some(detail) = &self.detail else {
             return card.child(supporting(
                 "Open a recording in the library, then return here to choose a clip.",

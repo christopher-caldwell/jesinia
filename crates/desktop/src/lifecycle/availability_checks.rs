@@ -4,7 +4,7 @@ use super::transcript_review_checks::{bounds, click, context};
 use super::*;
 use crate::availability::Blocker;
 use crate::settings_view::SettingsTab;
-use gpui::{Modifiers, point, px};
+use gpui::{Modifiers, div, point, prelude::*, px, size};
 
 /// Draws, then returns whether the selector is on screen.
 pub(crate) fn shown(visual: &mut VisualTestContext, selector: &'static str) -> bool {
@@ -138,9 +138,13 @@ fn recording_and_dictation_controls_say_why_they_are_disabled() {
     );
 
     go(&cx, Area::Capture);
+    // Keep the simulated save active until the tooltip has actually drawn.
+    let hold = root.join("hold-meeting-save");
+    fs::write(&hold, []).unwrap();
     click(&mut visual, "stop-recording");
     assert_eq!(read(&cx).stop_meeting, Some(Blocker::SavingMeeting));
     hover_explains(&mut visual, "stop-recording", "reason:SavingMeeting");
+    fs::remove_file(hold).unwrap();
     until(&cx, |state| state.meeting == MeetingStatus::Idle);
     idle(&cx);
 
@@ -300,13 +304,57 @@ fn library_speaker_and_processing_controls_say_why_they_are_disabled() {
     change(&cx, &|view, cx| view.open_recording(ID.into(), cx));
     settled(&cx);
 
-    // A line's time button separates missing timing from missing audio.
-    assert!(!shown(&mut visual, "blocked:play-speech-timed"));
-    let time = bounds(&mut visual, "play-speech-untimed");
-    hover_explains(&mut visual, "play-speech-untimed", "reason:NoSpeechTiming");
-    visual.simulate_click(time.center(), Modifiers::none());
+    // Play, stop and replay one segment through real clicks. The helper is
+    // simulated: it records what it was asked to play and waits while held.
+    std::fs::copy(root.join("fixture.wav"), root.join("present.wav")).unwrap();
+    change(&cx, &|view, _| {
+        view.editing_segment = Some("timed".into());
+        view.reset_reader_rows(false);
+    });
+    let plays = || std::fs::read_to_string(root.join("interval-plays")).unwrap_or_default();
+    let expected = format!("{} 0 500\n", root.join("present.wav").display());
+    let label = |cx: &TestAppContext| {
+        cx.update(|cx| {
+            let view = view.read(cx);
+            let detail = view.detail.as_ref().unwrap();
+            view.segment_playback_label(&detail.recording.id, "timed")
+        })
+    };
+    std::fs::write(root.join("hold-playback"), "").unwrap();
+    assert_eq!(label(&cx), "Play");
+    click(&mut visual, "play-segment-timed");
+    until(&cx, |_| plays() == expected);
+    assert_eq!(label(&cx), "Stop");
+    click(&mut visual, "play-segment-timed");
     cx.run_until_parked();
+    assert_eq!(label(&cx), "Play");
     assert!(cx.update(|cx| view.read(cx).playback_abort.is_none()));
+    std::fs::remove_file(root.join("hold-playback")).unwrap();
+    click(&mut visual, "play-segment-timed");
+    until(&cx, |_| label(&cx) == "Replay");
+    settled(&cx);
+    assert_eq!(plays(), expected.repeat(2));
+    click(&mut visual, "play-segment-timed");
+    until(&cx, |_| {
+        plays() == expected.repeat(3) && label(&cx) == "Replay"
+    });
+    settled(&cx);
+    std::fs::write(root.join("hold-playback"), "").unwrap();
+    click(&mut visual, "play-segment-timed");
+    until(&cx, |_| plays() == expected.repeat(4));
+    assert_eq!(label(&cx), "Stop");
+    click(&mut visual, "edit-segment-timed");
+    cx.run_until_parked();
+    assert!(cx.update(|cx| view.read(cx).playing_segment().is_none()));
+    assert!(!shown(&mut visual, "play-segment-timed"));
+    std::fs::remove_file(root.join("hold-playback")).unwrap();
+    std::fs::remove_file(root.join("present.wav")).unwrap();
+
+    // Collapsed Segments keeps the time as plain text; Play opens with Edit.
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(visual.debug_bounds("play-speech-timed").is_none());
+    assert!(visual.debug_bounds("play-speech-untimed").is_none());
+    bounds(&mut visual, "segment-time-0");
     let original = cx.update(|cx| (**view.read(cx).detail.as_ref().unwrap()).clone());
     let show = |cx: &TestAppContext, edit: &dyn Fn(&mut crate::RecordingDetail)| {
         let mut detail = original.clone();
@@ -316,30 +364,6 @@ fn library_speaker_and_processing_controls_say_why_they_are_disabled() {
             view.refresh_reader_matches();
         });
     };
-    let timed = bounds(&mut visual, "play-speech-timed");
-    show(&cx, &|detail| {
-        detail.tracks.iter_mut().for_each(|t| t.available = false)
-    });
-    // Missing audio adds a notice above the reader; the control keeps its size.
-    assert_eq!(bounds(&mut visual, "play-speech-timed").size, timed.size);
-    hover_explains(&mut visual, "play-speech-timed", "reason:AudioMissing");
-    show(&cx, &|detail| {
-        for track in &mut detail.tracks {
-            track.available = false;
-            track.path.clear();
-            track.provenance = serde_json::json!({"intentional_removal_plan_id":"fixture"});
-        }
-    });
-    hover_explains(&mut visual, "play-speech-timed", "reason:AudioRemoved");
-    show(&cx, &|detail| {
-        detail
-            .tracks
-            .iter_mut()
-            .for_each(|t| t.start_offset_ms = None)
-    });
-    hover_explains(&mut visual, "play-speech-timed", "reason:AudioNotAligned");
-    show(&cx, &|_| {});
-    assert!(!shown(&mut visual, "blocked:play-speech-timed"));
 
     // Correction: nothing to undo, then other work, then a real save and undo.
     let edit_line = |cx: &TestAppContext| {
@@ -349,6 +373,57 @@ fn library_speaker_and_processing_controls_say_why_they_are_disabled() {
         })
     };
     edit_line(&cx);
+    // Inline segment playback uses the segment's own original source and exact
+    // source-local timing, and explains the same audio and timing blockers.
+    assert!(!shown(&mut visual, "blocked:play-segment-timed"));
+    bounds(&mut visual, "play-segment-timed");
+    show(&cx, &|detail| {
+        detail
+            .tracks
+            .iter_mut()
+            .for_each(|track| track.available = false)
+    });
+    hover_explains(&mut visual, "play-segment-timed", "reason:AudioMissing");
+    show(&cx, &|detail| {
+        for track in &mut detail.tracks {
+            track.available = false;
+            track.path.clear();
+            track.provenance = serde_json::json!({"intentional_removal_plan_id":"fixture"});
+        }
+    });
+    hover_explains(&mut visual, "play-segment-timed", "reason:AudioRemoved");
+    show(&cx, &|detail| {
+        detail
+            .tracks
+            .iter_mut()
+            .for_each(|track| track.start_offset_ms = None)
+    });
+    hover_explains(&mut visual, "play-segment-timed", "reason:AudioNotAligned");
+    show(&cx, &|detail| {
+        for segment in &mut detail.segments {
+            segment.start_ms = None;
+            segment.end_ms = None;
+            segment.evidence = serde_json::json!({});
+        }
+    });
+    hover_explains(&mut visual, "play-segment-timed", "reason:NoSpeechTiming");
+    show(&cx, &|detail| {
+        detail
+            .tracks
+            .iter_mut()
+            .for_each(|track| track.start_offset_ms = None);
+        for segment in &mut detail.segments {
+            segment.start_ms = None;
+            segment.end_ms = None;
+            segment.evidence = serde_json::json!({
+                "timing_space": "track_local_only",
+                "local_start_ms": 0,
+                "local_end_ms": 500
+            });
+        }
+    });
+    assert!(!shown(&mut visual, "blocked:play-segment-timed"));
+    show(&cx, &|_| {});
     hover_explains(&mut visual, "undo-timed", "reason:NothingToUndo");
     visual.update(|window, cx| {
         view.update(cx, |view, cx| {
@@ -614,4 +689,144 @@ fn processing_scratch_controls_say_why_they_are_disabled() {
         &mut visual,
         &[("restore-cleanup", "blocked:restore-cleanup")],
     );
+}
+
+struct EdgeReasonView {
+    start: gpui::FocusHandle,
+    blocked: gpui::FocusHandle,
+    bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
+    place_bottom: bool,
+}
+
+impl gpui::Render for EdgeReasonView {
+    fn render(
+        &mut self,
+        window: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl IntoElement {
+        use crate::availability::{KeyboardReason, gated_with_focus};
+        use gpui_base::Button;
+        let placement = div()
+            .absolute()
+            .right(px(8.))
+            .w(px(120.))
+            .flex()
+            .justify_end();
+        let placement = if self.place_bottom {
+            placement.bottom(px(8.))
+        } else {
+            placement.top(px(8.))
+        };
+        div()
+            .size_full()
+            .child(
+                div().absolute().top(px(8.)).left(px(8.)).child(
+                    Button::new("edge-start")
+                        .debug_selector(|| "edge-start".into())
+                        .track_focus(&self.start)
+                        .tab_index(0)
+                        .child("Start"),
+                ),
+            )
+            .child(placement.child(gated_with_focus(
+                "edge-blocked",
+                Button::new("edge-blocked-choice").child("Blocked choice"),
+                Some(Blocker::SpeakerEligibility(
+                    jesinia_application::speakers::EligibilityReason::TooShort,
+                )),
+                Some(KeyboardReason {
+                    handle: self.blocked.clone(),
+                    bounds: self.bounds.clone(),
+                    focused: self.blocked.is_focused(window),
+                    viewport: window.viewport_size(),
+                }),
+            )))
+    }
+}
+
+#[test]
+fn keyboard_reason_is_clamped_inside_window_beside_edges() {
+    for width in [560., 1100.] {
+        for place_bottom in [true, false] {
+            let mut cx = context();
+            cx.update(|cx| {
+                gpui_base::init(cx);
+                let theme = gpui_base::Theme::global_mut(cx);
+                theme.appearance = gpui_base::ThemeAppearance::Dark;
+                theme.tokens.colors = gpui_base::ColorTokens::dark();
+            });
+            let start = cx.update(|cx| cx.focus_handle().tab_stop(true).tab_index(0));
+            let blocked = cx.update(|cx| cx.focus_handle().tab_stop(true).tab_index(0));
+            let view_start = start.clone();
+            let view_blocked = blocked.clone();
+            let window = cx.open_window(size(px(width), px(420.)), move |_, _| EdgeReasonView {
+                start: view_start,
+                blocked: view_blocked,
+                bounds: std::rc::Rc::new(std::cell::Cell::new(gpui::Bounds::default())),
+                place_bottom,
+            });
+            let mut visual = VisualTestContext::from_window(window.into(), &cx);
+            visual.simulate_resize(size(px(width), px(420.)));
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            visual.update(|window, cx| start.focus(window, cx));
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            assert!(visual.update(|window, _| start.is_focused(window)));
+            assert!(
+                visual
+                    .debug_bounds("keyboard-reason:edge-blocked")
+                    .is_none()
+            );
+            visual.update(|window, cx| window.focus_next(cx));
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            assert!(
+                visual.update(|window, _| blocked.is_focused(window)),
+                "{width}x420 bottom={place_bottom}: Tab did not focus blocked choice"
+            );
+            let reason = visual
+                .debug_bounds("keyboard-reason:edge-blocked")
+                .unwrap_or_else(|| {
+                    panic!("{width}x420 bottom={place_bottom}: missing keyboard reason")
+                });
+            let blocked_rect = visual
+                .debug_bounds("blocked:edge-blocked")
+                .unwrap_or_else(|| panic!("{width}x420: missing blocked cover"));
+            let viewport = visual.update(|window, _| window.viewport_size());
+            let margin = px(8.);
+            assert!(
+                blocked_rect.right() >= viewport.width - margin - px(1.),
+                "{width}x420 bottom={place_bottom}: choice {blocked_rect:?} is not near the right edge of {viewport:?}"
+            );
+            if place_bottom {
+                assert!(
+                    blocked_rect.bottom() >= viewport.height - margin - px(1.),
+                    "{width}x420: choice {blocked_rect:?} is not near the bottom edge of {viewport:?}"
+                );
+            } else {
+                assert!(
+                    blocked_rect.top() <= margin + px(1.),
+                    "{width}x420: choice {blocked_rect:?} is not near the top edge of {viewport:?}"
+                );
+            }
+            assert!(
+                reason.left() >= margin - px(1.)
+                    && reason.right() <= viewport.width - margin + px(1.)
+                    && reason.top() >= margin - px(1.)
+                    && reason.bottom() <= viewport.height - margin + px(1.),
+                "{width}x420 bottom={place_bottom}: reason {reason:?} leaves {viewport:?}"
+            );
+            let overlaps = reason.left() < blocked_rect.right()
+                && reason.right() > blocked_rect.left()
+                && reason.top() < blocked_rect.bottom()
+                && reason.bottom() > blocked_rect.top();
+            assert!(
+                !overlaps,
+                "{width}x420 bottom={place_bottom}: reason {reason:?} covers focused choice {blocked_rect:?}"
+            );
+            if place_bottom {
+                assert!(reason.bottom() <= blocked_rect.top() + px(0.5));
+            } else {
+                assert!(reason.top() >= blocked_rect.bottom() - px(0.5));
+            }
+        }
+    }
 }

@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT data FROM rematch_passes WHERE recording_id=?1 ORDER BY sequence DESC LIMIT 2\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "data",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5f1d08061c0dee95af82ee4ea2d0e9a710e10b02a60883d1b9f7f3b0aaa87442"
+}

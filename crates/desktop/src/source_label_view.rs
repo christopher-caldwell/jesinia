@@ -532,7 +532,7 @@ impl Workbench {
         }
         let service = self.playback.clone();
         self.playback_task(
-            "Playing source audio · up to 30 seconds",
+            "Playing source audio",
             async move {
                 service
                     .play_segment(PlaySegmentInput {

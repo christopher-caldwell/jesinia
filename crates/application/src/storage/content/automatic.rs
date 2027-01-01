@@ -463,6 +463,7 @@ where
                     if rows.len() == 1
                         && !rows[0].saved_corrections
                         && !rows[0].saved_notes
+                        && !rows[0].saved_cleanup
                         && rows[0].transcript.as_ref().is_some_and(|text| {
                             text.observed_segments > 0
                                 && text.logical_bytes.is_some_and(|bytes| bytes > 0)

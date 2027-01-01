@@ -7,6 +7,8 @@ pub const PANEL: u32 = 0x22252c;
 pub const ELEVATED: u32 = 0x2a2e37;
 pub const BORDER: u32 = 0x343944;
 pub const TEXT: u32 = 0xeeeef2;
+pub const MICROPHONE_TINT: u32 = 0x242932;
+pub const PLAYING_TINT: u32 = 0x23394a;
 pub const MUTED: u32 = 0xa5abb7;
 pub const ACCENT: u32 = 0x91b6ff;
 pub const SELECTED: u32 = 0x293b59;
@@ -24,6 +26,7 @@ pub const PROSE_WIDTH: f32 = 680.;
 const LIBRARY_LIST_WIDTH: f32 = 266.;
 const SIDEBAR_RAIL_WIDTH: f32 = 44.;
 pub const PICKER_WIDTH: f32 = 220.;
+pub const TOOLTIP_WIDTH: f32 = 200.;
 const STACK_BELOW: f32 = 520.;
 /// Below this window height, chrome gives its room to content.
 pub const SHORT_BELOW: f32 = 600.;
@@ -368,6 +371,7 @@ impl AssetSource for Icons {
             "search" => include_bytes!("../assets/icons/search.svg"),
             "plus" => include_bytes!("../assets/icons/plus.svg"),
             "play" => include_bytes!("../assets/icons/play.svg"),
+            "pause" => include_bytes!("../assets/icons/pause.svg"),
             "file" => include_bytes!("../assets/icons/file.svg"),
             "link" => include_bytes!("../assets/icons/link.svg"),
             "chevron" => include_bytes!("../assets/icons/chevron.svg"),
@@ -427,14 +431,23 @@ pub fn single_library_pane(width: Pixels, collapsed: bool) -> bool {
     width - sidebar_width(width, collapsed) < px(748.)
 }
 
+/// Shared tooltip width, capped to leave a small margin inside the viewport.
+pub fn tooltip_max_width(window: &Window) -> Pixels {
+    (window.viewport_size().width - px(8.))
+        .min(px(TOOLTIP_WIDTH))
+        .max(px(1.))
+}
+
 struct TextTooltip(String);
 impl Render for TextTooltip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         content_surface()
             .debug_selector(|| "text-tooltip".into())
             .shadow_md()
             .px_2()
             .py_1()
+            .max_w(tooltip_max_width(window))
+            .whitespace_normal()
             .text_color(rgb(TEXT))
             .text_size(px(12.))
             .child(self.0.clone())

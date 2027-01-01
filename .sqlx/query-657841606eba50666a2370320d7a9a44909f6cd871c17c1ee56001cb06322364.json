@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "-- No row means no such example. One empty row means it has no contributors.\nSELECT source.segment_id AS \"segment_id?\", source.decision_id AS \"decision_id?\"\nFROM voice_examples example\nLEFT JOIN voice_example_sources source ON source.example_id=example.id\nWHERE example.id=?1\nORDER BY source.segment_id\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "segment_id?",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "decision_id?",
+        "ordinal": 1,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "657841606eba50666a2370320d7a9a44909f6cd871c17c1ee56001cb06322364"
+}

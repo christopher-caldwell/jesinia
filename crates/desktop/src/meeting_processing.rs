@@ -220,6 +220,7 @@ impl Workbench {
     }
 
     pub(super) fn meeting_recording_changed(&mut self, id: String, cx: &mut Context<Self>) {
+        self.speaker_review.source_picker_open = false;
         self.wake_automatic_retention();
         self.refresh_meeting_reader(&id, cx);
         self.meeting_work.changed_rows.insert(id);
@@ -344,6 +345,24 @@ impl Workbench {
             self.meeting_work.reader_dirty = true;
             self.read_meeting_update(cx);
         }
+    }
+
+    /// Whether meeting processing and the reads that follow it have landed.
+    /// Those reads aren't counted as pending work, so `busy` can't say.
+    #[cfg(test)]
+    pub(super) fn meeting_work_idle(&self) -> bool {
+        let work = &self.meeting_work;
+        work.active.is_none()
+            && work.queued.is_none()
+            && work.waiting.is_empty()
+            && work.saved.is_empty()
+            && !work.snapshot_requested
+            && !work.reading_rows
+            && work.changed_rows.is_empty()
+            && !work.reading_detail
+            && !(work.reader_dirty && self.can_read_meeting_update())
+            && self.pending_jobs.is_empty()
+            && !self.busy()
     }
 
     fn can_read_meeting_update(&self) -> bool {

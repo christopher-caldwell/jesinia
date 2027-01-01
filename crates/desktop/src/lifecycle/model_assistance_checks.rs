@@ -221,6 +221,15 @@ fn notes_titles_and_conversation_playback_say_why_they_are_disabled() {
     open(&cx);
     let play = bounds(&mut visual, "play-conversation");
     assert!(shown(&mut visual, "conversation-seek"));
+    let scrubber = bounds(&mut visual, "conversation-scrubber");
+    assert!(
+        play.right() <= scrubber.left(),
+        "play button is outside the scrubber surface"
+    );
+    change(&cx, &view, |view| view.conversation.running = true);
+    assert_eq!(bounds(&mut visual, "play-conversation").size, play.size);
+    click(&mut visual, "play-conversation");
+    assert!(!cx.update(|cx| view.read(cx).conversation.running));
     let set_available = |available| {
         change(&cx, &view, |view| {
             edit_detail(view, |detail| detail.tracks[0].available = available)

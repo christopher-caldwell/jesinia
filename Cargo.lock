@@ -3211,7 +3211,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "jesinia-application"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3226,7 +3226,7 @@ dependencies = [
 
 [[package]]
 name = "jesinia-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3249,9 +3249,10 @@ dependencies = [
 
 [[package]]
 name = "jesinia-database"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "futures-util",
  "jesinia-application",
  "jesinia-domain",
@@ -3267,7 +3268,7 @@ dependencies = [
 
 [[package]]
 name = "jesinia-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3290,6 +3291,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "ureq",
  "uuid",
@@ -3297,7 +3299,7 @@ dependencies = [
 
 [[package]]
 name = "jesinia-domain"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3307,7 +3309,7 @@ dependencies = [
 
 [[package]]
 name = "jesinia-infrastructure"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3334,7 +3336,7 @@ dependencies = [
 
 [[package]]
 name = "jesinia-presentation"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "jesinia-application",

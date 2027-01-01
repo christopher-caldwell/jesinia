@@ -1,0 +1,4 @@
+interface:
+  display_name: "Jesinia Development"
+  short_description: "Review worktrees, integrate changes and verify Jesinia"
+  default_prompt: "Use $jesinia-development to check the active worktree and verify the requested Jesinia change."

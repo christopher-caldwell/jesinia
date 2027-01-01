@@ -1,4 +1,5 @@
 //! Prepared reader data. Raw evidence stays in RecordingDetail.
+mod reading;
 use jesinia_application::{
     RecordingDetail,
     capture::{CaptureDuration, CaptureRecordingInput},
@@ -7,10 +8,13 @@ use jesinia_application::{
 };
 use jesinia_domain::corrections::{CorrectionHistory, CorrectionState, SpeakerOverride};
 use jesinia_domain::{AudioPreferences, Recording, ValidationError};
+pub use reading::{Paragraph, ReadingVoice};
 use std::{collections::HashMap, ops::Deref, rc::Rc};
 
 pub mod capture_health;
+pub mod people;
 mod speaker_evidence;
+pub use speaker_evidence::speaker_number;
 
 pub struct Document {
     detail: RecordingDetail,
@@ -21,6 +25,7 @@ pub struct Document {
     pub row_word_indices: Vec<Vec<usize>>,
     folded: Vec<String>,
     playback_rows: Vec<PlaybackRow>,
+    pub paragraphs: Vec<Paragraph>,
 }
 struct PlaybackRow {
     start: i64,
@@ -124,7 +129,7 @@ impl Document {
             playback_rows[i].longest_through_here = longest;
         }
         let capture_warnings = capture_health::recording_warnings(&detail);
-        Self {
+        let mut document = Self {
             detail,
             capture_warnings,
             analysis,
@@ -133,7 +138,10 @@ impl Document {
             row_word_indices,
             folded,
             playback_rows,
-        }
+            paragraphs: Vec::new(),
+        };
+        document.paragraphs = document.prepare_paragraphs();
+        document
     }
     pub fn row_playing_at(&self, ms: i64) -> Option<usize> {
         let index = self

@@ -50,6 +50,7 @@ pub enum ContentBindingIssue {
     SpeakerSuggestion,
     SuggestionResolution,
     NotesRevision,
+    CleanupVersion,
     DictationReceipt,
     VoiceExample,
     AudioPlan,

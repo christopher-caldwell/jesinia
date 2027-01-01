@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (\n    SELECT 1 FROM speaker_decision_queue WHERE status IN ('queued', 'claimed')\n) AS \"pending!: bool\"\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "pending!: bool",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9b907a521ed090453f1821fb52e393884029fca7b2aa0ac2c1d1056888aec38c"
+}

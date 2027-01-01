@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) AS \"versions!: i64\" FROM (\n    SELECT 1 FROM transcript_cleanup_versions WHERE recording_id = ?1 ORDER BY sequence LIMIT ?2\n)\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "versions!: i64",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2501cbc7f6f50c5b9f0dc41dfe097956c96ac02ca0ffcfffc34c2e52d894d429"
+}

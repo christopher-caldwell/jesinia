@@ -632,6 +632,96 @@ impl DictationObserver for Silent {
     fn event(&self, _: Value) {}
 }
 #[tokio::test]
+async fn saved_listener_restore_reads_missing_and_disconnected_primary_with_backup() {
+    type MicrophonePair = (String, Option<String>);
+    struct RestoreKeys(Arc<Mutex<Vec<MicrophonePair>>>);
+    struct Pending;
+    #[async_trait]
+    impl ShortcutStream for Pending {
+        async fn next_event(&mut self) -> Result<Option<ShortcutEvent>, CapabilityError> {
+            std::future::pending().await
+        }
+    }
+    #[async_trait]
+    impl GlobalShortcuts for RestoreKeys {
+        async fn listen(&self, _: &[Shortcut]) -> Result<Box<dyn ShortcutStream>, CapabilityError> {
+            unreachable!("restore uses the silent listener path")
+        }
+        async fn listen_without_prompt(
+            &self,
+            _: &[Shortcut],
+            microphone_uid: &str,
+            backup_microphone_uid: Option<&str>,
+        ) -> Result<Box<dyn ShortcutStream>, CapabilityError> {
+            self.0.lock().unwrap().push((
+                microphone_uid.to_owned(),
+                backup_microphone_uid.map(str::to_owned),
+            ));
+            Ok(Box::new(Pending))
+        }
+    }
+    struct SilentObserver;
+    impl DictationObserver for SilentObserver {
+        fn event(&self, _: Value) {}
+    }
+    for (microphone_uid, backup, expected) in [
+        (None, Some("backup-mic"), ("backup-mic".into(), None)),
+        (
+            Some("primary-mic"),
+            Some("backup-mic"),
+            ("primary-mic".into(), Some("backup-mic".into())),
+        ),
+        (Some("primary-mic"), None, ("primary-mic".into(), None)),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = app(tmp.path()).await;
+        app.store
+            .save_audio_preferences(&AudioPreferences {
+                microphone_uid: microphone_uid.map(str::to_owned),
+                meeting_backup_microphone_uid: backup.map(str::to_owned),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        app.settings
+            .save_shortcuts(&[Shortcut {
+                id: "f6".into(),
+                key: "f6".into(),
+                modifiers: vec![],
+                enabled: true,
+            }])
+            .await
+            .unwrap();
+        let calls = Arc::new(Mutex::new(vec![]));
+        let listener = DictationListener::new(
+            Arc::new(RestoreKeys(calls.clone())),
+            app.settings.clone(),
+            app.dictation.clone(),
+            Arc::new(SilentObserver),
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn({
+            let stop = stop.clone();
+            let shutdown = shutdown.clone();
+            async move { listener.restore_saved_until_shutdown(stop, &shutdown).await }
+        });
+        until("saved silent restore microphone check", async || {
+            !calls.lock().unwrap().is_empty()
+        })
+        .await;
+        stop.store(true, Ordering::SeqCst);
+        tokio::time::timeout(LIMIT, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(calls.lock().unwrap().as_slice(), &[expected]);
+    }
+}
+
+#[tokio::test]
 async fn stopping_the_listener_ends_the_wait_for_the_model() {
     let tmp = tempfile::tempdir().unwrap();
     let app = app(tmp.path()).await;
@@ -805,6 +895,7 @@ async fn the_claim_ends_before_ai_transformation() {
             route: "local".into(),
             authorized: true,
             timeout_seconds: 5,
+            authorized_route: None,
         })
         .await
         .unwrap();

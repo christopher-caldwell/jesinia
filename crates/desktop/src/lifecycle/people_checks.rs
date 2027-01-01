@@ -333,6 +333,12 @@ fn late_responses_cannot_replace_a_newer_selection_or_list() {
 }
 
 impl Fixture {
+    fn expand(&mut self, toggles: &[&'static str]) {
+        for toggle in toggles {
+            click(&mut self.visual, toggle);
+        }
+    }
+
     fn rendered(&mut self, selector: &'static str) -> bool {
         self.visual.update(|window, cx| window.draw(cx).clear(cx));
         self.visual.debug_bounds(selector).is_some()
@@ -534,6 +540,8 @@ fn grouped_clips_keep_their_own_recording_source_and_times_in_a_narrow_window() 
         assert!(app.rendered(selector), "{selector}");
     }
     assert!(!app.rendered("example-group-3"), "grouped by recording ID");
+    assert!(!app.rendered("example-play-0"), "clips start folded");
+    app.expand(&["example-toggle-0", "example-toggle-1", "example-toggle-2"]);
     let width = app.visual.update(|window, _| window.viewport_size().width);
     for selector in ["example-group-0", "example-play-0", "example-remove-3"] {
         let rect = bounds(&mut app.visual, selector);
@@ -734,6 +742,7 @@ fn an_example_reveals_its_own_source_line_after_the_source_offset() {
     add_clip(&app, "target", "long", "microphone", 20_000, 20_900);
     app.visual.simulate_resize(size(px(640.), px(700.)));
     app.go(Area::Speakers);
+    app.expand(&["example-toggle-0"]);
     app.show("example-show-0");
     assert_eq!(app.revealed(), "long-microphone-30");
     app.cx.update(|cx| {
@@ -777,6 +786,7 @@ fn another_recording_never_discards_an_open_edit_and_reasons_stay_on_people() {
     add_clip(&app, "target", "long", "system", 5_000, 5_900);
     app.visual.simulate_resize(size(px(640.), px(1400.)));
     app.go(Area::Speakers);
+    app.expand(&["example-toggle-0", "example-toggle-1"]);
 
     // Clips in time order, then the fixture's clip from a recording without text.
     for (selector, expected) in [
@@ -1296,4 +1306,331 @@ fn an_open_rename_survives_another_click_and_escape_elsewhere() {
     press(&mut app.visual, "escape");
     assert!(!open_form(&app.cx));
     assert!(state(&mut app.visual).3);
+}
+
+/// The counts shown beside one person in the list.
+fn counts(app: &Fixture, name: &str) -> Option<String> {
+    app.cx.update(|cx| {
+        let people = app.view.read(cx).voice_counts.as_ref().expect("counted");
+        people
+            .get(&format!("person-{name}"))
+            .map(|c| jesinia_presentation::people::brief(c.examples, c.recordings))
+    })
+}
+
+#[test]
+fn a_person_without_recordings_shows_no_evidence_at_either_width() {
+    let mut app = open(&["a"]);
+    app.runtime
+        .block_on(app.store.remove_example("example-a"))
+        .unwrap();
+    app.go(Area::Speakers);
+    for width in [1100., 640.] {
+        app.visual.simulate_resize(size(px(width), px(900.)));
+        assert!(app.rendered("evidence-summary"), "{width}");
+        assert!(app.rendered("evidence-next-step"), "{width}");
+        assert!(!app.rendered("evidence-limit-0"), "{width}");
+        assert!(!app.rendered("example-group-0"), "{width}");
+        assert!(!app.rendered("example-details"), "{width}");
+    }
+    assert_eq!(counts(&app, "a"), None);
+    assert!(!app.rendered("person-filter"));
+}
+
+#[test]
+fn one_recording_states_its_limit_and_keeps_technical_details_folded() {
+    let mut app = open(&["a"]);
+    app.go(Area::Speakers);
+    for width in [1100., 640.] {
+        app.visual.simulate_resize(size(px(width), px(1400.)));
+        assert!(app.rendered("evidence-limit-0"), "{width}");
+        assert!(
+            app.rendered("example-play-0"),
+            "one clip needs no unfolding"
+        );
+        assert!(!app.rendered("example-technical-0"), "{width}");
+        let window = app.visual.update(|window, _| window.viewport_size().width);
+        for selector in [
+            "evidence-limit-0",
+            "evidence-next-step",
+            "example-toggle-0",
+            "example-play-0",
+        ] {
+            let rect = bounds(&mut app.visual, selector);
+            assert!(rect.right() <= window, "{selector}: {rect:?}");
+        }
+    }
+    click(&mut app.visual, "example-details");
+    assert!(app.rendered("example-technical-0"));
+    click(&mut app.visual, "example-toggle-0");
+    assert!(!app.rendered("example-play-0"));
+    app.update(|view, cx| view.refresh_profiles(cx));
+    app.settle();
+    assert!(
+        !app.rendered("example-play-0"),
+        "a refresh keeps the choice"
+    );
+    assert_eq!(counts(&app, "a"), Some("1 example · 1 recording".into()));
+}
+
+#[test]
+fn many_recordings_and_people_are_counted_folded_and_searchable() {
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let mut app = open(&names);
+    for (id, created) in [("second", "2026-02-01"), ("third", "2026-03-01")] {
+        add_recording(
+            &app,
+            id,
+            "Synthetic review",
+            &format!("{created}T10:00:00Z"),
+        );
+        add_clip(&app, &format!("{id}-1"), id, "microphone", 0, 4_000);
+        add_clip(&app, &format!("{id}-2"), id, "microphone", 5_000, 9_000);
+    }
+    app.visual.simulate_resize(size(px(1100.), px(1600.)));
+    app.go(Area::Speakers);
+    assert_eq!(counts(&app, "a"), Some("5 examples · 3 recordings".into()));
+    assert_eq!(counts(&app, "h"), Some("1 example · 1 recording".into()));
+    for width in [1100., 640.] {
+        app.visual.simulate_resize(size(px(width), px(1600.)));
+        app.update(|view, cx| {
+            view.speaker_list_only = false;
+            cx.notify();
+        });
+        for selector in ["example-group-0", "example-group-1", "example-group-2"] {
+            assert!(app.rendered(selector), "{width} {selector}");
+        }
+        assert!(!app.rendered("example-play-0"), "{width}");
+    }
+    // Opening one group leaves the others folded and keeps clip numbers.
+    click(&mut app.visual, "example-toggle-1");
+    assert!(app.rendered("example-play-2"));
+    assert!(!app.rendered("example-play-0"));
+    assert!(!app.rendered("example-play-4"));
+
+    // Another person starts folded as their own profile requires.
+    click(&mut app.visual, "back-to-people");
+    assert!(app.rendered("person-filter"));
+    set_field(&mut app, |view| &view.person_filter, "  SYNTHETIC H ");
+    assert!(app.rendered("person-row-7"));
+    assert!(!app.rendered("person-row-0"));
+    set_field(&mut app, |view| &view.person_filter, "nobody");
+    assert!(!app.rendered("person-row-7"));
+    click(&mut app.visual, "add-person");
+    assert!(app.rendered("person-row-0"), "adding clears the search");
+    assert_eq!(app.stored_examples(), 12, "browsing changes nothing");
+}
+
+#[test]
+fn switching_people_reads_only_their_examples_and_counts_need_no_vectors() {
+    let mut app = open(&["a", "b", "c"]);
+    app.go(Area::Speakers);
+    // Person c's stored vector can no longer be decoded, so any read that
+    // includes it fails.
+    app.runtime.block_on(async {
+        let path = app._root.path().join("jesinia.db");
+        let pool = open_existing(&path).await.unwrap();
+        sqlx::query(
+            "UPDATE voice_examples SET data = json_set(data, '$.vector', 'unreadable') \
+             WHERE id = 'example-c'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    });
+    assert!(app.runtime.block_on(app.store.examples(None)).is_err());
+    let counted_before = app.cx.update(|cx| app.view.read(cx).counts_generation);
+
+    click(&mut app.visual, "person-row-1");
+    app.settle();
+    assert_eq!(app.shown(), showing("b"));
+    app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        assert_eq!(view.last_error, None);
+        assert_eq!(view.counts_generation, counted_before, "no recount");
+    });
+
+    app.update(|view, cx| view.refresh_profiles(cx));
+    app.settle();
+    assert_eq!(counts(&app, "c"), Some("1 example · 1 recording".into()));
+    app.cx
+        .update(|cx| assert_eq!(app.view.read(cx).last_error, None));
+}
+
+#[test]
+fn totals_follow_removal_and_a_late_count_cannot_replace_them() {
+    let mut app = open(&["a", "b"]);
+    add_recording(&app, "second", "Synthetic review", "2026-02-01T10:00:00Z");
+    add_clip(&app, "second-1", "second", "microphone", 0, 4_000);
+    app.visual.simulate_resize(size(px(1100.), px(1400.)));
+    app.go(Area::Speakers);
+    assert_eq!(counts(&app, "a"), Some("2 examples · 2 recordings".into()));
+    assert_eq!(counts(&app, "b"), Some("1 example · 1 recording".into()));
+    let old = app.cx.update(|cx| app.view.read(cx).counts_generation);
+
+    click(&mut app.visual, "example-toggle-0");
+    click(&mut app.visual, "example-remove-0");
+    click(&mut app.visual, "confirm-delete");
+    app.settle();
+    assert_eq!(counts(&app, "a"), Some("1 example · 1 recording".into()));
+    click(&mut app.visual, "example-remove-0");
+    click(&mut app.visual, "confirm-delete");
+    app.settle();
+    assert_eq!(counts(&app, "a"), None, "shown as no examples");
+    assert_eq!(counts(&app, "b"), Some("1 example · 1 recording".into()));
+
+    app.update(|view, _| view.receive_example_counts(old, Ok(vec![])));
+    assert_eq!(counts(&app, "b"), Some("1 example · 1 recording".into()));
+}
+
+#[test]
+fn narrow_me_page_keeps_saved_examples_reachable_and_rename_available() {
+    let mut app = open(&["a", "b"]);
+    let mut second = example("a");
+    second.id = "example-a-2".into();
+    second.start_ms = 2_000;
+    second.end_ms = 6_000;
+    app.runtime.block_on(app.store.enroll(&second)).unwrap();
+    app.update(|view, cx| view.refresh_profiles(cx));
+    app.settle();
+
+    assert_eq!(
+        jesinia_presentation::people::brief(2, 1),
+        "2 examples · 1 recording"
+    );
+    assert_eq!(
+        crate::me_view::me_note(true),
+        "Me is only a label. Saved voice examples are unchanged."
+    );
+    assert!(!crate::me_view::me_note(true).contains("add a voice example"));
+    assert!(!crate::me_view::me_note(true).contains("teach"));
+    assert!(crate::me_view::me_note(false).contains("add a voice example"));
+
+    app.visual.simulate_resize(size(px(560.), px(560.)));
+    app.go(Area::Speakers);
+    assert_eq!(counts(&app, "a"), Some("2 examples · 1 recording".into()));
+    click(&mut app.visual, "person-row-0");
+    until(&app.cx, |_| app.shown().1.len() == 2);
+    app.cx.run_until_parked();
+
+    let visible = |app: &mut Fixture, selector: &'static str| {
+        let viewport = app.visual.update(|window, _| window.viewport_size());
+        let rect = bounds(&mut app.visual, selector);
+        assert!(
+            rect.left() >= px(0.)
+                && rect.right() <= viewport.width + px(1.)
+                && rect.top() >= px(0.)
+                && rect.bottom() <= viewport.height + px(1.),
+            "{selector} {rect:?} leaves viewport {viewport:?}"
+        );
+    };
+    visible(&mut app, "rename-person");
+    visible(&mut app, "evidence-summary");
+    visible(&mut app, "example-toggle-0");
+
+    click(&mut app.visual, "this-is-me");
+    until(&app.cx, |_| {
+        app.cx.update(|cx| {
+            let view = app.view.read(cx);
+            view.me == Some(Some("person-a".into())) && !view.busy()
+        })
+    });
+    app.cx.run_until_parked();
+
+    // Marking Me must not clear the loaded evidence or list counts.
+    assert_eq!(app.shown().1.len(), 2);
+    assert_eq!(counts(&app, "a"), Some("2 examples · 1 recording".into()));
+    // Existing examples stay above the add-example form, not behind it.
+    let summary = bounds(&mut app.visual, "evidence-summary");
+    let toggle = bounds(&mut app.visual, "example-toggle-0");
+    let clip = bounds(&mut app.visual, "voice-clip");
+    assert!(summary.bottom() <= clip.top(), "{summary:?} {clip:?}");
+    assert!(toggle.bottom() <= clip.top(), "{toggle:?} {clip:?}");
+    assert!(app.rendered("me-note"));
+
+    // At the minimum height the Me note and saved examples remain in view.
+    app.visual.simulate_resize(size(px(560.), px(420.)));
+    app.visual.run_until_parked();
+    visible(&mut app, "rename-person");
+    visible(&mut app, "evidence-summary");
+    visible(&mut app, "example-toggle-0");
+
+    // Rename stays reachable in the narrow Me view and preserves evidence/Me.
+    click(&mut app.visual, "rename-person");
+    assert!(app.cx.update(|cx| {
+        matches!(
+            &app.view.read(cx).person_form,
+            Some(PersonForm::Rename(id)) if id.as_str() == "person-a"
+        )
+    }));
+    let view = app.view.clone();
+    app.visual.update(|window, cx| {
+        let input = view.read(cx).person_name.clone();
+        input.update(cx, |input, cx| input.set_value("Sam", window, cx));
+    });
+    click(&mut app.visual, "save-person");
+    until(&app.cx, |_| {
+        app.cx.update(|cx| {
+            let view = app.view.read(cx);
+            !view.busy()
+                && view
+                    .profiles
+                    .iter()
+                    .any(|person| person.id == "person-a" && person.name == "Sam")
+        })
+    });
+    app.settle();
+    app.cx.run_until_parked();
+    assert_eq!(
+        app.cx.update(|cx| app.view.read(cx).me.clone()),
+        Some(Some("person-a".into()))
+    );
+    assert_eq!(app.shown().1.len(), 2);
+    visible(&mut app, "rename-person");
+    visible(&mut app, "evidence-summary");
+    visible(&mut app, "example-toggle-0");
+    assert!(app.rendered("me-note"));
+}
+
+#[test]
+fn me_is_chosen_explicitly_switched_cleared_and_dropped_with_its_person() {
+    let mut app = open(&["a", "b"]);
+    app.go(Area::Speakers);
+    let me = |app: &Fixture| app.cx.update(|cx| app.view.read(cx).me.clone());
+    let wait = |app: &Fixture, expected: Option<&str>| {
+        let expected = Some(expected.map(str::to_owned));
+        until(&app.cx, |_| {
+            me(app) == expected && !app.cx.update(|cx| app.view.read(cx).busy())
+        });
+    };
+    wait(&app, None);
+
+    click(&mut app.visual, "this-is-me");
+    wait(&app, Some("person-a"));
+    assert!(app.visual.debug_bounds("person-me").is_some());
+    assert!(app.visual.debug_bounds("person-row-me-0").is_some());
+    assert!(app.visual.debug_bounds("person-row-me-1").is_none());
+
+    // Looking at someone else changes nothing until the button is used.
+    click(&mut app.visual, "person-row-1");
+    app.settle();
+    assert_eq!(me(&app), Some(Some("person-a".into())));
+    assert!(app.visual.debug_bounds("person-me").is_none());
+    click(&mut app.visual, "this-is-me");
+    wait(&app, Some("person-b"));
+    assert!(app.visual.debug_bounds("person-row-me-0").is_none());
+    assert!(app.visual.debug_bounds("person-row-me-1").is_some());
+
+    click(&mut app.visual, "clear-me");
+    wait(&app, None);
+    assert!(app.visual.debug_bounds("person-row-me-1").is_none());
+
+    click(&mut app.visual, "this-is-me");
+    wait(&app, Some("person-b"));
+    app.delete_selected();
+    wait(&app, None);
+    assert_eq!(app.shown(), showing("a"));
+    assert!(app.visual.debug_bounds("person-me").is_none());
+    // Designating someone never touched the saved examples.
+    assert_eq!(app.stored_examples(), 1);
 }

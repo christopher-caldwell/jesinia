@@ -1,7 +1,10 @@
 //! One eligibility decision per control: a `Blocker` both disables it and says why.
 use super::*;
 use crate::activity::MeetingStatus;
-use gpui_base::Radio;
+use gpui::{Anchor, Point};
+use gpui_base::{ElementExt as _, Radio};
+use jesinia_application::speakers::EligibilityReason;
+use std::{cell::Cell, rc::Rc};
 
 /// A real condition that makes a control unavailable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +112,9 @@ pub(super) enum Blocker {
     VoiceModelNotReady,
     IncompleteThresholds,
     SavedVoiceModelUnavailable,
+    SpeakerEligibility(EligibilityReason),
+    SpeakerEvidenceLoading,
+    SpeakerEvidenceFailed,
 }
 
 impl Blocker {
@@ -229,6 +235,13 @@ impl Blocker {
             Self::MaintenancePending => "Automatic retention hasn’t caught up yet.",
             Self::DictationMicrophoneUnavailable => "The chosen microphone isn’t available.",
             Self::CheckingDictationSetup => "Dictation requirements are being checked.",
+            Self::SpeakerEligibility(reason) => reason.explanation(),
+            Self::SpeakerEvidenceLoading => {
+                "Jesinia is checking this recording’s saved voice examples."
+            }
+            Self::SpeakerEvidenceFailed => {
+                "Jesinia couldn’t check this recording’s saved voice examples."
+            }
         }
     }
 
@@ -259,7 +272,7 @@ impl Blocker {
             Self::FinderUnavailable => "Use Copy Path to copy the recording directory.",
             Self::Quitting => "Wait for it to close, or cancel the quit prompt.",
             Self::RecognitionNeedsSpeakers => {
-                "Choose Transcribe and identify speakers under After recording."
+                "Choose Transcribe with speakers under After recording."
             }
             Self::CheckingVoiceModel => "Wait for the check to finish.",
             Self::VoiceModelCheckFailed => "Use Check again.",
@@ -357,11 +370,19 @@ impl Blocker {
             Self::InvalidRetentionAge => {
                 "Check each After age rule under App defaults, Meetings and Dictation."
             }
+            Self::SpeakerEligibility(_) => "",
+            Self::SpeakerEvidenceLoading => "Wait for the check to finish.",
+            Self::SpeakerEvidenceFailed => "Choose Check again.",
         }
     }
 
     pub(super) fn explanation(self) -> String {
-        format!("{} {}", self.reason(), self.remedy())
+        let remedy = self.remedy();
+        if remedy.is_empty() {
+            self.reason().to_owned()
+        } else {
+            format!("{} {remedy}", self.reason())
+        }
     }
 }
 
@@ -400,6 +421,26 @@ pub(super) fn gated(
     control: impl Gate,
     blocker: Option<Blocker>,
 ) -> Stateful<Div> {
+    gated_with_focus(id, control, blocker, None)
+}
+
+/// Focus facts for a blocked control whose reason is shown visibly on
+/// keyboard focus. Bounds are recorded by the cover each frame.
+pub(super) struct KeyboardReason {
+    pub(super) handle: FocusHandle,
+    pub(super) bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub(super) focused: bool,
+    pub(super) viewport: Size<Pixels>,
+}
+
+/// Like `gated`, and when `focus` is supplied the cover is a keyboard stop
+/// whose focused state visibly shows the same short explanation.
+pub(super) fn gated_with_focus(
+    id: impl Into<ElementId>,
+    control: impl Gate,
+    blocker: Option<Blocker>,
+    focus: Option<KeyboardReason>,
+) -> Stateful<Div> {
     let id = id.into();
     let selector = id.to_string();
     let control = describe(control, blocker);
@@ -416,20 +457,107 @@ pub(super) fn gated(
         .max_w_full()
         .child(control)
         .when_some(blocker, |wrapper, blocker| {
+            let keyboard_selector = selector.clone();
+            let explanation = blocker.explanation();
+            let overlay = div()
+                .id(format!("blocked:{explanation}"))
+                .debug_selector(move || format!("blocked:{selector}"))
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .block_mouse_except_scroll()
+                .tooltip(move |_, cx| cx.new(|_| Explanation(blocker)).into());
+            let overlay = if let Some(focus) = focus {
+                let KeyboardReason {
+                    handle,
+                    bounds,
+                    focused,
+                    viewport,
+                } = focus;
+                let paint_bounds = bounds.clone();
+                let overlay = overlay
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .track_focus(&handle)
+                    .tab_index(0)
+                    .role(Role::Label)
+                    .aria_label(explanation.clone())
+                    .aria_description(explanation.clone())
+                    .focus(|style| style.border_color(rgb(ACCENT)))
+                    .on_prepaint(move |rect, _, _| paint_bounds.set(rect));
+                if focused {
+                    let (anchor, position) = reason_anchor(bounds.get(), viewport);
+                    let max_width = (viewport.width - px(16.)).min(px(220.)).max(px(1.));
+                    overlay.child(
+                        deferred(
+                            anchored()
+                                .anchor(anchor)
+                                .position(position)
+                                .snap_to_window_with_margin(px(8.))
+                                .child(
+                                    content_surface()
+                                        .debug_selector(move || {
+                                            format!("keyboard-reason:{keyboard_selector}")
+                                        })
+                                        .occlude()
+                                        .shadow_md()
+                                        .px_2()
+                                        .py_1()
+                                        .max_w(max_width)
+                                        .whitespace_normal()
+                                        .text_color(rgb(TEXT))
+                                        .text_size(px(12.))
+                                        .child(explanation),
+                                ),
+                        )
+                        .with_priority(10),
+                    )
+                } else {
+                    overlay
+                }
+            } else {
+                overlay
+            };
             wrapper.child(
                 // A changed reason is a new element, so an open tooltip never
                 // keeps an old one.
-                div()
-                    .id(("blocked", blocker as usize))
-                    .debug_selector(move || format!("blocked:{selector}"))
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .block_mouse_except_scroll()
-                    .tooltip(move |_, cx| cx.new(|_| Explanation(blocker)).into()),
+                overlay,
             )
         })
+}
+
+/// Place the keyboard reason on the side with room, aligned away from the
+/// nearest side edge. Anchored snapping keeps the full surface in the window.
+fn reason_anchor(control: Bounds<Pixels>, viewport: Size<Pixels>) -> (Anchor, Point<Pixels>) {
+    let margin = px(8.);
+    let gap = px(4.);
+    let preferred_height = px(160.);
+    let below_space = viewport.height - margin - (control.bottom() + gap);
+    let above_space = control.top() - gap - margin;
+    let below = below_space >= preferred_height || below_space >= above_space;
+    let align_right =
+        control.left() + px(220.) > viewport.width - margin && control.right() - px(220.) >= margin;
+    let x = if align_right {
+        control.right()
+    } else {
+        control.left()
+    };
+    if below {
+        let anchor = if align_right {
+            Anchor::TopRight
+        } else {
+            Anchor::TopLeft
+        };
+        (anchor, point(x, control.bottom() + gap))
+    } else {
+        let anchor = if align_right {
+            Anchor::BottomRight
+        } else {
+            Anchor::BottomLeft
+        };
+        (anchor, point(x, control.top() - gap))
+    }
 }
 
 /// The state the control itself carries, including for accessibility clients.
@@ -444,14 +572,14 @@ fn describe<C: Gate>(control: C, blocker: Option<Blocker>) -> C {
 struct Explanation(Blocker);
 
 impl Render for Explanation {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let blocker = self.0;
         content_surface()
             .debug_selector(move || format!("reason:{blocker:?}"))
             .shadow_md()
             .px_2()
             .py_1()
-            .max_w(px(300.))
+            .max_w(tooltip_max_width(window))
             .whitespace_normal()
             .text_color(rgb(TEXT))
             .text_size(px(12.))
@@ -479,6 +607,26 @@ impl Workbench {
                 Blocker::PlayingAudio
             } else {
                 Blocker::WorkInProgress
+            }
+        })
+    }
+
+    /// Speaker decisions may be queued while playback continues, but capture,
+    /// shutdown, deletion and other active work still block the choice.
+    pub(super) fn speaker_choice_blocker(&self) -> Option<Blocker> {
+        if self.queue_shutdown_started || self.recording_audio.deletion_in_progress() {
+            return Some(Blocker::WorkInProgress);
+        }
+        self.shutdown_blocker().or_else(|| {
+            if self.capture_stop.is_some() {
+                Some(Blocker::RecordingMeeting)
+            } else if self.pending
+                > usize::from(self.dictation_stop.is_some())
+                    + usize::from(self.playback_abort.is_some())
+            {
+                Some(Blocker::WorkInProgress)
+            } else {
+                None
             }
         })
     }
@@ -647,25 +795,51 @@ impl Workbench {
         })
     }
 
+    /// Why one segment cannot play its exact original-source interval. Audio
+    /// comes before timing, as for a reader line.
+    pub(super) fn segment_playback_blocker(
+        detail: &reader::Document,
+        segment: &TranscriptSegment,
+    ) -> Option<Blocker> {
+        if segment.recording_id != detail.recording.id {
+            return Some(Blocker::NoAudio);
+        }
+        let Some(track) = detail.tracks.iter().find(|track| {
+            track.recording_id == detail.recording.id
+                && segment.track_id.as_ref() == Some(&track.id)
+        }) else {
+            return Some(Blocker::NoAudio);
+        };
+        if track.kind == TrackKind::Playback {
+            return Some(Blocker::NoAudio);
+        }
+        if track.intentional_removal_plan_id().is_some() {
+            return Some(Blocker::AudioRemoved);
+        }
+        if !track.available || track.path.is_empty() {
+            return Some(Blocker::AudioMissing);
+        }
+        match jesinia_application::segment_source_bounds(segment, track) {
+            Ok(_) => None,
+            Err(_) => {
+                let recording_clock =
+                    jesinia_application::playback::recording_interval(segment).is_some();
+                if recording_clock && track.meeting_offset_ms().is_none() {
+                    Some(Blocker::AudioNotAligned)
+                } else {
+                    Some(Blocker::NoSpeechTiming)
+                }
+            }
+        }
+    }
+
     /// Why one turn can't be heard from its own source, which is how source
     /// labeling plays it. Audio comes before timing, as for a reader line.
     pub(super) fn source_turn_blocker(detail: &reader::Document, index: usize) -> Option<Blocker> {
-        let segment = &detail.segments[index];
-        let Some(track) = detail
-            .tracks
-            .iter()
-            .find(|track| segment.track_id.as_ref() == Some(&track.id))
-        else {
+        let Some(segment) = detail.segments.get(index) else {
             return Some(Blocker::NoAudio);
         };
-        Self::source_blocker(track).or_else(|| match detail.timing_confidence(index) {
-            "source_local_only" => None,
-            "unavailable" => Some(Blocker::NoSpeechTiming),
-            _ => track
-                .meeting_offset_ms()
-                .is_none()
-                .then_some(Blocker::AudioNotAligned),
-        })
+        Self::segment_playback_blocker(detail, segment)
     }
 
     /// Explains a line whose speech can't be played. Missing audio comes before

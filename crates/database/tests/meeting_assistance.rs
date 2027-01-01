@@ -255,7 +255,8 @@ async fn notes_preserve_templates_and_history_and_detect_speaker_and_text_change
                     created_at: now(),
                     batch: None,
                 },
-                0
+                0,
+                None
             )
             .await
             .unwrap()
@@ -305,7 +306,8 @@ async fn notes_preserve_templates_and_history_and_detect_speaker_and_text_change
                     created_at: now(),
                     batch: None,
                 },
-                0
+                0,
+                None
             )
             .await
             .unwrap()

@@ -2,10 +2,37 @@ use super::*;
 use crate::audio_locations::{AudioFileIdentity, AudioFileIdentityReader};
 use crate::processing::{EmbeddingRequest, VoiceEmbeddings};
 use crate::recording_work::{RecordingWorkAdmission, RecordingWorkError, RecordingWorkOwnership};
-use jesinia_domain::corrections::SpeakerOverride;
+use jesinia_domain::corrections::{SpeakerOverride, profile_after};
 mod enrollment;
+mod linked_example;
 pub use enrollment::*;
+pub use linked_example::*;
+mod rematch;
+pub use rematch::*;
+mod rematch_confirm;
+mod rematch_history;
+mod rematch_review;
+pub use rematch_confirm::*;
+use rematch_history::SealedRematch;
+pub use rematch_history::*;
+pub use rematch_review::*;
+mod review_comparison;
+pub use review_comparison::*;
+mod assign_teach;
+mod batch_teach;
+mod eligibility;
+mod join_teach;
+mod queue;
+mod queue_execution;
+mod queue_runner;
 mod suggestion_decision;
+pub use assign_teach::*;
+pub use batch_teach::*;
+pub use eligibility::*;
+pub use join_teach::JoinedTurns;
+pub use queue::*;
+pub use queue_execution::*;
+pub use queue_runner::*;
 pub use suggestion_decision::{ReviewedCorrectionStore, SuggestionDecisionStore};
 
 pub use jesinia_domain::recognition::REDIMNET2_B2;
@@ -15,9 +42,13 @@ use jesinia_domain::recognition::{
 };
 operation_error!(ListSpeakersError,sources{Persistence:PersistenceError=>"persistence"},values{});
 operation_error!(ListVoiceExamplesError,sources{Persistence:PersistenceError=>"persistence"},values{});
+operation_error!(ListExampleAudioLinksError,sources{Persistence:PersistenceError=>"persistence"},values{});
 operation_error!(CreateSpeakerError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence"},values{});
 operation_error!(RenameSpeakerError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence"},values{NotFound=>"not_found"});
 operation_error!(DeleteSpeakerError,sources{Persistence:PersistenceError=>"persistence"},values{NotFound=>"not_found"});
+operation_error!(ReadMeError,sources{Persistence:PersistenceError=>"persistence"},values{});
+operation_error!(MarkMeError,sources{Persistence:PersistenceError=>"persistence"},values{NotFound=>"not_found"});
+operation_error!(ClearMeError,sources{Persistence:PersistenceError=>"persistence"},values{});
 operation_error!(RemoveVoiceExampleError,sources{Persistence:PersistenceError=>"persistence"},values{NotFound=>"not_found"});
 operation_error!(EnrollSpeakerError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence",Embedding:CapabilityError=>"model",RecordingWork:RecordingWorkError=>"recording_work_ownership"},values{NotFound=>"not_found",ConfirmationRequired=>"confirmation_required",Conflict=>"conflict",RemovalInProgress=>"content_removal_in_progress",Cancelled=>"cancelled"});
 operation_error!(RebuildVoiceExampleError,sources{Invalid:ValidationError=>"invalid_input",Persistence:PersistenceError=>"persistence",Enrollment:EnrollSpeakerError=>"nested"},values{NotFound=>"not_found"});
@@ -84,10 +115,28 @@ pub struct CorrectSegmentInput {
     pub text: Option<String>,
     pub action: String,
 }
+/// How much verified evidence one person has. Holds no reference data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceExampleCount {
+    pub profile_id: String,
+    pub examples: usize,
+    /// Distinct recordings the examples came from.
+    pub recordings: usize,
+}
 #[async_trait]
 pub trait SpeakerQueries: Send + Sync {
+    /// One entry for each person who has at least one example.
+    async fn example_counts(&self) -> Result<Vec<VoiceExampleCount>, PersistenceError>;
     async fn profiles(&self) -> Result<Vec<SpeakerProfile>, PersistenceError>;
     async fn examples(&self, profile: Option<&str>) -> Result<Vec<VoiceExample>, PersistenceError>;
+    /// Lightweight saved-example audio spans and active contributor segment IDs
+    /// for one recording, without loading or decoding vectors.
+    async fn example_audio_links(
+        &self,
+        recording_id: &str,
+    ) -> Result<Vec<ExampleAudioLink>, PersistenceError>;
+    /// The profile the library's owner marked as themselves, if any.
+    async fn me(&self) -> Result<Option<String>, PersistenceError>;
     async fn segment(&self, id: &str) -> Result<Option<TranscriptSegment>, PersistenceError>;
     async fn corrections(&self, segment_id: &str) -> Result<Vec<Correction>, PersistenceError>;
     async fn suggestions(
@@ -101,14 +150,21 @@ pub trait SpeakerWrites: Send + Sync {
     async fn save_suggestion(&self, suggestion: &SpeakerSuggestion)
     -> Result<(), PersistenceError>;
     async fn create_profile(&self, profile: &SpeakerProfile) -> Result<(), PersistenceError>;
+    /// Makes this existing profile the only Me. False when it does not exist.
+    async fn mark_me(&self, profile_id: &str) -> Result<bool, PersistenceError>;
+    /// Clears Me only while it is still this profile.
+    async fn clear_me(&self, profile_id: &str) -> Result<(), PersistenceError>;
     async fn rename_profile(&self, id: &str, name: &str) -> Result<bool, PersistenceError>;
     async fn delete_profile(&self, id: &str) -> Result<bool, PersistenceError>;
     async fn enroll(&self, example: &VoiceExample) -> Result<(), PersistenceError>;
     async fn remove_example(&self, id: &str) -> Result<bool, PersistenceError>;
+    /// Appends at the expected revision and, in the same write, retires examples
+    /// taught from this turn for anyone but `attributed`. False saves nothing.
     async fn correct(
         &self,
         correction: &Correction,
         expected_revision: usize,
+        attributed: Option<&str>,
     ) -> Result<bool, PersistenceError>;
 }
 /// Presentation/CLI projection deliberately excludes biometric vector contents.
@@ -152,6 +208,8 @@ pub struct SpeakerService {
     models: Arc<dyn LocalModels>,
     enrollment: Arc<dyn enrollment::EnrollmentWriter>,
     suggestions: Arc<dyn suggestion_decision::SuggestionWriter>,
+    assignments: Arc<dyn assign_teach::AssignmentWriter>,
+    joins: Arc<dyn linked_example::JoinedWriter>,
     source_files: Arc<dyn AudioFileIdentityReader>,
     admission: RecordingWorkAdmission,
 }
@@ -183,6 +241,8 @@ impl SpeakerService {
             engine,
             models,
             suggestions: enrollment.clone(),
+            assignments: enrollment.clone(),
+            joins: enrollment.clone(),
             enrollment,
             source_files,
             admission,
@@ -202,6 +262,18 @@ impl SpeakerService {
             .into_iter()
             .map(VoiceExampleSummary::from)
             .collect())
+    }
+    /// Lightweight saved-example audio spans and active contributor segment IDs
+    /// for one recording. Read again after corrections to refresh eligibility.
+    pub async fn example_audio_links(
+        &self,
+        recording_id: &str,
+    ) -> Result<Vec<ExampleAudioLink>, ListExampleAudioLinksError> {
+        Ok(self.queries.example_audio_links(recording_id).await?)
+    }
+    /// Counts everyone's examples without reading any voice vector.
+    pub async fn example_counts(&self) -> Result<Vec<VoiceExampleCount>, ListVoiceExamplesError> {
+        Ok(self.queries.example_counts().await?)
     }
     pub async fn create(&self, name: &str) -> Result<SpeakerProfile, CreateSpeakerError> {
         Recording::validate_title(name)?;
@@ -227,6 +299,20 @@ impl SpeakerService {
             return Err(DeleteSpeakerError::NotFound(id.into()));
         }
         Ok(())
+    }
+    /// Me is a label the user chose. Recognition, enrollment and attribution
+    /// do not read it.
+    pub async fn me(&self) -> Result<Option<String>, ReadMeError> {
+        Ok(self.queries.me().await?)
+    }
+    pub async fn mark_me(&self, id: &str) -> Result<(), MarkMeError> {
+        if !self.writes.mark_me(id).await? {
+            return Err(MarkMeError::NotFound(id.into()));
+        }
+        Ok(())
+    }
+    pub async fn clear_me(&self, id: &str) -> Result<(), ClearMeError> {
+        Ok(self.writes.clear_me(id).await?)
     }
     pub async fn remove_example(&self, id: &str) -> Result<(), RemoveVoiceExampleError> {
         if !self.writes.remove_example(id).await? {
@@ -437,7 +523,12 @@ impl SpeakerService {
             created_at: now(),
             batch: None,
         };
-        if !self.writes.correct(&c, previous.len()).await? {
+        let attributed = profile_after(&previous, &c);
+        if !self
+            .writes
+            .correct(&c, previous.len(), attributed.as_deref())
+            .await?
+        {
             return Err(CorrectSegmentError::Conflict(
                 "Another correction was saved; reread before applying this change".into(),
             ));
@@ -451,37 +542,43 @@ impl SpeakerService {
                 "no correction to undo".into(),
             ));
         }
-        let mut stack = Vec::new();
-        for event in &history {
-            if event.action == "undo" {
-                stack.pop();
-            } else {
-                stack.push(event);
-            }
-        }
-        if stack.is_empty() {
-            return Err(UndoCorrectionError::NotFound(
-                "no correction to undo".into(),
-            ));
-        }
-        stack.pop();
-        let prior = stack.last();
-        let c = Correction {
-            id: new_id(),
-            segment_id: segment_id.into(),
-            profile_id: prior.and_then(|x| x.profile_id.clone()),
-            replacement_text: prior.and_then(|x| x.replacement_text.clone()),
-            action: "undo".into(),
-            created_at: now(),
-            batch: None,
-        };
-        if !self.writes.correct(&c, history.len()).await? {
+        let c = undo_of(segment_id, &history)
+            .ok_or_else(|| UndoCorrectionError::NotFound("no correction to undo".into()))?;
+        let attributed = profile_after(&history, &c);
+        if !self
+            .writes
+            .correct(&c, history.len(), attributed.as_deref())
+            .await?
+        {
             return Err(UndoCorrectionError::Conflict(
                 "Correction history changed; reread before undoing".into(),
             ));
         }
         Ok(c)
     }
+}
+
+/// The revision that takes back the newest surviving edit, if there is one.
+fn undo_of(segment_id: &str, history: &[Correction]) -> Option<Correction> {
+    let mut stack = Vec::new();
+    for event in history {
+        if event.action == "undo" {
+            stack.pop();
+        } else {
+            stack.push(event);
+        }
+    }
+    stack.pop()?;
+    let prior = stack.last();
+    Some(Correction {
+        id: new_id(),
+        segment_id: segment_id.into(),
+        profile_id: prior.and_then(|x| x.profile_id.clone()),
+        replacement_text: prior.and_then(|x| x.replacement_text.clone()),
+        action: "undo".into(),
+        created_at: now(),
+        batch: None,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

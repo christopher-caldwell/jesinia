@@ -89,6 +89,7 @@ async fn observe_dependencies(
         uncertain_enrollment,
         saved_corrections: row.saved_corrections,
         saved_notes: row.saved_notes,
+        saved_cleanup: super::content_inventory::cleanup_count(db, id, 1).await? > 0,
         dictation_receipt: row.dictation_receipt,
         unfinished_assistance: row.unfinished_assistance,
         processing_run_ids,

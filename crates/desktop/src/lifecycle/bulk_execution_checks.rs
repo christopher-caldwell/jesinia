@@ -269,7 +269,7 @@ fn confirmed_bulk_deletion_is_bound_to_what_was_reviewed_and_reports_each_record
     assert!(shown(&mut visual, "confirm-transcript-deletion"));
     click(&mut visual, "cancel-transcript-deletion");
     wait();
-    click(&mut visual, "close-transcript-deletion");
+    assert!(!shown(&mut visual, "close-transcript-deletion"));
     assert!(file(&ids[1]).is_file());
 
     // Narrow: confirm two, and leave the others alone.

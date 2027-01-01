@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT data FROM transcript_cleanup_versions WHERE recording_id = ?1 ORDER BY sequence DESC\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "data",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "3bdd590aad1b4d264a11d6bea692cdc5eafd6d29fc38f706c341893b25643125"
+}

@@ -63,6 +63,8 @@ pub(super) async fn read_inventory(
         .fetch_one(&mut *connection)
         .await
         .map_err(PersistenceError::new)?;
+    let mut derived: DerivedCopies = decode(&derived)?;
+    derived.cleanup_versions = cleanup_count(connection, id, limit).await?;
     let tracks = sqlx::query_file_scalar!("src/storage/content_inventory_tracks.sql", id, limit)
         .fetch_one(&mut *connection)
         .await
@@ -82,8 +84,36 @@ pub(super) async fn read_inventory(
         recording: decode(&recording)?,
         transcript: decode(&transcript)?,
         runs: decode(&runs)?,
-        derived: decode(&derived)?,
+        derived,
         tracks: decode(&tracks)?,
         audio_journals: decode(&audio_journals)?,
     }))
+}
+
+// Pre-0033 reviews have no cleanup copies. A missing table on a migrated
+// library is a storage error, not evidence that the recording has no copies.
+pub(super) async fn cleanup_count(
+    connection: &mut sqlx::SqliteConnection,
+    id: &str,
+    limit: i64,
+) -> Result<u64, PersistenceError> {
+    use sqlx::migrate::Migrate;
+    if !sqlx::query_file_scalar!("src/storage/cleanup_table.sql")
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(PersistenceError::new)?
+        && connection
+            .list_applied_migrations()
+            .await
+            .map_err(PersistenceError::new)?
+            .last()
+            .is_some_and(|m| m.version < 33)
+    {
+        return Ok(0);
+    }
+    let count = sqlx::query_file_scalar!("src/storage/cleanup_count.sql", id, limit)
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(PersistenceError::new)?;
+    u64::try_from(count).map_err(PersistenceError::new)
 }

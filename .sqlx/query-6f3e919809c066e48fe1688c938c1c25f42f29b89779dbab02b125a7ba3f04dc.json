@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table'\n               AND name = 'transcript_cleanup_versions') AS \"present!: bool\"\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "present!: bool",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6f3e919809c066e48fe1688c938c1c25f42f29b89779dbab02b125a7ba3f04dc"
+}

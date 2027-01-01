@@ -1282,7 +1282,7 @@ func record(_ o: [String: Any], using environment: CaptureEnvironment = CaptureE
     let requestedUID = o["microphone_uid"] as? String
     // A meeting's explicitly configured second input, tried at most once.
     var backupUID = (o["backup_microphone_uid"] as? String).flatMap { uid in
-        !dictation && requestedUID != nil && uid != requestedUID ? uid : nil
+        requestedUID != nil && uid != requestedUID ? uid : nil
     }
     let configuredBackupUID = backupUID
     let held: HeldEvents? = backupUID == nil ? nil : HeldEvents { event in
@@ -1342,6 +1342,8 @@ func record(_ o: [String: Any], using environment: CaptureEnvironment = CaptureE
     var engine: LiveMicrophone?; var stream: LiveSystem?
     var effectiveUID: String?; var effectiveName: String?
     var errors: [String] = []
+    // A dictation primary failure that may still be recovered by its backup.
+    var pendingPrimaryError: String?
     // Sources whose startup has not failed; capture ends when all of them are terminal.
     var microphoneExpected = microphonePending != nil; var systemExpected = systemPending != nil
     var announced = false
@@ -1359,7 +1361,12 @@ func record(_ o: [String: Any], using environment: CaptureEnvironment = CaptureE
             microphonePending = nil
             engine = result.live; effectiveUID = result.uid; effectiveName = result.name
             if let error = result.error {
-                errors.append(error); microphoneExpected = false
+                if dictation && backupUID != nil && currentUID == requestedUID {
+                    pendingPrimaryError = error
+                } else {
+                    errors.append(error)
+                }
+                microphoneExpected = false
                 mic.markFailure(error, code: environment.microphoneDenied() ? "permission_denied" : "startup_failed")
             }
             if case .engine(let active)? = engine {
@@ -1468,7 +1475,14 @@ func record(_ o: [String: Any], using environment: CaptureEnvironment = CaptureE
         failover = details
         issues.issue("backup_microphone", source: "microphone",
                      message: "The preferred microphone did not start; trying the configured backup", details: details)
-        errors.append("microphone: preferred input did not start; the configured backup was tried")
+        // Dictation inserts the backup's text; real capture errors still retain it.
+        if !dictation {
+            errors.append("microphone: preferred input did not start; the configured backup was tried")
+        }
+        // The primary failure stays in failover/health details, not in errors
+        // that would retain a recovered dictation. Unrecovered errors are
+        // appended before the report below.
+        pendingPrimaryError = nil
         backupUID = nil; fence = nil
         currentUID = backup; effectiveUID = nil; effectiveName = nil
         mic = microphoneWriter(issues); progress = StartupProgress(); microphoneSince = now
@@ -1496,7 +1510,11 @@ func record(_ o: [String: Any], using environment: CaptureEnvironment = CaptureE
                 if let error = expireStartup(mic, pending: microphonePending != nil, at: clock.awake,
                                              since: asked.answered ?? microphoneSince,
                                              limit: asked.waiting ? environment.permissionLimit : environment.startupLimit) {
-                    errors.append(error)
+                    if dictation && backupUID != nil && currentUID == requestedUID {
+                        pendingPrimaryError = error
+                    } else {
+                        errors.append(error)
+                    }
                     if microphonePending != nil { microphoneExpected = false }
                 }
             }
@@ -1549,6 +1567,7 @@ func record(_ o: [String: Any], using environment: CaptureEnvironment = CaptureE
         errors.append(failed.message)
         issues.issue("source_stop_failed", source: failed.source, message: failed.message)
     }
+    if let pending = pendingPrimaryError { errors.append(pending) }
     let micReport = try mic.report()
     let sysReport = try system.report()
     held?.release()
@@ -2109,14 +2128,15 @@ func captureStartupSelfTest(_ directory: URL) async throws -> [String] {
             && (event["microphone"] as? [String: Any])?["first_buffer_ready"] as? Bool == true
     }
     func failover(_ run: Run) -> [String: Any] { run.report["microphoneFailover"] as? [String: Any] ?? [:] }
-    func usedBackup(_ run: Run, _ sources: Sources, name: String = "Synthetic backup") -> Bool {
+    func usedBackup(_ run: Run, _ sources: Sources, name: String = "Synthetic backup", systemExpected: Bool = true) -> Bool {
         sources.backupStarts == 1 && run.report["requestedMicrophoneUID"] as? String == "input"
             && run.report["effectiveMicrophoneUID"] as? String == "backup" && run.report["effectiveMicrophoneName"] as? String == name
             && run.report["backupMicrophoneUID"] as? String == "backup" && failover(run)["backup_microphone_uid"] as? String == "backup"
             && health(run, "microphone", "backup_microphone") != nil && health(run, "microphone", "startup_failed") == nil
             && health(run, "microphone", "stalled") == nil && health(run, "microphone", "format_changed") == nil
             && run.probe.named("source_failed").isEmpty && track(run, "microphone")["terminal_code"] is NSNull
-            && written(run, "microphone") > 0 && Int(frames(run, "microphone")) >= written(run, "microphone") && systemSaved(run)
+            && written(run, "microphone") > 0 && Int(frames(run, "microphone")) >= written(run, "microphone")
+            && (systemExpected ? systemSaved(run) : true)
             && sources.backup?.stops == 1 && announcedBeforeFinalizing(run)
     }
     func keptPreferred(_ run: Run, _ sources: Sources) -> Bool {
@@ -2357,19 +2377,78 @@ func captureStartupSelfTest(_ directory: URL) async throws -> [String] {
         && systemSaved(result), "backup route lost: \(result.report)")
     passed.append("backup_route_validation")
 
-    // Dictation and a backup matching the preferred input are ignored.
+    // Dictation uses its configured backup only at startup; each hold prefers the primary again.
     sources = Sources()
-    result = try await run("backup-dictation", sources: sources, system: false, dictation: true, configure: {
+    result = try await run("backup-dictation-missing", sources: sources, system: false, dictation: true, configure: {
         $0.microphone.devices = { [listed(4, "unconfigured", isDefault: true), listed(3, "backup")] }
-        $0.microphone.traits = { _ in fatalError("dictation opened the backup") }
-    }, backup: "backup", stopWhen: { _, _ in false })
-    try require(keptPreferred(result, sources) && result.report["backupMicrophoneUID"] is NSNull
-        && result.report["stop_reason"] as? String == "sources_unavailable", "dictation backup: \(result.report)")
+    }, backup: "backup", onBackup: deliverBackup(sources), stopWhen: backupReady)
+    try require(usedBackup(result, sources, systemExpected: false)
+        && (result.report["errors"] as? [String])?.isEmpty == true
+        && result.report["stop_reason"] as? String == "user_stop"
+        && track(result, "microphone")["terminal_code"] is NSNull, "dictation missing preferred: \(result.report)")
+    passed.append("backup_dictation_missing_preferred")
+
+    sources = Sources()
+    result = try await run("backup-dictation-start-failed", sources: sources, system: false, dictation: true,
+                           onStart: { _ in throw failure("synthetic failing primary") },
+                           backup: "backup", onBackup: deliverBackup(sources), stopWhen: backupReady)
+    try require(usedBackup(result, sources, systemExpected: false)
+        && failover(result)["primary_message"] as? String == "synthetic failing primary"
+        && (result.report["errors"] as? [String])?.isEmpty == true, "dictation failed start: \(result.report)")
+    passed.append("backup_dictation_failed_start")
+
+    sources = Sources()
+    result = try await run("backup-dictation-neither", sources: sources, system: false, dictation: true,
+                           configure: { $0.microphone.devices = { [listed(4, "unconfigured", isDefault: true)] } },
+                           backup: "backup", stopWhen: { _, _ in false })
+    try require(sources.backupStarts == 0 && result.report["effectiveMicrophoneUID"] is NSNull
+        && written(result, "microphone") == 0 && result.report["stop_reason"] as? String == "sources_unavailable"
+        && failover(result)["backup_microphone_uid"] as? String == "backup"
+        && health(result, "microphone", "backup_microphone") != nil
+        && health(result, "microphone", "startup_failed") != nil, "dictation neither input: \(result.report)")
+    passed.append("backup_dictation_neither")
+
+    sources = Sources()
+    result = try await run("backup-dictation-both-fail", sources: sources, system: false, dictation: true,
+                           onStart: { _ in throw failure("synthetic preferred failure") }, backup: "backup",
+                           onBackup: { _ in throw failure("synthetic backup failure") }, stopWhen: { _, _ in false })
+    try require(sources.backupStarts == 1 && result.report["effectiveMicrophoneUID"] is NSNull
+        && written(result, "microphone") == 0 && result.report["stop_reason"] as? String == "sources_unavailable"
+        && failover(result)["backup_microphone_uid"] as? String == "backup"
+        && health(result, "microphone", "backup_microphone") != nil
+        && backupRefusedBecause(result, "synthetic backup failure"), "dictation both fail: \(result.report)")
+    passed.append("backup_dictation_both_fail")
+
+    sources = Sources()
+    result = try await run("backup-dictation-primary-returned", sources: sources, system: false, dictation: true,
+                           onStart: { [sources] writer in sources.microphoneFeed.start { speak(writer) } },
+                           backup: "backup", onBackup: deliverBackup(sources),
+                           stopWhen: afterHealth { ($0["microphone"] as? [String: Any])?["first_buffer_ready"] as? Bool == true })
+    try require(keptPreferred(result, sources) && result.report["requestedMicrophoneUID"] as? String == "input"
+        && result.report["effectiveMicrophoneUID"] as? String == "input"
+        && result.report["backupMicrophoneUID"] as? String == "backup"
+        && written(result, "microphone") > 0 && frames(result, "microphone") > 0
+        && track(result, "microphone")["terminal_code"] is NSNull
+        && (result.report["errors"] as? [String])?.isEmpty == true
+        && sources.opened == ["engine:input"], "dictation preferred returned: \(result.report)")
+    passed.append("backup_dictation_primary_returned")
+
+    sources = Sources()
+    result = try await run("backup-dictation-after-audio", sources: sources, system: false, dictation: true,
+                           onStart: { [sources] writer in
+        speak(writer)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { sources.session?.liveUID = nil }
+    }, backup: "backup", onBackup: deliverBackup(sources), stopWhen: afterHealth(failed("disconnected")))
+    try require(keptPreferred(result, sources) && written(result, "microphone") == 2400 && frames(result, "microphone") == 2400
+        && track(result, "microphone")["terminal_code"] as? String == "disconnected",
+        "dictation backup after audio: \(result.report)")
+    passed.append("backup_dictation_no_midstream_switch")
+
     sources = Sources()
     result = try await run("backup-same", sources: sources, system: false,
                            onStart: { _ in throw failure("synthetic failure") }, backup: "input", stopWhen: { _, _ in false })
     try require(keptPreferred(result, sources) && result.report["backupMicrophoneUID"] is NSNull, "same input retried: \(result.report)")
-    passed.append("backup_not_applicable")
+    passed.append("backup_same_input_ignored")
     return passed
 }
 func captureHealthSelfTest(_ directory: URL) async throws -> [String: Any] {
@@ -2810,6 +2889,86 @@ func playSource(_ path: String, startMs: Int64) async throws {
     }
 }
 
+// One source interval, scheduled by frame straight from the original file. The
+// player node ends on the last requested frame; no copy of the audio is made.
+let unreadableSourceStatus: Int32 = 3
+
+func intervalFrames(_ file: AVAudioFile, startMs: Int64, durationMs: Int64) -> (first: AVAudioFramePosition, count: AVAudioFrameCount)? {
+    let rate = file.processingFormat.sampleRate
+    let first = AVAudioFramePosition((Double(startMs) * rate / 1000).rounded())
+    let requested = AVAudioFramePosition((Double(startMs + durationMs) * rate / 1000).rounded())
+    let last = min(requested, file.length)
+    guard first >= 0, first < last, last - first <= AVAudioFramePosition(UInt32.max) else { return nil }
+    return (first, AVAudioFrameCount(last - first))
+}
+
+func playInterval(_ path: String, startMs: Int64, durationMs: Int64) throws {
+    guard startMs >= 0, durationMs > 0, durationMs <= 7_200_000 else { throw failure("Invalid playback interval") }
+    // Sources AVFoundation cannot read, or cannot place on the mixer without a
+    // channel layout, are reported before any sound so the caller can stream them.
+    guard let file = try? AVAudioFile(forReading: URL(fileURLWithPath: path)),
+          file.processingFormat.channelCount <= 2,
+          let interval = intervalFrames(file, startMs: startMs, durationMs: durationMs)
+    else { exit(unreadableSourceStatus) }
+    let engine = AVAudioEngine()
+    let player = AVAudioPlayerNode()
+    engine.attach(player)
+    engine.connect(player, to: engine.mainMixerNode, format: file.processingFormat)
+    try engine.start()
+    defer { player.stop(); engine.stop() }
+    let finished = DispatchSemaphore(value: 0)
+    player.scheduleSegment(file, startingFrame: interval.first, frameCount: interval.count, at: nil,
+                           completionCallbackType: .dataPlayedBack) { _ in finished.signal() }
+    player.play()
+    let deadline = Date().addingTimeInterval(Double(interval.count) / file.processingFormat.sampleRate + 5)
+    while finished.wait(timeout: .now() + 0.05) != .success {
+        // A changed or removed output device stops the engine.
+        guard engine.isRunning, Date() < deadline else { throw failure("Audio playback stalled") }
+    }
+}
+
+// Renders the scheduling used above without an audio device, over a synthetic
+// file whose samples are positive only inside the requested interval.
+func playbackSelfTest(_ scratch: URL) throws -> [String: Any] {
+    let rate = 16000.0
+    guard let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1),
+          let source = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16000),
+          let rendered = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1024)
+    else { throw failure("Could not build playback fixtures") }
+    source.frameLength = 16000
+    for frame in 0..<16000 { source.floatChannelData![0][frame] = (4000..<8000).contains(frame) ? 0.5 : -0.5 }
+    let url = scratch.appendingPathComponent("interval.caf")
+    // The pool closes the writer before the fixture is read back.
+    try autoreleasepool { try AVAudioFile(forWriting: url, settings: format.settings).write(from: source) }
+    let file = try AVAudioFile(forReading: url)
+    guard let interval = intervalFrames(file, startMs: 250, durationMs: 250),
+          let tail = intervalFrames(file, startMs: 900, durationMs: 500),
+          intervalFrames(file, startMs: 1000, durationMs: 100) == nil
+    else { throw failure("Interval bounds are wrong") }
+
+    let engine = AVAudioEngine()
+    let player = AVAudioPlayerNode()
+    try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 1024)
+    engine.attach(player)
+    engine.connect(player, to: engine.mainMixerNode, format: format)
+    try engine.start()
+    defer { player.stop(); engine.stop() }
+    player.scheduleSegment(file, startingFrame: interval.first, frameCount: interval.count, at: nil, completionHandler: nil)
+    player.play()
+    var inside = 0
+    var outside = 0
+    for _ in 0..<12 {
+        guard try engine.renderOffline(1024, to: rendered) == .success else { throw failure("Offline rendering failed") }
+        for frame in 0..<Int(rendered.frameLength) {
+            let sample = rendered.floatChannelData![0][frame]
+            if sample > 0.25 { inside += 1 }
+            if sample < -0.25 { outside += 1 }
+        }
+    }
+    return ["first_frame": interval.first, "frame_count": interval.count, "tail_frame_count": tail.count,
+            "rendered_inside": inside, "rendered_outside": outside]
+}
+
 // A fixed queue of decoded mono PCM buffers. Progress comes from the audio
 // device's played-back completions rather than bytes read from the producer.
 private final class PCMPlaybackProgress: @unchecked Sendable {
@@ -2887,6 +3046,12 @@ func playPCM() throws {
             case "play-source":
                 guard args.count == 4, let startMs = Int64(args[3]) else { throw failure("Playback needs a file and a start time") }
                 try await playSource(args[2], startMs: startMs)
+            case "play-interval":
+                guard args.count == 5, let startMs = Int64(args[3]), let durationMs = Int64(args[4]) else { throw failure("Interval playback needs a file, a start time and a duration") }
+                try playInterval(args[2], startMs: startMs, durationMs: durationMs)
+            case "playback-self-test":
+                guard args.count == 3 else { throw failure("playback self-test requires an empty scratch directory") }
+                emit(try playbackSelfTest(URL(fileURLWithPath: args[2])))
             case "clipboard-self-test":emit(try clipboardSelfTest())
             case "delivery-self-test":emit(try deliverySelfTest())
             case "capture-health-self-test":

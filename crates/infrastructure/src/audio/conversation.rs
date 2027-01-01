@@ -1,10 +1,10 @@
 use super::*;
 use jesinia_application::playback::{ConversationPlan, PlaybackFile, PlaybackProgress};
-use std::{os::unix::fs::MetadataExt, process::Stdio};
+use std::os::unix::fs::MetadataExt;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout},
-    sync::{oneshot, watch},
+    sync::watch,
 };
 
 const RATE: i64 = 48_000;
@@ -33,6 +33,66 @@ impl LocalPlayback {
             identity: Some(identity),
             duration_ms,
         })
+    }
+
+    /// Stream one source interval the native helper could not open: FFmpeg reads
+    /// the original and the PCM goes straight to the device, never to a file.
+    pub(super) async fn pipe_interval(
+        &self,
+        path: &str,
+        start_ms: i64,
+        duration_ms: i64,
+        limit: Duration,
+        waiter: &mut oneshot::Sender<()>,
+    ) -> Result<(), CapabilityError> {
+        if waiter.is_closed() {
+            return Ok(());
+        }
+        let mut decoder = Input {
+            path: path.to_owned(),
+            origin: 0,
+            from: start_ms * (RATE / 1000),
+            to: (start_ms + duration_ms) * (RATE / 1000),
+            decoder: None,
+        }
+        .open()?;
+        let mut sink = Command::new(&self.native_player)
+            .arg("play-pcm")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(CapabilityError::new)?;
+        let mut stdin = sink
+            .stdin
+            .take()
+            .ok_or_else(|| CapabilityError::message("Audio output pipe is unavailable"))?;
+        let outcome = tokio::select! {
+            _ = waiter.closed() => Ok(()),
+            result = tokio::time::timeout(limit, async {
+                let bytes = tokio::io::copy(&mut decoder.output, &mut stdin)
+                    .await
+                    .map_err(CapabilityError::new)?;
+                stdin.shutdown().await.map_err(CapabilityError::new)?;
+                drop(stdin);
+                if !io_timeout(decoder.child.wait()).await?.success() {
+                    return Err(CapabilityError::message("The audio source could not be decoded"));
+                }
+                if bytes == 0 {
+                    return Err(CapabilityError::message(
+                        "Choose a position before the end of the audio",
+                    ));
+                }
+                if !io_timeout(sink.wait()).await?.success() {
+                    return Err(CapabilityError::message("The audio output could not finish playback"));
+                }
+                Ok::<(), CapabilityError>(())
+            }) => result.map_err(CapabilityError::new).and_then(|result| result),
+        };
+        let _ = decoder.child.kill().await;
+        let _ = sink.kill().await;
+        outcome
     }
 
     pub(super) async fn stream_conversation(

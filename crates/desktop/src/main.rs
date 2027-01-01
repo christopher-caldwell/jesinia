@@ -1,6 +1,7 @@
 mod activity;
 mod analysis;
 mod availability;
+mod batch_naming;
 mod bulk_deletion;
 mod capture_recovery;
 mod capture_view;
@@ -15,8 +16,10 @@ mod job_control;
 mod library;
 mod lifecycle;
 mod local_models;
+mod me_view;
 mod meeting_assistance;
 mod meeting_processing;
+mod naming;
 #[cfg(target_os = "macos")]
 mod native_lifecycle;
 #[cfg(target_os = "macos")]
@@ -29,16 +32,23 @@ mod recognition_restart;
 mod recognition_view;
 mod recording_audio;
 mod recording_menu;
+mod rematch_view;
 mod retained_edits;
+mod segment_playback;
 mod selection;
 mod settings_view;
 mod shell;
 mod source_label_history;
 mod source_label_view;
+mod speaker_eligibility;
+mod speaker_queue;
+mod speaker_queue_view;
+mod speaker_review;
 mod speaker_view;
 mod startup;
 mod storage;
 mod suggestion_summary;
+mod transcript_cleanup_view;
 mod transcript_review;
 mod ui;
 #[cfg(target_os = "macos")]
@@ -58,8 +68,9 @@ use jesinia_domain::*;
 use jesinia_infrastructure::native::{CaptureDiscoveryPriority, MeetingCaptureProgress};
 use jesinia_infrastructure::{
     artifacts::MacParakeetArtifacts, audio::LocalPlayback, executables::native_helper,
-    models::ModelFiles, speech::LocalSpeech, transformation::AuthorizedCli,
+    models::ModelFiles, speech::LocalSpeech, transformation::AuthorizedDictation,
 };
+use jesinia_presentation::people::VoiceEvidence;
 use lifecycle::{AppEvent, Control, Desktop, QuitFlow};
 use settings_view::SettingsTab;
 use std::{
@@ -111,6 +122,12 @@ enum Update {
     PeopleChanged(Option<String>, Vec<SpeakerProfile>),
     Examples(u64, String, voice_examples::VoiceExamples),
     ExamplesChanged(String),
+    ExampleCounts(u64, Result<Vec<VoiceExampleCount>, String>),
+    Me(u64, Result<Option<String>, String>),
+    MeChanged,
+    /// A live suggestion was rejected or restored: the navigation it began in,
+    /// the segment and the recording read afterwards.
+    RematchDecided(u64, String, Result<reader::Document, String>),
     ExampleTranscript(
         Box<example_jump::JumpRequest>,
         Result<reader::Document, ShowRecordingError>,
@@ -118,6 +135,7 @@ enum Update {
     Candidates(String, Vec<EnrollmentCandidate>),
     SpeakerAssigned(u64, reader::Document),
     SegmentSaved(String),
+    SegmentPlayed(String, String),
     Models(Vec<ModelInfo>),
     DictationStopped(Result<(), String>),
     LoginChanged(startup::LoginSnapshot, Result<(), String>),
@@ -161,7 +179,9 @@ enum Update {
     SourceLabelSaved(Box<source_label_view::Outcome>),
     SourceLabelHistory(Box<source_label_history::Change>),
     VoiceSamples(Box<voice_sample_view::Change>),
+    RewriteSaved(Vec<PromptProfile>),
     Settings(Vec<gestures::Shortcut>, Vec<PromptProfile>),
+    Cleanup(Box<transcript_cleanup_view::Change>),
     Devices(Result<serde_json::Value, String>),
     DictationRequirements {
         devices: Result<serde_json::Value, String>,
@@ -210,6 +230,17 @@ struct Workbench {
     split_at: Entity<InputState>,
     media: Arc<MediaTranscriptionService>,
     speakers: Arc<SpeakerService>,
+    rematch_service: RematchService,
+    rematch_history_service: RematchHistoryService,
+    rematch_review_service: RematchReviewService,
+    rematch: rematch_view::Rematch,
+    speaker_queue: speaker_queue::SpeakerQueueController,
+    speaker_queue_view: speaker_queue_view::View,
+    speaker_queue_enqueues: std::collections::HashMap<String, usize>,
+    #[cfg(test)]
+    speaker_queue_enqueue_hold: Option<Arc<tokio::sync::Semaphore>>,
+    queue_shutdown_started: bool,
+    queue_shutdown_complete: bool,
     models: Arc<ModelService>,
     processing: Arc<ProcessingService>,
     analysis: Arc<jesinia_application::analysis::MeetingAnalysisService>,
@@ -250,6 +281,7 @@ struct Workbench {
     capture: Arc<CaptureService>,
     meeting: Arc<jesinia_application::meeting::MeetingService>,
     assistance: meeting_assistance::MeetingAssistanceView,
+    transcript_cleanup: transcript_cleanup_view::View,
     transcript_review: transcript_review::TranscriptReview,
     meeting_work: meeting_processing::MeetingWork,
     meeting_plans: Vec<(Recording, jesinia_application::meeting::MeetingFinalization)>,
@@ -301,7 +333,13 @@ struct Workbench {
     transcript_find: Entity<InputState>,
     transcript_query: String,
     reader_list: ListState,
+    transcript_mode: reader::TranscriptMode,
+    paragraph_list: ListState,
+    speaker_review: speaker_review::SpeakerReview,
+    paragraph_matches: std::rc::Rc<Vec<usize>>,
     reader_editor_focus: FocusHandle,
+    editor_focus: std::cell::RefCell<std::collections::HashMap<String, FocusHandle>>,
+    editor_scroll_request: std::rc::Rc<std::cell::RefCell<Option<String>>>,
     /// Transcript rows constructed, for virtualization checks.
     #[cfg(test)]
     rows_built: std::cell::Cell<usize>,
@@ -313,10 +351,17 @@ struct Workbench {
     show_import_path: bool,
     show_status_details: bool,
     last_error: Option<String>,
+    /// Recovery text and the one error it belongs to. See `report_failure`.
+    failure_recovery: Option<(String, String)>,
     confirm_action: Option<shell::ConfirmAction>,
     show_location_tools: bool,
     show_run_history: bool,
     show_timing_details: bool,
+    /// The one segment whose speaker evidence is disclosed.
+    speaker_details: Option<String>,
+    batch_naming: batch_naming::BatchNaming,
+    speaker_eligibility: speaker_eligibility::Evidence,
+    eligibility_focus: speaker_eligibility::FocusState,
     records: Vec<Recording>,
     detail: Option<reader::Document>,
     profiles: Vec<SpeakerProfile>,
@@ -335,6 +380,16 @@ struct Workbench {
     /// The entered clip was prepared for someone who has since been removed.
     voice_clip_stale: bool,
     example_recordings: std::collections::HashMap<String, Recording>,
+    /// Example counts per person, absent until loaded. No entry means none.
+    voice_counts: Option<std::collections::HashMap<String, VoiceExampleCount>>,
+    counts_generation: u64,
+    /// The person marked as Me. `None` until it has been read.
+    me: Option<Option<String>>,
+    me_generation: u64,
+    /// Recording groups the user opened or closed for the selected person.
+    example_groups: std::collections::HashMap<String, bool>,
+    show_example_details: bool,
+    person_filter: Entity<InputState>,
     example_jump_generation: u64,
     /// Why one example's line couldn't be shown, under that example.
     example_jump_note: Option<(String, String)>,
@@ -358,9 +413,14 @@ struct Workbench {
     title: Entity<InputState>,
     person_name: Entity<InputState>,
     person_form: Option<speaker_view::PersonForm>,
+    inline_person_segment: Option<(String, String)>,
     start: Entity<InputState>,
     end: Entity<InputState>,
     edit_text: Entity<TextareaState>,
+    /// The words the open editor started with, to tell a draft from an untouched editor.
+    edit_baseline: String,
+    /// The segment whose editor was refused to protect a draft on another one.
+    edit_blocked: Option<String>,
     held_modifier: Option<&'static str>,
     import_path: Entity<InputState>,
     media_url: Entity<InputState>,
@@ -382,6 +442,7 @@ struct Workbench {
     playback_label: String,
     playback_position: Entity<SliderState>,
     playing_source: Option<String>,
+    segment_playback: Option<segment_playback::SegmentPlayback>,
     clip_start: Entity<InputState>,
     clip_end: Entity<InputState>,
     show_clip: bool,
@@ -395,10 +456,22 @@ fn anonymous_label(s: &str) -> String {
     if s.starts_with("manual:") {
         return format!("Edited voice {}", leaf.chars().take(8).collect::<String>());
     }
-    leaf.strip_prefix("SPEAKER_")
-        .and_then(|s| s.parse::<usize>().ok())
-        .map(|n| format!("Speaker {}", n + 1))
+    jesinia_presentation::speaker_number(leaf)
+        .map(|n| format!("Speaker {n}"))
         .unwrap_or_else(|| leaf.to_owned())
+}
+fn review_voice_label(s: &str) -> String {
+    let leaf = s.rsplit(':').next().unwrap_or(s);
+    if s.starts_with("manual:") {
+        return "Edited voice".into();
+    }
+    if let Some(number) = jesinia_presentation::speaker_number(leaf) {
+        return format!("Speaker {number}");
+    }
+    if leaf.len() == 1 && leaf.chars().all(|c| c.is_ascii_alphabetic()) {
+        return format!("Speaker {}", leaf.to_ascii_uppercase());
+    }
+    "Detected speaker".into()
 }
 impl Update {
     fn detail(detail: RecordingDetail) -> Self {
@@ -514,6 +587,13 @@ impl Workbench {
         self.playing_source = None;
         self.conversation.stop();
         self.voice_samples.discard_audition();
+        if self
+            .segment_playback
+            .as_ref()
+            .is_some_and(|playback| !playback.completed())
+        {
+            self.segment_playback = None;
+        }
         if let Some(handle) = self.playback_abort.take() {
             handle.abort();
             self.playback_generation += 1;
@@ -592,6 +672,7 @@ impl Workbench {
                             Ok(Ok(Update::DictationStopped(Ok(())))) => None,
                             Ok(Ok(Update::DictationStopped(Err(error)))) => Some(error.clone()),
                             Ok(Ok(Update::RecordingSettingsChanged(_))) => {
+                                this.last_error = Some(SETTINGS_CHANGED.into());
                                 Some(SETTINGS_CHANGED.into())
                             }
                             Ok(Err(error)) => Some(format!("{error:#}")),
@@ -653,18 +734,27 @@ impl Workbench {
                                 }
                             }
                             Update::ExamplesChanged(profile_id) => {
+                                this.rematch_candidates_stale();
+                                this.reset_reader_rows(false);
                                 this.voice_examples_changed(cx);
+                                this.load_example_counts(cx);
                                 if this.selected_profile.as_ref() == Some(&profile_id) {
                                     this.load_examples(cx);
                                 }
+                            }
+                            // Counting is background work; it leaves the status alone.
+                            Update::ExampleCounts(generation, counts) => {
+                                this.receive_example_counts(generation, counts);
+                                cx.notify();
+                                return;
                             }
                             Update::ExampleTranscript(request, result) => {
                                 this.receive_example_transcript(*request, result, cx)
                             }
                             Update::Candidates(recording,c) => {if this.requested_recording.as_deref()==Some(recording.as_str()){this.candidates = c;}},
-                            Update::StoragePreview(result) => {this.storage_busy=false;match result {Ok((preview,reviews))=>{this.storage_policy=Some(preview.saved_policy.clone());this.storage_preview=Some(preview);if let Some(selected)=&this.cleanup_selected {this.cleanup_selected=reviews.iter().find(|r|r.id==selected.id).cloned();}this.cleanup_reviews=reviews;},Err(error)=>{this.last_error=Some(error);this.status="Storage inspection failed; no files changed".into();cx.notify();return;}}},
-                            Update::CleanupReviews(result) => {this.storage_busy=false; match result {Ok((reviews,selected))=> {this.cleanup_reviews=reviews;this.cleanup_selected=selected;if let Some(r)=&this.cleanup_selected {this.status=format!("{} · {} files · no space reclaimed",storage::cleanup_state_label(r.state),r.files.len());if !r.errors.is_empty() {this.last_error=Some(r.errors.join("; "));}}else{this.status="No files qualified for this bounded review; no files moved".into();}},Err(error)=>{this.last_error=Some(error);this.status="Cleanup request failed; inspect saved reviews before retrying".into();}}cx.notify();return;},
-                            Update::StoragePolicySaved(result) => {this.storage_busy=false;match result {Ok(policy)=>{this.storage_policy=Some(policy);this.storage_preview=None;this.status="Preview policy saved. No files were removed; refresh to inspect it.".into();},Err(error)=>{this.last_error=Some(error);this.status="Preview policy could not be saved; refresh before retrying".into();}}cx.notify();return;},
+                            Update::StoragePreview(result) => {this.storage_busy=false;match result {Ok((preview,reviews))=>{this.storage_policy=Some(preview.saved_policy.clone());this.storage_preview=Some(preview);if let Some(selected)=&this.cleanup_selected {this.cleanup_selected=reviews.iter().find(|r|r.id==selected.id).cloned();}this.cleanup_reviews=reviews;},Err(error)=>{this.report_failure(error,"Storage inspection failed; no files changed");cx.notify();return;}}},
+                            Update::CleanupReviews(result) => {this.storage_busy=false; match result {Ok((reviews,selected))=> {this.cleanup_reviews=reviews;this.cleanup_selected=selected;if let Some(r)=&this.cleanup_selected {this.status=format!("{} · {} files · no space reclaimed",storage::cleanup_state_label(r.state),r.files.len());if !r.errors.is_empty() {let errors=r.errors.join("; ");this.report_failure(errors,this.status.clone());}}else{this.status="No files qualified for this bounded review; no files moved".into();}},Err(error)=>this.report_failure(error,"Cleanup request failed; inspect saved reviews before retrying"),}cx.notify();return;},
+                            Update::StoragePolicySaved(result) => {this.storage_busy=false;match result {Ok(policy)=>{this.storage_policy=Some(policy);this.storage_preview=None;this.status="Preview policy saved. No files were removed; refresh to inspect it.".into();},Err(error)=>this.report_failure(error,"Preview policy could not be saved; refresh before retrying"),}cx.notify();return;},
                             Update::Jobs(jobs) => {this.pending_jobs = jobs;this.load_meeting_plans(cx);},
                             Update::MeetingFinalized(result, warning) => {
                                 match result {
@@ -678,7 +768,9 @@ impl Workbench {
                                 this.meeting_recording_changed(id, cx);
                             }
                             Update::ResumeMeeting(id, models) => {
-                                if let Some(models) = models { this.model_list = models; }
+                                if let Some(models) = models {
+                                    this.note_voice_model_facts(models);
+                                }
                                 this.resume_meeting(id, cx);
                                 return;
                             }
@@ -691,6 +783,7 @@ impl Workbench {
                             Update::Decision(token, id, decided) => {
                                 let saved = matches!(decided, suggestion_summary::Decided::Saved(_));
                                 this.receive_decision(token, id, decided, cx);
+                                this.reconcile_requested_rematches(cx);
                                 if !saved { return; }
                             }
                             Update::RestartOffer(request, result) => {
@@ -703,6 +796,9 @@ impl Workbench {
                             }
                             Update::SuggestionSummary(request, result) => {
                                 this.receive_suggestion_summary(request, result);
+                                let anchor = this.review_anchor();
+                                this.refresh_review_rows(anchor);
+                                this.reconcile_requested_rematches(cx);
                                 cx.notify();
                                 return;
                             }
@@ -722,14 +818,17 @@ impl Workbench {
                                     this.receive_detail(detail);
                                     this.refresh_transcript_review(&id, cx);
                                 }
+                                this.speaker_evidence_changed(cx);
                             }
                             Update::SegmentSaved(segment) => {
                                 if this.editing_segment.as_deref() == Some(segment.as_str()) {
                                     this.editing_segment = None;
+                                    this.edit_blocked = None;
                                 }
                                 if let Some(id) = this.requested_recording.clone() {
                                     this.meeting_recording_changed(id, cx);
                                 }
+                                this.speaker_evidence_changed(cx);
                             }
                             Update::DictationRequirements {
                                 devices,
@@ -781,6 +880,7 @@ impl Workbench {
                                 return;
                             }
                             Update::Assistance(change) => { this.status = "Ready".into(); this.receive_assistance(*change, cx); cx.notify(); return; }
+                            Update::Cleanup(change) => { this.status = "Ready".into(); this.receive_cleanup(*change, cx); cx.notify(); return; }
                             Update::CopyText(text) => {cx.write_to_clipboard(ClipboardItem::new_string(text));this.status="Transcript copied".into();cx.notify();return;},
                             Update::LibrarySearch(generation, query, result) => {
                                 if this.meeting_work.library_loading == Some(generation) {
@@ -804,7 +904,9 @@ impl Workbench {
                                 return;
                             },
                             Update::Transcribed(id, result, models) => {
-                                if let Some(models) = models { this.model_list = models; }
+                                if let Some(models) = models {
+                                    this.note_voice_model_facts(models);
+                                }
                                 match result {
                                     Ok(has_transcript) => {
                                         if has_transcript && this.area == Area::Library
@@ -854,6 +956,15 @@ impl Workbench {
                                     }
                                 }
                             }
+                            Update::Me(generation, me) => {
+                                this.receive_me(generation, me);
+                                cx.notify();
+                                return;
+                            }
+                            Update::MeChanged => this.load_me(cx),
+                            Update::RematchDecided(navigation, segment, saved) => {
+                                this.receive_rematch_decision(navigation, segment, saved, cx)
+                            }
                             Update::PeopleChanged(added, profiles) => {
                                 this.people_changed(added, profiles, cx)
                             }
@@ -861,7 +972,7 @@ impl Workbench {
                                 this.receive_profiles(generation, profiles, cx)
                             }
                             Update::Models(m) => {
-                                this.model_list = m;
+                                this.note_voice_model_facts(m);
                                 this.recognition_outdated(cx);
                             }
                             Update::RecognitionStatus(result) => {
@@ -872,7 +983,7 @@ impl Workbench {
                             Update::Dictations(receipts) => this.dictations = receipts,
                             Update::Preferences(selection, models) => {
                                 this.model_selection = Some(selection);
-                                this.model_list = models;
+                                this.note_voice_model_facts(models);
                                 this.recognition_outdated(cx);
                             }
                             Update::LoginChanged(snapshot, result) => {
@@ -896,9 +1007,16 @@ impl Workbench {
                                 cx.notify();
                                 return;
                             }
+                            Update::RewriteSaved(profiles) => {this.prompts = profiles; this.editing_prompt = false;}
                             Update::Settings(s, p) => {
                                 this.shortcuts = s;
                                 this.prompts = p;
+                            }
+                            Update::SegmentPlayed(recording, segment) => {
+                                this.finish_segment_playback(&recording, &segment);
+                                this.status = "Playback finished".into();
+                                cx.notify();
+                                return;
                             }
                             Update::Message(m) => {
                                 this.status = m;
@@ -916,6 +1034,24 @@ impl Workbench {
         })
         .detach();
     }
+    /// A failure with its own account of what was kept and how to recover.
+    /// Other status text is never presented as an error's recovery.
+    fn report_failure(&mut self, error: String, recovery: impl Into<String>) {
+        let recovery = recovery.into();
+        self.status = recovery.clone();
+        self.failure_recovery = Some((error.clone(), recovery));
+        self.last_error = Some(error);
+    }
+
+    /// The recovery line for the error on screen, when it adds to the banner.
+    fn error_recovery(&self) -> Option<String> {
+        let error = self.last_error.as_deref()?;
+        let (failed, recovery) = self.failure_recovery.as_ref()?;
+        (failed == error)
+            .then(|| display::recovery(recovery, error))
+            .flatten()
+    }
+
     fn show_task_error(&mut self, error: &anyhow::Error) {
         if error.chain().any(|cause| {
             matches!(
@@ -971,6 +1107,7 @@ impl Workbench {
     }
     fn open_recording(&mut self, id: String, cx: &mut Context<Self>) {
         self.begin_recording(id.clone(), cx);
+        self.load_voice_model_facts(cx);
         let lib = self.library.clone();
         let navigation = self.navigation_generation;
         self.task(
@@ -986,7 +1123,18 @@ impl Workbench {
     }
     /// Clears the reader for another recording. Its detail arrives separately.
     fn begin_recording(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.recording_audio.is_committing() {
+            return;
+        }
         self.stop_playback(cx);
+        self.segment_playback = None;
+        self.speaker_details = None;
+        self.batch_naming.disarm();
+        self.speaker_eligibility.reset();
+        self.eligibility_focus.clear();
+        self.editor_focus.borrow_mut().clear();
+        self.editor_scroll_request.replace(None);
+        self.edit_blocked = None;
         self.conversation.reset_selection();
         self.selection = Default::default();
         let seek = self.conversation.seek.clone();
@@ -998,21 +1146,20 @@ impl Workbench {
         self.source_label_history.close();
         self.voice_samples.close();
         self.advance_navigation();
-        if matches!(
-            self.confirm_action,
-            Some(shell::ConfirmAction::TeachVoice(_))
-        ) {
-            self.confirm_action = None;
-        }
         self.meeting_work.reader_dirty = false;
         self.area = Area::Library;
         self.library_list_only = false;
         self.detail = None;
         self.assistance.change_recording();
+        self.transcript_cleanup.change_recording();
         self.transcript_review.change_recording();
         self.dismiss_transcript_overlay();
         self.reader_matches = Default::default();
         self.reader_list.reset(0);
+        self.paragraph_matches = Default::default();
+        self.paragraph_list.reset(0);
+        self.speaker_review.clear();
+        self.reset_paragraph_rows(true);
         self.cluster_review = None;
         self.selected_clusters.clear();
         self.suggestions.clear();
@@ -1026,6 +1173,9 @@ impl Workbench {
         self.reset_reader_rows(true);
         self.revealed_segment = None;
         self.requested_recording = Some(id.clone());
+        self.bind_speaker_queue_recording(&id, cx);
+        self.load_rematch_history(cx);
+        self.forget_rematch_candidates();
         self.refresh_transcript_review(&id, cx);
     }
     fn range(&self, cx: &App) -> Result<(i64, i64), String> {
@@ -1135,6 +1285,10 @@ impl Workbench {
 }
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A replaced or dismissed error takes its recovery text with it.
+        self.failure_recovery
+            .take_if(|(error, _)| self.last_error.as_ref() != Some(&*error));
+        self.sync_recognition_fields(window, cx);
         if self.update_installing {
             return div()
                 .id("installing-update")
@@ -1181,6 +1335,10 @@ impl Render for Workbench {
         };
         self.single_pane = single_library_pane(width, self.sidebar_collapsed);
         self.sync_recording_folder(cx);
+        self.follow_rematch_candidates(cx);
+        self.reconcile_requested_rematches(cx);
+        self.follow_speaker_eligibility(cx);
+        self.sync_eligibility_focus(window, cx);
         self.group_width = if self.area == Area::Library {
             // The reader's pane: what the recording list leaves it.
             let pane = width - sidebar_width(width, self.sidebar_collapsed);
@@ -1276,8 +1434,15 @@ impl Render for Workbench {
             .role(Role::Application)
             .aria_label("Jesinia")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|_, _: &NextFocus, window, cx| window.focus_next(cx)))
-            .on_action(cx.listener(|_, _: &PreviousFocus, window, cx| window.focus_prev(cx)))
+            .on_action(cx.listener(|this, _: &NextFocus, window, cx| {
+                this.focus_step(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PreviousFocus, window, cx| {
+                this.focus_step(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectReviewRange, window, cx| {
+                this.select_focused_review_range(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &SearchLibrary, window, cx| {
                 this.focus_library_search(window, cx);
             }))
@@ -1321,11 +1486,22 @@ impl Render for Workbench {
                 if this.close_recording_menu(window, cx) {
                     return;
                 }
+                if this.close_review_source_picker(cx) {
+                    return;
+                }
                 if this.close_bulk_deletion(window, cx)
                     || this.close_recording_audio(window, cx)
                     || this.close_retained_review(window, cx)
                     || this.cancel_transcript_confirmation(window, cx)
                 {
+                    return;
+                }
+                if this.inline_person_open() {
+                    this.person_form = None;
+                    this.inline_person_segment = None;
+                    this.edit_text.focus_handle(cx).focus(window, cx);
+                    this.reset_reader_rows(false);
+                    cx.notify();
                     return;
                 }
                 if this.recording_shortcut.is_some() {
@@ -1468,6 +1644,7 @@ actions!(
     [
         NextFocus,
         PreviousFocus,
+        SelectReviewRange,
         SearchLibrary,
         FindText,
         OpenAudio,
@@ -1643,6 +1820,7 @@ impl Workbench {
             enabled: authorized,
             authorized,
             timeout_seconds: 60,
+            authorized_route: None,
         };
         let service = self.settings.clone();
         self.task(
@@ -1853,10 +2031,18 @@ impl Workbench {
         if blocker.is_some() {
             return;
         }
-        let Some(uid) = self.audio_preferences.microphone_uid.clone() else {
+        if self
+            .audio_preferences
+            .dictation_capture_microphones()
+            .is_none()
+        {
             self.listener_start_failed("Choose a microphone in Settings → Recording", cx);
             return;
-        };
+        }
+        let shown_microphones = (
+            self.audio_preferences.microphone_uid.clone(),
+            self.audio_preferences.meeting_backup_microphone_uid.clone(),
+        );
         if !silent && !self.set_listener_request(true, cx) {
             return;
         }
@@ -1878,9 +2064,14 @@ impl Workbench {
         self.launch(
             "Listening for configured hold shortcuts",
             Box::pin(async move {
-                // Never listen on a microphone that is no longer the saved one.
+                // Never listen on a microphone or backup that is no longer the saved one.
                 match settings.get().await {
-                    Ok(latest) if latest.microphone_uid.as_ref() != Some(&uid) => {
+                    Ok(latest)
+                        if (
+                            latest.microphone_uid.clone(),
+                            latest.meeting_backup_microphone_uid.clone(),
+                        ) != shown_microphones =>
+                    {
                         return Ok(Update::RecordingSettingsChanged(Box::new(latest)));
                     }
                     Ok(_) => {}
@@ -1890,12 +2081,12 @@ impl Workbench {
                 }
                 let result = if silent {
                     match models.check_dictation_installation() {
-                        Ok(()) => listener.restore_until_shutdown(uid, stop, &shutdown).await
+                        Ok(()) => listener.restore_saved_until_shutdown(stop, &shutdown).await
                             .map_err(|error| format!("Could not restore dictation. {error}")),
                         Err(error) => Err(format!("Could not restore dictation. Check the installed dictation model in Settings. {error}")),
                     }
                 } else {
-                    listener.run_until_shutdown(uid, stop, &shutdown).await
+                    listener.run_saved_until_shutdown(stop, &shutdown).await
                         .map_err(|error| format!("Dictation stopped. {error}"))
                 };
                 Ok(Update::DictationStopped(result))
@@ -2183,6 +2374,33 @@ fn prepare_desktop(
         None => (voice_engine, voice_models, audition_player, screener),
     };
     let audio_identity = Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity);
+    let rematch_service = RematchService::new(RematchDependencies {
+        library: store.clone(),
+        speakers: store.clone(),
+        embeddings: voice_engine.clone(),
+        models: voice_models.clone(),
+        ownership: recording_work.clone(),
+        work: store.clone(),
+        files: audio_identity.clone(),
+        history: store.clone(),
+    });
+    let rematch_history_service = RematchHistoryService::new(
+        store.clone(),
+        voice_models.clone(),
+        recording_work.clone(),
+        store.clone(),
+        audio_identity.clone(),
+    );
+    let rematch_review_service = RematchReviewService::new(store.clone(), audio_identity.clone());
+    let decision_executor = Arc::new(SpeakerDecisionExecutor::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        voice_engine.clone(),
+        voice_models.clone(),
+        audio_identity.clone(),
+        recording_work.clone(),
+    ));
     let speakers = Arc::new(SpeakerService::new(
         store.clone(),
         store.clone(),
@@ -2244,7 +2462,7 @@ fn prepare_desktop(
     let settings = Arc::new(SettingsService::new(
         store.clone(),
         store.clone(),
-        Arc::new(AuthorizedCli),
+        Arc::new(AuthorizedDictation::new(&root)),
     ));
     let playback = Arc::new(PlaybackService::new(store.clone(), player));
     let (events, requests) = tokio::sync::mpsc::unbounded_channel();
@@ -2309,11 +2527,21 @@ fn prepare_desktop(
             store.clone(),
             store.clone(),
             store.clone(),
-            generation,
+            generation.clone(),
             recording_work.clone(),
         ),
     );
     let assistance_preferences = runtime.block_on(assistance.preferences())?;
+    let transcript_cleanup = Arc::new(
+        jesinia_application::transcripts::TranscriptCleanupService::new(
+            store.clone(),
+            store.clone(),
+            generation.clone(),
+        ),
+    );
+    let transcript_cleanup_consent = runtime
+        .block_on(transcript_cleanup.consent())
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let transcript_decisions = Arc::new(
         jesinia_application::transcripts::TranscriptDecisionService::new(
             store.clone(),
@@ -2328,7 +2556,7 @@ fn prepare_desktop(
             store.clone(),
             models.clone(),
             processing.clone(),
-            ownership,
+            ownership.clone(),
         )
         .with_analysis(analysis.clone())
         .with_background_assistance(assistance.clone(), assistance_events),
@@ -2409,6 +2637,15 @@ fn prepare_desktop(
         let _entered = runtime.enter();
         MeetingProcessingWorker::start(meeting.clone(), store.clone())
     };
+    let speaker_queue = {
+        let _entered = runtime.enter();
+        speaker_queue::SpeakerQueueController::start(
+            store.clone(),
+            decision_executor,
+            runtime.handle().clone(),
+            format!("desktop-{}", uuid::Uuid::new_v4()),
+        )?
+    };
     let launch = {
         let events = events.clone();
         move |cx: &mut App, native_status: bool| {
@@ -2434,6 +2671,8 @@ fn prepare_desktop(
             cx.bind_keys([
                 KeyBinding::new("tab", NextFocus, None),
                 KeyBinding::new("shift-tab", PreviousFocus, None),
+                KeyBinding::new("shift-enter", SelectReviewRange, Some("ReviewSelect")),
+                KeyBinding::new("shift-space", SelectReviewRange, Some("ReviewSelect")),
                 KeyBinding::new(
                     "cmd-enter",
                     SaveSegmentText,
@@ -2477,6 +2716,7 @@ fn prepare_desktop(
                         let transcript_find = input(window, cx, "", "Search transcript");
                         let title = name_input(window, cx, "Recording title");
                         let person_name = name_input(window, cx, "Person's name");
+                        let person_filter = name_input(window, cx, "Find a person");
                         let start = input(window, cx, "0:00", "m:ss or seconds");
                         let end = input(window, cx, "0:10", "m:ss or seconds");
                         let edit_text = cx.new(|cx| {
@@ -2494,7 +2734,11 @@ fn prepare_desktop(
                         let profile_name = input(window, cx, "", "Application name");
                         let profile_prompt = cx.new(|cx| {
                             let mut state = TextareaState::new(window, cx).auto_grow(3, 8);
-                            state.set_placeholder("Transformation prompt", window, cx);
+                            state.set_placeholder(
+                                "Keep it casual and fix punctuation.",
+                                window,
+                                cx,
+                            );
                             state
                         });
                         let profile_executable = input(window, cx, "", "/absolute/path/to/cli");
@@ -2535,6 +2779,17 @@ fn prepare_desktop(
                             split_at,
                             media,
                             speakers,
+                            rematch_service,
+                            rematch_history_service,
+                            rematch_review_service,
+                            rematch: Default::default(),
+                            speaker_queue,
+                            speaker_queue_view: Default::default(),
+                            speaker_queue_enqueues: Default::default(),
+                            #[cfg(test)]
+                            speaker_queue_enqueue_hold: None,
+                            queue_shutdown_started: false,
+                            queue_shutdown_complete: false,
                             models,
                             processing,
                             analysis,
@@ -2569,6 +2824,7 @@ fn prepare_desktop(
                                 store.clone(),
                                 &root,
                                 &database,
+                                ownership,
                                 cx,
                             ),
                             cleanup,
@@ -2598,6 +2854,10 @@ fn prepare_desktop(
                                 meeting_worker,
                             ),
                             assistance,
+                            transcript_cleanup: transcript_cleanup_view::View::new(
+                                transcript_cleanup,
+                                transcript_cleanup_consent,
+                            ),
                             transcript_review: transcript_review::TranscriptReview::new(
                                 transcript_decisions,
                                 cx,
@@ -2652,7 +2912,13 @@ fn prepare_desktop(
                             // Find resets the list on every edit. Measure visible rows and
                             // overscan only, keeping variable heights for wrapped segments.
                             reader_list: ListState::new(0, ListAlignment::Top, px(300.)),
+                            transcript_mode: reader::TranscriptMode::Segments,
+                            paragraph_list: ListState::new(0, ListAlignment::Top, px(300.)),
+                            speaker_review: speaker_review::SpeakerReview::new(),
+                            paragraph_matches: Default::default(),
                             reader_editor_focus,
+                            editor_focus: Default::default(),
+                            editor_scroll_request: Default::default(),
                             #[cfg(test)]
                             rows_built: Default::default(),
                             reader_matches: Default::default(),
@@ -2662,10 +2928,15 @@ fn prepare_desktop(
                             show_import_path: false,
                             show_status_details: false,
                             last_error: None,
+                            failure_recovery: None,
                             confirm_action: None,
                             show_location_tools: false,
                             show_run_history: false,
                             show_timing_details: false,
+                            speaker_details: None,
+                            batch_naming: Default::default(),
+                            speaker_eligibility: Default::default(),
+                            eligibility_focus: Default::default(),
                             records,
                             detail: None,
                             profiles,
@@ -2682,6 +2953,13 @@ fn prepare_desktop(
                             examples_generation: 0,
                             voice_clip_stale: false,
                             example_recordings: Default::default(),
+                            voice_counts: None,
+                            counts_generation: 0,
+                            me: None,
+                            me_generation: 0,
+                            example_groups: Default::default(),
+                            show_example_details: false,
+                            person_filter,
                             example_jump_generation: 0,
                             example_jump_note: None,
                             revealed_segment: None,
@@ -2701,9 +2979,12 @@ fn prepare_desktop(
                             title,
                             person_name,
                             person_form: None,
+                            inline_person_segment: None,
                             start,
                             end,
                             edit_text,
+                            edit_baseline: String::new(),
+                            edit_blocked: None,
                             held_modifier: None,
                             import_path,
                             media_url,
@@ -2725,6 +3006,7 @@ fn prepare_desktop(
                             playback_label: String::new(),
                             playback_position,
                             playing_source: None,
+                            segment_playback: None,
                             clip_start,
                             clip_end,
                             show_clip: false,
@@ -2764,16 +3046,20 @@ fn prepare_desktop(
                             this.start_performance_observer(window, cx);
                             this.subscribe_search(cx);
                             this.subscribe_voice_clip(cx);
+                            this.subscribe_person_filter(cx);
                             this.subscribe_source_label(cx);
                             this.subscribe_conversation(cx);
                             this.subscribe_content_fields(cx);
                             this.subscribe_assistance_model(cx);
                             this.subscribe_recognition_fields(cx);
                             this.watch_suggestion_summary(cx);
+                            this.start_speaker_queue_updates(cx);
                             this.recognition_outdated(cx);
                             // Read-only checks, so the status menu is right
                             // before the Dictation page has been opened.
                             this.refresh_dictation_requirements(cx);
+                            // The reader marks Me without People being visited.
+                            this.load_me(cx);
                             // System Settings and device changes happen elsewhere.
                             cx.observe_window_activation(window, |this, window, cx| {
                                 if window.is_window_active() {
@@ -3130,6 +3416,13 @@ impl Workbench {
                         this.library_list_only = false;
                     })),
             );
+        if let Some(notice) = self.speaker_eligibility_failure_notice(
+            "eligibility-retry-comparison",
+            "eligibility-retry-comparison-button",
+            cx,
+        ) {
+            panel = panel.child(notice);
+        }
         let suggestion = &review.suggestion;
         let resolved = suggestion
             .resolutions
@@ -3291,35 +3584,54 @@ impl Workbench {
                 } else {
                     "Confirming a speaker leaves the transcript unchanged."
                 });
-            if suggestion.decision.suggested_profile.is_some() {
+            if let Some(profile_id) = suggestion.decision.suggested_profile.as_deref() {
+                let id = format!("accept-comparison-{}", segment.id);
+                let blocker = self
+                    .deciding()
+                    .then_some(Blocker::SavingDecision)
+                    .or_else(|| self.suggestion_eligibility_blocker(profile_id, &segment.id));
                 row = row.child(
-                    button(
-                        format!("accept-comparison-{}", segment.id),
-                        "I listened — confirm speaker",
-                    )
-                    .debug_selector(|| "accept-comparison".into())
-                    .disabled(self.deciding())
-                    .self_start()
-                    .on_click(cx.listener(move |this, _, _, cx| this.decide(accept.clone(), cx))),
+                    self.eligibility_gated(
+                        id.clone(),
+                        button(id, "I listened — confirm speaker")
+                            .debug_selector(|| "accept-comparison".into())
+                            .self_start()
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.decide(accept.clone(), cx)),
+                            ),
+                        blocker,
+                        cx,
+                    ),
                 );
             }
-            if self.replacement_profile.is_some() {
+            if let Some(profile_id) = self.replacement_profile.as_deref() {
+                let id = format!("replace-comparison-{}", segment.id);
+                let blocker = self
+                    .deciding()
+                    .then_some(Blocker::SavingDecision)
+                    .or_else(|| self.suggestion_eligibility_blocker(profile_id, &segment.id));
                 row = row.child(
-                    button(
-                        format!("replace-comparison-{}", segment.id),
-                        format!(
-                            "I listened — assign {} to this speech",
-                            self.replacement_profile
-                                .as_ref()
-                                .and_then(|id| self.profiles.iter().find(|p| &p.id == id))
-                                .map(|p| p.name.as_str())
-                                .unwrap_or("selected person")
+                    self.eligibility_gated(
+                        id.clone(),
+                        button(
+                            id,
+                            format!(
+                                "I listened — assign {} to this speech",
+                                self.profiles
+                                    .iter()
+                                    .find(|p| p.id.as_str() == profile_id)
+                                    .map(|p| p.name.as_str())
+                                    .unwrap_or("selected person")
+                            ),
+                        )
+                        .debug_selector(|| "replace-comparison".into())
+                        .self_start()
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.decide(replace.clone(), cx)),
                         ),
-                    )
-                    .debug_selector(|| "replace-comparison".into())
-                    .disabled(self.deciding())
-                    .self_start()
-                    .on_click(cx.listener(move |this, _, _, cx| this.decide(replace.clone(), cx))),
+                        blocker,
+                        cx,
+                    ),
                 );
             }
             panel = panel.child(row);

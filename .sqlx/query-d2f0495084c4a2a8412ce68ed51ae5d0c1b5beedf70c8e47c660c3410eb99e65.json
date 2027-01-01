@@ -1,0 +1,44 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    json_extract(target.value, '$.segment_id') AS \"segment_id!: String\",\n    EXISTS (\n        SELECT 1 FROM current_transcript_segments s\n        WHERE s.recording_id = ?1\n          AND s.id = json_extract(target.value, '$.segment_id')\n          AND s.run_id = json_extract(target.value, '$.run_id')\n          AND json_extract(s.data, '$.track_id') IS json_extract(target.value, '$.track_id')\n    ) AS \"is_current!: bool\",\n    (\n        SELECT COUNT(*) FROM corrections c\n        WHERE c.segment_id = json_extract(target.value, '$.segment_id')\n    ) AS \"correction_count!: i64\",\n    (\n        SELECT c.id FROM corrections c\n        WHERE c.segment_id = json_extract(target.value, '$.segment_id')\n        ORDER BY c.sequence DESC\n        LIMIT 1\n    ) AS \"correction_id?: String\",\n    (\n        json_extract(target.value, '$.decision_id') IS NULL\n        OR EXISTS (\n            SELECT 1 FROM corrections d\n            WHERE d.id = json_extract(target.value, '$.decision_id')\n              AND d.segment_id = json_extract(target.value, '$.segment_id')\n              AND d.profile_id IS json_extract(target.value, '$.decision_profile_id')\n        )\n    ) AS \"decision_matches!: bool\"\nFROM json_each(?2) target\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "segment_id!: String",
+        "ordinal": 0,
+        "type_info": "Null"
+      },
+      {
+        "name": "is_current!: bool",
+        "ordinal": 1,
+        "type_info": "Null"
+      },
+      {
+        "name": "correction_count!: i64",
+        "ordinal": 2,
+        "type_info": "Null"
+      },
+      {
+        "name": "correction_id?: String",
+        "ordinal": 3,
+        "type_info": "Text"
+      },
+      {
+        "name": "decision_matches!: bool",
+        "ordinal": 4,
+        "type_info": "Null"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      false,
+      null
+    ]
+  },
+  "hash": "d2f0495084c4a2a8412ce68ed51ae5d0c1b5beedf70c8e47c660c3410eb99e65"
+}

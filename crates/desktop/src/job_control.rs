@@ -194,7 +194,7 @@ impl Workbench {
         let p = &run.result["progress"];
         let requested = run.configuration["cancellation_requested_at"].is_string();
         let stage = if requested {
-            "Cancellation requested · waiting for the worker to stop".to_owned()
+            "Stopping".to_owned()
         } else {
             display::label(p["stage"].as_str().unwrap_or("preparing"))
         };
@@ -222,6 +222,25 @@ impl Workbench {
             })),
             requested.then_some(Blocker::CancellationPending),
         );
+        let progress = format!(
+            "{} of {} processed · {} sections saved{}",
+            time_label(p["audio_completed_ms"].as_i64()),
+            time_label(p["audio_total_ms"].as_i64()),
+            p["completed_chunks"].as_u64().unwrap_or(0),
+            p["current_chunk_percent"]
+                .as_u64()
+                .map(|n| format!(" · current section {n}%"))
+                .unwrap_or_default()
+        );
+        let column = || {
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .flex_grow(1.)
+                .flex_basis(px(250.))
+                .gap_1()
+        };
         settings_panel()
             .gap_2()
             .child(
@@ -229,35 +248,31 @@ impl Workbench {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .justify_between()
                     .gap_2()
-                    .child(label(title).min_w_0())
+                    .child(
+                        column()
+                            .child(label(title).whitespace_normal())
+                            .child(caption(format!(
+                                "{} · Started {}",
+                                display::label(&run.kind),
+                                display::when(&run.started_at)
+                            ))),
+                    )
+                    .child(
+                        column()
+                            .child(status_tag(
+                                format!("{stage} · {}", model_name(&run.model)),
+                                if requested { WARNING } else { ACCENT },
+                            ))
+                            .child(supporting(progress).whitespace_normal()),
+                    )
                     .child(cancel),
             )
-            .child(status_tag(
-                format!("{stage} · {}", model_name(&run.model)),
-                if requested { WARNING } else { ACCENT },
-            ))
-            .child(supporting(format!(
-                "{} of {} processed · {} sections saved{}",
-                time_label(p["audio_completed_ms"].as_i64()),
-                time_label(p["audio_total_ms"].as_i64()),
-                p["completed_chunks"].as_u64().unwrap_or(0),
-                p["current_chunk_percent"]
-                    .as_u64()
-                    .map(|n| format!(" · current section {n}%"))
-                    .unwrap_or_default()
-            )))
-            .child(caption(format!(
-                "{} · Started {}",
-                display::label(&run.kind),
-                display::when(&run.started_at)
-            )))
             .when(self.show_status_details, |row| {
                 row.child(caption(format!("Run {}", run.id)))
             })
             .when(
-                run.configuration["cancellation_mode"] == "at_engine_boundary",
+                requested && run.configuration["cancellation_mode"] == "at_engine_boundary",
                 |row| row.child(supporting("Processing will stop after the current step.")),
             )
     }

@@ -3,7 +3,6 @@ use parakeet_rs::ort::{self, session::Session, value::TensorRef};
 use std::path::Path;
 
 pub const DIMENSIONS: usize = 192;
-pub const RUNTIME: &str = "onnx-cpu:waveform16k-v1";
 
 pub struct RedimNet(Session);
 

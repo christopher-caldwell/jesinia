@@ -221,11 +221,17 @@ impl QuitFlow {
         }
     }
 
-    fn settle(&mut self, capture: bool, listener: bool, meeting_worker: bool) -> Settlement {
+    fn settle(
+        &mut self,
+        capture: bool,
+        listener: bool,
+        meeting_worker: bool,
+        speaker_queue: bool,
+    ) -> Settlement {
         if self.phase != QuitPhase::Draining {
             return Settlement::Wait;
         }
-        if capture || listener || meeting_worker {
+        if capture || listener || meeting_worker || speaker_queue {
             return Settlement::Wait;
         }
         if let Some(error) = self.failure.take() {
@@ -282,6 +288,8 @@ impl Workbench {
         self.stop_bulk_deletion(cx);
         self.stop_capture(cx);
         self.dictation_shutdown.store(true, Ordering::SeqCst);
+        self.cancel_rematches_for_quit(cx);
+        self.begin_speaker_queue_shutdown(cx);
         self.finish_quit(cx);
         cx.notify();
     }
@@ -294,6 +302,7 @@ impl Workbench {
                 || self.capture_recovery.mutation_pending()
                 || self.transcript_review.writing
                 || self.bulk_deletion.deleting(),
+            !self.queue_shutdown_complete,
         ) {
             Settlement::Wait => {}
             Settlement::Exit => {
@@ -341,10 +350,11 @@ mod tests {
         assert!(!flow.confirm(false));
         assert_eq!(flow.request(true, false), QuitStep::Confirm);
         assert!(flow.confirm(true));
-        assert_eq!(flow.settle(true, true, false), Settlement::Wait);
-        assert_eq!(flow.settle(false, true, false), Settlement::Wait);
-        assert_eq!(flow.settle(false, false, true), Settlement::Wait);
-        assert_eq!(flow.settle(false, false, false), Settlement::Exit);
+        assert_eq!(flow.settle(true, true, false, false), Settlement::Wait);
+        assert_eq!(flow.settle(false, true, false, false), Settlement::Wait);
+        assert_eq!(flow.settle(false, false, true, false), Settlement::Wait);
+        assert_eq!(flow.settle(false, false, false, true), Settlement::Wait);
+        assert_eq!(flow.settle(false, false, false, false), Settlement::Exit);
         assert_eq!(flow.request(false, false), QuitStep::Ignore);
     }
 
@@ -355,14 +365,14 @@ mod tests {
             assert_eq!(flow.request(true, false), QuitStep::Confirm);
             if during_prompt {
                 flow.track_failure("capture could not be saved".into());
-                assert_eq!(flow.settle(false, false, false), Settlement::Wait);
+                assert_eq!(flow.settle(false, false, false, false), Settlement::Wait);
             }
             assert!(flow.confirm(true));
             if !during_prompt {
                 flow.track_failure("capture could not be saved".into());
             }
             assert_eq!(
-                flow.settle(false, false, false),
+                flow.settle(false, false, false, false),
                 Settlement::Failed("capture could not be saved".into())
             );
             assert_eq!(flow.request(false, false), QuitStep::Ignore);
@@ -374,8 +384,8 @@ mod tests {
         let mut flow = QuitFlow::default();
         assert_eq!(flow.request(false, true), QuitStep::Ignore);
         assert_eq!(flow.request(false, false), QuitStep::Drain);
-        assert_eq!(flow.settle(false, true, false), Settlement::Wait);
-        assert_eq!(flow.settle(false, false, false), Settlement::Exit);
+        assert_eq!(flow.settle(false, true, false, false), Settlement::Wait);
+        assert_eq!(flow.settle(false, false, false, false), Settlement::Exit);
     }
 }
 

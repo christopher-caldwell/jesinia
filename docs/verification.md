@@ -1572,3 +1572,101 @@ A fully ready review offers **Delete N recordings** once. It passes the listed d
 The page then reports each recording as deleted, not deleted with a reason, unfinished or not started. An unfinished one offers its ordinary single-recording resume or cancel; nothing resumes by itself. Deleted recordings leave the list, dictation history and reader, and other selected rows stay selected. Closing an earlier review no longer writes over newer status text. There is no per-recording progress while the set runs.
 
 Automated GPUI on synthetic same-title recordings at 1240 and 560 px: Escape and navigation before the first deletion (held database writer), a pending search, late retirement, a partial stop from an injected database failure with explicit recovery, a successful two-recording run, and unrelated files and selection surviving. A blocked set has no delete button (12c1 test). Not driven on the desktop: stopping while a deletion is in flight (covered below the UI), a failed search, quitting mid-run, or a double click. Not checked by a person or with VoiceOver.
+
+## Status, tooltip and error feedback (speaker review items 1, 5, 7, 16, December 31, 2026)
+
+The static local-processing footer is gone. Shared text and blocker tooltips wrap at 200 logical pixels. Incomplete dictation setup is yellow on the Dictation page. Details appears only when it adds something to the banner or status line; an error offers one Details button until the panel is open. The truncated status line shows its full text on hover.
+
+Automated GPUI on synthetic fixtures, plus unit checks: tooltip width, wrapping and viewport bounds at 560 and 180 px wide, blocker tooltip bounds, repeated versus distinct diagnostics, dismissal, metrics-only Details, status-line hover and the dictation status colour. Desktop crate: 108 passed, 2 ignored, plus 3 startup tests. Workspace Clippy with `-D warnings` passed.
+
+The four focused status checks passed again after recovery text was tied to the failure that produced it. They cover unrelated prior success messages, replacement and dismissal. The signed app, VoiceOver, keyboard-only access to the full status line and human visual review remain unverified.
+
+## Original-source segment playback (December 31, 2026)
+
+The synthetic Play, Stop and Replay check passed alongside the status checks on the merged branch. The native offline renderer started at frame 4,000 and rendered all 4,000 requested frames with zero outside the interval. This check needed macOS audio components outside the sandbox. Physical output, device changes, compressed-format timing and personal recordings remain unverified.
+
+## People evidence summaries and folded clips (December 31, 2026)
+
+People lists count verified examples and distinct recordings, profiles state readable evidence limits, grouped clips and model details are folded, and longer lists can be searched by name. Matching policy and enrollment are unchanged. The three-second reference minimum is now a named Domain constant.
+
+List counts come from a grouped query over person and distinct recording ID that decodes no voice vectors, refreshed with the list and after examples are saved or removed. A profile reads only its own examples.
+
+Passed on synthetic data: four Presentation tests, one Database count test, 22 desktop People tests (no, one and many recordings at 1100 and 640 points) and the voice-sample teaching test, plus workspace Clippy with warnings denied. The refresh after teaching a single transcript turn has no test. The full workspace suite, the native app, VoiceOver, a large library and human review were not exercised.
+
+## Speaker suggestion opt-in (speaker review item 2, December 31, 2026)
+
+One action turns suggestions on with a named [strictness choice](speaker-recognition.md#suggestion-strictness), initially Cautious. Custom numbers are optional and flat within the panel. Turning off, or turning speaker identification off, keeps the values without turning anything on.
+
+Named choices show the recording count. Only Custom shows raw scores. The combined review passed 24 checks, including 16 desktop tests, four presentation tests, three domain tests and one database test. They cover one-click opt-in, saved preferences, legacy custom values, model changes and simulated revision changes. The restart fixture uses seeded preferences. Both named WeSpeaker choices rejected the recorded unfamiliar score of 0.558 alone and against weaker competitors.
+
+The reader checks also cover original-source playback, draft protection when opening a different row through Edit or Identify speaker, and a single percentage labeled as time overlap in Details. The CLI explanation is unchanged.
+
+Not exercised: real models, real recordings, a signed app, VoiceOver or a person's review. No accuracy claim follows from synthetic vectors.
+
+## Comparison for review, policy slice (speaker review item 9, December 31, 2026)
+
+Domain and Application only: no extraction, run storage, screen or command. The rules are described under [comparison for review](speaker-recognition.md#comparison-for-review).
+
+The integration run passed 22 recognition tests and three database tests. Synthetic vectors covered repeated and overlapping clips in different input orders, source alignment, self-matches, conflicting names, ties, a stranger and a later pass with new evidence. The database check found no new suggestion, correction or voice example after comparison. No real model or personal recording was used. Reimporting the same audio under another recording ID can still count as independent evidence if its vectors differ.
+
+## Taught evidence follows its speaker decision (December 31, 2026)
+
+Backend only; see [teaching integrity](teaching-integrity.md). Schema 29. Synthetic SQLite tests cover reopen, duplicates, hand verification, rebuild, reassign, unknown, reject, undo, source-label undo, comparison undo, unrelated and text edits, and stale and refused writes. The full workspace suite (770 passed, 9 ignored) and Clippy with warnings denied passed; CLI tests used a locally built native helper. No UI, native app, real model, real recording or upgrade of a real library was exercised.
+
+## Rematch one recording, service slice (speaker review item 9, December 31, 2026)
+
+Application only: a read-only pass with no screen, command or saved history. The rules are described under [comparing one recording again](speaker-recognition.md#comparing-one-recording-again).
+
+Eight integration tests with SQLite and synthetic vectors passed. They cover a first meeting with another voice mid-call, two sources with an offset, a second pass after a new verified clip, cancellation, evidence changing during a pass, mislabeled model output and a damaged second source. The adapter now takes its reported vector space and revision from the same Domain rule the pass checks against. Workspace Clippy and formatting passed. No real model or recording was used.
+
+## Rematch history, service slice (speaker review item 9, December 31, 2026)
+
+Backend only: migration 0031, the checked save and load, with no screen, command or decision writes. Migration 0030 stores the Me designation.
+
+Seventeen focused integration tests passed with both migrations present. Synthetic SQLite fixtures covered repeated passes, reopening, retries, stale and failed saves, profile removal, transcript and recording deletion, and upgrades. Workspace Clippy and formatting passed. No personal recording or real model was used.
+
+## Naming one turn and teaching from it (December 31, 2026)
+
+Application action only; see [teaching integrity](teaching-integrity.md#naming-one-turn-and-teaching-from-it). No schema or query change. Nine synthetic SQLite tests cover success and repeat, confirmation, short, long and sourceless turns, mixed, overlapping and other-person audio, a stale turn or source, extraction failure and retry, and reassignment or new speaker detection during extraction. The full workspace run had 805 passed, 1 failed and 9 ignored. The failure was a desktop restart-review test (`missing restart-cancel`); it passed three times alone and the whole desktop binary then passed (125, 2 ignored). Clippy with warnings denied passed. No UI, real model or real recording was exercised.
+
+Follow-up: unusable speaker detection on another source now skips teaching, matching comparison for review. Two more synthetic tests cover unreadable, out-of-source, wrong-source and unplaceable detection, and damage published during extraction. The full workspace run had 807 passed, 1 failed and 9 ignored, and Clippy with warnings denied passed. Desktop UI tests fail intermittently under the full suite, a different one from run to run. Nine full desktop runs with this change had four passes. `changed_references_require_a_reviewed_restart` (`missing restart-cancel`) failed in three of them, and did not fail in three runs of the base `8b82450`, which had one other failure. None of the failing tests calls the changed code. The cause is not established.
+
+## Rematch review, service slice (speaker review item 9, December 31, 2026)
+
+Backend only: listing open suggestions, rejecting and undoing. No new SQL or schema, and no accept, teaching or screen.
+
+Database tests with synthetic vectors are written for rejection across a reopen and rerun, undo, stale choices, later edits, changed support and an 845-turn meeting. Listing reads the retained records once and returns intervals without per-turn clip evidence; rejecting checks only the chosen turn and its source. The long meeting test asserts results, not time or memory, and neither has been measured. All 14 focused rematch tests passed, along with formatting and workspace Clippy.
+
+
+## Rematch confirmation, service slice (speaker review item 9, December 31, 2026)
+
+Application only: an explicit accept or different-person answer for one candidate, using the existing single-turn assignment and teaching. No batch, screen, schema or settings.
+
+Database tests with synthetic vectors are written for accepting, choosing someone else, repeats, a newer pass, changed audio, rejection and undo, and a teaching retry. All 28 focused tests and workspace Clippy passed.
+
+## Naming several picked turns (December 31, 2026)
+
+Application action only; see [teaching integrity](teaching-integrity.md#naming-several-picked-turns). No schema or query change. Three synthetic SQLite tests cover rejected picks, saved, short, stale and failed rows together, retry, undo of one turn and cancellation. Focused run: 17 assignment and teaching tests passed, and workspace Clippy with warnings denied passed. The full workspace and desktop suites were not run.
+
+## Examples resting on several turns (December 31, 2026)
+
+Storage and one checked write; see [teaching integrity](teaching-integrity.md#an-example-resting-on-several-turns). Schema 32 moves single-turn provenance into `voice_example_sources`; the SQLx metadata was regenerated. Six synthetic SQLite tests cover retirement by either contributor, text edits, reopening, duplicates, hand verification, rebuild, stale and failed writes, and an upgrade from schema 31. The database crate (450 passed, 1 ignored), the application crate and workspace Clippy with warnings denied passed. The full workspace and desktop suites were not run. No real library was upgraded, and no audio was combined.
+
+Follow-up: an ID held by different evidence is now a conflict, and whether an example was inserted comes from the insert itself rather than its timestamp, for this write and for turn teaching. Intervals past the source and removed sources are refused. Two more synthetic tests cover these. The database crate (452 passed, 1 ignored) and Clippy passed.
+
+## Speaker review usability regression on disposable libraries
+
+The signed development window used generated speech, seeded transcripts and speaker intervals, and local models. No personal recordings were used. Results cover interaction and persistence. Repeated synthetic waveforms make these counts unsuitable for estimating recognition accuracy.
+
+- In a 722-segment meeting, 50 consecutive name clicks in two runs of 25 produced 50 distinct examples at the expected source times. The two runs took 12.35 and 14.09 seconds including accessibility reads. A separate GPUI run held the first extraction while submitting 50 names. Time to the next drawn controls was 228 ms median, 561 ms at the 95th percentile and 622 ms maximum in that harness. A mixed run used 45 names and five Unknown choices. Slow extraction, targeted cancellation, recovery after restart and priority were controlled tests.
+- In the native window, choosing a name during playback advanced review. Two selected short turns produced two labels and one example. A comparison requested in another meeting during queued work finished without another click. Edited text survived view changes and could be saved and undone. Opening the source chooser and history preserved the unsaved draft. The renamed Me profile survived relaunch. Search appeared at eight profiles and accepted mixed case.
+- WeSpeaker initially suggested the unexpected caller both with a single reference and after a further confirmation. Manual review now requires a score of at least 0.80 when only one person qualifies. This is a conservative product decision based on a synthetic counterexample, not a calibrated probability. With that guard two passes left the caller at 14 minutes unresolved. Confirming one more line changed 26 confirmed and 462 suggested to 27 confirmed and 461 suggested. Both passes left 232 unresolved, including 231 excluded references, and skipped two overlapping lines. In the second meeting both final passes preserved one confirmation, five suggestions, five unresolved lines including the caller, and two skips.
+- Native window widths included 560, 700, 850 and 1240 points. The native minimum height was 452 points. The 560 × 420 check used GPUI. Native offline playback rendered exactly 4,000 frames inside the selected interval and zero outside. These checks do not establish perceived audio quality, physical keyboard or microphone behavior, or recognition of any particular person.
+- On the signed build with the application changes through 849da0c, choosing another profile reduced five suggestions to four. Undo restored the fifth and removed the alternate profile’s example. Launching two isolated libraries concurrently kept their lists separate. Restored duplicate fixtures showed the specific list row in the red deletion flow. Cancel retained both. A previous single confirmation stopped a simulated job, discarded its preview and removed just the intended meeting, verified on relaunch. Unsupported imported media showed only Close and the external audio remained byte-identical.
+- Workspace tests and complete reruns of the two affected targets yielded 753 passing tests elsewhere, 76 database analysis tests and 219 desktop tests. Nine were ignored by default, including the native interval check run separately. The other eight cover explicit fixtures, benchmarks, signed update installation and model probes. Two intermittent desktop checks were corrected to wait for queue admission and to hold the simulated save during hover. The final desktop rerun passed with five test threads. Formatting, workspace Clippy and SQLx preparation passed. Rust emitted nonblocking toolchain warnings for debug stripping and future compatibility of the block dependency.
+
+### January 1 speaker iteration follow-up
+
+In a signed development build with two synthetic meetings and an empty People list, the reviewer played a line, added the first person in the transcript editor and chose that name. A comparison in the second meeting waited for the first choice to save. Review new opened six suggestions. Confirming during playback and comparing again returned to five pending suggestions, with no new ones. At 560 × 452, Play and Confirm were visible together. Another confirmation and comparison left four pending. The profile had three examples across two meetings. The unexpected caller stayed unresolved across all three passes. These are workflow counts from local WeSpeaker on generated voices with existing words and speaker intervals. They do not measure transcription or real-world recognition accuracy.
+
+The final desktop binary suite passed 220 tests with two opt-in checks ignored. A missing-model tooltip check failed once under concurrent load and passed both alone and in the complete rerun. Formatting and workspace Clippy passed.

@@ -368,6 +368,47 @@ impl<'a> A11ySubtreeBuilder<'a> {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+impl Window {
+    /// Simulate an active assistive client on a test window.
+    pub fn activate_accessibility_for_test(&mut self) {
+        self.a11y.active_flag.store(true, Ordering::SeqCst);
+    }
+}
+
+/// List autoscroll may discard a prepaint pass and render the same IDs again.
+pub(super) struct PrepaintCheckpoint {
+    completed: usize,
+    parent: accesskit::Node,
+    focus: Option<NodeId>,
+    active_descendant: Option<NodeId>,
+}
+
+impl A11y {
+    pub(super) fn prepaint_checkpoint(&self) -> Option<PrepaintCheckpoint> {
+        self.nodes.nodes_stack.last().map(|parent| PrepaintCheckpoint {
+            completed: self.nodes.all_nodes.len(),
+            parent: parent.clone(),
+            focus: self.nodes.focus,
+            active_descendant: self.nodes.active_descendant,
+        })
+    }
+
+    pub(super) fn restore_prepaint(&mut self, checkpoint: PrepaintCheckpoint) {
+        let nodes = &mut self.nodes;
+        for (id, _) in nodes.all_nodes.drain(checkpoint.completed..) {
+            nodes.seen_ids.remove(&id);
+            self.focus_ids.remove(&id);
+            self.node_bounds.remove(&id);
+            #[cfg(debug_assertions)]
+            nodes.node_info.remove(&id);
+        }
+        *nodes.nodes_stack.last_mut().expect("prepaint parent") = checkpoint.parent;
+        nodes.focus = checkpoint.focus;
+        nodes.active_descendant = checkpoint.active_descendant;
+    }
+}
+
 pub(crate) struct A11yNodeBuilder {
     ids_stack: SmallVec<[NodeId; 16]>,
     nodes_stack: SmallVec<[accesskit::Node; 16]>,
@@ -656,6 +697,28 @@ mod tests {
         let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), false, None);
         a11y.begin_frame();
         a11y
+    }
+
+    #[test]
+    fn retrying_prepaint_reuses_child_ids_without_duplicate_children() {
+        let mut tree = new_a11y();
+        let before = NodeId(11);
+        let row = NodeId(12);
+        let child = NodeId(13);
+        assert!(tree.nodes.push_leaf(before, test_node()));
+        let checkpoint = tree.prepaint_checkpoint().unwrap();
+        assert!(tree.nodes.push(row, test_node()));
+        assert!(tree.nodes.push_leaf(child, test_node()));
+        tree.nodes.set_focus(child);
+        tree.nodes.pop();
+        tree.restore_prepaint(checkpoint);
+        assert!(tree.nodes.focus.is_none());
+        assert!(!tree.nodes.has_node(child));
+        assert!(tree.nodes.push(row, test_node()));
+        assert!(tree.nodes.push_leaf(child, test_node()));
+        tree.nodes.pop();
+        assert_eq!(tree.nodes.current_node_mut().unwrap().children(), &[before, row]);
+        assert_eq!(tree.nodes.all_nodes.len(), 3);
     }
 
     #[test]

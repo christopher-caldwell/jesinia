@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO transcript_cleanup_preferences(singleton, revision, data)\nSELECT 1, ?1 + 1, ?2\nWHERE ?1 = 0 OR EXISTS (\n    SELECT 1 FROM transcript_cleanup_preferences WHERE singleton = 1 AND revision = ?1\n)\nON CONFLICT(singleton) DO UPDATE SET revision = excluded.revision, data = excluded.data\nWHERE transcript_cleanup_preferences.revision = ?1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "03a1d0028b74c5be23210833edc40d8507c31ddb6baf211d2840a47a410f1183"
+}

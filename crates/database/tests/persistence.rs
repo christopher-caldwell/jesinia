@@ -119,6 +119,7 @@ async fn unmarked_completion_retains_evidence_without_replacing_import_or_correc
             batch: None,
         },
         0,
+        None,
     )
     .await
     .unwrap();
@@ -217,7 +218,7 @@ async fn concurrent_corrections_compare_and_append() {
     let mut other = c.clone();
     other.id = "b".into();
     other.replacement_text = Some("two".into());
-    let (a, b) = tokio::join!(store.correct(&c, 0), store.correct(&other, 0));
+    let (a, b) = tokio::join!(store.correct(&c, 0, None), store.correct(&other, 0, None));
     assert_ne!(a.unwrap(), b.unwrap());
     assert_eq!(store.corrections("segment").await.unwrap().len(), 1);
 }
@@ -386,7 +387,8 @@ async fn teaching_from_a_current_assigned_turn_requires_exact_reviewed_audio() {
         service.teach_turn(input).await,
         Err(TeachSpeakerTurnError::Conflict(_))
     ));
-    assert_eq!(service.examples(Some(&person.id)).await.unwrap().len(), 1);
+    // Undoing the assignment retires what was taught from it.
+    assert!(service.examples(Some(&person.id)).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1154,6 +1156,7 @@ async fn dictate_fixture(
             route: "local".into(),
             authorized: true,
             timeout_seconds: 5,
+            authorized_route: None,
         })
         .await
         .unwrap();
@@ -1353,6 +1356,199 @@ async fn incomplete_capture_keeps_text_without_ai_or_insertion() {
         assert!(failure.contains(detail), "{failure}");
         assert!(store.detail("r").await.unwrap().is_some());
     }
+}
+
+#[tokio::test]
+async fn dictation_forwards_the_configured_backup_and_refreshes_it_for_each_hold() {
+    use jesinia_application::{capture::*, dictation::*, settings::*, *};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    #[derive(Default)]
+    struct RecordingCapture {
+        calls: AtomicUsize,
+        backups: Mutex<Vec<Option<String>>>,
+        requests: Mutex<Vec<(Option<String>, Option<String>)>>,
+    }
+    #[async_trait::async_trait]
+    impl AudioCapture for RecordingCapture {
+        fn current_status(&self) -> serde_json::Value {
+            json!({})
+        }
+        async fn devices(&self) -> Result<serde_json::Value, CapabilityError> {
+            Ok(json!({"devices":[]}))
+        }
+        async fn permissions(&self) -> Result<serde_json::Value, CapabilityError> {
+            Ok(json!({}))
+        }
+        async fn record(
+            &self,
+            request: &CaptureRecordingInput,
+            _: Arc<AtomicBool>,
+        ) -> Result<CapturedAudio, CapabilityError> {
+            self.backups
+                .lock()
+                .unwrap()
+                .push(request.backup_microphone_uid.clone());
+            self.requests.lock().unwrap().push((
+                request.microphone_uid.clone(),
+                request.backup_microphone_uid.clone(),
+            ));
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut b = bundle();
+            b.tracks[0].available = true;
+            b.tracks[0].kind = TrackKind::Microphone;
+            b.recording.id = format!("dictation-backup-{call}");
+            b.recording.source_key = format!("fixture:dictation-backup-{call}");
+            b.tracks[0].id = format!("mic-backup-{call}");
+            b.tracks[0].recording_id = b.recording.id.clone();
+            b.segments.clear();
+            Ok(CapturedAudio {
+                bundle: b,
+                lease: Box::new(FixtureCaptureLease),
+            })
+        }
+    }
+    let (tmp, store) = database().await;
+    let store = Arc::new(store);
+    let prefs = AudioPreferences {
+        microphone_uid: Some("desktop-mic".into()),
+        meeting_backup_microphone_uid: Some("backup-mic".into()),
+        ..Default::default()
+    };
+    store.save_audio_preferences(&prefs).await.unwrap().unwrap();
+    let capture = Arc::new(RecordingCapture::default());
+    let service = DictationService::new(
+        Arc::new(CaptureService::new(capture.clone(), store.clone())),
+        controlled_service(
+            &tmp,
+            store.clone(),
+            Arc::new(ReviewGoodEngine),
+            store.clone(),
+            store.clone(),
+        ),
+        Arc::new(SettingsService::new(
+            store.clone(),
+            store.clone(),
+            Arc::new(InsertionSpy::default()),
+        )),
+        Arc::new(InsertionSpy::default()),
+        store.clone(),
+        reservation(&tmp),
+    );
+    for microphone in ["desktop-mic", "other-mic"] {
+        let control = DictationControl::default();
+        control.stop.store(true, Ordering::SeqCst);
+        control.insert_before.set(110.0).unwrap();
+        let receipt = service
+            .dictate(
+                DictateSpeechInput {
+                    microphone_uid: microphone.into(),
+                    target: jesinia_domain::gestures::InsertionTarget {
+                        bundle_id: "com.example.fixture".into(),
+                        process_id: 1,
+                        element_token: "fixture".into(),
+                    },
+                },
+                control,
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt.status, "inserted", "{:?}", receipt.failure);
+    }
+    assert_eq!(
+        *capture.backups.lock().unwrap(),
+        [Some("backup-mic".into()), None]
+    );
+    let mut cleared = store.audio_preferences().await.unwrap();
+    cleared.meeting_backup_microphone_uid = None;
+    let saved = store
+        .save_audio_preferences(&cleared)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.meeting_backup_microphone_uid, None);
+    let control = DictationControl::default();
+    control.stop.store(true, Ordering::SeqCst);
+    control.insert_before.set(110.0).unwrap();
+    service
+        .dictate(
+            DictateSpeechInput {
+                microphone_uid: "desktop-mic".into(),
+                target: jesinia_domain::gestures::InsertionTarget {
+                    bundle_id: "com.example.fixture".into(),
+                    process_id: 1,
+                    element_token: "fixture".into(),
+                },
+            },
+            control,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        capture.backups.lock().unwrap().last().cloned().flatten(),
+        None
+    );
+    // A saved hold reads the primary and backup from one preference snapshot.
+    let target = || jesinia_domain::gestures::InsertionTarget {
+        bundle_id: "com.example.fixture".into(),
+        process_id: 1,
+        element_token: "fixture".into(),
+    };
+    let mut missing_primary = store.audio_preferences().await.unwrap();
+    missing_primary.microphone_uid = None;
+    missing_primary.meeting_backup_microphone_uid = Some("backup-mic".into());
+    // Validation and persistence both accept a backup-only preference.
+    let saved_backup_only = AudioSettingsService::new(store.clone(), store.clone())
+        .save(&missing_primary)
+        .await
+        .unwrap();
+    assert_eq!(saved_backup_only.microphone_uid, None);
+    assert_eq!(
+        saved_backup_only.meeting_backup_microphone_uid.as_deref(),
+        Some("backup-mic")
+    );
+    let reloaded = store.audio_preferences().await.unwrap();
+    assert_eq!(reloaded.microphone_uid, None);
+    assert_eq!(
+        reloaded.meeting_backup_microphone_uid.as_deref(),
+        Some("backup-mic")
+    );
+    let control = DictationControl::default();
+    control.stop.store(true, Ordering::SeqCst);
+    control.insert_before.set(110.0).unwrap();
+    service.dictate_saved(target(), control).await.unwrap();
+    let mut both = store.audio_preferences().await.unwrap();
+    both.microphone_uid = Some("primary-mic".into());
+    both.meeting_backup_microphone_uid = Some("backup-mic".into());
+    store.save_audio_preferences(&both).await.unwrap().unwrap();
+    let control = DictationControl::default();
+    control.stop.store(true, Ordering::SeqCst);
+    control.insert_before.set(110.0).unwrap();
+    service.dictate_saved(target(), control).await.unwrap();
+    let mut primary_only = store.audio_preferences().await.unwrap();
+    primary_only.meeting_backup_microphone_uid = None;
+    store
+        .save_audio_preferences(&primary_only)
+        .await
+        .unwrap()
+        .unwrap();
+    let control = DictationControl::default();
+    control.stop.store(true, Ordering::SeqCst);
+    control.insert_before.set(110.0).unwrap();
+    service.dictate_saved(target(), control).await.unwrap();
+    assert_eq!(
+        *capture.requests.lock().unwrap(),
+        [
+            (Some("desktop-mic".into()), Some("backup-mic".into())),
+            (Some("other-mic".into()), None),
+            (Some("desktop-mic".into()), None),
+            (Some("backup-mic".into()), None),
+            (Some("primary-mic".into()), Some("backup-mic".into())),
+            (Some("primary-mic".into()), None),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -2974,6 +3170,7 @@ async fn storage_preview_only_admits_old_owned_completed_scratch_without_losing_
                         batch: None,
                     },
                     0,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -3547,6 +3744,7 @@ async fn regression_library_search_must_find_corrected_current_text() {
             batch: None,
         },
         0,
+        None,
     )
     .await
     .unwrap();
@@ -3966,6 +4164,7 @@ async fn coordinated_transcription_publishes_all_sources_together_and_search_ign
             batch: None,
         },
         0,
+        None,
     )
     .await
     .unwrap();
@@ -3981,6 +4180,7 @@ async fn coordinated_transcription_publishes_all_sources_together_and_search_ign
             batch: None,
         },
         1,
+        None,
     )
     .await
     .unwrap();
@@ -4191,4 +4391,206 @@ async fn detail_orders_tied_and_untimed_segments_after_streaming() {
             .collect::<Vec<_>>(),
         ["first", "a", "b", "later", "untimed"]
     );
+}
+
+#[tokio::test]
+async fn example_counts_group_by_person_and_distinct_recording() {
+    use jesinia_application::speakers::VoiceExampleCount;
+
+    let (_tmp, store) = database().await;
+    let example = |id: &str, person: &str, recording: &str| jesinia_domain::VoiceExample {
+        id: id.into(),
+        profile_id: person.into(),
+        recording_id: recording.into(),
+        track_id: "track".into(),
+        start_ms: 0,
+        end_ms: 4000,
+        model: "synthetic".into(),
+        revision: "1".into(),
+        capture_domain: "microphone".into(),
+        vector: vec![1.0],
+        verified_at: "2026-01-01".into(),
+    };
+    for person in ["a", "b", "nobody"] {
+        store
+            .create_profile(&jesinia_domain::SpeakerProfile {
+                id: person.into(),
+                name: person.into(),
+                created_at: "2026-01-01".into(),
+            })
+            .await
+            .unwrap();
+    }
+    for (id, person, recording) in [
+        ("1", "a", "one"),
+        ("2", "a", "one"),
+        ("3", "a", "two"),
+        ("4", "b", "one"),
+    ] {
+        store.enroll(&example(id, person, recording)).await.unwrap();
+    }
+    let counted = |person: &str, examples, recordings| VoiceExampleCount {
+        profile_id: person.into(),
+        examples,
+        recordings,
+    };
+    let mut counts = store.example_counts().await.unwrap();
+    counts.sort_by(|a, b| a.profile_id.cmp(&b.profile_id));
+    assert_eq!(counts, [counted("a", 3, 2), counted("b", 1, 1)]);
+
+    assert!(store.remove_example("3").await.unwrap());
+    assert!(store.remove_example("4").await.unwrap());
+    assert_eq!(store.example_counts().await.unwrap(), [counted("a", 2, 1)]);
+}
+
+#[path = "fixtures/assign_teach.rs"]
+mod assign_teach;
+#[path = "fixtures/example_sources.rs"]
+mod example_sources;
+#[path = "fixtures/speaker_queue.rs"]
+mod speaker_queue;
+#[path = "fixtures/speaker_queue_execution.rs"]
+mod speaker_queue_execution;
+
+#[tokio::test]
+async fn configured_dictation_app_persists_bound_route_and_detects_changed_destination() {
+    use jesinia_application::{
+        CapabilityError,
+        meeting_assistance::MeetingAssistanceWrites,
+        settings::{DictationAppInput, SettingsService, TextTransformation, TransformTextInput},
+    };
+    use jesinia_domain::meeting_assistance::{
+        MeetingAssistancePreferences, MeetingProvider, MeetingRoute,
+    };
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct RouteSpy(Mutex<Vec<MeetingRoute>>);
+    #[async_trait::async_trait]
+    impl TextTransformation for RouteSpy {
+        async fn transform(&self, _: &PromptProfile, _: &str) -> Result<String, CapabilityError> {
+            Err(CapabilityError::message("legacy transform is not used"))
+        }
+        async fn transform_configured(
+            &self,
+            route: &MeetingRoute,
+            instructions: &str,
+            raw: &str,
+        ) -> Result<String, CapabilityError> {
+            self.0.lock().unwrap().push(route.clone());
+            Ok(format!("{instructions}: {raw}"))
+        }
+    }
+
+    let (tmp, store) = database().await;
+    let path = tmp.path().join("test.db");
+    let store = Arc::new(store);
+    let route = MeetingRoute {
+        provider: MeetingProvider::Claude,
+        model: "sonnet".into(),
+    };
+    let other = MeetingRoute {
+        provider: MeetingProvider::Codex,
+        model: "gpt-fixture".into(),
+    };
+    assert!(
+        store
+            .save_assistance_preferences(&MeetingAssistancePreferences {
+                authorized: true,
+                route: Some(route.clone()),
+                automatic_titles: false,
+                automatic_notes: false,
+                revision: 0,
+            })
+            .await
+            .unwrap()
+    );
+    let spy = Arc::new(RouteSpy::default());
+    let service = SettingsService::new(store.clone(), store.clone(), spy);
+    let profile = service
+        .save_dictation_app(DictationAppInput {
+            id: None,
+            bundle_id: "com.example.mail".into(),
+            application_name: "Mail".into(),
+            instructions: "Keep it short.".into(),
+            authorized: true,
+            route: Some(route.clone()),
+        })
+        .await
+        .unwrap();
+    drop(service);
+    drop(store);
+
+    let reopened = Arc::new(SqliteStore::new(open_existing(&path).await.unwrap()));
+    let spy = Arc::new(RouteSpy::default());
+    let service = SettingsService::new(reopened.clone(), reopened.clone(), spy.clone());
+    let profiles = service.prompts().await.unwrap();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0].authorized_route.as_ref(), Some(&route));
+    assert_eq!(profiles[0].route, PromptProfile::CONFIGURED_PROVIDER_ROUTE);
+
+    assert!(
+        reopened
+            .save_assistance_preferences(&MeetingAssistancePreferences {
+                authorized: true,
+                route: Some(other.clone()),
+                automatic_titles: false,
+                automatic_notes: false,
+                revision: 1,
+            })
+            .await
+            .unwrap()
+    );
+    let unchanged = service
+        .transform(TransformTextInput {
+            bundle_id: "com.example.mail".into(),
+            raw: "hello".into(),
+            dry_run: false,
+        })
+        .await
+        .unwrap();
+    assert!(unchanged.enhanced.is_none());
+    assert!(
+        unchanged
+            .failure
+            .as_deref()
+            .unwrap()
+            .contains("destination changed")
+    );
+    assert!(spy.0.lock().unwrap().is_empty());
+    let conflict = service
+        .save_dictation_app(DictationAppInput {
+            id: Some(profile.id.clone()),
+            bundle_id: "com.example.mail".into(),
+            application_name: "Mail".into(),
+            instructions: "Keep it short.".into(),
+            authorized: true,
+            route: Some(route),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.kind(), "conflict");
+
+    let rebound = service
+        .save_dictation_app(DictationAppInput {
+            id: Some(profile.id.clone()),
+            bundle_id: "com.example.mail".into(),
+            application_name: "Mail".into(),
+            instructions: "Keep it short.".into(),
+            authorized: true,
+            route: Some(other.clone()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(rebound.authorized_route.as_ref(), Some(&other));
+    let rewritten = service
+        .transform(TransformTextInput {
+            bundle_id: "com.example.mail".into(),
+            raw: "hello".into(),
+            dry_run: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rewritten.enhanced.as_deref(), Some("Keep it short.: hello"));
+    assert_eq!(spy.0.lock().unwrap().as_slice(), [other]);
 }

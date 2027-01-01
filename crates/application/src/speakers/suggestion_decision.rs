@@ -1,17 +1,20 @@
 //! Suggestion decisions checked and saved by one writer.
 use super::*;
+use jesinia_domain::corrections::profile_after;
 
 /// What every reviewed decision reads and appends on its exclusive unit.
 #[async_trait]
 pub trait ReviewedCorrectionStore<U: EnrollmentUnit>: Send + Sync {
     async fn held_profiles(&self, unit: &mut U) -> Result<Vec<SpeakerProfile>, PersistenceError>;
 
-    /// False when the segment has a different number of corrections.
+    /// False when the segment has a different number of corrections. Retires
+    /// examples taught from this turn for anyone but `attributed`.
     async fn insert_held_correction(
         &self,
         unit: &mut U,
         correction: &Correction,
         expected_revision: usize,
+        attributed: Option<&str>,
     ) -> Result<bool, PersistenceError>;
 }
 
@@ -82,12 +85,14 @@ where
         {
             return Err(changed());
         }
-        if let Some((correction, expected)) = &decision.correction
-            && !self
-                .insert_held_correction(&mut unit, correction, *expected)
+        if let Some((correction, expected)) = &decision.correction {
+            let attributed = profile_after(&detail.corrections, correction);
+            if !self
+                .insert_held_correction(&mut unit, correction, *expected, attributed.as_deref())
                 .await?
-        {
-            return Err(changed());
+            {
+                return Err(changed());
+            }
         }
         unit.commit().await?;
         Ok(decision.resolution)

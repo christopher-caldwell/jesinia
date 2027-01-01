@@ -66,7 +66,7 @@ impl Workbench {
         let delete = quiet("context-delete-recording", label)
             .accessibility_label(format!("Delete recording {title}…"))
             .track_focus(&menu.focus)
-            .text_color(rgb(WARNING))
+            .text_color(rgb(DANGER))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_recording_deletion(id.clone(), title.clone(), window, cx);
             }));

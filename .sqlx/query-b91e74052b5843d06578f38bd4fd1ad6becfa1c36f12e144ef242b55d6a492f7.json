@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "-- Someone verified the same clip without a transcript decision.\nDELETE FROM voice_example_sources WHERE example_id=?1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "b91e74052b5843d06578f38bd4fd1ad6becfa1c36f12e144ef242b55d6a492f7"
+}

@@ -1,18 +1,31 @@
 use super::*;
-use jesinia_application::storage::content::{
-    SetContentProtectionInput,
-    audio_workflow::*,
-    evidence::ContentWorkEvidence,
-    inventory::{ContentInventoryScope, InventoryDependency},
-    preview::ContentPreviewBlocker,
-    removal::{OwnedAudioBlocker, OwnedAudioScopeInspection},
-    removal_review::*,
+use jesinia_application::{
+    jobs::ProcessingOwnership,
+    storage::content::{
+        SetContentProtectionInput,
+        audio_workflow::*,
+        evidence::ContentWorkEvidence,
+        inventory::{ContentInventoryScope, InventoryDependency},
+        preview::ContentPreviewBlocker,
+        removal::{OwnedAudioBlocker, OwnedAudioScope, OwnedAudioScopeInspection},
+        removal_review::*,
+    },
+    transcripts::{CandidateDecision, TranscriptCandidateQueries, TranscriptDecisionQueries},
 };
 use jesinia_infrastructure::storage::{
     LocalAudioPayloadRelease, LocalAudioRemovalLocking, LocalContentActivity,
     LocalExactOwnedFileInspection, LocalStorageInspection,
 };
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::atomic::{AtomicU8, Ordering},
+    time::{Duration, Instant},
+};
+
+const RECORDING_DELETION_STOP_TIMEOUT: Duration = Duration::from_secs(60);
+const DELETION_CANCELLABLE: u8 = 0;
+const DELETION_CANCELLED: u8 = 1;
+const DELETION_COMMITTING: u8 = 2;
 
 pub(super) type Service = RecordingAudioWorkflow<SqliteStore>;
 
@@ -38,6 +51,12 @@ pub(super) struct View {
     transcript: TranscriptActions,
     generation: u64,
     close_focus: FocusHandle,
+    deletion_stop_timeout: Duration,
+    /// Test hook to hold execution after the atomic commit transition.
+    #[cfg(test)]
+    deletion_commit_gate: Option<Arc<tokio::sync::Semaphore>>,
+    #[cfg(test)]
+    deletion_repaint_signals: u64,
 }
 
 struct Panel {
@@ -51,9 +70,14 @@ struct Panel {
     review: Option<RecordingAudioReview>,
     transcript_review: Option<(ContentRemovalIntentSelection, ContentRemovalManifestSummary)>,
     transcript_live: Option<LiveTranscriptDeletion>,
+    /// The exact whole-recording review that the one red confirmation accepts.
+    deletion_review: Option<Box<RecordingDeletionReview>>,
+    /// Cancellable waiting and the atomic commit boundary for automatic deletion.
+    deletion_control: Option<Arc<AtomicU8>>,
     deletion_scope: Option<ContentInventoryScope>,
     unsupported: bool,
     busy: bool,
+    busy_note: Option<String>,
     message: Option<String>,
 }
 
@@ -68,6 +92,7 @@ impl View {
         store: Arc<SqliteStore>,
         root: &Path,
         database: &Path,
+        processing: Arc<dyn ProcessingOwnership>,
         cx: &App,
     ) -> Self {
         Self {
@@ -78,15 +103,35 @@ impl View {
                     root: root.into(),
                     database: database.into(),
                 },
+                processing,
             },
             panel: None,
             generation: 0,
             close_focus: cx.focus_handle(),
+            deletion_stop_timeout: RECORDING_DELETION_STOP_TIMEOUT,
+            #[cfg(test)]
+            deletion_commit_gate: None,
+            #[cfg(test)]
+            deletion_repaint_signals: 0,
         }
     }
 
     pub(super) fn is_open(&self) -> bool {
         self.panel.is_some()
+    }
+
+    pub(super) fn deletion_in_progress(&self) -> bool {
+        self.panel
+            .as_ref()
+            .and_then(|panel| panel.deletion_control.as_ref())
+            .is_some()
+    }
+
+    pub(super) fn is_committing(&self) -> bool {
+        self.panel
+            .as_ref()
+            .and_then(|panel| panel.deletion_control.as_ref())
+            .is_some_and(|control| control.load(Ordering::SeqCst) == DELETION_COMMITTING)
     }
 
     /// Holds the panel in its working state without running anything.
@@ -98,11 +143,43 @@ impl View {
     }
 
     #[cfg(test)]
+    pub(super) fn set_deletion_stop_timeout(&mut self, timeout: Duration) {
+        self.deletion_stop_timeout = timeout;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_deletion_commit_gate(&mut self, gate: Arc<tokio::sync::Semaphore>) {
+        self.deletion_commit_gate = Some(gate);
+    }
+
+    #[cfg(test)]
+    pub(super) fn note_deletion_repaint(&mut self) {
+        self.deletion_repaint_signals += 1;
+    }
+
+    #[cfg(test)]
+    pub(super) fn deletion_repaint_signals(&self) -> u64 {
+        self.deletion_repaint_signals
+    }
+
+    #[cfg(test)]
     pub(super) fn open_for(&self) -> Option<&str> {
         self.panel.as_ref().map(|panel| panel.recording.as_str())
     }
 
     pub(super) fn close(&mut self) -> bool {
+        if let Some(panel) = self.panel.as_ref()
+            && let Some(control) = &panel.deletion_control
+            && let Err(actual) = control.compare_exchange(
+                DELETION_CANCELLABLE,
+                DELETION_CANCELLED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            && actual == DELETION_COMMITTING
+        {
+            return false;
+        }
         self.generation += 1;
         self.panel.take().is_some()
     }
@@ -112,6 +189,7 @@ impl View {
 struct TranscriptActions {
     store: Arc<SqliteStore>,
     scope: LocalStorageInspection,
+    processing: Arc<dyn ProcessingOwnership>,
 }
 
 #[derive(Clone, Copy)]
@@ -120,6 +198,17 @@ enum TranscriptRequest {
     Review,
     Confirm,
     Cancel,
+}
+
+struct TranscriptActionState {
+    review: Option<ContentRemovalIntentSelection>,
+    live: Option<(uuid::Uuid, uuid::Uuid, i64)>,
+    deletion_review: Option<Box<RecordingDeletionReview>>,
+    control: Arc<AtomicU8>,
+    stop_timeout: Duration,
+    commit_signal: Option<tokio::sync::oneshot::Sender<()>>,
+    #[cfg(test)]
+    commit_gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 enum Request {
@@ -139,7 +228,14 @@ enum ResultData {
     Operation(RecordingAudioOperation),
     TranscriptStatus(Option<LiveTranscriptDeletion>, Option<String>),
     TranscriptReview(ContentRemovalIntentSelection, ContentRemovalManifestSummary),
+    RecordingDeletionReviewed(Box<RecordingDeletionReview>),
+    RecordingDeletionMessage {
+        message: String,
+        live: Option<LiveTranscriptDeletion>,
+    },
+    RecordingDeletionCancelled,
     TranscriptMessage(String),
+    RecordingCancelled,
     /// Confirmation would refuse, so no review is offered.
     TranscriptUnsupported,
     ContentDeleted(ContentInventoryScope),
@@ -177,9 +273,6 @@ impl Workbench {
             return;
         }
         self.show_recording_audio(recording, title, window, cx);
-        if let Some(panel) = self.recording_audio.panel.as_mut() {
-            panel.review_deletion = true;
-        }
         // An unfinished deletion is offered for resuming instead of a new review.
         self.request_recording_audio(
             Request::DeleteContent(
@@ -207,14 +300,37 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.recording_audio.is_committing() {
+            return;
+        }
         self.recording_menu = None;
-        self.recording_audio.close();
+        let was_open = self.recording_audio.is_open();
+        let closed = self.recording_audio.close();
+        if was_open && !closed {
+            return;
+        }
         let target = self
             .records
             .iter()
             .chain(self.detail.as_ref().map(|detail| &detail.recording))
             .find(|known| known.id == recording)
-            .map(|known| display::deletion_target(&known.created_at, known.duration_ms));
+            .map(|known| {
+                let target = display::deletion_target(&known.created_at, known.duration_ms);
+                // A duplicate import can share even the exact timestamp and duration.
+                let duplicate = self.records.iter().any(|other| {
+                    other.id != known.id
+                        && other.created_at == known.created_at
+                        && other.duration_ms == known.duration_ms
+                        && display::title(other) == display::title(known)
+                });
+                if duplicate
+                    && let Some(row) = self.records.iter().position(|row| row.id == recording)
+                {
+                    format!("{target} · Row {} in the current list", row + 1)
+                } else {
+                    target
+                }
+            });
         self.recording_audio.panel = Some(Panel {
             recording,
             title,
@@ -224,9 +340,12 @@ impl Workbench {
             review: None,
             transcript_review: None,
             transcript_live: None,
+            deletion_review: None,
+            deletion_control: None,
             deletion_scope: None,
             unsupported: false,
             busy: false,
+            busy_note: None,
             message: None,
         });
         self.recording_audio.close_focus.focus(window, cx);
@@ -238,7 +357,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.recording_audio.close() {
-            return false;
+            return self.recording_audio.is_committing();
         }
         if self.area == Area::Dictation {
             self.dictation_search.focus_handle(cx).focus(window, cx);
@@ -247,6 +366,20 @@ impl Workbench {
         }
         cx.notify();
         true
+    }
+
+    fn cancel_recording_deletion(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.recording_audio.panel.as_ref()
+            && let Some(control) = &panel.deletion_control
+        {
+            let _ = control.compare_exchange(
+                DELETION_CANCELLABLE,
+                DELETION_CANCELLED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+        cx.notify();
     }
 
     fn request_recording_audio(&mut self, request: Request, cx: &mut Context<Self>) {
@@ -259,8 +392,51 @@ impl Workbench {
             return;
         };
         panel.busy = true;
+        panel.busy_note = None;
+        panel.deletion_control = None;
         panel.message = None;
-        if let Request::DeleteContent(_, scope) = request {
+        let mut confirm_review = None;
+        let mut deletion_control = None;
+        let mut commit_signal = None;
+        let mut commit_repaint = None;
+        let mut deletion_confirmed = false;
+        if let Request::DeleteContent(action, scope) = request {
+            if matches!(action, TranscriptRequest::Confirm) {
+                deletion_confirmed = true;
+            }
+            if matches!(action, TranscriptRequest::Status)
+                && scope == ContentInventoryScope::WholeRecording
+            {
+                panel.review_deletion = true;
+            }
+            if scope == ContentInventoryScope::WholeRecording
+                && matches!(action, TranscriptRequest::Confirm)
+            {
+                let resumed = panel.deletion_review.is_none();
+                if let Some(review) = panel.deletion_review.as_ref() {
+                    panel.busy_note = Some(recording_deletion_waiting_note(review).into());
+                } else {
+                    panel.busy_note = Some("Resuming the reviewed deletion…".into());
+                }
+                let control = if resumed {
+                    Arc::new(AtomicU8::new(DELETION_COMMITTING))
+                } else {
+                    let (signal, receiver) = tokio::sync::oneshot::channel();
+                    commit_signal = Some(signal);
+                    commit_repaint = Some(receiver);
+                    Arc::new(AtomicU8::new(DELETION_CANCELLABLE))
+                };
+                panel.deletion_control = Some(control.clone());
+                deletion_control = Some(control);
+                confirm_review = panel.deletion_review.take();
+            } else if scope == ContentInventoryScope::WholeRecording
+                && matches!(
+                    action,
+                    TranscriptRequest::Status | TranscriptRequest::Review
+                )
+            {
+                panel.busy_note = Some("Checking the recording and its related work…".into());
+            }
             panel.unsupported = false;
             panel.deletion_scope = Some(scope);
         }
@@ -275,7 +451,15 @@ impl Workbench {
         let transcript = self.recording_audio.transcript.clone();
         let recording = panel.recording.clone();
         let service = self.recording_audio.service.clone();
+        let control =
+            deletion_control.unwrap_or_else(|| Arc::new(AtomicU8::new(DELETION_CANCELLABLE)));
+        let stop_timeout = self.recording_audio.deletion_stop_timeout;
+        #[cfg(test)]
+        let commit_gate = self.recording_audio.deletion_commit_gate.clone();
         let generation = self.recording_audio.generation;
+        if deletion_confirmed {
+            self.cancel_rematch_for_deleted(&recording);
+        }
         let refresh_reader = matches!(
             request,
             Request::Confirm(_) | Request::Resume(_) | Request::Restore(_)
@@ -289,8 +473,16 @@ impl Workbench {
                         .request(
                             &recording,
                             (request, scope),
-                            transcript_selection,
-                            transcript_live,
+                            TranscriptActionState {
+                                review: transcript_selection,
+                                live: transcript_live,
+                                deletion_review: confirm_review,
+                                control,
+                                stop_timeout,
+                                commit_signal,
+                                #[cfg(test)]
+                                commit_gate,
+                            },
                             at,
                         )
                         .await;
@@ -348,6 +540,21 @@ impl Workbench {
             },
             cx,
         );
+        if let Some(receiver) = commit_repaint {
+            cx.spawn(async move |this, cx| {
+                if receiver.await.is_ok() {
+                    let _ = this.update(cx, |view, cx| {
+                        if view.recording_audio.generation != generation {
+                            return;
+                        }
+                        #[cfg(test)]
+                        view.recording_audio.note_deletion_repaint();
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
     fn clear_dictation_notice(&mut self, recording: &str, cx: &mut Context<Self>) {
@@ -365,6 +572,7 @@ impl Workbench {
     }
 
     pub(super) fn clear_deleted_transcript(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.cancel_rematch_for_deleted(id);
         self.clear_dictation_notice(id, cx);
         if let Some(detail) = self
             .detail
@@ -415,6 +623,7 @@ impl Workbench {
         if self.requested_recording.as_deref() != Some(id) {
             return;
         }
+        self.unbind_speaker_queue_recording(id);
         self.requested_recording = None;
         self.source_label.close();
         self.source_label_history.close();
@@ -431,6 +640,7 @@ impl Workbench {
 
     /// Drops a wholly deleted recording from what is shown.
     pub(super) fn forget_deleted_recording(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.cancel_rematch_for_deleted(id);
         self.clear_dictation_notice(id, cx);
         self.records.retain(|recording| recording.id != id);
         self.dictations.retain(|receipt| receipt.recording_id != id);
@@ -457,6 +667,9 @@ impl Workbench {
             self.forget_deleted_recording(&change.recording, cx);
             self.reload(cx);
             if change.generation == self.recording_audio.generation {
+                if let Some(panel) = self.recording_audio.panel.as_mut() {
+                    panel.deletion_control = None;
+                }
                 self.recording_audio.close();
                 self.status = "Recording deleted".into();
             }
@@ -473,6 +686,8 @@ impl Workbench {
             return;
         };
         panel.busy = false;
+        panel.busy_note = None;
+        panel.deletion_control = None;
         match change.result {
             Ok(ResultData::Status(status)) => {
                 panel.snapshot = Some(status);
@@ -490,24 +705,55 @@ impl Workbench {
                 if status.is_some() || message.is_some() {
                     panel.transcript_review = None;
                 }
+                panel.deletion_review = None;
                 panel.transcript_live = status;
                 panel.message = message;
             }
             Ok(ResultData::TranscriptReview(selection, summary)) => {
+                panel.deletion_review = None;
                 panel.transcript_review = Some((selection, summary));
             }
+            Ok(ResultData::RecordingDeletionReviewed(review)) => {
+                panel.deletion_review = Some(review);
+                panel.transcript_review = None;
+                panel.transcript_live = None;
+                panel.message = None;
+                panel.unsupported = false;
+            }
+            Ok(ResultData::RecordingDeletionMessage { message, live }) => {
+                panel.deletion_review = None;
+                panel.transcript_review = None;
+                panel.transcript_live = live;
+                panel.message = Some(message);
+                panel.unsupported = false;
+            }
+            Ok(ResultData::RecordingDeletionCancelled) => {
+                panel.deletion_review = None;
+                panel.transcript_review = None;
+                panel.transcript_live = None;
+                panel.message = Some("Deletion cancelled. Nothing was deleted.".into());
+                panel.unsupported = false;
+            }
+            Ok(ResultData::RecordingCancelled) => {
+                self.recording_audio.close();
+                cx.notify();
+                return;
+            }
             Ok(ResultData::TranscriptMessage(message)) => {
+                panel.deletion_review = None;
                 panel.transcript_review = None;
                 panel.transcript_live = None;
                 panel.message = Some(message);
             }
             Ok(ResultData::TranscriptUnsupported) => {
                 panel.unsupported = true;
+                panel.deletion_review = None;
                 panel.transcript_review = None;
                 panel.transcript_live = None;
                 panel.message = Some(Blocker::NotVerifiedOwned.explanation());
             }
             Ok(ResultData::ContentDeleted(scope)) => {
+                panel.deletion_review = None;
                 panel.transcript_review = None;
                 panel.transcript_live = None;
                 panel.message = Some(
@@ -521,6 +767,7 @@ impl Workbench {
             }
             Err(message) => {
                 panel.review = None;
+                panel.deletion_review = None;
                 panel.message = Some(message);
             }
         }
@@ -884,10 +1131,19 @@ impl TranscriptActions {
         &self,
         recording: &str,
         (request, kind): (TranscriptRequest, ContentInventoryScope),
-        review: Option<ContentRemovalIntentSelection>,
-        live: Option<(uuid::Uuid, uuid::Uuid, i64)>,
+        state: TranscriptActionState,
         at_ms: i64,
     ) -> Result<ResultData, String> {
+        let TranscriptActionState {
+            review,
+            live,
+            deletion_review,
+            control,
+            stop_timeout,
+            mut commit_signal,
+            #[cfg(test)]
+            commit_gate,
+        } = state;
         let scope = self
             .scope
             .owned_audio_scope()
@@ -898,7 +1154,11 @@ impl TranscriptActions {
             database: scope.canonical_database.as_str().into(),
         });
         let planner = ContentRemovalReviewPlanner::new(self.store.clone(), inspection.clone());
-        let service = ContentRemovalReviewService::new(self.store.clone(), planner, inspection);
+        let service = ContentRemovalReviewService::new(
+            self.store.clone(),
+            planner.clone(),
+            inspection.clone(),
+        );
         match request {
             TranscriptRequest::Status => {
                 let live = service
@@ -915,6 +1175,37 @@ impl TranscriptActions {
                     return Ok(ResultData::TranscriptUnsupported);
                 }
                 Ok(ResultData::TranscriptStatus(live, None))
+            }
+            TranscriptRequest::Review if kind == ContentInventoryScope::WholeRecording => {
+                let deletion = RecordingDeletionService::new(
+                    ContentRemovalReviewService::new(self.store.clone(), planner, inspection),
+                    self.processing.clone(),
+                );
+                match deletion
+                    .review(ReviewRecordingDeletionInput {
+                        recording_id: recording.into(),
+                        library: scope,
+                        at_ms,
+                    })
+                    .await
+                {
+                    Ok(RecordingDeletionReviewOutcome::Ready(review)) => {
+                        Ok(ResultData::RecordingDeletionReviewed(review))
+                    }
+                    Ok(RecordingDeletionReviewOutcome::Blocked { report }) => {
+                        Ok(ResultData::RecordingDeletionMessage {
+                            message: transcript_blockers(&report),
+                            live: None,
+                        })
+                    }
+                    Err(RecordingDeletionError::Unsupported) => {
+                        Ok(ResultData::TranscriptUnsupported)
+                    }
+                    Err(error) => Ok(ResultData::RecordingDeletionMessage {
+                        message: recording_deletion_review_error(&error),
+                        live: None,
+                    }),
+                }
             }
             TranscriptRequest::Review => {
                 let selection = content_deletion_selection(
@@ -942,6 +1233,165 @@ impl TranscriptActions {
                     }
                 }
             }
+            TranscriptRequest::Confirm
+                if kind == ContentInventoryScope::WholeRecording && deletion_review.is_some() =>
+            {
+                let Some(reviewed) = deletion_review else {
+                    return Err("Review this deletion before confirming.".into());
+                };
+                let preview_candidate = reviewed.planned_preview_id().map(str::to_owned);
+                let deletion = RecordingDeletionService::new(
+                    ContentRemovalReviewService::new(self.store.clone(), planner, inspection),
+                    self.processing.clone(),
+                );
+                let started = Instant::now();
+                let mut delay = Duration::from_millis(100);
+                loop {
+                    if control.load(Ordering::SeqCst) != DELETION_CANCELLABLE {
+                        return Ok(ResultData::RecordingDeletionCancelled);
+                    }
+                    let at = chrono::Utc::now().timestamp_millis();
+                    match deletion.prepare(&reviewed, at).await {
+                        Ok(RecordingDeletionPrepareOutcome::Waiting(_)) => {
+                            if control.load(Ordering::SeqCst) != DELETION_CANCELLABLE {
+                                return Ok(ResultData::RecordingDeletionCancelled);
+                            }
+                            if started.elapsed() >= stop_timeout {
+                                let result = self
+                                    .recording_deletion_recovery(
+                                        recording,
+                                        &scope,
+                                        &service,
+                                        preview_candidate.as_deref(),
+                                        "Related work didn’t stop in time. Nothing was deleted. Check again after it finishes.",
+                                        "Related work didn’t stop in time. Nothing else was deleted. Check again after it finishes.",
+                                    )
+                                    .await;
+                                if control.load(Ordering::SeqCst) != DELETION_CANCELLABLE {
+                                    return Ok(ResultData::RecordingDeletionCancelled);
+                                }
+                                return Ok(result);
+                            }
+                            let remaining = stop_timeout.saturating_sub(started.elapsed());
+                            let sleep_until = Instant::now() + delay.min(remaining);
+                            loop {
+                                if control.load(Ordering::SeqCst) != DELETION_CANCELLABLE {
+                                    return Ok(ResultData::RecordingDeletionCancelled);
+                                }
+                                let now = Instant::now();
+                                if now >= sleep_until {
+                                    break;
+                                }
+                                let step = (sleep_until - now).min(Duration::from_millis(100));
+                                tokio::time::sleep(step).await;
+                            }
+                            delay = (delay * 2).min(Duration::from_millis(1000));
+                        }
+                        Ok(RecordingDeletionPrepareOutcome::Ready) => {
+                            if control
+                                .compare_exchange(
+                                    DELETION_CANCELLABLE,
+                                    DELETION_COMMITTING,
+                                    Ordering::SeqCst,
+                                    Ordering::SeqCst,
+                                )
+                                .is_err()
+                            {
+                                return Ok(ResultData::RecordingDeletionCancelled);
+                            }
+                            if let Some(signal) = commit_signal.take() {
+                                let _ = signal.send(());
+                            }
+                            #[cfg(test)]
+                            if let Some(gate) = &commit_gate {
+                                tokio::time::timeout(Duration::from_secs(10), gate.acquire())
+                                    .await
+                                    .expect("test did not release deletion commit")
+                                    .unwrap()
+                                    .forget();
+                            }
+                            let mut commit_delay = Duration::from_millis(100);
+                            loop {
+                                let at = chrono::Utc::now().timestamp_millis();
+                                match deletion.execute_confirmed(&reviewed, at).await {
+                                    Ok(RecordingDeletionOutcome::Deleted(_)) => {
+                                        return Ok(ResultData::ContentDeleted(kind));
+                                    }
+                                    Ok(RecordingDeletionOutcome::Stopping(_)) => {
+                                        if started.elapsed() >= stop_timeout {
+                                            return Ok(self
+                                                .recording_deletion_recovery(
+                                                    recording,
+                                                    &scope,
+                                                    &service,
+                                                    preview_candidate.as_deref(),
+                                                    "Deletion didn’t finish. Check again before retrying.",
+                                                    "Deletion didn’t finish. Check again before retrying.",
+                                                )
+                                                .await);
+                                        }
+                                        let remaining =
+                                            stop_timeout.saturating_sub(started.elapsed());
+                                        tokio::time::sleep(commit_delay.min(remaining)).await;
+                                        commit_delay =
+                                            (commit_delay * 2).min(Duration::from_millis(1000));
+                                    }
+                                    Ok(RecordingDeletionOutcome::Blocked { report }) => {
+                                        return Ok(self
+                                            .recording_deletion_blocked(
+                                                recording,
+                                                &scope,
+                                                &service,
+                                                report,
+                                                preview_candidate.as_deref(),
+                                            )
+                                            .await);
+                                    }
+                                    Err(error) => {
+                                        return Ok(self
+                                            .recording_deletion_failed(
+                                                recording,
+                                                &scope,
+                                                &service,
+                                                preview_candidate.as_deref(),
+                                                error,
+                                            )
+                                            .await);
+                                    }
+                                }
+                            }
+                        }
+                        Ok(RecordingDeletionPrepareOutcome::Blocked { report }) => {
+                            if control.load(Ordering::SeqCst) != DELETION_CANCELLABLE {
+                                return Ok(ResultData::RecordingDeletionCancelled);
+                            }
+                            return Ok(self
+                                .recording_deletion_blocked(
+                                    recording,
+                                    &scope,
+                                    &service,
+                                    report,
+                                    preview_candidate.as_deref(),
+                                )
+                                .await);
+                        }
+                        Err(error) => {
+                            if control.load(Ordering::SeqCst) != DELETION_CANCELLABLE {
+                                return Ok(ResultData::RecordingDeletionCancelled);
+                            }
+                            return Ok(self
+                                .recording_deletion_failed(
+                                    recording,
+                                    &scope,
+                                    &service,
+                                    preview_candidate.as_deref(),
+                                    error,
+                                )
+                                .await);
+                        }
+                    }
+                }
+            }
             TranscriptRequest::Confirm | TranscriptRequest::Cancel => {
                 let selection = review
                     .or_else(|| {
@@ -958,6 +1408,52 @@ impl TranscriptActions {
                     })
                     .ok_or_else(|| "Review this deletion before confirming.".to_string())?;
                 match request {
+                    TranscriptRequest::Confirm if kind == ContentInventoryScope::WholeRecording => {
+                        let started = Instant::now();
+                        let mut delay = Duration::from_millis(100);
+                        loop {
+                            let at = chrono::Utc::now().timestamp_millis();
+                            match service.delete_content(selection.clone(), at).await {
+                                Ok(DeleteTranscriptOutcome::Deleted(_)) => {
+                                    return Ok(ResultData::ContentDeleted(kind));
+                                }
+                                Ok(DeleteTranscriptOutcome::Blocked { review }) => {
+                                    return Ok(ResultData::TranscriptMessage(transcript_blockers(
+                                        &review,
+                                    )));
+                                }
+                                Err(error) if deletion_busy_error(&error) => {
+                                    if started.elapsed() >= stop_timeout {
+                                        let status = service
+                                            .live_content_deletion(recording, &scope, kind)
+                                            .await
+                                            .ok()
+                                            .flatten();
+                                        return Ok(ResultData::TranscriptStatus(
+                                            status,
+                                            Some(
+                                                "Deletion is waiting for other recording work. Resume the reviewed deletion to finish it, or cancel it."
+                                                    .into(),
+                                            ),
+                                        ));
+                                    }
+                                    let remaining = stop_timeout.saturating_sub(started.elapsed());
+                                    tokio::time::sleep(delay.min(remaining)).await;
+                                    delay = (delay * 2).min(Duration::from_millis(1000));
+                                }
+                                Err(error) => {
+                                    let status = service
+                                        .live_content_deletion(recording, &scope, kind)
+                                        .await
+                                        .map_err(|_| error.to_string())?;
+                                    return Ok(ResultData::TranscriptStatus(
+                                        status,
+                                        Some(error.to_string()),
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     TranscriptRequest::Confirm => {
                         match service.delete_content(selection, at_ms).await {
                             Ok(DeleteTranscriptOutcome::Deleted(_)) => {
@@ -981,12 +1477,202 @@ impl TranscriptActions {
                     TranscriptRequest::Cancel => service
                         .cancel_transcript_deletion(selection, at_ms)
                         .await
-                        .map(|_| ResultData::TranscriptMessage("Deletion review cancelled.".into()))
+                        .map(|_| {
+                            if kind == ContentInventoryScope::WholeRecording {
+                                ResultData::RecordingCancelled
+                            } else {
+                                ResultData::TranscriptMessage("Deletion cancelled.".into())
+                            }
+                        })
                         .map_err(|error| error.to_string()),
                     _ => unreachable!(),
                 }
             }
         }
+    }
+
+    async fn recording_deletion_blocked(
+        &self,
+        recording: &str,
+        scope: &OwnedAudioScope,
+        service: &ContentRemovalReviewService<SqliteStore>,
+        report: Box<ContentRemovalReviewReport>,
+        preview_candidate: Option<&str>,
+    ) -> ResultData {
+        let (preview_note, _) = self.preview_change_note(recording, preview_candidate).await;
+        let live = service
+            .live_content_deletion(recording, scope, ContentInventoryScope::WholeRecording)
+            .await
+            .ok()
+            .flatten();
+        let blockers = transcript_blockers(&report);
+        let message = match preview_note {
+            Some(note) => format!("{note} {blockers}"),
+            None => blockers,
+        };
+        ResultData::RecordingDeletionMessage { message, live }
+    }
+
+    async fn recording_deletion_failed(
+        &self,
+        recording: &str,
+        scope: &OwnedAudioScope,
+        service: &ContentRemovalReviewService<SqliteStore>,
+        preview_candidate: Option<&str>,
+        error: RecordingDeletionError,
+    ) -> ResultData {
+        let (preview_note, preview_discarded) =
+            self.preview_change_note(recording, preview_candidate).await;
+        let live = service
+            .live_content_deletion(recording, scope, ContentInventoryScope::WholeRecording)
+            .await
+            .ok()
+            .flatten();
+        let mut message = String::new();
+        if let Some(note) = preview_note {
+            message.push_str(note);
+            message.push(' ');
+        }
+        match error {
+            RecordingDeletionError::StaleConfirmation => {
+                message.push_str(if live.is_some() {
+                    "The recording or its related work changed after review. Resume the reviewed deletion or cancel it."
+                } else if preview_discarded {
+                    "The recording or its related work changed after review. Nothing else was deleted. Check again to review the current recording."
+                } else {
+                    "The recording or its related work changed after review. Nothing was deleted. Check again to review the current recording."
+                });
+            }
+            RecordingDeletionError::ActiveWorkNotStoppable => {
+                message.push_str(if preview_discarded {
+                    "Related processing is active and couldn’t be stopped safely. Nothing else was deleted."
+                } else {
+                    "Related processing is active and couldn’t be stopped safely. Nothing was deleted."
+                });
+            }
+            RecordingDeletionError::NotFound => {
+                message.push_str("The recording is no longer in the library.");
+            }
+            RecordingDeletionError::Unsupported => {
+                message.push_str("This recording can’t be deleted through this workflow.");
+            }
+            _ => {
+                message.push_str(if live.is_some() {
+                    "Deletion may be incomplete. Resume the reviewed deletion to finish it, or cancel it."
+                } else {
+                    "Deletion didn’t finish. Check again before retrying."
+                });
+            }
+        }
+        ResultData::RecordingDeletionMessage { message, live }
+    }
+
+    async fn recording_deletion_recovery(
+        &self,
+        recording: &str,
+        scope: &OwnedAudioScope,
+        service: &ContentRemovalReviewService<SqliteStore>,
+        preview_candidate: Option<&str>,
+        fallback_without_preview: &str,
+        fallback_after_preview: &str,
+    ) -> ResultData {
+        let (preview_note, preview_discarded) =
+            self.preview_change_note(recording, preview_candidate).await;
+        let live = service
+            .live_content_deletion(recording, scope, ContentInventoryScope::WholeRecording)
+            .await
+            .ok()
+            .flatten();
+        let mut message = String::new();
+        if let Some(note) = preview_note {
+            message.push_str(note);
+            message.push(' ');
+        }
+        if live.is_some() {
+            message.push_str(
+                "Deletion is waiting for other recording work. Resume the reviewed deletion to finish it, or cancel it.",
+            );
+        } else if preview_discarded {
+            message.push_str(fallback_after_preview);
+        } else {
+            message.push_str(fallback_without_preview);
+        }
+        ResultData::RecordingDeletionMessage { message, live }
+    }
+
+    /// Evidence only: a missing candidate could have been accepted elsewhere.
+    async fn preview_change_note(
+        &self,
+        recording: &str,
+        planned_candidate: Option<&str>,
+    ) -> (Option<&'static str>, bool) {
+        let Some(planned_candidate) = planned_candidate else {
+            return (None, false);
+        };
+        if let Ok(Some(receipt)) = TranscriptDecisionQueries::candidate_decision(
+            &*self.store,
+            recording,
+            planned_candidate,
+        )
+        .await
+        {
+            return if receipt.decision == CandidateDecision::Discard {
+                (
+                    Some("The pending transcript preview was already discarded."),
+                    true,
+                )
+            } else {
+                (
+                    Some("The pending transcript preview is no longer pending."),
+                    false,
+                )
+            };
+        }
+        match self.store.transcript_candidate(recording).await {
+            Ok(Some(candidate)) if candidate.id == planned_candidate => (None, false),
+            Ok(Some(_)) => (
+                Some("The pending transcript preview changed during deletion."),
+                false,
+            ),
+            Ok(None) => (
+                Some("The pending transcript preview is no longer pending."),
+                false,
+            ),
+            Err(_) => (
+                Some("The pending transcript preview may have changed during deletion."),
+                false,
+            ),
+        }
+    }
+}
+
+fn deletion_busy_error(error: &DeleteTranscriptError) -> bool {
+    matches!(
+        error,
+        DeleteTranscriptError::Busy
+            | DeleteTranscriptError::Intent(ContentRemovalIntentError::RecordingWorkBusy)
+    )
+}
+
+fn recording_deletion_waiting_note(review: &RecordingDeletionReview) -> &'static str {
+    if review.stops_running_runs > 0 {
+        "Waiting for related work to stop. Deletion has not started."
+    } else {
+        "Checking the files before deletion. Deletion has not started."
+    }
+}
+
+fn recording_deletion_review_error(error: &RecordingDeletionError) -> String {
+    match error {
+        RecordingDeletionError::NotFound => "The recording is no longer in the library.".into(),
+        RecordingDeletionError::Unsupported => {
+            "This recording can’t be deleted through this workflow.".into()
+        }
+        RecordingDeletionError::StaleConfirmation
+        | RecordingDeletionError::ActiveWorkNotStoppable => {
+            "The recording or its related work changed. Check again before deleting it.".into()
+        }
+        _ => "Couldn’t review this deletion. Check again before trying.".into(),
     }
 }
 
@@ -1004,21 +1690,46 @@ impl Workbench {
             "Delete transcript"
         };
         let blocked = panel.busy.then_some(Blocker::RecordingAudioBusy);
+        let new_deletion = panel.deletion_review.is_some();
+        let deletion_phase = panel
+            .deletion_control
+            .as_ref()
+            .map(|control| control.load(Ordering::SeqCst));
+        let deletion_cancellable = panel.busy && deletion_phase == Some(DELETION_CANCELLABLE);
+        let deletion_cancelling = panel.busy && deletion_phase == Some(DELETION_CANCELLED);
+        let deletion_committing = panel.busy && deletion_phase == Some(DELETION_COMMITTING);
+        let can_cancel = panel.transcript_review.is_some()
+            || new_deletion
+            || panel
+                .transcript_live
+                .as_ref()
+                .is_some_and(|live| live.started_at_ms.is_none());
         let mut actions = div()
             .flex()
             .flex_wrap()
             .items_center()
+            .justify_end()
             .gap_2()
-            .child(control(
-                "close-transcript-deletion",
-                quiet("close-transcript-deletion", "Close")
-                    .track_focus(&self.recording_audio.close_focus)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.close_recording_audio(window, cx);
-                    })),
-            ));
+            .when(
+                (!whole || !can_cancel) && !deletion_cancelling && !deletion_committing,
+                |row| {
+                    row.child(control(
+                        "close-transcript-deletion",
+                        quiet("close-transcript-deletion", "Close")
+                            .track_focus(&self.recording_audio.close_focus)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_recording_audio(window, cx);
+                            })),
+                    ))
+                },
+            );
+        let heading = match (panel.unsupported, whole) {
+            (false, _) => label_text,
+            (true, true) => "Can’t delete this recording",
+            (true, false) => "Can’t delete this transcript",
+        };
         let mut details = div().flex().flex_col().gap_2()
-            .child(section_heading(label_text))
+            .child(section_heading(heading))
             .child(label(panel.title.clone()).whitespace_normal())
             .children(panel.target.clone().map(|target| {
                 let selector = format!("deletion-target:{target}");
@@ -1026,24 +1737,52 @@ impl Workbench {
                     .debug_selector(move || selector)
                     .child(supporting(target))
             }))
-            .child(body(if whole {
-                "Permanently delete this recording, its owned audio, Original, Current, Preview, saved edits, notes, title and local receipts. Shared profiles, unrelated recordings and external originals stay."
+            .when(!panel.unsupported, |details| details.child(body(if whole {
+                "This permanently deletes the recording, local audio, transcripts, edits and notes. External originals and shared voice profiles stay."
             } else {
-                "Permanently delete Original, Current, Preview, saved edits, notes and other retained transcript text. Audio, the recording and your saved title stay."
-            }));
+                "This permanently deletes all transcript versions, edits and notes. Your audio and recording title stay."
+            })));
         if let Some(message) = &panel.message {
             details = details.child(body(message.clone()));
         }
-        if let Some((_, summary)) = &panel.transcript_review {
+        let summary = panel
+            .transcript_review
+            .as_ref()
+            .map(|(_, summary)| summary)
+            .or_else(|| {
+                panel
+                    .deletion_review
+                    .as_ref()
+                    .and_then(|review| review.report.manifest.as_ref())
+            });
+        if let Some(summary) = summary {
             details = details.child(supporting(format!(
-                "{} reviewed local files · {} bytes",
-                summary.proposed_files, summary.proposed_logical_bytes
+                "Local files: {} · {}",
+                summary.proposed_files,
+                crate::storage::size_label(summary.proposed_logical_bytes)
             )));
-            if whole {
-                details = details.child(supporting(format!(
-                    "{} owned audio files · {} bytes",
-                    summary.proposed_audio_files, summary.proposed_audio_logical_bytes
-                )));
+        }
+        if let Some(review) = &panel.deletion_review {
+            if review.pending_speaker_choices > 0 {
+                details = details.child(supporting(
+                    "Pending speaker choices will stop and won’t restart if you cancel deletion.",
+                ));
+            }
+            let jobs = review.stops_running_runs;
+            if jobs > 0 {
+                details = details.child(
+                    supporting(format!(
+                        "Stops {jobs} related processing {}.",
+                        if jobs == 1 { "job" } else { "jobs" }
+                    ))
+                    .debug_selector(|| "deletion-stops-work".into()),
+                );
+            }
+            if review.discards_preview {
+                details = details.child(
+                    supporting("Discards the pending transcript preview.")
+                        .debug_selector(|| "deletion-discards-preview".into()),
+                );
             }
         }
         if let Some(live) = &panel.transcript_live {
@@ -1053,8 +1792,24 @@ impl Workbench {
                 "The reviewed deletion is pending. Resume or cancel it."
             }));
         }
-        if panel.transcript_review.is_some() || panel.transcript_live.is_some() {
-            actions = actions.child(gated(
+        if deletion_cancellable {
+            actions = actions.child(control(
+                "cancel-transcript-deletion",
+                quiet("cancel-transcript-deletion", "Cancel deletion")
+                    .when(whole, |button| {
+                        button.track_focus(&self.recording_audio.close_focus)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cancel_recording_deletion(cx);
+                    })),
+            ));
+        } else if deletion_cancelling || deletion_committing {
+            // Dismissal and cancellation are unavailable once final removal commits.
+        } else if panel.transcript_review.is_some()
+            || panel.transcript_live.is_some()
+            || panel.deletion_review.is_some()
+        {
+            let confirm = gated(
                 "confirm-transcript-deletion",
                 danger(
                     "confirm-transcript-deletion",
@@ -1071,70 +1826,118 @@ impl Workbench {
                     )
                 })),
                 blocked,
-            ));
-            if !panel
-                .transcript_live
-                .as_ref()
-                .is_some_and(|live| live.started_at_ms.is_some())
-            {
+            );
+            if can_cancel {
                 actions = actions.child(gated(
                     "cancel-transcript-deletion",
-                    quiet("cancel-transcript-deletion", "Cancel review").on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.request_recording_audio(
-                                Request::DeleteContent(TranscriptRequest::Cancel, scope),
-                                cx,
-                            )
-                        },
-                    )),
+                    quiet("cancel-transcript-deletion", "Cancel")
+                        .when(whole, |button| {
+                            button.track_focus(&self.recording_audio.close_focus)
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if new_deletion {
+                                this.close_recording_audio(window, cx);
+                            } else {
+                                this.request_recording_audio(
+                                    Request::DeleteContent(TranscriptRequest::Cancel, scope),
+                                    cx,
+                                );
+                            }
+                        })),
                     blocked,
                 ));
             }
-        } else {
+            actions = actions.child(confirm);
+        } else if !panel.unsupported && (!whole || !panel.busy) {
             actions = actions.child(gated(
                 "review-transcript-deletion",
-                button("review-transcript-deletion", "Review deletion…").on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.request_recording_audio(
-                            Request::DeleteContent(TranscriptRequest::Review, scope),
-                            cx,
-                        )
+                button(
+                    "review-transcript-deletion",
+                    if whole || panel.message.is_some() {
+                        "Check again"
+                    } else {
+                        "Check transcript"
                     },
-                )),
-                blocked.or(panel.unsupported.then_some(Blocker::NotVerifiedOwned)),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.request_recording_audio(
+                        Request::DeleteContent(TranscriptRequest::Review, scope),
+                        cx,
+                    )
+                })),
+                blocked,
             ));
         }
-        if panel.busy {
-            details = details.child(supporting(
-                "Checking the recording and reviewed local files…",
-            ));
-        }
+        let busy_text = if deletion_committing {
+            "Deleting the recording…"
+        } else if deletion_cancelling {
+            "Cancelling deletion…"
+        } else {
+            panel
+                .busy_note
+                .as_deref()
+                .unwrap_or("Checking local files…")
+        };
+        details = details.child(
+            div()
+                .min_h(px(18.))
+                .w_full()
+                .min_w_0()
+                .when(panel.busy, |row| {
+                    row.child(
+                        supporting(busy_text.to_owned())
+                            .whitespace_normal()
+                            .debug_selector(move || {
+                                if deletion_committing {
+                                    "deletion-committing-status".into()
+                                } else if deletion_cancelling {
+                                    "deletion-cancelling-status".into()
+                                } else {
+                                    "deletion-busy-status".into()
+                                }
+                            }),
+                    )
+                }),
+        );
         div()
             .flex_1()
             .min_h_0()
             .min_w_0()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_4()
-            .child(actions)
+            .items_center()
+            .justify_center()
+            .p_3()
             .child(
-                div()
-                    .id("transcript-deletion-details")
-                    .overflow_y_scroll()
+                settings_panel()
+                    .w_full()
+                    .max_w(px(540.))
+                    .max_h_full()
                     .min_h_0()
-                    .child(details),
+                    .child(
+                        div()
+                            .id("transcript-deletion-details")
+                            .overflow_y_scroll()
+                            .min_h_0()
+                            .child(details),
+                    )
+                    .child(actions.flex_shrink_0()),
             )
     }
 }
 
 fn transcript_blockers(report: &ContentRemovalReviewReport) -> String {
-    let reason = report
-        .blockers
-        .first()
-        .map(blocker_text)
-        .unwrap_or("The review is no longer available.");
-    format!("Deletion is blocked. {reason}")
+    let mut reasons = Vec::new();
+    for blocker in &report.blockers {
+        let text = blocker_text(blocker);
+        if !reasons.contains(&text) {
+            reasons.push(text);
+        }
+    }
+    if reasons.is_empty() {
+        return "The recording changed. Check again before deleting it.".into();
+    }
+    reasons.join(" ")
 }
 
 pub(super) fn blocker_text(blocker: &ContentRemovalReviewBlocker) -> &'static str {
@@ -1145,16 +1948,54 @@ pub(super) fn blocker_text(blocker: &ContentRemovalReviewBlocker) -> &'static st
             "Some local copies are shared or could not be attributed safely."
         }
         Dependency(InventoryDependency::RecordingProtection) => {
-            "This recording is set to Keep indefinitely. Choose Manage audio and transcript… and turn protection off, then review again."
+            "This recording is protected indefinitely. Turn off Keep indefinitely before deleting it."
         }
-        Dependency(_) => {
-            "Check recording protection, linked voice examples, recovery and unfinished work."
+        Dependency(InventoryDependency::LinkedEnrollment) => {
+            "A voice profile uses audio from this recording. Remove the linked voice example before deleting it."
+        }
+        Dependency(InventoryDependency::UnresolvedEnrollment) => {
+            "Jesinia couldn’t verify which voice examples use this recording. Check the saved voice examples."
+        }
+        Dependency(InventoryDependency::RunningProcessing) => {
+            "This recording has processing that can’t be stopped safely. Wait for it to finish, then check again."
+        }
+        Dependency(InventoryDependency::UnfinishedWorkflow) => {
+            "This recording has unfinished work. Finish or cancel it, then check again."
+        }
+        Dependency(InventoryDependency::UnfinishedAssistance) => {
+            "AI work is still pending for this recording. Wait for it to finish."
+        }
+        Dependency(InventoryDependency::PendingTranscriptDecision) => {
+            "A transcript preview is still waiting for a decision. Check again once it is resolved."
+        }
+        Dependency(InventoryDependency::AmbiguousMembership) => {
+            "Jesinia couldn’t verify which transcript segments belong to this recording."
+        }
+        Dependency(InventoryDependency::BoundedDatabaseCoverage) | ManifestLimit => {
+            "This recording has more saved items than Jesinia can safely check at once."
+        }
+        Dependency(InventoryDependency::LiveAudioJournal) => {
+            "An earlier audio removal is unfinished. Resume or cancel it before deleting the recording."
+        }
+        Dependency(InventoryDependency::TerminalJournalRetirement) | AudioJournalCoverage => {
+            "Jesinia couldn’t verify the previous audio removal. Check its status before deleting the recording."
         }
         ScopeChanged | StaleDatabase | ChangedFilesOrReferences => {
-            "The library or reviewed files changed. Review again."
+            "The recording or its files changed. Check again before deleting."
         }
-        _ => {
-            "Check that the native recording and its local copies are available and safe to remove."
+        DatabaseBinding(_) => {
+            "Jesinia couldn’t verify that this recording belongs to the open library."
         }
+        OwnershipUncertain => {
+            "Jesinia couldn’t verify that the recording is free to delete. Stop playback and check again."
+        }
+        FileInspectionFailed => {
+            "Jesinia couldn’t read all the local files. Check that the library is available."
+        }
+        SourceCoverage(_) => "Jesinia couldn’t verify the source recording and its recovery files.",
+        ProcessingCoverage => {
+            "Jesinia couldn’t verify saved processing results for this recording."
+        }
+        ScratchCoverage => "Jesinia couldn’t verify temporary files for this recording.",
     }
 }

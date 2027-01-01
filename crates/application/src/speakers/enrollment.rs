@@ -4,6 +4,7 @@ use crate::recording_work::{
     RecordingAdmissionError, RecordingWorkLease, RecordingWorkQueries, finish_recording_work,
 };
 use crate::voice_review::VoiceSampleAudition;
+use jesinia_domain::corrections::speaker_decision;
 use std::path::Path;
 
 /// One exclusive writer for saving a recording-backed example. Reads through it
@@ -11,12 +12,30 @@ use std::path::Path;
 #[async_trait]
 pub trait EnrollmentUnit: Send {
     async fn commit(self) -> Result<(), PersistenceError>;
+    /// Release the writer explicitly before settling elsewhere or returning.
+    async fn rollback(self) -> Result<(), PersistenceError>;
 }
 
 #[async_trait]
 pub trait EnrollmentTransactions: Send + Sync {
     type Unit: EnrollmentUnit;
     async fn begin_enrollment(&self) -> Result<Self::Unit, PersistenceError>;
+}
+
+/// A transcript turn and speaker decision an example was taught from. Its
+/// evidence lasts only while every such turn stays attributed to the same person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExampleSource {
+    pub segment_id: String,
+    pub decision_id: String,
+}
+
+/// The example now stored under the ID that was saved.
+#[derive(Debug, Clone)]
+pub struct RecordedExample {
+    pub example: VoiceExample,
+    /// False when that ID was already taken and nothing was inserted.
+    pub inserted: bool,
 }
 
 #[async_trait]
@@ -49,15 +68,43 @@ pub trait RecordingEnrollmentStore<U: EnrollmentUnit>: RecordingWorkQueries {
 
     async fn held_examples(&self, unit: &mut U) -> Result<Vec<VoiceExample>, PersistenceError>;
 
+    /// One person's saved examples, read on the writer transaction without
+    /// loading the rest of the library.
+    async fn held_examples_for_profile(
+        &self,
+        unit: &mut U,
+        profile_id: &str,
+    ) -> Result<Vec<VoiceExample>, PersistenceError>;
+
+    /// Lightweight example spans and contributors for one recording, without
+    /// loading vectors, read on the writer transaction.
+    async fn held_example_audio_links(
+        &self,
+        unit: &mut U,
+        recording_id: &str,
+    ) -> Result<Vec<ExampleAudioLink>, PersistenceError>;
+
+    /// The outer value is absent when the example no longer exists.
+    async fn held_example_sources(
+        &self,
+        unit: &mut U,
+        id: &str,
+    ) -> Result<Option<Vec<ExampleSource>>, PersistenceError>;
+
+    /// Saves the example and its contributors together. An existing example
+    /// keeps its own, except that saving it with none makes it independent.
     async fn insert_recording_example(
         &self,
         unit: &mut U,
         example: &VoiceExample,
-    ) -> Result<VoiceExample, PersistenceError>;
+        sources: &[ExampleSource],
+    ) -> Result<RecordedExample, PersistenceError>;
 }
 
 pub(super) struct TeachingWrite<'a> {
     input: &'a TeachSpeakerTurnInput,
+    /// Set when nobody listened first, so overlapping audio is refused.
+    isolated: bool,
     /// Set when teaching a screened audition, which holds it to much more.
     audition: Option<&'a VoiceSampleAudition>,
     files: &'a dyn AudioFileIdentityReader,
@@ -87,8 +134,9 @@ pub(super) trait EnrollmentWriter: Send + Sync {
         example: &VoiceExample,
         expected_track: &AudioTrack,
         teaching: Option<TeachingWrite<'_>>,
+        rebuilt_from: Option<&str>,
         cancelled: &tokio::sync::oneshot::Sender<()>,
-    ) -> Result<VoiceExample, EnrollSpeakerError>;
+    ) -> Result<RecordedExample, EnrollSpeakerError>;
 }
 
 #[async_trait]
@@ -112,7 +160,8 @@ where
         audition: &VoiceSampleAudition,
     ) -> Result<(), EnrollSpeakerError> {
         let mut unit = self.begin_enrollment().await?;
-        check_held_teaching(self, &mut unit, input, Some(audition)).await
+        check_held_teaching(self, &mut unit, input, Some(audition)).await?;
+        Ok(())
     }
 
     async fn save_checked(
@@ -120,8 +169,9 @@ where
         example: &VoiceExample,
         expected_track: &AudioTrack,
         teaching: Option<TeachingWrite<'_>>,
+        rebuilt_from: Option<&str>,
         cancelled: &tokio::sync::oneshot::Sender<()>,
-    ) -> Result<VoiceExample, EnrollSpeakerError> {
+    ) -> Result<RecordedExample, EnrollSpeakerError> {
         let mut unit = self.begin_enrollment().await?;
         if expected_track.id != example.track_id
             || expected_track.recording_id != example.recording_id
@@ -135,8 +185,25 @@ where
                 "The reviewed voice source changed before saving".into(),
             ));
         }
+        // A rebuilt vector rests on the same verification as the clip it copies.
+        let mut sources = match rebuilt_from {
+            Some(id) => self
+                .held_example_sources(&mut unit, id)
+                .await?
+                .ok_or_else(|| {
+                    EnrollSpeakerError::Conflict(
+                        "The verified clip being rebuilt was removed".into(),
+                    )
+                })?,
+            None => vec![],
+        };
         if let Some(teaching) = teaching {
-            check_held_teaching(self, &mut unit, teaching.input, teaching.audition).await?;
+            sources = vec![
+                check_held_teaching(self, &mut unit, teaching.input, teaching.audition).await?,
+            ];
+            if teaching.isolated {
+                check_held_isolation(self, &mut unit, teaching.input).await?;
+            }
             let file = source_file(teaching.files, expected_track).await?;
             if file.sha256 != teaching.sha256
                 || teaching
@@ -147,7 +214,9 @@ where
             }
             ensure_enrollment_waiter(cancelled)?;
         }
-        let saved = self.insert_recording_example(&mut unit, example).await?;
+        let saved = self
+            .insert_recording_example(&mut unit, example, &sources)
+            .await?;
         unit.commit().await?;
         Ok(saved)
     }
@@ -159,7 +228,7 @@ async fn check_held_teaching<E>(
     unit: &mut E::Unit,
     input: &TeachSpeakerTurnInput,
     audition: Option<&VoiceSampleAudition>,
-) -> Result<(), EnrollSpeakerError>
+) -> Result<ExampleSource, EnrollSpeakerError>
 where
     E: EnrollmentTransactions
         + RecordingEnrollmentStore<E::Unit>
@@ -180,7 +249,42 @@ where
             return Err(audition_stale());
         }
     }
-    check_teaching_clip(&detail, input)
+    check_teaching_clip(&detail, input)?;
+    let decision = speaker_decision(&input.segment_id, &detail.corrections).ok_or_else(|| {
+        EnrollSpeakerError::Conflict(
+            "The speaker assignment changed. Review the turn and confirm the voice again".into(),
+        )
+    })?;
+    Ok(ExampleSource {
+        segment_id: input.segment_id.clone(),
+        decision_id: decision.id.clone(),
+    })
+}
+
+/// Speech or examples saved while the voice was being extracted.
+async fn check_held_isolation<E>(
+    store: &E,
+    unit: &mut E::Unit,
+    input: &TeachSpeakerTurnInput,
+) -> Result<(), EnrollSpeakerError>
+where
+    E: EnrollmentTransactions + RecordingEnrollmentStore<E::Unit>,
+{
+    let detail = store
+        .held_detail(unit, &input.clip.interval.recording_id)
+        .await?
+        .ok_or_else(recording_gone)?;
+    let examples = store.held_examples(unit).await?;
+    match unsafe_to_teach(
+        &detail,
+        &input.clip.interval,
+        &input.segment_id,
+        &input.profile_id,
+        &examples,
+    ) {
+        Some(skip) => Err(EnrollSpeakerError::Conflict(skip.explanation().into())),
+        None => Ok(()),
+    }
 }
 
 fn audition_stale() -> EnrollSpeakerError {
@@ -189,12 +293,27 @@ fn audition_stale() -> EnrollSpeakerError {
     )
 }
 
+/// The same person, audio and voice model always name the same example.
+pub(super) fn example_id(
+    profile_id: &str,
+    recording_id: &str,
+    track_id: &str,
+    (start_ms, end_ms): (i64, i64),
+    model: &str,
+    revision: &str,
+) -> String {
+    stable_id(
+        "voice-example",
+        &format!("{profile_id}:{recording_id}:{track_id}:{start_ms}:{end_ms}:{model}:{revision}"),
+    )
+}
+
 fn source_changed() -> EnrollSpeakerError {
     EnrollSpeakerError::Conflict("The reviewed voice source is missing or changed".into())
 }
 
 /// The file behind a taught turn must exist and match its retained facts.
-async fn source_file(
+pub(super) async fn source_file(
     files: &dyn AudioFileIdentityReader,
     track: &AudioTrack,
 ) -> Result<AudioFileIdentity, EnrollSpeakerError> {
@@ -222,6 +341,8 @@ fn recording_gone() -> EnrollSpeakerError {
 }
 
 /// Whether retained records still support teaching exactly what was reviewed.
+/// A correction saved on another turn does not change this turn's identity,
+/// timing, source or speaker analysis, so it does not invalidate the review.
 fn check_teaching_clip(
     detail: &RecordingDetail,
     input: &TeachSpeakerTurnInput,
@@ -248,7 +369,7 @@ fn check_teaching_clip(
             "The source interval changed. Listen again before teaching the voice".into(),
         ));
     }
-    if current != input.clip {
+    if !input.clip.evidence.still_matches(&current.evidence, detail) {
         return Err(EnrollSpeakerError::Conflict(
             "The transcript or speaker analysis changed. Review the turn and confirm the voice again"
                 .into(),
@@ -288,17 +409,127 @@ pub struct ReviewedVoiceClip {
     evidence: ReviewedEvidence,
 }
 
-/// The retained records a reviewer's decision rested on. Any difference needs a
-/// fresh review.
+/// The retained records a reviewer's decision rested on. A change to the turn,
+/// its assignment, source, speaker analysis or selected transcript run needs a
+/// fresh review. Corrections saved on other turns do not.
 #[derive(Debug, Clone, PartialEq)]
 struct ReviewedEvidence {
+    /// The revision when the turn was reviewed, alongside every correction then,
+    /// so appended edits elsewhere can be told from a selected-run change.
     transcript_revision: i64,
+    /// Append-only, so a changed and restored assignment still differs.
+    corrections: Vec<ReviewedCorrection>,
     /// Carries the transcription run, source and timing.
     segment: TranscriptSegment,
-    /// Append-only, so a changed and restored assignment still differs.
-    corrections: Vec<String>,
     /// The shown speaker run for this source, its coverage and its intervals.
     speaker_run: Option<(String, bool, Value)>,
+}
+
+/// The smallest correction record that can explain a transcript revision change.
+#[derive(Debug, Clone, PartialEq)]
+struct ReviewedCorrection {
+    id: String,
+    segment_id: String,
+    profile_id: Option<String>,
+}
+
+impl ReviewedEvidence {
+    fn segment_correction_ids(&self) -> Vec<&str> {
+        self.corrections
+            .iter()
+            .filter(|correction| correction.segment_id == self.segment.id)
+            .map(|correction| correction.id.as_str())
+            .collect()
+    }
+
+    /// Whether changes to the recording's transcript since this snapshot are
+    /// confined to appended corrections and correction profile reassignments.
+    /// The transcript revision adds one step for each of those, so any
+    /// unexplained step is a selected transcript change and still requires a
+    /// fresh review.
+    fn revision_unchanged(&self, detail: &RecordingDetail) -> bool {
+        use std::collections::BTreeMap;
+
+        let previous: BTreeMap<&str, &ReviewedCorrection> = self
+            .corrections
+            .iter()
+            .map(|correction| (correction.id.as_str(), correction))
+            .collect();
+        let mut found = 0i64;
+        let mut appended = 0i64;
+        let mut reassigned = 0i64;
+        for current in &detail.corrections {
+            match previous.get(current.id.as_str()) {
+                Some(before) => {
+                    if before.segment_id != current.segment_id {
+                        return false;
+                    }
+                    found += 1;
+                    if before.profile_id != current.profile_id {
+                        reassigned += 1;
+                    }
+                }
+                None => appended += 1,
+            }
+        }
+        if found != self.corrections.len() as i64 {
+            return false;
+        }
+        self.transcript_revision
+            .checked_add(appended + reassigned)
+            .is_some_and(|expected| detail.transcript_revision == expected)
+    }
+
+    fn still_matches(&self, current: &ReviewedEvidence, detail: &RecordingDetail) -> bool {
+        self.segment == current.segment
+            && self.speaker_run == current.speaker_run
+            && self.segment_correction_ids() == current.segment_correction_ids()
+            && self.revision_unchanged(detail)
+    }
+}
+
+/// Why a turn has no clip that can be taught.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ClipRefusal {
+    OtherRecording,
+    NoSource,
+    Untimed,
+    TooShort,
+    TooLong,
+    OutsideSource,
+    DamagedDetection,
+    SeveralVoices,
+}
+
+impl ClipRefusal {
+    fn message(self) -> &'static str {
+        match self {
+            Self::OtherRecording => "This turn belongs to another recording",
+            Self::NoSource => "This turn has no available original audio source",
+            Self::Untimed => "This turn has no reliable source timing",
+            Self::TooShort | Self::TooLong | Self::OutsideSource => {
+                "Choose a source clip lasting 3–30 seconds"
+            }
+            Self::DamagedDetection => {
+                "Speaker detection for this source is damaged. Run it again before teaching"
+            }
+            Self::SeveralVoices => "Choose a clip with one voice speaking alone",
+        }
+    }
+}
+
+impl From<ClipRefusal> for TeachingSkip {
+    fn from(refusal: ClipRefusal) -> Self {
+        match refusal {
+            ClipRefusal::OtherRecording => Self::NotCurrent,
+            ClipRefusal::NoSource => Self::NoAudioSource,
+            ClipRefusal::Untimed | ClipRefusal::OutsideSource => Self::UnreliableTiming,
+            ClipRefusal::TooShort => Self::TooShort,
+            ClipRefusal::TooLong => Self::TooLong,
+            ClipRefusal::DamagedDetection => Self::DamagedDetection,
+            ClipRefusal::SeveralVoices => Self::SeveralVoices,
+        }
+    }
 }
 
 impl RecordingDetail {
@@ -307,10 +538,17 @@ impl RecordingDetail {
         &self,
         segment: &TranscriptSegment,
     ) -> Result<ReviewedVoiceClip, ValidationError> {
+        self.voice_clip(segment)
+            .map_err(|refusal| ValidationError(refusal.message().into()))
+    }
+
+    /// The same clip, with the reason it can't be taught kept as a value.
+    pub(super) fn voice_clip(
+        &self,
+        segment: &TranscriptSegment,
+    ) -> Result<ReviewedVoiceClip, ClipRefusal> {
         if segment.recording_id != self.recording.id {
-            return Err(ValidationError(
-                "This turn belongs to another recording".into(),
-            ));
+            return Err(ClipRefusal::OtherRecording);
         }
         let track = self
             .tracks
@@ -321,10 +559,8 @@ impl RecordingDetail {
                     && track.available
                     && track.kind != TrackKind::Playback
             })
-            .ok_or_else(|| {
-                ValidationError("This turn has no available original audio source".into())
-            })?;
-        let untimed = || ValidationError("This turn has no reliable source timing".into());
+            .ok_or(ClipRefusal::NoSource)?;
+        let untimed = || ClipRefusal::Untimed;
         let offset = track.meeting_offset_ms().ok_or_else(untimed)?;
         let (start_ms, end_ms) = segment_local_bounds(segment, track).ok_or_else(untimed)?;
         let (Some(meeting_start), Some(meeting_end)) = (segment.start_ms, segment.end_ms) else {
@@ -341,22 +577,21 @@ impl RecordingDetail {
         {
             return Err(untimed());
         }
-        let duration_ms = end_ms
-            .checked_sub(start_ms)
-            .filter(|length| {
-                (3000..=30_000).contains(length)
-                    && start_ms >= 0
-                    && track.duration_ms.is_none_or(|duration| end_ms <= duration)
-            })
-            .ok_or_else(|| ValidationError("Choose a source clip lasting 3–30 seconds".into()))?;
+        let duration_ms = end_ms.checked_sub(start_ms).ok_or_else(untimed)?;
+        if duration_ms < 3000 {
+            return Err(ClipRefusal::TooShort);
+        }
+        if duration_ms > 30_000 {
+            return Err(ClipRefusal::TooLong);
+        }
+        if start_ms < 0 || track.duration_ms.is_some_and(|duration| end_ms > duration) {
+            return Err(ClipRefusal::OutsideSource);
+        }
         let speaker_run =
             if let Some(selected) = crate::current_speaker_runs(self, None).remove(&track.id) {
-                let intervals = selected.teaching_intervals(track).ok_or_else(|| {
-                    ValidationError(
-                    "Speaker detection for this source is damaged. Run it again before teaching"
-                        .into(),
-                )
-                })?;
+                let intervals = selected
+                    .teaching_intervals(track)
+                    .ok_or(ClipRefusal::DamagedDetection)?;
                 let mut voices = intervals
                     .iter()
                     .filter(|interval| {
@@ -366,9 +601,7 @@ impl RecordingDetail {
                 if let Some(first) = voices.next()
                     && voices.any(|voice| voice != first)
                 {
-                    return Err(ValidationError(
-                        "Choose a clip with one voice speaking alone".into(),
-                    ));
+                    return Err(ClipRefusal::SeveralVoices);
                 }
                 Some((
                     selected.run.id.clone(),
@@ -381,13 +614,16 @@ impl RecordingDetail {
         Ok(ReviewedVoiceClip {
             evidence: ReviewedEvidence {
                 transcript_revision: self.transcript_revision,
-                segment: segment.clone(),
                 corrections: self
                     .corrections
                     .iter()
-                    .filter(|correction| correction.segment_id == segment.id)
-                    .map(|correction| correction.id.clone())
+                    .map(|correction| ReviewedCorrection {
+                        id: correction.id.clone(),
+                        segment_id: correction.segment_id.clone(),
+                        profile_id: correction.profile_id.clone(),
+                    })
                     .collect(),
+                segment: segment.clone(),
                 speaker_run,
             },
             interval: PlayAudioInput {
@@ -406,8 +642,12 @@ enum EnrollmentSource {
     Teaching {
         input: Box<TeachSpeakerTurnInput>,
         audition: Option<Box<VoiceSampleAudition>>,
+        isolated: bool,
     },
-    Rebuild(String),
+    Rebuild {
+        domain: String,
+        example_id: String,
+    },
 }
 
 fn validate_voice_interval(
@@ -481,21 +721,25 @@ impl SpeakerService {
             ));
         }
         let teaching = input.audition.teaching_input();
-        self.teach(teaching, Some(Box::new(input.audition))).await
+        Ok(self
+            .teach(teaching, Some(Box::new(input.audition)), false)
+            .await?
+            .0)
     }
 
     pub async fn teach_turn(
         &self,
         input: TeachSpeakerTurnInput,
     ) -> Result<VoiceExampleSummary, TeachSpeakerTurnError> {
-        self.teach(input, None).await
+        Ok(self.teach(input, None, false).await?.0)
     }
 
     async fn teach(
         &self,
         input: TeachSpeakerTurnInput,
         audition: Option<Box<VoiceSampleAudition>>,
-    ) -> Result<VoiceExampleSummary, TeachSpeakerTurnError> {
+        isolated: bool,
+    ) -> Result<(VoiceExampleSummary, bool), TeachSpeakerTurnError> {
         if !input.confirmed {
             return Err(TeachSpeakerTurnError::ConfirmationRequired(
                 "Confirm that this person is speaking alone before teaching the clip".into(),
@@ -517,8 +761,18 @@ impl SpeakerService {
         let source = EnrollmentSource::Teaching {
             input: Box::new(input),
             audition,
+            isolated,
         };
         self.enroll_from(request, source).await.map_err(teach_error)
+    }
+
+    /// Teaching with no listening step. The flag is true when the example was
+    /// already saved.
+    pub(super) async fn teach_isolated(
+        &self,
+        input: TeachSpeakerTurnInput,
+    ) -> Result<(VoiceExampleSummary, bool), TeachSpeakerTurnError> {
+        self.teach(input, None, true).await
     }
 
     async fn confirm_teaching_clip(
@@ -635,16 +889,20 @@ impl SpeakerService {
                     end_ms: example.end_ms,
                     confirmed: true,
                 },
-                EnrollmentSource::Rebuild(example.capture_domain),
+                EnrollmentSource::Rebuild {
+                    domain: example.capture_domain,
+                    example_id: example.id,
+                },
             )
-            .await?)
+            .await?
+            .0)
     }
 
     pub async fn enroll(
         &self,
         input: EnrollSpeakerInput,
     ) -> Result<VoiceExampleSummary, EnrollSpeakerError> {
-        self.enroll_from(input, EnrollmentSource::Selected).await
+        Ok(self.enroll_from(input, EnrollmentSource::Selected).await?.0)
     }
 
     pub async fn enroll_reviewed(
@@ -652,15 +910,17 @@ impl SpeakerService {
         input: EnrollSpeakerInput,
         expected_track: AudioTrack,
     ) -> Result<VoiceExampleSummary, EnrollSpeakerError> {
-        self.enroll_from(input, EnrollmentSource::Reviewed(expected_track))
-            .await
+        Ok(self
+            .enroll_from(input, EnrollmentSource::Reviewed(expected_track))
+            .await?
+            .0)
     }
 
     async fn enroll_from(
         &self,
         input: EnrollSpeakerInput,
         source: EnrollmentSource,
-    ) -> Result<VoiceExampleSummary, EnrollSpeakerError> {
+    ) -> Result<(VoiceExampleSummary, bool), EnrollSpeakerError> {
         if !input.confirmed {
             return Err(EnrollSpeakerError::ConfirmationRequired(
                 "EnrollSpeakerInput requires explicit identity confirmation after listening".into(),
@@ -672,7 +932,10 @@ impl SpeakerService {
             .admit(&input.recording_id)
             .await
             .map_err(enrollment_admission)?;
-        if let EnrollmentSource::Teaching { input, audition } = &source {
+        if let EnrollmentSource::Teaching {
+            input, audition, ..
+        } = &source
+        {
             self.recheck_teaching(input, audition.as_deref()).await?;
         }
         let track = self.track(&input.recording_id, &input.track_id).await?;
@@ -680,7 +943,7 @@ impl SpeakerService {
             EnrollmentSource::Selected => true,
             EnrollmentSource::Reviewed(expected) => *expected == track,
             EnrollmentSource::Teaching { input, .. } => input.clip.source == track,
-            EnrollmentSource::Rebuild(domain) => {
+            EnrollmentSource::Rebuild { domain, .. } => {
                 *domain == format!("{:?}", track.kind).to_lowercase()
             }
         };
@@ -739,7 +1002,7 @@ impl SpeakerService {
         source: EnrollmentSource,
         lease: Arc<dyn RecordingWorkLease>,
         cancelled: tokio::sync::oneshot::Sender<()>,
-    ) -> Result<VoiceExampleSummary, EnrollSpeakerError> {
+    ) -> Result<(VoiceExampleSummary, bool), EnrollSpeakerError> {
         let model = self.models.selection().await?.embedding;
         lease.verify().await?;
         ensure_enrollment_waiter(&cancelled)?;
@@ -749,11 +1012,12 @@ impl SpeakerService {
             ));
         }
         let (teaching, audition) = match &source {
-            EnrollmentSource::Teaching { input, audition } => {
-                (Some(input.as_ref()), audition.as_deref())
-            }
+            EnrollmentSource::Teaching {
+                input, audition, ..
+            } => (Some(input.as_ref()), audition.as_deref()),
             _ => (None, None),
         };
+        let isolated = matches!(source, EnrollmentSource::Teaching { isolated: true, .. });
         let heard = match teaching {
             Some(_) => {
                 let file = source_file(self.source_files.as_ref(), &track).await?;
@@ -787,7 +1051,7 @@ impl SpeakerService {
         if recognition::cosine(&output.vector, &output.vector).is_none() {
             return Err(ValidationError("invalid embedding".into()).into());
         }
-        if let Some(existing) = self
+        let existing = self
             .queries
             .examples(Some(&input.profile_id))
             .await?
@@ -799,29 +1063,30 @@ impl SpeakerService {
                     && e.end_ms == input.end_ms
                     && e.model == output.model
                     && e.revision == output.revision
-            })
+            });
+        // An audition saves a new example or nothing, and teaching never takes
+        // over a saved one. A clip verified by hand goes on to the writer, which
+        // makes it independent of any transcript decision.
+        if let Some(existing) = &existing
+            && teaching.is_some()
         {
-            // An audition saves a new example or nothing.
             if audition.is_some() {
                 return Err(audition_stale());
             }
-            return Ok(existing.into());
+            return Ok((existing.clone().into(), true));
         }
-        let example_id = stable_id(
-            "voice-example",
-            &format!(
-                "{}:{}:{}:{}:{}:{}:{}",
-                input.profile_id,
-                input.recording_id,
-                input.track_id,
-                input.start_ms,
-                input.end_ms,
-                output.model,
-                output.revision
-            ),
-        );
+        let new_id = || {
+            example_id(
+                &input.profile_id,
+                &input.recording_id,
+                &input.track_id,
+                (input.start_ms, input.end_ms),
+                &output.model,
+                &output.revision,
+            )
+        };
         let example = VoiceExample {
-            id: example_id,
+            id: existing.map_or_else(new_id, |existing| existing.id),
             profile_id: input.profile_id,
             recording_id: input.recording_id,
             track_id: input.track_id,
@@ -835,18 +1100,24 @@ impl SpeakerService {
         };
         lease.verify().await?;
         ensure_enrollment_waiter(&cancelled)?;
+        let rebuilt_from = match &source {
+            EnrollmentSource::Rebuild { example_id, .. } => Some(example_id.as_str()),
+            _ => None,
+        };
         let teaching = teaching
             .zip(heard.as_deref())
             .map(|(input, sha256)| TeachingWrite {
                 input,
+                isolated,
                 audition,
                 files: self.source_files.as_ref(),
                 sha256,
             });
         let saved = self
             .enrollment
-            .save_checked(&example, &track, teaching, &cancelled)
+            .save_checked(&example, &track, teaching, rebuilt_from, &cancelled)
             .await?;
-        Ok(saved.into())
+        // Another writer may have saved this exact example first.
+        Ok((saved.example.into(), !saved.inserted))
     }
 }

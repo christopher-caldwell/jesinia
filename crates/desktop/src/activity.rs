@@ -36,7 +36,10 @@ impl Workbench {
                         || !this.window_processing.is_empty();
                     let refresh = (downloads && this.models.download_progress().is_some())
                         || (!models && this.dictation_stop.is_some());
-                    if this.capture_stop.is_some() || refresh {
+                    if this.capture_stop.is_some()
+                        || refresh
+                        || this.recording_audio.deletion_in_progress()
+                    {
                         cx.notify();
                     }
                     let metrics = this.metrics_path.as_ref().map(|path| {
@@ -141,11 +144,29 @@ pub(super) struct Activity {
 }
 
 impl Activity {
+    pub(super) fn dictation_setup_incomplete(self) -> bool {
+        self.dictation == DictationStatus::Off && self.dictation_needs_setup
+    }
+
     pub(super) fn dictation_label(self) -> &'static str {
-        if self.dictation == DictationStatus::Off && self.dictation_needs_setup {
+        if self.dictation_setup_incomplete() {
             "Dictation: Not set up"
         } else {
             self.dictation.label()
+        }
+    }
+
+    /// Yellow marks incomplete setup separately from a ready listener that is off.
+    pub(super) fn dictation_status_color(self) -> u32 {
+        if self.dictation_setup_incomplete() {
+            WARNING
+        } else if matches!(
+            self.dictation,
+            DictationStatus::Listening | DictationStatus::Recording | DictationStatus::Saving
+        ) {
+            SUCCESS
+        } else {
+            MUTED
         }
     }
 
@@ -221,5 +242,47 @@ impl Workbench {
             stop_meeting: self.meeting_stop_blocker(),
             quit: self.shutdown_blocker(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // A glob import would bring `gpui::test` through `main`, shadowing `#[test]`.
+    use super::{Activity, DictationStatus, MeetingStatus};
+    use crate::ui::{MUTED, SUCCESS, WARNING};
+
+    fn activity(dictation: DictationStatus, needs_setup: bool) -> Activity {
+        Activity {
+            meeting: MeetingStatus::Idle,
+            dictation,
+            has_listener: false,
+            dictation_needs_setup: needs_setup,
+            failed: false,
+            capture_attention: false,
+            recovery_attention: false,
+            enable_dictation: None,
+            disable_dictation: None,
+            start_meeting: None,
+            stop_meeting: None,
+            quit: None,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn incomplete_dictation_setup_is_yellow_and_ready_off_is_muted() {
+        let incomplete = activity(DictationStatus::Off, true);
+        assert_eq!(incomplete.dictation_status_color(), WARNING);
+        assert_eq!(incomplete.dictation_label(), "Dictation: Not set up");
+        let off = activity(DictationStatus::Off, false);
+        assert_eq!(off.dictation_status_color(), MUTED);
+        assert_eq!(off.dictation_label(), "Dictation: Off");
+        assert_eq!(
+            activity(DictationStatus::Listening, false).dictation_status_color(),
+            SUCCESS
+        );
+        assert_eq!(
+            activity(DictationStatus::Failed, false).dictation_status_color(),
+            MUTED
+        );
     }
 }
