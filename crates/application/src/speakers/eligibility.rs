@@ -7,6 +7,8 @@ use std::collections::BTreeSet;
 /// Why an action cannot safely name and teach its selected turns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EligibilityReason {
+    /// The local voice model is not ready for teaching.
+    MissingSetup,
     /// No chosen person, or that person is absent from the profiles snapshot.
     MissingProfile,
     /// No available original audio source, or its source cannot be used.
@@ -32,32 +34,37 @@ impl EligibilityReason {
     /// Short plain-language explanation suitable for a disabled control.
     pub fn explanation(self) -> &'static str {
         match self {
-            Self::MissingProfile => "Choose a person before naming this turn.",
-            Self::MissingAudio => "This turn has no available original audio.",
-            Self::UnreliableTiming => "This turn has no reliable source timing.",
-            Self::TooShort => "This turn is shorter than 3 seconds.",
-            Self::TooLong => "This turn is longer than 30 seconds.",
-            Self::DamagedDetection => "Speaker detection for this source is damaged.",
-            Self::SeveralVoices => {
+            Self::MissingSetup => {
+                "Voice teaching isn't ready yet. Download and check a voice model first."
+            }
+            Self::MissingProfile => "Choose a person before naming this speech.",
+            Self::MissingAudio => "This speech has no available original audio.",
+            Self::UnreliableTiming => "This speech doesn't have a reliable time in the audio.",
+            Self::TooShort => {
+                "This speech is under 3 seconds. Select nearby short pieces by the same person \
+                 to teach them together."
+            }
+            Self::TooLong => "This speech is over 30 seconds. Choose a shorter section.",
+            Self::DamagedDetection => {
+                "The speaker information for this audio is damaged. Analyze the speakers again."
+            }
+            Self::SeveralVoices | Self::OverlappingSpeech => {
                 "More than one person is speaking here. Choose a clearer section."
             }
-            Self::OverlappingSpeech => "Other speech overlaps this turn.",
             Self::OtherSourceUnverifiable => {
-                "Speaker detection for another source is damaged or can't be placed in time, \
-                 so overlapping speech can't be ruled out."
+                "The other audio can't be checked for another voice, so this can't be taught \
+                 safely."
             }
             Self::VoiceUnconfirmed => {
-                "Speaker detection doesn't show one voice through these turns."
+                "The audio doesn't clearly show one person speaking. Choose a clearer section."
             }
-            Self::VerifiedForSomeoneElse => {
-                "This audio is already a verified example of someone else."
-            }
-            Self::NotCurrent => "This turn is no longer in the current transcript.",
-            Self::AssignmentChanged => "The speaker of this turn changed.",
-            Self::TurnChanged => "This turn or its audio source changed.",
-            Self::NotContiguous => "These turns are not one uninterrupted stretch of speech.",
-            Self::EmptySelection => "Select at least one turn.",
-            Self::DuplicateTurn => "The same turn was selected more than once.",
+            Self::VerifiedForSomeoneElse => "This audio is already saved as someone else's voice.",
+            Self::NotCurrent => "This speech is no longer in the current transcript.",
+            Self::AssignmentChanged => "The person for this speech changed.",
+            Self::TurnChanged => "This speech or its audio changed.",
+            Self::NotContiguous => "These pieces aren't one continuous stretch of speech.",
+            Self::EmptySelection => "Select at least one piece of speech.",
+            Self::DuplicateTurn => "The same speech was selected more than once.",
         }
     }
 }
@@ -111,25 +118,105 @@ fn blocked(reason: EligibilityReason) -> SpeakerEligibility {
     SpeakerEligibility::Blocked(reason)
 }
 
+/// Explicit setup facts already available to the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EligibilitySetup {
+    /// The local voice model is installed and verified for teaching.
+    pub voice_model_ready: bool,
+}
+
+/// Lightweight metadata for one saved voice example on a recording. It carries
+/// no vector. Contributors are the transcript turns whose corrections created
+/// this linked example; independent examples have none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExampleAudioLink {
+    pub id: String,
+    pub profile_id: String,
+    pub recording_id: String,
+    pub track_id: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub contributors: Vec<String>,
+}
+
+/// Audio span facts shared by full saved examples and lightweight links.
+pub(super) trait ExampleAudioSpan {
+    fn profile_id(&self) -> &str;
+    fn recording_id(&self) -> &str;
+    fn track_id(&self) -> &str;
+    fn start_ms(&self) -> i64;
+    fn end_ms(&self) -> i64;
+    /// Whether assigning these turns to `profile_id` guarantees retirement.
+    fn retired_by(&self, _profile_id: &str, _segment_ids: &[&str]) -> bool {
+        false
+    }
+}
+
+impl ExampleAudioSpan for VoiceExample {
+    fn profile_id(&self) -> &str {
+        &self.profile_id
+    }
+    fn recording_id(&self) -> &str {
+        &self.recording_id
+    }
+    fn track_id(&self) -> &str {
+        &self.track_id
+    }
+    fn start_ms(&self) -> i64 {
+        self.start_ms
+    }
+    fn end_ms(&self) -> i64 {
+        self.end_ms
+    }
+}
+
+impl ExampleAudioSpan for ExampleAudioLink {
+    fn profile_id(&self) -> &str {
+        &self.profile_id
+    }
+    fn recording_id(&self) -> &str {
+        &self.recording_id
+    }
+    fn track_id(&self) -> &str {
+        &self.track_id
+    }
+    fn start_ms(&self) -> i64 {
+        self.start_ms
+    }
+    fn end_ms(&self) -> i64 {
+        self.end_ms
+    }
+    fn retired_by(&self, profile_id: &str, segment_ids: &[&str]) -> bool {
+        self.profile_id != profile_id
+            && self
+                .contributors
+                .iter()
+                .any(|contributor| segment_ids.contains(&contributor.as_str()))
+    }
+}
+
 /// Facts already loaded by the caller. Checking them is synchronous and does
 /// not touch a port, read a file, invoke a model or change any state.
 #[derive(Debug, Clone, Copy)]
 pub struct EligibilitySnapshot<'a> {
     pub detail: &'a RecordingDetail,
     pub profiles: &'a [SpeakerProfile],
-    pub examples: &'a [VoiceExample],
+    pub examples: &'a [ExampleAudioLink],
+    pub setup: EligibilitySetup,
 }
 
 impl<'a> EligibilitySnapshot<'a> {
     pub fn new(
         detail: &'a RecordingDetail,
         profiles: &'a [SpeakerProfile],
-        examples: &'a [VoiceExample],
+        examples: &'a [ExampleAudioLink],
+        setup: EligibilitySetup,
     ) -> Self {
         Self {
             detail,
             profiles,
             examples,
+            setup,
         }
     }
 
@@ -155,6 +242,9 @@ impl<'a> EligibilitySnapshot<'a> {
     /// Shared single-turn decision for naming, reassignment and suggestion
     /// confirmation. All three actions must agree on the same snapshot.
     fn single(&self, profile_id: &str, segment_id: &str) -> SpeakerEligibility {
+        if !self.setup.voice_model_ready {
+            return blocked(EligibilityReason::MissingSetup);
+        }
         if !self.has_profile(profile_id) {
             return blocked(EligibilityReason::MissingProfile);
         }
@@ -215,6 +305,9 @@ impl<'a> EligibilitySnapshot<'a> {
     /// be teachable individually or as a valid joined run of short turns; a
     /// blocked selection reports a reason and names nothing.
     pub fn selected_group(&self, profile_id: &str, segment_ids: &[String]) -> SpeakerEligibility {
+        if !self.setup.voice_model_ready {
+            return blocked(EligibilityReason::MissingSetup);
+        }
         if !self.has_profile(profile_id) {
             return blocked(EligibilityReason::MissingProfile);
         }
@@ -246,21 +339,35 @@ impl<'a> EligibilitySnapshot<'a> {
                 SpeakerEligibility::Blocked(reason) => return blocked(reason),
             }
         }
-        let mut start = 0;
-        while start < short.len() {
-            let mut end = start + 1;
-            while end < short.len() && short[end] == short[end - 1] + 1 {
-                end += 1;
-            }
-            if let Err(skip) = super::join_teach::joined_interval_for_positions(
+        let groups = super::join_teach::partition_short_groups(
+            short.clone(),
+            |position| Some(*position),
+            |group| {
+                super::join_teach::joined_interval_for_positions(
+                    self.detail,
+                    group,
+                    profile_id,
+                    self.examples,
+                )
+                .map(|_| ())
+            },
+        );
+        let covered: BTreeSet<usize> = groups.into_iter().flatten().collect();
+        let uncovered: Vec<usize> = short
+            .into_iter()
+            .filter(|position| !covered.contains(position))
+            .collect();
+        if !uncovered.is_empty() {
+            let reason = super::join_teach::joined_interval_for_positions(
                 self.detail,
-                &short[start..end],
+                &uncovered,
                 profile_id,
                 self.examples,
-            ) {
-                return blocked(skip.into());
-            }
-            start = end;
+            )
+            .err()
+            .map(EligibilityReason::from)
+            .unwrap_or(EligibilityReason::TooShort);
+            return blocked(reason);
         }
         SpeakerEligibility::Allowed
     }

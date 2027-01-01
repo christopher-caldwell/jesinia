@@ -120,8 +120,32 @@ fn profiles() -> Vec<SpeakerProfile> {
     }]
 }
 
+fn setup() -> EligibilitySetup {
+    EligibilitySetup {
+        voice_model_ready: true,
+    }
+}
+
+fn link(
+    id: &str,
+    profile_id: &str,
+    start_ms: i64,
+    end_ms: i64,
+    contributors: &[&str],
+) -> ExampleAudioLink {
+    ExampleAudioLink {
+        id: id.into(),
+        profile_id: profile_id.into(),
+        recording_id: "r".into(),
+        track_id: "track".into(),
+        start_ms,
+        end_ms,
+        contributors: contributors.iter().map(|id| (*id).into()).collect(),
+    }
+}
+
 /// One valid 4-second turn on an aligned source.
-fn single_scene() -> (RecordingDetail, Vec<SpeakerProfile>, Vec<VoiceExample>) {
+fn single_scene() -> (RecordingDetail, Vec<SpeakerProfile>, Vec<ExampleAudioLink>) {
     (
         detail(
             vec![track(
@@ -142,10 +166,10 @@ fn single_scene() -> (RecordingDetail, Vec<SpeakerProfile>, Vec<VoiceExample>) {
 fn assert_single_parity(
     detail: &RecordingDetail,
     profiles: &[SpeakerProfile],
-    examples: &[VoiceExample],
+    examples: &[ExampleAudioLink],
     expected: SpeakerEligibility,
 ) {
-    let snapshot = EligibilitySnapshot::new(detail, profiles, examples);
+    let snapshot = EligibilitySnapshot::new(detail, profiles, examples, setup());
     for actual in [
         snapshot.naming("person", "turn"),
         snapshot.reassignment("person", "turn"),
@@ -203,19 +227,7 @@ fn single_actions_have_parity_across_typed_blockers() {
     );
 
     let (detail, profiles, mut examples) = single_scene();
-    examples.push(VoiceExample {
-        id: "already-taught".into(),
-        profile_id: "other".into(),
-        recording_id: "r".into(),
-        track_id: "track".into(),
-        start_ms: 2000,
-        end_ms: 3000,
-        model: "synthetic".into(),
-        revision: "1".into(),
-        capture_domain: "system".into(),
-        vector: vec![1.],
-        verified_at: "now".into(),
-    });
+    examples.push(link("already-taught", "other", 2000, 3000, &[]));
     assert_single_parity(
         &detail,
         &profiles,
@@ -226,8 +238,28 @@ fn single_actions_have_parity_across_typed_blockers() {
 
 #[test]
 fn missing_setup_and_audio_have_typed_reasons() {
-    let (detail, _, examples) = single_scene();
-    let snapshot = EligibilitySnapshot::new(&detail, &[], &examples);
+    let (detail, profiles, examples) = single_scene();
+    let not_ready = EligibilitySnapshot::new(
+        &detail,
+        &profiles,
+        &examples,
+        EligibilitySetup {
+            voice_model_ready: false,
+        },
+    );
+    for actual in [
+        not_ready.naming("person", "turn"),
+        not_ready.reassignment("person", "turn"),
+        not_ready.suggestion_confirmation("person", "turn"),
+        not_ready.selected_group("person", &["turn".into()]),
+    ] {
+        assert_eq!(
+            actual,
+            SpeakerEligibility::Blocked(EligibilityReason::MissingSetup)
+        );
+    }
+
+    let snapshot = EligibilitySnapshot::new(&detail, &[], &examples, setup());
     assert_eq!(
         snapshot.naming("person", "turn"),
         SpeakerEligibility::Blocked(EligibilityReason::MissingProfile)
@@ -275,6 +307,44 @@ fn missing_setup_and_audio_have_typed_reasons() {
 }
 
 #[test]
+fn explanations_are_plain_language_actions() {
+    let all = [
+        EligibilityReason::MissingSetup,
+        EligibilityReason::MissingProfile,
+        EligibilityReason::MissingAudio,
+        EligibilityReason::UnreliableTiming,
+        EligibilityReason::TooShort,
+        EligibilityReason::TooLong,
+        EligibilityReason::DamagedDetection,
+        EligibilityReason::SeveralVoices,
+        EligibilityReason::OverlappingSpeech,
+        EligibilityReason::OtherSourceUnverifiable,
+        EligibilityReason::VoiceUnconfirmed,
+        EligibilityReason::VerifiedForSomeoneElse,
+        EligibilityReason::NotCurrent,
+        EligibilityReason::AssignmentChanged,
+        EligibilityReason::TurnChanged,
+        EligibilityReason::NotContiguous,
+        EligibilityReason::EmptySelection,
+        EligibilityReason::DuplicateTurn,
+    ];
+    for reason in all {
+        let text = reason.explanation();
+        assert!(!text.contains("turn"), "{text}");
+        assert!(!text.contains("detection"), "{text}");
+        assert!(text.ends_with('.'), "{text}");
+    }
+    assert_eq!(
+        EligibilityReason::OverlappingSpeech.explanation(),
+        "More than one person is speaking here. Choose a clearer section."
+    );
+    assert_eq!(
+        EligibilityReason::SeveralVoices.explanation(),
+        "More than one person is speaking here. Choose a clearer section."
+    );
+}
+
+#[test]
 fn damaged_other_source_blocks_single_and_selected_group_actions() {
     let (mut detail, profiles, examples) = single_scene();
     detail.tracks.push(track(
@@ -305,7 +375,7 @@ fn damaged_other_source_blocks_single_and_selected_group_actions() {
     detail
         .runs
         .push(damaged_detection("second-detection", "second"));
-    let snapshot = EligibilitySnapshot::new(&detail, &profiles, &examples);
+    let snapshot = EligibilitySnapshot::new(&detail, &profiles, &examples, setup());
     assert_eq!(
         snapshot.selected_group("person", &["a".into(), "b".into()]),
         SpeakerEligibility::Blocked(EligibilityReason::OtherSourceUnverifiable)
@@ -313,7 +383,7 @@ fn damaged_other_source_blocks_single_and_selected_group_actions() {
 }
 
 /// Two 2-second turns half a second apart on the same aligned source.
-fn short_pair_scene() -> (RecordingDetail, Vec<SpeakerProfile>, Vec<VoiceExample>) {
+fn short_pair_scene() -> (RecordingDetail, Vec<SpeakerProfile>, Vec<ExampleAudioLink>) {
     (
         detail(
             vec![track(
@@ -341,7 +411,7 @@ fn selected_groups_allow_valid_joined_short_clips() {
         OFFSET,
         &[(1000, 3000, "A"), (3500, 5500, "A")],
     )];
-    let snapshot = EligibilitySnapshot::new(&detail, &profiles, &examples);
+    let snapshot = EligibilitySnapshot::new(&detail, &profiles, &examples, setup());
     assert_eq!(
         snapshot.naming("person", "a"),
         SpeakerEligibility::Blocked(EligibilityReason::TooShort)
@@ -356,7 +426,7 @@ fn selected_groups_allow_valid_joined_short_clips() {
     detail.segments.insert(0, turn("long", 32_000, 36_000, 0));
     detail.segments[1].ordinal = 1;
     detail.segments[2].ordinal = 2;
-    let snapshot = EligibilitySnapshot::new(&detail, &profiles, &examples);
+    let snapshot = EligibilitySnapshot::new(&detail, &profiles, &examples, setup());
     assert_eq!(
         snapshot.selected_group("person", &["a".into(), "b".into(), "long".into()]),
         SpeakerEligibility::Allowed
@@ -367,7 +437,7 @@ fn selected_groups_allow_valid_joined_short_clips() {
 fn intervening_speech_blocks_selected_group() {
     let (mut detail, profiles, examples) = short_pair_scene();
     detail.segments.push(turn("between", 3100, 3400, 2));
-    let snapshot = EligibilitySnapshot::new(&detail, &profiles, &examples);
+    let snapshot = EligibilitySnapshot::new(&detail, &profiles, &examples, setup());
     assert_eq!(
         snapshot.selected_group("person", &["a".into(), "b".into()]),
         SpeakerEligibility::Blocked(EligibilityReason::OverlappingSpeech)
@@ -387,7 +457,7 @@ fn intervening_speech_blocks_selected_group() {
         OFFSET,
         &[(3100, 3400, "R")],
     ));
-    let snapshot = EligibilitySnapshot::new(&detail, &profiles, &examples);
+    let snapshot = EligibilitySnapshot::new(&detail, &profiles, &examples, setup());
     assert_eq!(
         snapshot.selected_group("person", &["a".into(), "b".into()]),
         SpeakerEligibility::Blocked(EligibilityReason::OverlappingSpeech)
@@ -395,9 +465,102 @@ fn intervening_speech_blocks_selected_group() {
 }
 
 #[test]
+fn selected_groups_split_short_runs_like_service_grouping() {
+    let mut records = detail(
+        vec![track(
+            "track",
+            TrackKind::System,
+            Some(OFFSET),
+            true,
+            "track.synthetic",
+        )],
+        vec![
+            turn("a", 1000, 3000, 0),
+            turn("b", 3500, 5500, 1),
+            turn("c", 9000, 11_000, 2),
+            turn("d", 11_500, 13_500, 3),
+        ],
+        vec![full_detection()],
+    );
+    let people = profiles();
+    let examples: [ExampleAudioLink; 0] = [];
+    let snapshot = EligibilitySnapshot::new(&records, &people, &examples, setup());
+    assert_eq!(
+        snapshot.selected_group("person", &["a".into(), "b".into()]),
+        SpeakerEligibility::Allowed
+    );
+    assert_eq!(
+        snapshot.selected_group("person", &["c".into(), "d".into()]),
+        SpeakerEligibility::Allowed
+    );
+    assert_eq!(
+        snapshot.selected_group("person", &["a".into(), "b".into(), "c".into(), "d".into()],),
+        SpeakerEligibility::Allowed
+    );
+
+    // The first pair groups, but the trailing lone short piece does not.
+    records.segments.pop();
+    records.segments.pop();
+    records.segments.push(turn("orphan", 9000, 11_000, 2));
+    let snapshot = EligibilitySnapshot::new(&records, &people, &examples, setup());
+    assert_eq!(
+        snapshot.selected_group("person", &["a".into(), "b".into(), "orphan".into()],),
+        SpeakerEligibility::Blocked(EligibilityReason::TooShort)
+    );
+}
+
+#[test]
+fn reassignment_ignores_only_examples_the_change_will_retire() {
+    // A joined example contributed by this speech is retired by reassigning it
+    // to another person, so it must not block that reassignment.
+    let (detail, profiles, _) = single_scene();
+    let linked = link("linked", "other", 2000, 3000, &["turn", "elsewhere"]);
+    assert_single_parity(&detail, &profiles, &[linked], SpeakerEligibility::Allowed);
+
+    let independent = link("independent", "other", 2000, 3000, &[]);
+    assert_single_parity(
+        &detail,
+        &profiles,
+        &[independent],
+        SpeakerEligibility::Blocked(EligibilityReason::VerifiedForSomeoneElse),
+    );
+
+    let linked_elsewhere = link("elsewhere", "other", 2000, 3000, &["other-turn"]);
+    assert_single_parity(
+        &detail,
+        &profiles,
+        &[linked_elsewhere],
+        SpeakerEligibility::Blocked(EligibilityReason::VerifiedForSomeoneElse),
+    );
+
+    // The same distinction holds for a selected joined group.
+    let (detail, profiles, _) = short_pair_scene();
+    let joined = [link("joined", "other", 1500, 4500, &["a", "b"])];
+    let snapshot = EligibilitySnapshot::new(&detail, &profiles, &joined, setup());
+    assert_eq!(
+        snapshot.selected_group("person", &["a".into(), "b".into()]),
+        SpeakerEligibility::Allowed
+    );
+
+    let independent = [link("independent-joined", "other", 1500, 4500, &[])];
+    let snapshot = EligibilitySnapshot::new(&detail, &profiles, &independent, setup());
+    assert_eq!(
+        snapshot.selected_group("person", &["a".into(), "b".into()]),
+        SpeakerEligibility::Blocked(EligibilityReason::VerifiedForSomeoneElse)
+    );
+
+    let linked_elsewhere = [link("unrelated", "other", 1500, 4500, &["elsewhere"])];
+    let snapshot = EligibilitySnapshot::new(&detail, &profiles, &linked_elsewhere, setup());
+    assert_eq!(
+        snapshot.selected_group("person", &["a".into(), "b".into()]),
+        SpeakerEligibility::Blocked(EligibilityReason::VerifiedForSomeoneElse)
+    );
+}
+
+#[test]
 fn invalid_selected_groups_block_the_whole_selection_with_reasons() {
     let (detail, profiles, examples) = short_pair_scene();
-    let snapshot = EligibilitySnapshot::new(&detail, &profiles, &examples);
+    let snapshot = EligibilitySnapshot::new(&detail, &profiles, &examples, setup());
     assert_eq!(
         snapshot.selected_group("person", &[]),
         SpeakerEligibility::Blocked(EligibilityReason::EmptySelection)
@@ -417,7 +580,7 @@ fn invalid_selected_groups_block_the_whole_selection_with_reasons() {
 
     let (mut detail, profiles, examples) = short_pair_scene();
     detail.segments[1] = turn("b", 4200, 6200, 1);
-    let snapshot = EligibilitySnapshot::new(&detail, &profiles, &examples);
+    let snapshot = EligibilitySnapshot::new(&detail, &profiles, &examples, setup());
     assert_eq!(
         snapshot.selected_group("person", &["a".into(), "b".into()]),
         SpeakerEligibility::Blocked(EligibilityReason::NotContiguous)
@@ -425,7 +588,7 @@ fn invalid_selected_groups_block_the_whole_selection_with_reasons() {
 
     let (mut detail, profiles, examples) = short_pair_scene();
     detail.segments[1] = turn("b", 2500, 4500, 1);
-    let snapshot = EligibilitySnapshot::new(&detail, &profiles, &examples);
+    let snapshot = EligibilitySnapshot::new(&detail, &profiles, &examples, setup());
     assert_eq!(
         snapshot.selected_group("person", &["a".into(), "b".into()]),
         SpeakerEligibility::Blocked(EligibilityReason::OverlappingSpeech)
@@ -433,7 +596,7 @@ fn invalid_selected_groups_block_the_whole_selection_with_reasons() {
 
     let (mut detail, profiles, examples) = short_pair_scene();
     detail.runs = vec![damaged_detection("track", "track")];
-    let snapshot = EligibilitySnapshot::new(&detail, &profiles, &examples);
+    let snapshot = EligibilitySnapshot::new(&detail, &profiles, &examples, setup());
     assert_eq!(
         snapshot.selected_group("person", &["a".into(), "b".into()]),
         SpeakerEligibility::Blocked(EligibilityReason::DamagedDetection)
@@ -443,13 +606,14 @@ fn invalid_selected_groups_block_the_whole_selection_with_reasons() {
     let (mut detail, profiles, examples) = short_pair_scene();
     detail.segments[0] = turn("long", 1000, 5000, 0);
     detail.segments[1] = turn("b", 5500, 7000, 1);
-    let snapshot = EligibilitySnapshot::new(&detail, &profiles, &examples);
+    let snapshot = EligibilitySnapshot::new(&detail, &profiles, &examples, setup());
     assert_eq!(
         snapshot.selected_group("person", &["long".into(), "b".into()]),
         SpeakerEligibility::Blocked(EligibilityReason::TooShort)
     );
 
-    // A run of short turns lasting over 30 seconds is one invalid group.
+    // The service groups the first ten short pieces; the trailing orphan
+    // blocks the whole selection instead of applying part of it.
     let (mut detail, profiles, examples) = short_pair_scene();
     detail.segments = (0..11)
         .map(|i| {
@@ -458,9 +622,9 @@ fn invalid_selected_groups_block_the_whole_selection_with_reasons() {
         })
         .collect();
     let ids: Vec<String> = (0..11).map(|i| format!("turn-{i:02}")).collect();
-    let snapshot = EligibilitySnapshot::new(&detail, &profiles, &examples);
+    let snapshot = EligibilitySnapshot::new(&detail, &profiles, &examples, setup());
     assert_eq!(
         snapshot.selected_group("person", &ids),
-        SpeakerEligibility::Blocked(EligibilityReason::TooLong)
+        SpeakerEligibility::Blocked(EligibilityReason::TooShort)
     );
 }
