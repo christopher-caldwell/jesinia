@@ -50,6 +50,7 @@ impl ReviewState {
 pub(super) enum ReviewFilter {
     #[default]
     Open,
+    New,
     Suggested,
     Uncertain,
     Unresolved,
@@ -69,7 +70,7 @@ impl ReviewFilter {
         (Self::Unknown, "review-filter-unknown", "Unknown"),
     ];
 
-    fn includes(self, state: ReviewState) -> bool {
+    fn includes(self, state: ReviewState, new: bool) -> bool {
         match self {
             Self::Open => matches!(
                 state,
@@ -78,6 +79,7 @@ impl ReviewFilter {
                     | ReviewState::Unresolved
                     | ReviewState::ProfileRemoved
             ),
+            Self::New => new,
             Self::Suggested => state == ReviewState::Suggested,
             Self::Uncertain => state == ReviewState::Uncertain,
             Self::Unresolved => {
@@ -137,6 +139,7 @@ pub(super) struct SpeakerReview {
     /// Indices of the queued segments, in transcript order.
     pub(super) rows: Rc<Vec<usize>>,
     pub(super) counts: [usize; 7],
+    pub(super) new_matches: usize,
     suggestions: Rc<HashMap<String, PendingSuggestion>>,
     pub(super) list: ListState,
     /// Each shown row's controls, to bring the focused one into view.
@@ -176,6 +179,7 @@ impl SpeakerReview {
             source: None,
             rows: Default::default(),
             counts: [0; 7],
+            new_matches: 0,
             suggestions: Default::default(),
             list: ListState::new(0, ListAlignment::Top, px(300.)),
             row_controls: Default::default(),
@@ -202,6 +206,7 @@ impl SpeakerReview {
         self.source = None;
         self.rows = Default::default();
         self.counts = [0; 7];
+        self.new_matches = 0;
         self.suggestions = Default::default();
         self.list.reset(0);
         self.row_controls.get_mut().clear();
@@ -541,6 +546,7 @@ impl Workbench {
         }
         let mut rows = vec![];
         let mut counts = [0; 7];
+        let mut new_matches = 0;
         if let Some(detail) = &self.detail {
             for &index in self.reader_matches.iter() {
                 let segment = &detail.segments[index];
@@ -552,13 +558,20 @@ impl Workbench {
                     .as_ref()
                     .is_none_or(|source| segment.track_id.as_ref() == Some(source));
                 let state = self.review_state(detail, index);
+                let new = in_source
+                    && state == ReviewState::Suggested
+                    && self
+                        .rematch_candidate(&detail.recording.id, &segment.id)
+                        .is_some_and(|candidate| candidate.newly);
+                new_matches += usize::from(new);
                 if in_source {
                     for (count, (filter, ..)) in counts.iter_mut().zip(ReviewFilter::ALL) {
-                        *count += usize::from(filter.includes(state));
+                        *count += usize::from(filter.includes(state, new));
                     }
                 }
                 let kept = in_source && self.speaker_review.kept.as_ref() == Some(&segment.id);
-                if editing || kept || (in_source && self.speaker_review.filter.includes(state)) {
+                if editing || kept || (in_source && self.speaker_review.filter.includes(state, new))
+                {
                     rows.push(index);
                 }
             }
@@ -584,6 +597,7 @@ impl Workbench {
         });
         self.speaker_review.selected_hidden = selected.len() - shown;
         self.speaker_review.counts = counts;
+        self.speaker_review.new_matches = new_matches;
         let rows = Rc::new(rows);
         if rows.as_slice() != self.speaker_review.rows.as_slice() {
             self.speaker_review.range_anchor = None;
@@ -659,13 +673,17 @@ impl Workbench {
         });
     }
 
-    fn set_review_filter(
+    pub(super) fn set_review_filter(
         &mut self,
         filter: ReviewFilter,
         source: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let anchor = self.review_anchor();
+        let anchor = if filter == ReviewFilter::New && self.editing_segment.is_none() {
+            None
+        } else {
+            self.review_anchor()
+        };
         self.speaker_review.range_anchor = None;
         self.speaker_review.filter = filter;
         self.speaker_review.source = source;
@@ -959,7 +977,11 @@ impl Workbench {
                 .debug_selector(|| "review-empty".into())
                 .px_5()
                 .py_3()
-                .child(caption("No speech matches this filter and search."))
+                 .child(caption(match review.filter {
+                    ReviewFilter::New => "No new suggestions here. Choose Suggested to see earlier matches or To review to name more voices.",
+                    ReviewFilter::Suggested => "No suggestions here. Choose To review, name a clear voice, then re-identify speakers.",
+                    _ => "No speech matches this filter and search.",
+                }).whitespace_normal())
                 .into_any_element()
         } else {
             let rows = Rc::clone(&review.rows);
@@ -1415,7 +1437,13 @@ impl Workbench {
         } else {
             "Identify speaker"
         };
-        let rematch = self.rematch_row(detail, index, cx);
+        // Keep playback next to confirmation, even on short windows. The
+        // editor owns playback when open, and queued choices can still play.
+        let inline_play = live
+            && !editing
+            && detail.row_corrections[index].speaker.is_none()
+            && !self.suggestion_decision_pending(&detail.recording.id, &id);
+        let rematch = self.rematch_row(detail, index, inline_play, cx);
         let suggestion_row = suggestion.map(|suggestion| {
             let covered = match suggestion.segments {
                 1 => "1 segment".into(),
@@ -1489,7 +1517,7 @@ impl Workbench {
             .key_context("ReviewSelect"),
         );
         // The open editor has its own playback control.
-        if !editing {
+        if !editing && !inline_play {
             let play_selector = format!("review-play-{id}");
             let play_control = self.review_control(&id, play_selector.clone(), cx);
             actions = actions.child(self.segment_playback_control(
@@ -1580,6 +1608,7 @@ impl Workbench {
             .flex_col()
             .gap_2()
             .py_3()
+            .when(live && self.short_window, |row| row.py_1().gap_1())
             .border_b_1()
             .border_color(rgb(BORDER))
             .when(

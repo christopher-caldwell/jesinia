@@ -2,6 +2,7 @@
 //! saved as a snapshot. It transcribes and assigns nothing.
 use super::*;
 use crate::speaker_queue::QueueClaimPause;
+use crate::speaker_review::ReviewFilter;
 use jesinia_domain::recognition::ReviewUnresolved;
 use std::{
     collections::{HashMap, HashSet},
@@ -141,7 +142,7 @@ fn next_steps(pass: &SavedRematchPass) -> Vec<(&'static str, &'static str)> {
     if counts.compared > 0 && unmatched.count() == counts.compared {
         steps.push((
             "rematch-next-examples",
-            "No verified voice example fits this audio and voice model. Add one in Speakers > People, then re-identify.",
+            "Choose Identify speaker on a clear segment, then re-identify. Use Add person for a new voice.",
         ));
     }
     steps
@@ -454,6 +455,12 @@ impl Workbench {
         };
         self.rematch.note = note.map(|note| (finished.recording.clone(), note));
         if self.requested_recording.as_ref() == Some(&finished.recording) {
+            // Keep immediate feedback through a failed or cancelled pass. A
+            // completed pass starts a fresh queue without pinning the last
+            // decision as though it were still a suggestion.
+            if self.rematch.note.is_none() {
+                self.speaker_review.kept = None;
+            }
             self.load_rematch_history(cx);
             self.rematch_candidates_stale();
         }
@@ -540,7 +547,28 @@ impl Workbench {
                     return;
                 }
                 match result {
-                    Ok(history) => this.rematch.history = Some((recording, history)),
+                    Ok(history) => {
+                        // Don't strand someone on an empty New filter after
+                        // comparing again. Keep their source, search and draft.
+                        if this.speaker_review.filter == ReviewFilter::New
+                            && let Some(pass) = history.latest.as_ref()
+                        {
+                            let counts = pass.counts();
+                            if counts.newly_suggested == 0 {
+                                let filter = if counts.suggested > 0 {
+                                    ReviewFilter::Suggested
+                                } else {
+                                    ReviewFilter::Open
+                                };
+                                this.set_review_filter(
+                                    filter,
+                                    this.speaker_review.source.clone(),
+                                    cx,
+                                );
+                            }
+                        }
+                        this.rematch.history = Some((recording, history));
+                    }
                     Err(error) => {
                         let note = format!("Couldn't read saved comparisons. {error}");
                         this.rematch.note = Some((recording, note));
@@ -769,6 +797,7 @@ impl Workbench {
         &self,
         candidate: &RematchCandidate,
         name: &str,
+        play: Option<Stateful<Div>>,
         cx: &mut Context<Self>,
     ) -> Div {
         let segment = candidate.segment_id.clone();
@@ -830,6 +859,7 @@ impl Workbench {
                 .flex_wrap()
                 .items_center()
                 .gap_2()
+                .children(play)
                 .child(confirm)
                 .child(other)
                 .child(reject),
@@ -904,6 +934,7 @@ impl Workbench {
         &self,
         detail: &reader::Document,
         index: usize,
+        inline_play: bool,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let segment = &detail.segments[index].id;
@@ -920,11 +951,19 @@ impl Workbench {
                 .map_or(&candidate.profile_name, |person| &person.name);
             let newly = candidate.newly;
             let shown_name = self.named_with_me(profile, name);
-            let age = if newly {
-                "New suggestion"
-            } else {
-                "Also in the previous comparison"
-            };
+            let age = if newly { "New" } else { "Previous match" };
+            let play = inline_play.then(|| {
+                let selector = format!("review-play-{segment}");
+                let control = self.review_control(segment, selector.clone(), cx);
+                self.segment_playback_control(
+                    detail,
+                    &detail.segments[index],
+                    selector,
+                    Some(&control),
+                    None,
+                    cx,
+                )
+            });
             return Some(
                 card.debug_selector(move || format!("review-live-{index}"))
                     .child(
@@ -932,15 +971,9 @@ impl Workbench {
                             .debug_selector(move || {
                                 format!("review-{}-{index}", if newly { "new" } else { "prior" })
                             })
-                            .child(caption(format!("{shown_name} · {age}")).whitespace_normal()),
+                            .child(caption(format!("{age} · {shown_name} · Confirm teaches this voice. Reject marks it Unknown.")).whitespace_normal()),
                     )
-                    .child(
-                        caption(
-                            "Choosing a name teaches Jesinia from clear audio. Reject marks this line Unknown.",
-                        )
-                        .whitespace_normal(),
-                    )
-                    .when(!pending, |card| card.child(self.rematch_actions(candidate, name, cx))),
+                    .when(!pending, |card| card.child(self.rematch_actions(candidate, name, play, cx))),
             );
         }
         let newest = detail
@@ -984,7 +1017,11 @@ impl Workbench {
     ) -> (Div, Option<Stateful<Div>>) {
         let recording = &detail.recording.id;
         let mut actions = div().flex().flex_wrap().items_center().gap_2();
-        if let Some(progress) = self.queue_progress_text(recording) {
+        if let Some(progress) = self.queue_progress_text(recording)
+            && self
+                .queue_progress(recording)
+                .is_some_and(|p| p.pending() > 0 || p.not_saved > 0 || p.cancelled > 0)
+        {
             actions = actions.child(
                 div()
                     .debug_selector(|| "queue-progress".into())
@@ -1002,6 +1039,7 @@ impl Workbench {
                 let start = gated(
                     "rematch-start",
                     button("rematch-start", label)
+                        .tooltip(text_tooltip("Use your latest voice examples to suggest names. Your words and confirmed speakers stay as they are."))
                         .accessibility_label(if requested {
                             "Re-identify speakers after pending choices finish"
                         } else {
@@ -1100,13 +1138,23 @@ impl Workbench {
             .and_then(|history| history.latest.as_ref())
             .map(|pass| {
                 let counts = pass.counts();
-                format!(
-                    "Last pass · {} suggested · {} unresolved",
-                    counts.suggested, counts.unresolved
-                )
+                if counts.newly_suggested == 0 {
+                    format!(
+                        "Last pass · No new suggestions · {} unresolved",
+                        counts.unresolved
+                    )
+                } else {
+                    format!(
+                        "Last pass · {} suggested · {} unresolved",
+                        counts.suggested, counts.unresolved
+                    )
+                }
             });
+        let reviewing_new = self.speaker_review.filter == ReviewFilter::New;
+        let new_count = self.speaker_review.new_matches;
         let saved = !snapshots.is_empty();
-        let shown = note.is_some() || !next.is_empty() || saved;
+        let first_pass = !saved && note.is_none() && self.rematch.running.is_none() && !requested;
+        let shown = note.is_some() || !next.is_empty() || saved || first_pass;
         let notice = self.speaker_eligibility_failure_notice(
             "eligibility-retry-rematch",
             "eligibility-retry-rematch-button",
@@ -1124,6 +1172,11 @@ impl Workbench {
             .px_5()
             .pb_1()
             .children(note)
+            .when(first_pass, |panel| panel.child(caption(if self.profiles.is_empty() {
+                "Play a clear segment, choose Identify speaker, then Add person."
+            } else {
+                "Name a clear segment to teach a voice. Re-identify to find more matches without changing the words."
+            }).whitespace_normal()))
             .children(next.into_iter().map(|(selector, step)| {
                 div()
                     .debug_selector(move || selector.into())
@@ -1131,7 +1184,15 @@ impl Workbench {
             }))
             .when(saved, |panel| {
                 panel
-                    .child(div().flex().items_center().gap_2()
+                    .child(div().flex().flex_wrap().items_center().gap_2()
+                        .when(new_count > 0 || reviewing_new, |row| {
+                            row.child(choice("review-filter-new", format!("Review new ({new_count})"), reviewing_new)
+                                .debug_selector(|| "review-filter-new".into())
+                                .accessibility_label(format!("Review {new_count} new suggestions"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_review_filter(ReviewFilter::New, this.speaker_review.source.clone(), cx)
+                                })))
+                        })
                         .when_some(latest_summary, |row, summary| row.child(caption(summary)))
                         .child(button(
                             "rematch-history-toggle",

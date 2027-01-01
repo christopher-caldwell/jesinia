@@ -167,6 +167,9 @@ impl Workbench {
     ) {
         if let Some(id) = added {
             self.person_form = None;
+            if self.inline_person_segment.take().is_some() {
+                self.reset_reader_rows(false);
+            }
             self.replacement_profile = Some(id.clone());
             self.select_person(Some(id));
             self.speaker_list_only = false;
@@ -295,6 +298,7 @@ impl Workbench {
             self.person_filter
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
+        self.inline_person_segment = None;
         self.person_form = Some(form);
         self.person_name.update(cx, |input, cx| {
             input.set_value(name, window, cx);
@@ -434,7 +438,7 @@ impl Workbench {
         )
     }
 
-    fn person_form_view(&self, form: &PersonForm, cx: &mut Context<Self>) -> Div {
+    pub(super) fn person_form_view(&self, form: &PersonForm, cx: &mut Context<Self>) -> Div {
         let title = match form {
             PersonForm::Add => "Create person",
             PersonForm::Rename(_) => "Save name",
@@ -457,7 +461,13 @@ impl Workbench {
                     .child(div().debug_selector(|| "cancel-person".into()).child(
                         quiet("cancel-person", "Cancel").on_click(cx.listener(
                             |this, _, window, cx| {
-                                this.return_person_focus(window, cx);
+                                if this.inline_person_open() {
+                                    this.edit_text.focus_handle(cx).focus(window, cx);
+                                    this.reset_reader_rows(false);
+                                } else {
+                                    this.return_person_focus(window, cx);
+                                }
+                                this.inline_person_segment = None;
                                 this.person_form = None;
                                 cx.notify();
                             },

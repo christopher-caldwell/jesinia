@@ -1654,9 +1654,14 @@ impl Workbench {
             .child(self.transcript_modes(cx))
             .child(
                 caption(if reviewing {
-                    match self.speaker_review.rows.len() {
-                        1 => "1 segment in review".into(),
-                        count => format!("{count} segments in review"),
+                    if self.speaker_review.selected_only {
+                        format!("{} in selection", self.speaker_review.rows.len())
+                    } else {
+                        // Count matches, excluding extra rows retained for undo or a draft.
+                        let [open, _, _, _, confirmed, grouped, unknown] =
+                            self.speaker_review.counts;
+                        let total = open + confirmed + grouped + unknown;
+                        format!("{confirmed} of {total} confirmed")
                     }
                 } else if reading {
                     match (shown_matches.len(), self.transcript_query.is_empty()) {
@@ -2337,6 +2342,20 @@ impl Workbench {
         })
     }
 
+    pub(super) fn inline_person_open(&self) -> bool {
+        self.area == Area::Library
+            && self.recording_tab == RecordingTab::Transcript
+            && !self.showing_reading()
+            && matches!(self.person_form, Some(speaker_view::PersonForm::Add))
+            && self
+                .inline_person_segment
+                .as_ref()
+                .is_some_and(|(recording, segment)| {
+                    self.requested_recording.as_ref() == Some(recording)
+                        && self.editing_segment.as_ref() == Some(segment)
+                })
+    }
+
     pub(super) fn segment_editor(
         &self,
         detail: &reader::Document,
@@ -2471,6 +2490,35 @@ impl Workbench {
                     assign,
                 ));
             }
+            if !self.inline_person_open()
+                && !matches!(self.person_form, Some(speaker_view::PersonForm::Rename(_)))
+            {
+                let target = (detail.recording.id.clone(), id.clone());
+                let label = if self.person_form.is_some() {
+                    "Continue adding person"
+                } else {
+                    "Add person"
+                };
+                people = people.child(
+                    quiet("inline-add-person", label)
+                        .debug_selector(|| "inline-add-person".into())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.person_form.is_none() {
+                                this.edit_person(speaker_view::PersonForm::Add, window, cx);
+                            } else if matches!(
+                                this.person_form,
+                                Some(speaker_view::PersonForm::Add)
+                            ) {
+                                this.person_name.focus_handle(cx).focus(window, cx);
+                            } else {
+                                return;
+                            }
+                            this.inline_person_segment = Some(target.clone());
+                            this.reset_reader_rows(false);
+                            cx.notify();
+                        })),
+                );
+            }
         }
         let disclosure = if segments {
             "Choosing a name teaches Jesinia that voice."
@@ -2518,6 +2566,14 @@ impl Workbench {
                 )
                 .when_some(notice, |column, notice| column.child(notice))
                 .child(people);
+        }
+        if self.inline_person_open() && !pending_group_review {
+            editor = editor
+                .child(self.person_form_view(&speaker_view::PersonForm::Add, cx))
+                .child(
+                    caption("After creating the person, choose their name to teach this voice.")
+                        .whitespace_normal(),
+                );
         }
         if let Some(index) = index {
             if let Some(attribution) =

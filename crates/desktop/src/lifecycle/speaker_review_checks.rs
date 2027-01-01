@@ -1702,8 +1702,9 @@ fn a_live_suggestion_is_rejected_and_restored_in_place_without_training() {
     reidentify(&mut app);
     wait_live(&mut app, &[("row-0", true)]);
     assert_eq!(counts(&app)[1], 1);
-    app.click("review-filter-suggested");
+    app.click("review-filter-new");
     assert_eq!(app.queue(), [0]);
+    assert!(app.shown("review-new-0"));
     assert!(app.shown("review-live-0"));
     assert!(app.shown("review-new-0"));
     assert!(app.shown("review-play-row-0"));
@@ -1712,6 +1713,14 @@ fn a_live_suggestion_is_rejected_and_restored_in_place_without_training() {
     app.click("rematch-start");
     wait_live(&mut app, &[("row-0", false)]);
     assert!(app.shown("review-prior-0"));
+    assert!(!app.shown("review-filter-new"));
+    assert_eq!(app.queue(), [0]);
+    app.cx.update(|cx| {
+        assert_eq!(
+            app.view.read(cx).speaker_review.filter,
+            ReviewFilter::Suggested
+        )
+    });
 
     // Rejecting keeps the row and an unsaved draft where they are.
     app.click("review-filter-open");
@@ -2037,6 +2046,9 @@ fn confirming_names_and_teaches_and_undo_brings_the_suggestion_back() {
         assert_eq!(latest.counts().confirmed, 1);
     });
     wait_live(&mut app, &[]);
+
+    assert!(app.queue().is_empty());
+    assert!(app.shown("review-empty"));
 
     // Undoing the name withdraws the example, and a later pass suggests again.
     let (runtime, speakers) = app.cx.update(|cx| {
@@ -3909,4 +3921,46 @@ fn keyboard_shift_enter_and_space_select_ranges_without_toggling() {
         (0..=7).map(|row| format!("row-{row}")).collect::<Vec<_>>()
     );
     assert!(!app.shown("batch-disclosure"));
+}
+
+#[test]
+fn first_person_can_be_created_and_taught_without_leaving_review() {
+    let fixture = tempfile::tempdir().unwrap();
+    let bundle = eligibility_bundle(&fixture, ID, "row", "voice", &[(2000, 6000), (8000, 12000)]);
+    use_fake_voices(Default::default());
+    let mut app = open(fixture, bundle);
+    app.click("speaker-review-view");
+    app.click("review-identify-row-0");
+    app.click("inline-add-person");
+    super::transcript_review_checks::press(&mut app.visual, "escape");
+    assert!(!app.shown("save-person"));
+    assert!(app.shown("segment-editor-row-0"));
+    app.click("inline-add-person");
+    let view = app.view.clone();
+    app.visual.update(|window, cx| {
+        let input = view.read(cx).person_name.clone();
+        input.update(cx, |input, cx| input.set_value("First speaker", window, cx));
+    });
+    app.click("save-person");
+    app.settle();
+    let person = app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        assert_eq!(view.editing_segment.as_deref(), Some("row-0"));
+        assert_eq!(view.speaker_review.counts[4], 0);
+        assert_eq!(view.profiles.len(), 1);
+        view.profiles[0].id.clone()
+    });
+    app.click(leak(format!("assign-row-0-{person}")));
+    app.settle();
+    app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        assert_eq!(view.speaker_review.counts[4], 1);
+        assert_eq!(view.editing_segment.as_deref(), Some("row-1"));
+        let detail = view.detail.as_ref().unwrap();
+        assert!(
+            view.queue_note_text(detail, "row-0")
+                .unwrap()
+                .contains("Voice example saved")
+        );
+    });
 }

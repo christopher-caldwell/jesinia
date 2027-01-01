@@ -413,6 +413,7 @@ struct Workbench {
     title: Entity<InputState>,
     person_name: Entity<InputState>,
     person_form: Option<speaker_view::PersonForm>,
+    inline_person_segment: Option<(String, String)>,
     start: Entity<InputState>,
     end: Entity<InputState>,
     edit_text: Entity<TextareaState>,
@@ -1493,6 +1494,14 @@ impl Render for Workbench {
                     || this.close_retained_review(window, cx)
                     || this.cancel_transcript_confirmation(window, cx)
                 {
+                    return;
+                }
+                if this.inline_person_open() {
+                    this.person_form = None;
+                    this.inline_person_segment = None;
+                    this.edit_text.focus_handle(cx).focus(window, cx);
+                    this.reset_reader_rows(false);
+                    cx.notify();
                     return;
                 }
                 if this.recording_shortcut.is_some() {
@@ -2970,6 +2979,7 @@ fn prepare_desktop(
                             title,
                             person_name,
                             person_form: None,
+                            inline_person_segment: None,
                             start,
                             end,
                             edit_text,
