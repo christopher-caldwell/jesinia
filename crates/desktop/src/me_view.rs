@@ -100,10 +100,9 @@ impl Workbench {
                     panel.child(me_mark("person-me".into()))
                 })
                 .child(
-                    supporting(
-                        "Me is only a label. To teach your voice, add a voice example below from a recording where you are speaking alone.",
-                    )
-                    .whitespace_normal(),
+                    supporting(me_note(self.person_has_examples(&person.id)))
+                        .whitespace_normal()
+                        .debug_selector(|| "me-note".into()),
                 )
                 .child(gated(
                     "clear-me",
@@ -135,6 +134,15 @@ impl Workbench {
                 .on_click(cx.listener(move |this, _, _, cx| this.change_me(id.clone(), true, cx))),
                 self.busy_blocker(),
             ))
+    }
+}
+
+/// What marking someone as Me means for their existing voice evidence.
+pub(super) fn me_note(has_examples: bool) -> &'static str {
+    if has_examples {
+        "Me is only a label. Saved voice examples are unchanged."
+    } else {
+        "Me is only a label. To teach your voice, add a voice example from a recording where you are speaking alone."
     }
 }
 

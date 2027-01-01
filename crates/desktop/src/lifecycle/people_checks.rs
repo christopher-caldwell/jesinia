@@ -1484,6 +1484,115 @@ fn totals_follow_removal_and_a_late_count_cannot_replace_them() {
 }
 
 #[test]
+fn narrow_me_page_keeps_saved_examples_reachable_and_rename_available() {
+    let mut app = open(&["a", "b"]);
+    let mut second = example("a");
+    second.id = "example-a-2".into();
+    second.start_ms = 2_000;
+    second.end_ms = 6_000;
+    app.runtime.block_on(app.store.enroll(&second)).unwrap();
+    app.update(|view, cx| view.refresh_profiles(cx));
+    app.settle();
+
+    assert_eq!(
+        jesinia_presentation::people::brief(2, 1),
+        "2 examples · 1 recording"
+    );
+    assert_eq!(
+        crate::me_view::me_note(true),
+        "Me is only a label. Saved voice examples are unchanged."
+    );
+    assert!(!crate::me_view::me_note(true).contains("add a voice example"));
+    assert!(!crate::me_view::me_note(true).contains("teach"));
+    assert!(crate::me_view::me_note(false).contains("add a voice example"));
+
+    app.visual.simulate_resize(size(px(560.), px(560.)));
+    app.go(Area::Speakers);
+    assert_eq!(counts(&app, "a"), Some("2 examples · 1 recording".into()));
+    click(&mut app.visual, "person-row-0");
+    until(&app.cx, |_| app.shown().1.len() == 2);
+    app.cx.run_until_parked();
+
+    let visible = |app: &mut Fixture, selector: &'static str| {
+        let viewport = app.visual.update(|window, _| window.viewport_size());
+        let rect = bounds(&mut app.visual, selector);
+        assert!(
+            rect.left() >= px(0.)
+                && rect.right() <= viewport.width + px(1.)
+                && rect.top() >= px(0.)
+                && rect.bottom() <= viewport.height + px(1.),
+            "{selector} {rect:?} leaves viewport {viewport:?}"
+        );
+    };
+    visible(&mut app, "rename-person");
+    visible(&mut app, "evidence-summary");
+    visible(&mut app, "example-toggle-0");
+
+    click(&mut app.visual, "this-is-me");
+    until(&app.cx, |_| {
+        app.cx.update(|cx| {
+            let view = app.view.read(cx);
+            view.me == Some(Some("person-a".into())) && !view.busy()
+        })
+    });
+    app.cx.run_until_parked();
+
+    // Marking Me must not clear the loaded evidence or list counts.
+    assert_eq!(app.shown().1.len(), 2);
+    assert_eq!(counts(&app, "a"), Some("2 examples · 1 recording".into()));
+    // Existing examples stay above the add-example form, not behind it.
+    let summary = bounds(&mut app.visual, "evidence-summary");
+    let toggle = bounds(&mut app.visual, "example-toggle-0");
+    let clip = bounds(&mut app.visual, "voice-clip");
+    assert!(summary.bottom() <= clip.top(), "{summary:?} {clip:?}");
+    assert!(toggle.bottom() <= clip.top(), "{toggle:?} {clip:?}");
+    assert!(app.rendered("me-note"));
+
+    // At the minimum height the Me note and saved examples remain in view.
+    app.visual.simulate_resize(size(px(560.), px(420.)));
+    app.visual.run_until_parked();
+    visible(&mut app, "rename-person");
+    visible(&mut app, "evidence-summary");
+    visible(&mut app, "example-toggle-0");
+
+    // Rename stays reachable in the narrow Me view and preserves evidence/Me.
+    click(&mut app.visual, "rename-person");
+    assert!(app.cx.update(|cx| {
+        matches!(
+            &app.view.read(cx).person_form,
+            Some(PersonForm::Rename(id)) if id.as_str() == "person-a"
+        )
+    }));
+    let view = app.view.clone();
+    app.visual.update(|window, cx| {
+        let input = view.read(cx).person_name.clone();
+        input.update(cx, |input, cx| input.set_value("Sam", window, cx));
+    });
+    click(&mut app.visual, "save-person");
+    until(&app.cx, |_| {
+        app.cx.update(|cx| {
+            let view = app.view.read(cx);
+            !view.busy()
+                && view
+                    .profiles
+                    .iter()
+                    .any(|person| person.id == "person-a" && person.name == "Sam")
+        })
+    });
+    app.settle();
+    app.cx.run_until_parked();
+    assert_eq!(
+        app.cx.update(|cx| app.view.read(cx).me.clone()),
+        Some(Some("person-a".into()))
+    );
+    assert_eq!(app.shown().1.len(), 2);
+    visible(&mut app, "rename-person");
+    visible(&mut app, "evidence-summary");
+    visible(&mut app, "example-toggle-0");
+    assert!(app.rendered("me-note"));
+}
+
+#[test]
 fn me_is_chosen_explicitly_switched_cleared_and_dropped_with_its_person() {
     let mut app = open(&["a", "b"]);
     app.go(Area::Speakers);

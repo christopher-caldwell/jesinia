@@ -93,6 +93,17 @@ impl Workbench {
         );
     }
 
+    /// Whether this person is known to have saved examples, even while their
+    /// clips are still loading for the detail page.
+    pub(super) fn person_has_examples(&self, profile_id: &str) -> bool {
+        (self.selected_profile.as_deref() == Some(profile_id) && !self.examples.is_empty())
+            || self
+                .voice_counts
+                .as_ref()
+                .and_then(|counts| counts.get(profile_id))
+                .is_some_and(|count| count.examples > 0)
+    }
+
     /// Recounts everyone. A count still on its way no longer applies.
     pub(super) fn load_example_counts(&mut self, cx: &mut Context<Self>) {
         self.counts_generation += 1;
@@ -391,6 +402,8 @@ impl Workbench {
                     cx.notify();
                 }));
             return view
+                .w_full()
+                .min_w_0()
                 .child(
                     div()
                         .self_start()
@@ -567,7 +580,10 @@ impl Workbench {
         let delete = person.id.clone();
         let actions = div()
             .flex()
+            .flex_wrap()
+            .items_center()
             .gap_1()
+            .min_w_0()
             .child(
                 div().debug_selector(|| "rename-person".into()).child(
                     quiet("rename-person", "Rename")
@@ -586,18 +602,29 @@ impl Workbench {
                         cx.notify();
                     })),
             );
-        let mut profile = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(section_header(person.name.clone(), actions));
+        let mut profile = div().w_full().min_w_0().flex().flex_col().gap_2().child(
+            div()
+                .debug_selector(|| "person-detail-header".into())
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(section_heading(person.name.clone()).min_w_0())
+                .child(actions),
+        );
         if let Some(form @ PersonForm::Rename(_)) = &self.person_form {
             profile = profile.child(self.person_form_view(form, cx));
         }
         profile = profile.child(self.me_panel(person, cx));
-        // On the Me page, adding your own voice comes before the saved examples.
         let me = self.is_me(&person.id);
-        if me {
+        let has_examples = self.person_has_examples(&person.id);
+        // Saved examples come first when they exist, so marking Me cannot push
+        // the evidence and its clips out of the narrow view.
+        let clip_first = me && !has_examples;
+        if clip_first {
             profile = profile.child(self.voice_clip(&person.name, cx));
         }
         let evidence = VoiceEvidence::of(&self.examples);
@@ -621,11 +648,15 @@ impl Workbench {
             )
             .child(self.verified_examples(cx));
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_6()
             .child(profile)
-            .when(!me, |page| page.child(self.voice_clip(&person.name, cx)))
+            .when(!clip_first, |page| {
+                page.child(self.voice_clip(&person.name, cx))
+            })
     }
 
     fn voice_clip(&self, name: &str, cx: &mut Context<Self>) -> Div {
@@ -634,6 +665,7 @@ impl Workbench {
             quiet("open-example-library", "Choose recording")
                 .on_click(cx.listener(|this, _, _, cx| this.navigate(Area::Library, cx))),
         ));
+        card = card.debug_selector(|| "voice-clip".into());
         let Some(detail) = &self.detail else {
             return card.child(supporting(
                 "Open a recording in the library, then return here to choose a clip.",
