@@ -438,6 +438,35 @@ impl SpeakerQueueController {
         self.queue.updates.subscribe()
     }
 
+    /// Runner progress and settlement events. Subscribers still read durable
+    /// queue rows before acting on them; an Idle event alone never proves that
+    /// a recording's claims are terminal.
+    pub(super) fn subscribe_runner_events(
+        &self,
+    ) -> broadcast::Receiver<SpeakerDecisionQueueRunnerEvent> {
+        self.queue.runner.subscribe()
+    }
+
+    /// Whether every durable speaker decision for one recording is terminal,
+    /// across every decision kind. Used before a coalesced Re-identify starts.
+    pub(super) async fn recording_queue_settled(
+        &self,
+        recording_id: &str,
+    ) -> Result<bool, DecisionQueueError> {
+        self.ensure_open()?;
+        let entries = self
+            .queue
+            .store
+            .speaker_decision_queue(recording_id)
+            .await?;
+        Ok(entries.iter().all(|entry| {
+            !matches!(
+                entry.status,
+                SpeakerDecisionQueueStatus::Queued | SpeakerDecisionQueueStatus::Claimed
+            )
+        }))
+    }
+
     /// Build one exact individual assignment, or Unknown when `profile_id` is
     /// `None`, from the reviewed detail without cloning the transcript/history
     /// into the background task. Call `enqueue_prepared` off the render thread.

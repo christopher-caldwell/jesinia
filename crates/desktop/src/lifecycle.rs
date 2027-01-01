@@ -288,6 +288,7 @@ impl Workbench {
         self.stop_bulk_deletion(cx);
         self.stop_capture(cx);
         self.dictation_shutdown.store(true, Ordering::SeqCst);
+        self.cancel_rematches_for_quit(cx);
         self.begin_speaker_queue_shutdown(cx);
         self.finish_quit(cx);
         cx.notify();

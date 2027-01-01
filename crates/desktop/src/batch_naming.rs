@@ -314,6 +314,7 @@ impl Workbench {
         if !named.is_empty() {
             self.speaker_evidence_changed(cx);
         }
+        self.reconcile_requested_rematches(cx);
     }
 
     /// Said on a picked row before anything is named.

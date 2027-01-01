@@ -11,9 +11,9 @@ use jesinia_application::{
     speakers::{
         CancelSpeakerDecisionOutcome, CorrectSegmentInput, EnqueueSpeakerDecision,
         EnqueueSpeakerDecisionOutcome, RematchCandidate, RematchDependencies,
-        RematchHistoryService, RematchInput, RematchReviewService, RematchService,
-        SpeakerDecisionEvidence, SpeakerDecisionKind, SpeakerDecisionQueueQueries,
-        SpeakerDecisionQueueStatus, SpeakerDecisionQueueWrites, SpeakerWrites,
+        RematchHistoryQueries, RematchHistoryService, RematchInput, RematchReviewService,
+        RematchService, SpeakerDecisionEvidence, SpeakerDecisionKind, SpeakerDecisionQueueQueries,
+        SpeakerDecisionQueueStatus, SpeakerDecisionQueueWrites, SpeakerQueries, SpeakerWrites,
         SuggestionQueueAction,
     },
 };
@@ -431,6 +431,44 @@ fn open_first_ui(desk: &mut Desk) {
                 && view.speaker_queue_view.settled()
                 && view.speaker_eligibility_settled()
         })
+    });
+}
+
+fn open_second_ui(desk: &mut Desk) {
+    desk.cx.update(|cx| {
+        desk.view.update(cx, |view, cx| {
+            view.navigate(Area::Library, cx);
+            view.library_list_only = false;
+            view.open_recording(SECOND.into(), cx);
+        });
+    });
+    wait_ui(desk, "second recording eligible", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.detail
+                .as_ref()
+                .is_some_and(|detail| detail.recording.id == SECOND)
+                && !view.busy()
+                && view.speaker_queue_view.settled()
+                && view.speaker_eligibility_settled()
+        })
+    });
+}
+
+fn saved_passes(
+    desk: &Desk,
+    recording: &str,
+) -> Vec<jesinia_application::speakers::SavedRematchPass> {
+    desk.runtime
+        .block_on(desk.store.latest_rematch_passes(recording))
+        .unwrap()
+}
+
+fn open_first_review(desk: &mut Desk) {
+    open_first_ui(desk);
+    click(desk, "speaker-review-view");
+    wait_ui(desk, "first review ready", |desk| {
+        desk.visual.debug_bounds("rematch-start").is_some()
     });
 }
 
@@ -1751,4 +1789,565 @@ fn quit_waits_for_the_active_queue_decision_and_rejects_new_queue_work() {
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].status, SpeakerDecisionQueueStatus::Settled);
+}
+
+#[test]
+fn coalesced_reidentify_waits_for_enqueue_ack_and_uses_updated_profile_evidence() {
+    let mut desk = launch_desk(false, false);
+    let candidates = rematch_candidates(&desk, SECOND);
+    assert!(!candidates.is_empty());
+    let before_pass = saved_passes(&desk, SECOND).pop().unwrap();
+    let before_fingerprint = before_pass
+        .voice
+        .as_ref()
+        .expect("baseline compared speech")
+        .reference_fingerprint
+        .clone();
+    let before_examples = desk.runtime.block_on(desk.store.examples(None)).unwrap();
+    desk.runtime.block_on(detect(&desk.store, FIRST));
+    open_first_review(&mut desk);
+
+    // Hold the enqueue before storage acknowledges it, then hold the first job
+    // during extraction. A requested comparison must wait for both gaps.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    desk.cx.update(|cx| {
+        desk.view.update(cx, |view, _| {
+            view.speaker_queue_enqueue_hold = Some(gate.clone())
+        })
+    });
+    desk.voices.hold_next();
+    click(&mut desk, "review-identify-first-0");
+    click(&mut desk, "assign-first-0-person");
+    assert!(
+        desk.runtime
+            .block_on(desk.store.speaker_decision_queue(FIRST))
+            .unwrap()
+            .is_empty(),
+        "the click must still be before enqueue acknowledgement"
+    );
+    assert!(desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        view.speaker_queue_enqueues.get(FIRST).copied() == Some(1)
+            && view.queue_progress_text(FIRST).is_none()
+    }));
+    for _ in 0..3 {
+        click(&mut desk, "rematch-start");
+    }
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("rematch-requested").is_some());
+    assert!(desk.visual.debug_bounds("rematch-cancel").is_some());
+    assert!(desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        view.rematch.running.is_none() && view.rematch.requested.contains(FIRST)
+    }));
+
+    gate.add_permits(1);
+    desk.runtime
+        .block_on(async { tokio::time::timeout(WAIT, desk.voices.entered.notified()).await })
+        .expect("first extraction was not held");
+    wait_ui(&mut desk, "held choice claimed and counted", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.queue_progress_text(FIRST).as_deref() == Some("1 working")
+                && view.speaker_queue_enqueues.get(FIRST).copied().unwrap_or(0) == 0
+                && view.rematch.requested.contains(FIRST)
+        })
+    });
+    assert!(saved_passes(&desk, FIRST).is_empty());
+    for _ in 0..2 {
+        click(&mut desk, "rematch-start");
+    }
+    assert!(desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        view.rematch.running.is_none()
+            && view.rematch.requested.contains(FIRST)
+            && view.queue_progress_text(FIRST).as_deref() == Some("1 working")
+    }));
+
+    desk.voices.release();
+    wait_ui(&mut desk, "deferred comparison saved once", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.speaker_queue_view.settled()
+                && view.rematch.running.is_none()
+                && view.rematch.requested.is_empty()
+                && view.detail.as_ref().is_some_and(|detail| {
+                    detail.corrections.iter().any(|correction| {
+                        correction.segment_id == "first-0"
+                            && correction.profile_id.as_deref() == Some(PERSON)
+                    })
+                })
+        }) && saved_passes(desk, FIRST).len() == 1
+    });
+    let after_pass = saved_passes(&desk, FIRST).pop().unwrap();
+    let after_fingerprint = after_pass
+        .voice
+        .as_ref()
+        .expect("deferred comparison compared speech")
+        .reference_fingerprint
+        .clone();
+    assert_ne!(
+        after_fingerprint, before_fingerprint,
+        "the deferred pass must see the profile example taught by the settled choice"
+    );
+    assert!(after_pass.outcomes.iter().any(|outcome| {
+        outcome.segment_id == "first-0"
+            && matches!(
+                outcome.result,
+                jesinia_application::speakers::SavedRematchResult::Confirmed
+            )
+    }));
+    let after_examples = desk.runtime.block_on(desk.store.examples(None)).unwrap();
+    assert_eq!(
+        after_examples.len(),
+        before_examples.len() + 1,
+        "only the queued choice teaches; the comparison adds no example"
+    );
+    let detail = desk
+        .runtime
+        .block_on(desk.store.detail(FIRST))
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.corrections.len(), 1);
+    assert_eq!(detail.corrections[0].segment_id, "first-0");
+    assert_eq!(
+        desk.cx
+            .update(|cx| desk.view.read(cx).queue_progress_text(FIRST)),
+        Some("1 saved".into())
+    );
+    desk.cx.update(|cx| {
+        desk.view
+            .update(cx, |view, _| view.speaker_queue_enqueue_hold = None)
+    });
+    desk.runtime.block_on(controller(&desk).shutdown()).unwrap();
+}
+
+#[test]
+fn deferred_reidentify_request_can_be_cancelled_before_the_queue_settles() {
+    let mut desk = launch_desk(false, false);
+    open_first_review(&mut desk);
+    desk.voices.hold_next();
+    click(&mut desk, "review-identify-first-0");
+    click(&mut desk, "assign-first-0-person");
+    desk.runtime
+        .block_on(async { tokio::time::timeout(WAIT, desk.voices.entered.notified()).await })
+        .expect("first extraction was not held");
+    wait_ui(&mut desk, "choice claimed", |desk| {
+        desk.cx.update(|cx| {
+            desk.view.read(cx).queue_progress_text(FIRST).as_deref() == Some("1 working")
+        })
+    });
+    for _ in 0..2 {
+        click(&mut desk, "rematch-start");
+    }
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("rematch-requested").is_some());
+    assert!(desk.visual.debug_bounds("rematch-cancel").is_some());
+    click(&mut desk, "rematch-cancel");
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("rematch-requested").is_none());
+    assert!(desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        view.rematch.requested.is_empty() && view.rematch.running.is_none()
+    }));
+
+    desk.voices.release();
+    wait_ui(
+        &mut desk,
+        "cancelled request leaves the queue running",
+        |desk| {
+            desk.cx.update(|cx| {
+                let view = desk.view.read(cx);
+                view.speaker_queue_view.settled()
+                    && view.detail.as_ref().is_some_and(|detail| {
+                        detail.corrections.iter().any(|correction| {
+                            correction.segment_id == "first-0"
+                                && correction.profile_id.as_deref() == Some(PERSON)
+                        })
+                    })
+            })
+        },
+    );
+    draw(&mut desk);
+    assert!(desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        view.rematch.running.is_none() && view.rematch.requested.is_empty()
+    }));
+    assert!(saved_passes(&desk, FIRST).is_empty());
+    desk.runtime.block_on(controller(&desk).shutdown()).unwrap();
+}
+
+#[test]
+fn deferred_reidentify_stays_bound_to_its_recording_across_navigation() {
+    let mut desk = launch_desk(false, false);
+    desk.runtime.block_on(detect(&desk.store, FIRST));
+    open_first_review(&mut desk);
+    desk.voices.hold_next();
+    click(&mut desk, "review-identify-first-0");
+    click(&mut desk, "assign-first-0-person");
+    desk.runtime
+        .block_on(async { tokio::time::timeout(WAIT, desk.voices.entered.notified()).await })
+        .expect("first extraction was not held");
+    wait_ui(&mut desk, "first choice held", |desk| {
+        desk.cx.update(|cx| {
+            desk.view.read(cx).queue_progress_text(FIRST).as_deref() == Some("1 working")
+        })
+    });
+    for _ in 0..3 {
+        click(&mut desk, "rematch-start");
+    }
+    assert!(desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        view.rematch.running.is_none() && view.rematch.requested.contains(FIRST)
+    }));
+
+    open_second_ui(&mut desk);
+    click(&mut desk, "speaker-review-view");
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("queue-progress").is_none());
+    assert!(desk.visual.debug_bounds("rematch-requested").is_none());
+    assert!(
+        !desk
+            .cx
+            .update(|cx| desk.view.read(cx).rematch.requested.contains(SECOND))
+    );
+
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    desk.cx.update(|cx| {
+        desk.view.update(cx, |view, _| {
+            view.rematch.hold = Some(hold.clone());
+            view.rematch.held.store(false, Ordering::SeqCst);
+        })
+    });
+    desk.voices.release();
+    wait_ui(
+        &mut desk,
+        "original recording compares in background",
+        |desk| {
+            desk.cx.update(|cx| {
+                let view = desk.view.read(cx);
+                view.rematch
+                    .running
+                    .as_ref()
+                    .is_some_and(|running| running.recording == FIRST)
+                    && view.rematch.held.load(Ordering::SeqCst)
+            })
+        },
+    );
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("rematch-busy").is_some());
+    assert!(desk.visual.debug_bounds("queue-progress").is_none());
+    assert!(saved_passes(&desk, FIRST).is_empty());
+    assert!(saved_passes(&desk, SECOND).is_empty());
+    hold.add_permits(1);
+    wait_ui(&mut desk, "original comparison saved", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.rematch.running.is_none() && view.rematch.requested.is_empty()
+        }) && saved_passes(desk, FIRST).len() == 1
+    });
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("queue-progress").is_none());
+    assert!(saved_passes(&desk, SECOND).is_empty());
+
+    // A delayed idle or settlement-looking event from the first recording
+    // cannot retarget the second: no request exists for it and no pass runs.
+    desk.cx.update(|cx| {
+        desk.view
+            .update(cx, |view, cx| view.wake_all_requested_rematches(cx))
+    });
+    draw(&mut desk);
+    assert!(saved_passes(&desk, SECOND).is_empty());
+    assert!(desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        view.rematch.running.is_none() && view.rematch.requested.is_empty()
+    }));
+    desk.cx
+        .update(|cx| desk.view.update(cx, |view, _| view.rematch.hold = None));
+    desk.runtime.block_on(controller(&desk).shutdown()).unwrap();
+}
+
+#[test]
+fn deferred_reidentify_waits_for_parallel_work_without_clobbering_it() {
+    let mut desk = launch_desk(false, false);
+    desk.runtime.block_on(detect(&desk.store, FIRST));
+    open_first_review(&mut desk);
+    desk.voices.hold_next();
+    click(&mut desk, "review-identify-first-0");
+    click(&mut desk, "assign-first-0-person");
+    desk.runtime
+        .block_on(async { tokio::time::timeout(WAIT, desk.voices.entered.notified()).await })
+        .expect("first extraction was not held");
+    wait_ui(&mut desk, "choice claimed", |desk| {
+        desk.cx.update(|cx| {
+            desk.view.read(cx).queue_progress_text(FIRST).as_deref() == Some("1 working")
+        })
+    });
+    for _ in 0..2 {
+        click(&mut desk, "rematch-start");
+    }
+    assert!(
+        desk.cx
+            .update(|cx| desk.view.read(cx).rematch.requested.contains(FIRST))
+    );
+
+    // A parallel suggestion action or batch save holds a Workbench task slot.
+    desk.cx
+        .update(|cx| desk.view.update(cx, |view, _| view.pending += 1));
+    desk.voices.release();
+    wait_ui(
+        &mut desk,
+        "queue settles while parallel work holds",
+        |desk| {
+            desk.cx.update(|cx| {
+                let view = desk.view.read(cx);
+                view.speaker_queue_view.settled()
+                    && view.queue_progress_text(FIRST).as_deref() == Some("1 saved")
+                    && view.rematch.requested.contains(FIRST)
+            })
+        },
+    );
+    draw(&mut desk);
+    assert!(desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        view.rematch.running.is_none() && view.rematch.requested.contains(FIRST)
+    }));
+    assert!(saved_passes(&desk, FIRST).is_empty());
+
+    desk.cx.update(|cx| {
+        desk.view.update(cx, |view, cx| {
+            view.pending -= 1;
+            cx.notify();
+        })
+    });
+    wait_ui(
+        &mut desk,
+        "deferred comparison starts after parallel work",
+        |desk| {
+            desk.cx.update(|cx| {
+                let view = desk.view.read(cx);
+                view.rematch.running.is_none() && view.rematch.requested.is_empty() && !view.busy()
+            }) && saved_passes(desk, FIRST).len() == 1
+        },
+    );
+    desk.runtime.block_on(controller(&desk).shutdown()).unwrap();
+}
+
+#[test]
+fn deferred_reidentify_is_dropped_when_the_recording_is_deleted() {
+    let mut desk = launch_desk(false, false);
+    open_first_review(&mut desk);
+    desk.voices.hold_next();
+    click(&mut desk, "review-identify-first-0");
+    click(&mut desk, "assign-first-0-person");
+    desk.runtime
+        .block_on(async { tokio::time::timeout(WAIT, desk.voices.entered.notified()).await })
+        .expect("first extraction was not held");
+    wait_ui(&mut desk, "choice claimed", |desk| {
+        desk.cx.update(|cx| {
+            desk.view.read(cx).queue_progress_text(FIRST).as_deref() == Some("1 working")
+        })
+    });
+    for _ in 0..2 {
+        click(&mut desk, "rematch-start");
+    }
+    assert!(
+        desk.cx
+            .update(|cx| desk.view.read(cx).rematch.requested.contains(FIRST))
+    );
+    desk.cx.update(|cx| {
+        desk.view
+            .update(cx, |view, cx| view.forget_deleted_recording(FIRST, cx))
+    });
+    assert!(desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        view.rematch.requested.is_empty() && view.rematch.running.is_none()
+    }));
+    desk.voices.release();
+    wait_for(&desk, "held choice settles after deletion", || {
+        desk.runtime
+            .block_on(desk.store.speaker_decision_queue(FIRST))
+            .unwrap()
+            .iter()
+            .all(|entry| entry.status == SpeakerDecisionQueueStatus::Settled)
+    });
+    desk.cx.run_until_parked();
+    draw(&mut desk);
+    assert!(
+        desk.cx
+            .update(|cx| desk.view.read(cx).rematch.running.is_none())
+    );
+    assert!(saved_passes(&desk, FIRST).is_empty());
+    desk.runtime.block_on(controller(&desk).shutdown()).unwrap();
+}
+
+#[test]
+fn deletion_revokes_an_active_rematch_before_its_save() {
+    let mut desk = launch_desk(false, false);
+    desk.runtime.block_on(detect(&desk.store, FIRST));
+    open_first_review(&mut desk);
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    desk.cx.update(|cx| {
+        desk.view.update(cx, |view, _| {
+            view.rematch.hold = Some(hold.clone());
+            view.rematch.held.store(false, Ordering::SeqCst);
+        })
+    });
+    click(&mut desk, "rematch-start");
+    wait_ui(&mut desk, "active comparison held before save", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.rematch.running.is_some() && view.rematch.held.load(Ordering::SeqCst)
+        })
+    });
+    desk.cx.update(|cx| {
+        desk.view
+            .update(cx, |view, cx| view.forget_deleted_recording(FIRST, cx))
+    });
+    hold.add_permits(1);
+    wait_ui(
+        &mut desk,
+        "active comparison stops without saving",
+        |desk| {
+            desk.cx
+                .update(|cx| desk.view.read(cx).rematch.running.is_none())
+        },
+    );
+    assert!(saved_passes(&desk, FIRST).is_empty());
+    desk.cx
+        .update(|cx| desk.view.update(cx, |view, _| view.rematch.hold = None));
+    desk.runtime.block_on(controller(&desk).shutdown()).unwrap();
+}
+
+#[test]
+fn deferred_reidentify_is_dropped_on_quit() {
+    let mut desk = launch_desk(false, false);
+    open_first_review(&mut desk);
+    desk.voices.hold_next();
+    click(&mut desk, "review-identify-first-0");
+    click(&mut desk, "assign-first-0-person");
+    desk.runtime
+        .block_on(async { tokio::time::timeout(WAIT, desk.voices.entered.notified()).await })
+        .expect("first extraction was not held");
+    wait_ui(&mut desk, "choice claimed", |desk| {
+        desk.cx.update(|cx| {
+            desk.view.read(cx).queue_progress_text(FIRST).as_deref() == Some("1 working")
+        })
+    });
+    for _ in 0..2 {
+        click(&mut desk, "rematch-start");
+    }
+    assert!(
+        desk.cx
+            .update(|cx| desk.view.read(cx).rematch.requested.contains(FIRST))
+    );
+    window_action(&desk.cx, Control::Quit);
+    desk.cx.run_until_parked();
+    assert!(desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        view.quit.draining() && view.rematch.requested.is_empty() && view.rematch.running.is_none()
+    }));
+    desk.voices.release();
+    wait_for(&desk, "queue shutdown completes before exit", || {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.queue_shutdown_complete && view.quit.phase == QuitPhase::Exiting
+        })
+    });
+    desk.cx.run_until_parked();
+    assert!(saved_passes(&desk, FIRST).is_empty());
+}
+
+#[test]
+fn queue_progress_summary_counts_all_durable_kinds_and_clears_on_switch() {
+    let mut desk = launch_desk(false, false);
+    desk.runtime.block_on(detect(&desk.store, FIRST));
+    let candidates = rematch_candidates(&desk, FIRST);
+    assert!(!candidates.is_empty());
+    open_first_review(&mut desk);
+    let detail = desk
+        .runtime
+        .block_on(desk.store.detail(FIRST))
+        .unwrap()
+        .unwrap();
+    let queue = controller(&desk);
+    refresh(&desk, &queue, FIRST);
+    let candidate = &candidates[0];
+    let others: Vec<String> = detail
+        .segments
+        .iter()
+        .filter(|segment| segment.id != candidate.segment_id)
+        .map(|segment| segment.id.clone())
+        .collect();
+    assert!(others.len() >= 3);
+
+    desk.voices.hold_next();
+    desk.runtime
+        .block_on(queue.enqueue_suggestion(&detail, candidate, SuggestionQueueAction::Accept, None))
+        .unwrap();
+    desk.runtime
+        .block_on(async { tokio::time::timeout(WAIT, desk.voices.entered.notified()).await })
+        .expect("suggestion extraction was not held");
+    desk.runtime
+        .block_on(queue.enqueue_group(&detail, PERSON.into(), others[..2].to_vec()))
+        .unwrap();
+    let individual =
+        match enqueue_individual(&desk, &queue, &detail, &others[2], Some(PERSON)).unwrap() {
+            EnqueueSpeakerDecisionOutcome::Enqueued(entry) => entry.id,
+            EnqueueSpeakerDecisionOutcome::Duplicate(_) => panic!("individual duplicated"),
+        };
+    assert!(matches!(
+        desk.runtime
+            .block_on(queue.cancel_decision(&individual))
+            .unwrap(),
+        CancelSpeakerDecisionOutcome::Cancelled(entry) if entry.id == individual
+    ));
+    wait_ui(&mut desk, "all durable kinds counted", |desk| {
+        desk.cx
+            .update(|cx| desk.view.read(cx).queue_progress_text(FIRST))
+            .as_deref()
+            == Some("1 queued · 1 working · 1 cancelled")
+    });
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("queue-progress").is_some());
+    for width in [560., 720., 1100.] {
+        desk.visual
+            .simulate_resize(gpui::size(gpui::px(width), gpui::px(900.)));
+        draw(&mut desk);
+        let reader =
+            super::transcript_review_checks::bounds(&mut desk.visual, "current-reader-body");
+        let summary = super::transcript_review_checks::bounds(&mut desk.visual, "queue-progress");
+        assert!(
+            summary.left() >= reader.left() - gpui::px(1.)
+                && summary.right() <= reader.right() + gpui::px(1.),
+            "{width}: summary {summary:?} leaves {reader:?}"
+        );
+    }
+    desk.visual
+        .simulate_resize(gpui::size(gpui::px(1100.), gpui::px(1800.)));
+
+    desk.voices.release();
+    wait_ui(&mut desk, "summary reconciles terminal outcomes", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.speaker_queue_view.settled()
+                && view
+                    .queue_progress_text(FIRST)
+                    .is_some_and(|text| text.contains("2 saved") && text.contains("1 cancelled"))
+        })
+    });
+    let summary = desk
+        .cx
+        .update(|cx| desk.view.read(cx).queue_progress_text(FIRST));
+    assert_eq!(summary.as_deref(), Some("2 saved · 1 cancelled"));
+
+    open_second_ui(&mut desk);
+    click(&mut desk, "speaker-review-view");
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("queue-progress").is_none());
+    assert!(
+        desk.cx
+            .update(|cx| desk.view.read(cx).queue_progress_text(SECOND).is_none())
+    );
+    desk.runtime.block_on(controller(&desk).shutdown()).unwrap();
 }

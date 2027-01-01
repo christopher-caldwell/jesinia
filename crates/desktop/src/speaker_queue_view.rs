@@ -30,6 +30,63 @@ pub(super) struct View {
     pending_detail_conflict: bool,
 }
 
+/// One compact, recording-scoped count of durable speaker choices. It counts
+/// every decision kind by status and outcome, never only the individual rows
+/// that currently have inline controls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct QueueProgress {
+    pub(super) queued: usize,
+    pub(super) working: usize,
+    pub(super) saved: usize,
+    pub(super) not_saved: usize,
+    pub(super) cancelled: usize,
+}
+
+impl QueueProgress {
+    pub(super) fn from_status(status: &RecordingQueueStatus) -> Self {
+        let mut progress = Self::default();
+        for entry in &status.entries {
+            match entry.status {
+                SpeakerDecisionQueueStatus::Queued => progress.queued += 1,
+                SpeakerDecisionQueueStatus::Claimed => progress.working += 1,
+                SpeakerDecisionQueueStatus::Cancelled => progress.cancelled += 1,
+                SpeakerDecisionQueueStatus::Settled => match entry.outcome {
+                    Some(SpeakerDecisionOutcome::Applied { .. }) => progress.saved += 1,
+                    Some(_) | None => progress.not_saved += 1,
+                },
+            }
+        }
+        progress
+    }
+
+    pub(super) fn total(&self) -> usize {
+        self.queued + self.working + self.saved + self.not_saved + self.cancelled
+    }
+
+    pub(super) fn pending(&self) -> usize {
+        self.queued + self.working
+    }
+
+    pub(super) fn text(&self) -> Option<String> {
+        if self.total() == 0 {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for (count, label) in [
+            (self.queued, "queued"),
+            (self.working, "working"),
+            (self.saved, "saved"),
+            (self.not_saved, "not saved"),
+            (self.cancelled, "cancelled"),
+        ] {
+            if count > 0 {
+                parts.push(format!("{count} {label}"));
+            }
+        }
+        Some(parts.join(" · "))
+    }
+}
+
 #[derive(Clone)]
 struct RetryBinding {
     decision_id: String,
@@ -46,6 +103,21 @@ struct NoteSpec {
 }
 
 impl View {
+    /// Whether the current view still has pending durable choices or has not
+    /// finished reading them, so Re-identify should wait for durable truth.
+    pub(super) fn needs_deferred_rematch(&self, recording: &str) -> bool {
+        if self.recording.as_deref() != Some(recording)
+            || self.status_refreshing
+            || self.status_failed
+        {
+            return true;
+        }
+        self.status
+            .as_ref()
+            .filter(|status| status.recording_id == recording)
+            .is_none_or(|status| QueueProgress::from_status(status).pending() > 0)
+    }
+
     #[cfg(test)]
     fn busy(&self) -> bool {
         self.status_refreshing || self.detail_refreshing
@@ -75,70 +147,147 @@ impl View {
 }
 
 impl Workbench {
-    /// Start the workbench's one bounded status subscription.
+    /// Start the workbench's one bounded subscription for watched status and
+    /// runner progress. Runner events are only wake-ups for deferred requests;
+    /// durable queue rows decide settlement.
     pub(super) fn start_speaker_queue_updates(&mut self, cx: &mut Context<Self>) {
         let mut updates = self.speaker_queue.subscribe();
+        let mut runner_events = self.speaker_queue.subscribe_runner_events();
         cx.spawn(async move |this, cx| {
             loop {
-                match updates.recv().await {
-                    Ok(status) => {
-                        if this
-                            .update(cx, |this, cx| {
-                                this.receive_speaker_queue_status(status, cx);
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let Ok((controller, runtime, recording, snapshot)) =
-                            this.update(cx, |this, _| {
-                                let recording = this.speaker_queue_view.recording.clone();
-                                let snapshot = recording
-                                    .as_deref()
-                                    .and_then(|recording| this.speaker_queue.snapshot(recording));
-                                (
-                                    this.speaker_queue.clone(),
-                                    this.runtime.clone(),
-                                    recording,
-                                    snapshot,
-                                )
-                            })
-                        else {
-                            return;
-                        };
-                        let Some(recording) = recording else {
-                            continue;
-                        };
-                        if let Some(snapshot) = snapshot
-                            && this
+                tokio::select! {
+                    update = updates.recv() => match update {
+                        Ok(status) => {
+                            if this
                                 .update(cx, |this, cx| {
-                                    this.receive_speaker_queue_status(snapshot, cx);
+                                    this.receive_speaker_queue_status(status, cx);
                                 })
                                 .is_err()
-                        {
-                            return;
+                            {
+                                return;
+                            }
                         }
-                        let handle = runtime
-                            .spawn(async move { controller.refresh_recording(&recording).await });
-                        let result = handle.await;
-                        if this
-                            .update(cx, |this, cx| {
-                                if let Ok(Ok(QueueRefresh::Current(status))) = result {
-                                    this.receive_speaker_queue_status(status, cx);
-                                }
-                            })
-                            .is_err()
-                        {
-                            return;
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let Ok((controller, runtime, recording, snapshot)) =
+                                this.update(cx, |this, _| {
+                                    let recording = this.speaker_queue_view.recording.clone();
+                                    let snapshot = recording
+                                        .as_deref()
+                                        .and_then(|recording| this.speaker_queue.snapshot(recording));
+                                    (
+                                        this.speaker_queue.clone(),
+                                        this.runtime.clone(),
+                                        recording,
+                                        snapshot,
+                                    )
+                                })
+                            else {
+                                return;
+                            };
+                            let Some(recording) = recording else {
+                                continue;
+                            };
+                            if let Some(snapshot) = snapshot
+                                && this
+                                    .update(cx, |this, cx| {
+                                        this.receive_speaker_queue_status(snapshot, cx);
+                                    })
+                                    .is_err()
+                            {
+                                return;
+                            }
+                            let handle = runtime.spawn(async move {
+                                controller.refresh_recording(&recording).await
+                            });
+                            let result = handle.await;
+                            if this
+                                .update(cx, |this, cx| {
+                                    if let Ok(Ok(QueueRefresh::Current(status))) = result {
+                                        this.receive_speaker_queue_status(status, cx);
+                                    }
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
                         }
+                        Err(broadcast::error::RecvError::Closed) => return,
+                    },
+                    event = runner_events.recv() => match event {
+                        Ok(event) => {
+                            if this
+                                .update(cx, |this, cx| {
+                                    this.receive_speaker_queue_runner_event(event, cx);
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if this
+                                .update(cx, |this, cx| this.wake_all_requested_rematches(cx))
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return,
                     }
-                    Err(broadcast::error::RecvError::Closed) => return,
                 }
             }
         })
         .detach();
+    }
+
+    /// A queue enqueue starts on the click thread, before storage acknowledges
+    /// it. Deferred Re-identify waits for this gap and for durable settlement.
+    fn begin_speaker_queue_enqueue(&mut self, recording: &str, cx: &mut Context<Self>) {
+        *self
+            .speaker_queue_enqueues
+            .entry(recording.to_owned())
+            .or_default() += 1;
+        if !self.rematch.requested.is_empty() {
+            self.wake_deferred_rematch(cx);
+        }
+    }
+
+    fn finish_speaker_queue_enqueue(&mut self, recording: &str, cx: &mut Context<Self>) {
+        if let Some(count) = self.speaker_queue_enqueues.get_mut(recording) {
+            if *count <= 1 {
+                self.speaker_queue_enqueues.remove(recording);
+            } else {
+                *count -= 1;
+            }
+        }
+        if self.rematch.requested.contains(recording) {
+            self.wake_deferred_rematch(cx);
+        }
+    }
+
+    pub(super) fn queue_needs_deferred_rematch(&self, recording: &str) -> bool {
+        self.speaker_queue_enqueues
+            .get(recording)
+            .copied()
+            .unwrap_or(0)
+            > 0
+            || self.speaker_queue_view.needs_deferred_rematch(recording)
+    }
+
+    pub(super) fn queue_progress(&self, recording: &str) -> Option<QueueProgress> {
+        let status = self.speaker_queue_view.status.as_ref()?;
+        if self.speaker_queue_view.recording.as_deref() != Some(recording)
+            || status.recording_id != recording
+        {
+            return None;
+        }
+        let progress = QueueProgress::from_status(status);
+        (progress.total() > 0).then_some(progress)
+    }
+
+    pub(super) fn queue_progress_text(&self, recording: &str) -> Option<String> {
+        self.queue_progress(recording)
+            .and_then(|progress| progress.text())
     }
 
     /// Bind queue status to the current recording, evicting any previous
@@ -318,6 +467,7 @@ impl Workbench {
         if newly_applied {
             self.speaker_evidence_changed(cx);
         }
+        self.wake_requested_rematch_for(&recording, cx);
         if !missing_corrections.is_empty() || needs_detail {
             self.request_speaker_detail_refresh(recording, missing_corrections, needs_detail, cx);
         }
@@ -448,13 +598,21 @@ impl Workbench {
     ) {
         let recording = item.recording_id.clone();
         self.bind_speaker_queue_recording(&recording, cx);
+        self.begin_speaker_queue_enqueue(&recording, cx);
         let controller = self.speaker_queue.clone();
-        let handle = self
-            .runtime
-            .spawn(async move { controller.enqueue_prepared(item).await });
+        #[cfg(test)]
+        let hold = self.speaker_queue_enqueue_hold.clone();
+        let handle = self.runtime.spawn(async move {
+            #[cfg(test)]
+            if let Some(hold) = hold {
+                let _released = hold.acquire().await;
+            }
+            controller.enqueue_prepared(item).await
+        });
         cx.spawn(async move |this, cx| {
             let result = handle.await;
             let _ = this.update(cx, |this, cx| {
+                this.finish_speaker_queue_enqueue(&recording, cx);
                 match result {
                     Ok(Ok(_)) => {}
                     Ok(Err(error)) => this.report_failure(

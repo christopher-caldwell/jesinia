@@ -383,7 +383,11 @@ impl Workbench {
         let mut deletion_control = None;
         let mut commit_signal = None;
         let mut commit_repaint = None;
+        let mut deletion_confirmed = false;
         if let Request::DeleteContent(action, scope) = request {
+            if matches!(action, TranscriptRequest::Confirm) {
+                deletion_confirmed = true;
+            }
             if matches!(action, TranscriptRequest::Status)
                 && scope == ContentInventoryScope::WholeRecording
             {
@@ -437,6 +441,9 @@ impl Workbench {
         #[cfg(test)]
         let commit_gate = self.recording_audio.deletion_commit_gate.clone();
         let generation = self.recording_audio.generation;
+        if deletion_confirmed {
+            self.cancel_rematch_for_deleted(&recording);
+        }
         let refresh_reader = matches!(
             request,
             Request::Confirm(_) | Request::Resume(_) | Request::Restore(_)
@@ -549,6 +556,7 @@ impl Workbench {
     }
 
     pub(super) fn clear_deleted_transcript(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.cancel_rematch_for_deleted(id);
         self.clear_dictation_notice(id, cx);
         if let Some(detail) = self
             .detail
@@ -616,6 +624,7 @@ impl Workbench {
 
     /// Drops a wholly deleted recording from what is shown.
     pub(super) fn forget_deleted_recording(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.cancel_rematch_for_deleted(id);
         self.clear_dictation_notice(id, cx);
         self.records.retain(|recording| recording.id != id);
         self.dictations.retain(|receipt| receipt.recording_id != id);

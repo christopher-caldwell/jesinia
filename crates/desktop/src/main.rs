@@ -241,6 +241,9 @@ struct Workbench {
     rematch: rematch_view::Rematch,
     speaker_queue: speaker_queue::SpeakerQueueController,
     speaker_queue_view: speaker_queue_view::View,
+    speaker_queue_enqueues: std::collections::HashMap<String, usize>,
+    #[cfg(test)]
+    speaker_queue_enqueue_hold: Option<Arc<tokio::sync::Semaphore>>,
     queue_shutdown_started: bool,
     queue_shutdown_complete: bool,
     models: Arc<ModelService>,
@@ -779,6 +782,7 @@ impl Workbench {
                             Update::Decision(token, id, decided) => {
                                 let saved = matches!(decided, suggestion_summary::Decided::Saved(_));
                                 this.receive_decision(token, id, decided, cx);
+                                this.reconcile_requested_rematches(cx);
                                 if !saved { return; }
                             }
                             Update::RestartOffer(request, result) => {
@@ -793,6 +797,7 @@ impl Workbench {
                                 this.receive_suggestion_summary(request, result);
                                 let anchor = this.review_anchor();
                                 this.refresh_review_rows(anchor);
+                                this.reconcile_requested_rematches(cx);
                                 cx.notify();
                                 return;
                             }
@@ -1331,6 +1336,7 @@ impl Render for Workbench {
         self.single_pane = single_library_pane(width, self.sidebar_collapsed);
         self.sync_recording_folder(cx);
         self.follow_rematch_candidates(cx);
+        self.reconcile_requested_rematches(cx);
         self.follow_speaker_eligibility(cx);
         self.sync_eligibility_focus(window, cx);
         self.group_width = if self.area == Area::Library {
@@ -2774,6 +2780,9 @@ fn prepare_desktop(
                             rematch: Default::default(),
                             speaker_queue,
                             speaker_queue_view: Default::default(),
+                            speaker_queue_enqueues: Default::default(),
+                            #[cfg(test)]
+                            speaker_queue_enqueue_hold: None,
                             queue_shutdown_started: false,
                             queue_shutdown_complete: false,
                             models,
