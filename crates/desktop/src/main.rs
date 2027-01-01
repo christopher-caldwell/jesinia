@@ -41,6 +41,7 @@ mod shell;
 mod source_label_history;
 mod source_label_view;
 mod speaker_eligibility;
+mod speaker_queue;
 mod speaker_review;
 mod speaker_view;
 mod startup;
@@ -237,6 +238,9 @@ struct Workbench {
     rematch_review_service: RematchReviewService,
     rematch_confirm_service: RematchConfirmService,
     rematch: rematch_view::Rematch,
+    speaker_queue: speaker_queue::SpeakerQueueController,
+    queue_shutdown_started: bool,
+    queue_shutdown_complete: bool,
     models: Arc<ModelService>,
     processing: Arc<ProcessingService>,
     analysis: Arc<jesinia_application::analysis::MeetingAnalysisService>,
@@ -2357,6 +2361,15 @@ fn prepare_desktop(
         audio_identity.clone(),
     );
     let rematch_review_service = RematchReviewService::new(store.clone(), audio_identity.clone());
+    let decision_executor = Arc::new(SpeakerDecisionExecutor::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        voice_engine.clone(),
+        voice_models.clone(),
+        audio_identity.clone(),
+        recording_work.clone(),
+    ));
     let speakers = Arc::new(SpeakerService::new(
         store.clone(),
         store.clone(),
@@ -2595,6 +2608,15 @@ fn prepare_desktop(
         let _entered = runtime.enter();
         MeetingProcessingWorker::start(meeting.clone(), store.clone())
     };
+    let speaker_queue = {
+        let _entered = runtime.enter();
+        speaker_queue::SpeakerQueueController::start(
+            store.clone(),
+            decision_executor,
+            runtime.handle().clone(),
+            format!("desktop-{}", uuid::Uuid::new_v4()),
+        )?
+    };
     let launch = {
         let events = events.clone();
         move |cx: &mut App, native_status: bool| {
@@ -2731,6 +2753,9 @@ fn prepare_desktop(
                             rematch_review_service,
                             rematch_confirm_service,
                             rematch: Default::default(),
+                            speaker_queue,
+                            queue_shutdown_started: false,
+                            queue_shutdown_complete: false,
                             models,
                             processing,
                             analysis,
