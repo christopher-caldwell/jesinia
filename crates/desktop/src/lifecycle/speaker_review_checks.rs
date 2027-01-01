@@ -2536,6 +2536,13 @@ fn reachable(app: &mut Opened, selector: &'static str) {
 fn short_and_narrow_review_keeps_controls_and_rows_reachable() {
     let mut app = open_voices(true, true);
     suggested(&mut app);
+    // Exercise the same accessibility tree as native clients during list
+    // autoscroll. The discarded layout must not register duplicate controls.
+    app.visual.update(|window, cx| {
+        window.activate_accessibility_for_test();
+        window.draw(cx).clear(cx);
+        assert!(window.is_a11y_active());
+    });
     // A second pass gives both snapshots and the repeated suggestion is no
     // longer new.
     reidentify(&mut app);
