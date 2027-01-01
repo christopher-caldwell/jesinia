@@ -720,7 +720,7 @@ impl Workbench {
         let Some(recording) = self.requested_recording.clone() else {
             return;
         };
-        if self.busy_blocker().is_some() {
+        if self.speaker_choice_blocker().is_some() {
             cx.notify();
             return;
         }
@@ -2381,7 +2381,7 @@ impl Workbench {
         people = people.child(self.autoscroll_editor_control(
             selector.clone(),
             focus,
-            gated(selector, unknown_button, self.busy_blocker()),
+            gated(selector, unknown_button, self.speaker_choice_blocker()),
         ));
         for profile in &self.profiles {
             let profile_id = profile.id.clone();
@@ -2408,7 +2408,7 @@ impl Workbench {
             let assign = self.eligibility_gated(
                 selector,
                 assign_button,
-                self.busy_blocker().or(eligibility),
+                self.speaker_choice_blocker().or(eligibility),
                 cx,
             );
             people = people.child(self.autoscroll_editor_control(

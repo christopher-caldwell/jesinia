@@ -618,8 +618,16 @@ impl Workbench {
             return Some(Blocker::WorkInProgress);
         }
         self.shutdown_blocker().or_else(|| {
-            self.busy_blocker()
-                .filter(|b| !matches!(b, Blocker::PlayingAudio))
+            if self.capture_stop.is_some() {
+                Some(Blocker::RecordingMeeting)
+            } else if self.pending
+                > usize::from(self.dictation_stop.is_some())
+                    + usize::from(self.playback_abort.is_some())
+            {
+                Some(Blocker::WorkInProgress)
+            } else {
+                None
+            }
         })
     }
 

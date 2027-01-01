@@ -274,7 +274,7 @@ impl Workbench {
 
     /// Names the picks for exactly the choice whose button was clicked.
     pub(super) fn commit_batch(&mut self, choice: u64, cx: &mut Context<Self>) {
-        if self.busy_blocker().is_some() {
+        if self.speaker_choice_blocker().is_some() {
             return;
         }
         // A button from an earlier choice leaves the newer one alone.
@@ -708,7 +708,7 @@ impl Workbench {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.arm_batch(seen, profile_id.clone(), cx)
                         })),
-                    self.busy_blocker(),
+                    self.speaker_choice_blocker(),
                 )
             }));
         let commit = armed.and_then(|armed| {
@@ -722,7 +722,7 @@ impl Workbench {
                 .map(|turn| turn.segment_id().to_owned())
                 .collect();
             let blocker = self
-                .busy_blocker()
+                .speaker_choice_blocker()
                 .or_else(|| self.group_eligibility_blocker(&armed.profile_id, &segments));
             Some(
                 self.eligibility_gated(
