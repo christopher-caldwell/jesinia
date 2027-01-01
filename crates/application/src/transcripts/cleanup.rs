@@ -847,7 +847,7 @@ mod tests {
         assert!(data.contains("María"));
         assert!(!data.contains("seg-1"));
         assert!(!data.contains("raw original"));
-        assert_eq!(calls[0].schema["additionalProperties"], false);
+        assert_eq!(calls[0].schema["additionalProperties"], json!(false));
         assert_eq!(store.state.lock().unwrap().versions.len(), 1);
         let state = store.state.lock().unwrap();
         assert_eq!(state.detail.segments[0].text, "raw original one");

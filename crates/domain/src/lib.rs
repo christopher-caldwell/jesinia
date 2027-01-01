@@ -260,24 +260,46 @@ pub struct PromptProfile {
     pub prompt: String,
     pub executable: String,
     pub arguments: Vec<String>,
-    /// "local" and "remote" are explicit user declarations, never inferred from executable names.
+    /// "local" and "remote" are explicit user declarations, never inferred from
+    /// executable names. "configured" reuses the authorized provider/model.
     pub route: String,
     pub authorized: bool,
     pub timeout_seconds: u64,
 }
 impl PromptProfile {
+    /// Reuse the already-authorized provider/model instead of a per-app CLI.
+    pub const CONFIGURED_PROVIDER_ROUTE: &'static str = "configured";
+    pub const MAX_CUSTOM_INSTRUCTIONS_CHARS: usize = 4000;
+
+    pub fn uses_configured_provider(&self) -> bool {
+        self.route == Self::CONFIGURED_PROVIDER_ROUTE
+    }
+
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if self.bundle_id.is_empty()
-            || !["local", "remote"].contains(&self.route.as_str())
+        if self.bundle_id.trim().is_empty()
+            || !["local", "remote", Self::CONFIGURED_PROVIDER_ROUTE].contains(&self.route.as_str())
             || self.timeout_seconds == 0
             || self.timeout_seconds > 600
         {
             return Err(ValidationError(
-                "profile needs a bundle ID, explicit local/remote route, and 1–600 second timeout"
+                "profile needs a bundle ID, an explicit configured/local/remote route, and 1–600 second timeout"
                     .into(),
             ));
         }
-        if !self.executable.starts_with('/') {
+        if self.uses_configured_provider() {
+            let instructions = self.prompt.trim();
+            if instructions.is_empty()
+                || self.prompt.chars().count() > Self::MAX_CUSTOM_INSTRUCTIONS_CHARS
+                || self.prompt.chars().any(|character| {
+                    (character.is_control() && !matches!(character, '\n' | '\t'))
+                        || matches!(character, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                })
+            {
+                return Err(ValidationError(
+                    "custom instructions must be 1–4,000 characters of plain text".into(),
+                ));
+            }
+        } else if !self.executable.starts_with('/') {
             return Err(ValidationError(
                 "AI executable must be an absolute path".into(),
             ));
@@ -372,6 +394,39 @@ mod tests {
             Some("backup")
         );
         assert_eq!(unchosen.dictation_backup_microphone("backup"), None);
+    }
+    #[test]
+    fn configured_dictation_app_profiles_validate_custom_instructions_without_a_cli() {
+        let profile = PromptProfile {
+            id: "p".into(),
+            bundle_id: "com.example.mail".into(),
+            application_name: "Mail".into(),
+            enabled: true,
+            prompt: "Keep it short.\nKeep names.".into(),
+            executable: String::new(),
+            arguments: vec![],
+            route: PromptProfile::CONFIGURED_PROVIDER_ROUTE.into(),
+            authorized: true,
+            timeout_seconds: 60,
+        };
+        assert!(profile.uses_configured_provider());
+        profile.validate().unwrap();
+        assert!(profile.permits("com.example.mail"));
+        let mut invalid = profile.clone();
+        invalid.prompt.clear();
+        assert!(invalid.validate().is_err());
+        let mut invalid = profile.clone();
+        invalid.prompt = "a".repeat(PromptProfile::MAX_CUSTOM_INSTRUCTIONS_CHARS + 1);
+        assert!(invalid.validate().is_err());
+        let mut invalid = profile.clone();
+        invalid.prompt = "line\0break".into();
+        assert!(invalid.validate().is_err());
+        let mut legacy = profile;
+        legacy.route = "remote".into();
+        assert!(!legacy.uses_configured_provider());
+        assert!(legacy.validate().is_err());
+        legacy.executable = "/absolute/cli".into();
+        legacy.validate().unwrap();
     }
 }
 
