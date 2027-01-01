@@ -254,6 +254,14 @@ impl MeetingAssistanceView {
         self.template_editor = None;
     }
 
+    /// The saved meeting destination that per-app dictation consent may bind to.
+    pub(super) fn rewrite_route(&self) -> Option<MeetingRoute> {
+        self.saved
+            .authorized
+            .then(|| self.saved.route.clone())
+            .flatten()
+    }
+
     pub fn editing_template(&self) -> bool {
         self.template_editor.is_some()
     }

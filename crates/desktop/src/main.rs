@@ -1761,6 +1761,7 @@ impl Workbench {
             enabled: authorized,
             authorized,
             timeout_seconds: 60,
+            authorized_route: None,
         };
         let service = self.settings.clone();
         self.task(

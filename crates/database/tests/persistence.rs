@@ -1156,6 +1156,7 @@ async fn dictate_fixture(
             route: "local".into(),
             authorized: true,
             timeout_seconds: 5,
+            authorized_route: None,
         })
         .await
         .unwrap();
@@ -4446,3 +4447,144 @@ async fn example_counts_group_by_person_and_distinct_recording() {
 mod assign_teach;
 #[path = "fixtures/example_sources.rs"]
 mod example_sources;
+
+#[tokio::test]
+async fn configured_dictation_app_persists_bound_route_and_detects_changed_destination() {
+    use jesinia_application::{
+        CapabilityError,
+        meeting_assistance::{MeetingAssistancePreferences, MeetingAssistanceWrites},
+        settings::{DictationAppInput, SettingsService, TextTransformation, TransformTextInput},
+    };
+    use jesinia_domain::meeting_assistance::{MeetingProvider, MeetingRoute};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct RouteSpy(Mutex<Vec<MeetingRoute>>);
+    #[async_trait::async_trait]
+    impl TextTransformation for RouteSpy {
+        async fn transform(&self, _: &PromptProfile, _: &str) -> Result<String, CapabilityError> {
+            Err(CapabilityError::message("legacy transform is not used"))
+        }
+        async fn transform_configured(
+            &self,
+            route: &MeetingRoute,
+            instructions: &str,
+            raw: &str,
+        ) -> Result<String, CapabilityError> {
+            self.0.lock().unwrap().push(route.clone());
+            Ok(format!("{instructions}: {raw}"))
+        }
+    }
+
+    let (tmp, store) = database().await;
+    let path = tmp.path().join("test.db");
+    let store = Arc::new(store);
+    let route = MeetingRoute {
+        provider: MeetingProvider::Claude,
+        model: "sonnet".into(),
+    };
+    let other = MeetingRoute {
+        provider: MeetingProvider::Codex,
+        model: "gpt-fixture".into(),
+    };
+    assert!(
+        store
+            .save_assistance_preferences(&MeetingAssistancePreferences {
+                authorized: true,
+                route: Some(route.clone()),
+                automatic_titles: false,
+                automatic_notes: false,
+                revision: 0,
+            })
+            .await
+            .unwrap()
+    );
+    let spy = Arc::new(RouteSpy::default());
+    let service = SettingsService::new(store.clone(), store.clone(), spy);
+    let profile = service
+        .save_dictation_app(DictationAppInput {
+            id: None,
+            bundle_id: "com.example.mail".into(),
+            application_name: "Mail".into(),
+            instructions: "Keep it short.".into(),
+            authorized: true,
+            route: Some(route.clone()),
+        })
+        .await
+        .unwrap();
+    drop(service);
+    drop(store);
+
+    let reopened = Arc::new(SqliteStore::new(open_existing(&path).await.unwrap()));
+    let spy = Arc::new(RouteSpy::default());
+    let service = SettingsService::new(reopened.clone(), reopened.clone(), spy.clone());
+    let profiles = service.prompts().await.unwrap();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0].authorized_route.as_ref(), Some(&route));
+    assert_eq!(profiles[0].route, PromptProfile::CONFIGURED_PROVIDER_ROUTE);
+
+    assert!(
+        reopened
+            .save_assistance_preferences(&MeetingAssistancePreferences {
+                authorized: true,
+                route: Some(other.clone()),
+                automatic_titles: false,
+                automatic_notes: false,
+                revision: 1,
+            })
+            .await
+            .unwrap()
+    );
+    let unchanged = service
+        .transform(TransformTextInput {
+            bundle_id: "com.example.mail".into(),
+            raw: "hello".into(),
+            dry_run: false,
+        })
+        .await
+        .unwrap();
+    assert!(unchanged.enhanced.is_none());
+    assert!(
+        unchanged
+            .failure
+            .as_deref()
+            .unwrap()
+            .contains("destination changed")
+    );
+    assert!(spy.0.lock().unwrap().is_empty());
+    let conflict = service
+        .save_dictation_app(DictationAppInput {
+            id: Some(profile.id.clone()),
+            bundle_id: "com.example.mail".into(),
+            application_name: "Mail".into(),
+            instructions: "Keep it short.".into(),
+            authorized: true,
+            route: Some(route),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.kind(), "conflict");
+
+    let rebound = service
+        .save_dictation_app(DictationAppInput {
+            id: Some(profile.id.clone()),
+            bundle_id: "com.example.mail".into(),
+            application_name: "Mail".into(),
+            instructions: "Keep it short.".into(),
+            authorized: true,
+            route: Some(other.clone()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(rebound.authorized_route.as_ref(), Some(&other));
+    let rewritten = service
+        .transform(TransformTextInput {
+            bundle_id: "com.example.mail".into(),
+            raw: "hello".into(),
+            dry_run: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rewritten.enhanced.as_deref(), Some("Keep it short.: hello"));
+    assert_eq!(spy.0.lock().unwrap().as_slice(), [other]);
+}

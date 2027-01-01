@@ -1,5 +1,29 @@
+mod app_picker;
+
 use super::*;
 use gpui_base::Tabs;
+use jesinia_domain::meeting_assistance::MeetingRoute;
+
+fn writing_route_label(route: &MeetingRoute) -> String {
+    format!("{} · {}", route.provider, route.model_label())
+}
+
+fn configured_app_status(profile: &PromptProfile, current: Option<&MeetingRoute>) -> String {
+    if !profile.authorized {
+        return "Not authorized".into();
+    }
+    if !profile.enabled {
+        return "Off".into();
+    }
+    match &profile.authorized_route {
+        Some(route) if current == Some(route) => format!("On · {}", writing_route_label(route)),
+        Some(route) => format!(
+            "Needs reauthorization · authorized for {}",
+            writing_route_label(route)
+        ),
+        None => "Needs reauthorization".into(),
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsTab {
@@ -93,17 +117,126 @@ impl Workbench {
         cx.notify();
     }
 
+    fn editing_legacy_prompt(&self) -> bool {
+        self.prompt_id
+            .as_ref()
+            .and_then(|id| self.prompts.iter().find(|profile| &profile.id == id))
+            .is_some_and(|profile| !profile.uses_configured_provider())
+    }
+
+    fn choose_rewrite_app(&mut self, cx: &mut Context<Self>) {
+        let prompt = cx.prompt_for_paths(app_picker::prompt_options());
+        cx.spawn(async move |this, cx| match prompt.await {
+            Ok(Ok(Some(paths))) => {
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let selected = cx
+                    .background_executor()
+                    .spawn(async move { app_picker::selected_app(&path) })
+                    .await;
+                match selected {
+                    Ok(app) => {
+                        let _ = this.update(cx, |this, cx| this.apply_rewrite_app(app, cx));
+                    }
+                    Err(message) => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.last_error = Some(message);
+                            cx.notify();
+                        });
+                    }
+                }
+            }
+            Ok(Ok(None)) => {}
+            other => {
+                let _ = this.update(cx, |this, cx| {
+                    this.last_error =
+                        Some(format!("Couldn’t open the application picker: {other:?}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn apply_rewrite_app(&mut self, app: app_picker::SelectedApp, cx: &mut Context<Self>) {
+        let _ = cx.update_window(self.main_window, |_, window, cx| {
+            self.profile_bundle.update(cx, |state, cx| {
+                state.set_value(app.bundle_id.clone(), window, cx)
+            });
+            self.profile_name.update(cx, |state, cx| {
+                state.set_value(app.application_name.clone(), window, cx)
+            });
+        });
+        self.last_error = None;
+        cx.notify();
+    }
+
+    fn save_rewrite_app(&mut self, authorized: bool, cx: &mut Context<Self>) {
+        let bundle_id = self.profile_bundle.read(cx).value().trim().to_owned();
+        let application_name = self.profile_name.read(cx).value().trim().to_owned();
+        let instructions = self.profile_prompt.read(cx).value().to_string();
+        let route = if authorized {
+            self.assistance.rewrite_route()
+        } else {
+            None
+        };
+        let id = self.prompt_id.clone();
+        let service = self.settings.clone();
+        self.task(
+            "Saving writing assistance",
+            async move {
+                service
+                    .save_dictation_app(DictationAppInput {
+                        id,
+                        bundle_id,
+                        application_name,
+                        instructions,
+                        authorized,
+                        route,
+                    })
+                    .await?;
+                Ok(Update::Settings(
+                    service.shortcuts().await?,
+                    service.prompts().await?,
+                ))
+            },
+            cx,
+        );
+    }
+
+    fn revoke_rewrite_app(&mut self, id: String, cx: &mut Context<Self>) {
+        let service = self.settings.clone();
+        self.task(
+            "Revoking writing assistance",
+            async move {
+                service.revoke(&id).await?;
+                Ok(Update::Settings(
+                    service.shortcuts().await?,
+                    service.prompts().await?,
+                ))
+            },
+            cx,
+        );
+    }
+
     fn writing_assistance(&self, cx: &mut Context<Self>) -> Div {
         let stack = stacked(self.group_width);
+        let current_route = self.assistance.rewrite_route();
         let rows = self.prompts.iter().enumerate().map(|(index, profile)| {
             let edit = profile.clone();
-            let revoke = profile.clone();
+            let revoke_id = profile.id.clone();
             let state = if profile.authorized && profile.enabled {
                 "On"
             } else if profile.authorized {
                 "Off"
             } else {
                 "Not authorized"
+            };
+            let help = if profile.uses_configured_provider() {
+                configured_app_status(profile, current_route.as_ref())
+            } else {
+                format!("Legacy CLI route · {state}")
             };
             let actions = div()
                 .flex()
@@ -120,26 +253,12 @@ impl Workbench {
                     quiet(("revoke-prompt", index), "Revoke")
                         .accessibility_label(format!("Revoke {}", profile.application_name))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let mut p = revoke.clone();
-                            p.authorized = false;
-                            p.enabled = false;
-                            let service = this.settings.clone();
-                            this.task(
-                                "Revoking AI route",
-                                async move {
-                                    service.save_prompt(&p).await?;
-                                    Ok(Update::Settings(
-                                        service.shortcuts().await?,
-                                        service.prompts().await?,
-                                    ))
-                                },
-                                cx,
-                            );
+                            this.revoke_rewrite_app(revoke_id.clone(), cx);
                         })),
                 );
             setting_row(
                 profile.application_name.clone(),
-                Some(format!("{} route · {state}", display::label(&profile.route)).into()),
+                Some(help.into()),
                 actions,
                 stack,
             )
@@ -160,16 +279,142 @@ impl Workbench {
                         this.edit_prompt(None, window, cx)
                     })),
             ))
+            .child(supporting(DICTATION_REWRITE_DESCRIPTION))
             .child(supporting(
-                "Transcription and speaker detection run on this Mac. Choose how to rewrite dictation for each app. Your original words are saved.",
+                "Transcription and speaker detection run on this Mac. Only the app you choose is rewritten, and your original words are always saved.",
             ))
             .child(list)
             .child(supporting(
-                "Check the instructions and provider before allowing a tool to send text off this Mac.",
+                "Review the instructions and meeting provider before sending text off this Mac.",
             ))
     }
 
     fn writing_assistance_editor(&self, cx: &mut Context<Self>) -> Div {
+        if self.editing_legacy_prompt() {
+            return self.legacy_writing_assistance_editor(cx);
+        }
+        let labeled = |title: &'static str, control: Div| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(label(title))
+                .child(control)
+        };
+        let selected_name = self.profile_name.read(cx).value().trim().to_owned();
+        let current_route = self.assistance.rewrite_route();
+        let bound_route = self
+            .prompt_id
+            .as_ref()
+            .and_then(|id| self.prompts.iter().find(|profile| &profile.id == id))
+            .and_then(|profile| profile.authorized_route.clone());
+        let mismatch = bound_route.filter(|bound| current_route.as_ref() != Some(bound));
+        let route_text = current_route
+            .as_ref()
+            .map(writing_route_label)
+            .unwrap_or_else(|| "No meeting provider authorized".into());
+        let choose_label = if selected_name.is_empty() {
+            "Choose app…"
+        } else {
+            "Change app…"
+        };
+        let app_control = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(if selected_name.is_empty() {
+                        supporting("No application chosen.").into_any_element()
+                    } else {
+                        label(selected_name.clone()).into_any_element()
+                    })
+                    .child(
+                        button("choose-rewrite-app", choose_label)
+                            .on_click(cx.listener(|this, _, _, cx| this.choose_rewrite_app(cx))),
+                    ),
+            )
+            .child(supporting("Choose a macOS application (.app)."));
+        let provider = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(if current_route.is_some() {
+                label(route_text).into_any_element()
+            } else {
+                supporting(route_text).into_any_element()
+            })
+            .when(mismatch.is_some(), |view| {
+                view.child(status_tag("Needs reauthorization", WARNING))
+            })
+            .when_some(mismatch, |view, bound| {
+                view.child(supporting(format!(
+                    "Previously authorized for {}. Changing the meeting destination does not move that consent.",
+                    writing_route_label(&bound)
+                )))
+            })
+            .when(current_route.is_none(), |view| {
+                view.child(supporting(
+                    "Set up Meeting titles & notes first, then return here to authorize this app.",
+                ))
+            });
+        let can_authorize = !selected_name.is_empty() && current_route.is_some();
+        let can_save_draft = !selected_name.is_empty();
+        let editor = settings_panel()
+            .child(labeled("Application", app_control))
+            .child(labeled(
+                "Custom instructions",
+                div()
+                    .p_2()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(SIDEBAR))
+                    .child(Textarea::new(&self.profile_prompt)),
+            ))
+            .child(labeled("Meeting provider and model", provider))
+            .child(supporting(
+                "Only dictation from this app is sent to this provider, using these instructions. Your original words are always saved.",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        primary("authorize-prompt", "Authorize & save")
+                            .disabled(!can_authorize)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.save_rewrite_app(true, cx)),
+                            ),
+                    )
+                    .child(
+                        button("save-prompt-draft", "Save disabled draft")
+                            .disabled(!can_save_draft)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.save_rewrite_app(false, cx)),
+                            ),
+                    )
+                    .child(quiet("close-prompt", "Close").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.editing_prompt = false;
+                            cx.notify();
+                        },
+                    ))),
+            );
+        settings_group(
+            "App settings",
+            "Choose an app and the instructions Jesinia should use for its dictation.",
+            editor,
+        )
+    }
+
+    fn legacy_writing_assistance_editor(&self, cx: &mut Context<Self>) -> Div {
         let labeled = |title: &'static str, control: Div| {
             div()
                 .flex()
@@ -192,6 +437,9 @@ impl Workbench {
                 }),
         );
         let editor = settings_panel()
+            .child(supporting(
+                "This older CLI setting is kept as-is. Revoke it and add the app again to use the meeting provider.",
+            ))
             .child(labeled("Application bundle identifier", field(&self.profile_bundle)))
             .child(labeled("Application name", field(&self.profile_name)))
             .child(labeled(
@@ -237,8 +485,8 @@ impl Workbench {
                     ))),
             );
         settings_group(
-            "App settings",
-            "Review how this app should handle your dictation.",
+            "Legacy CLI app settings",
+            "Review this older CLI route or revoke it.",
             editor,
         )
     }

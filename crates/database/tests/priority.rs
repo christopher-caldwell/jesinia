@@ -894,6 +894,7 @@ async fn the_claim_ends_before_ai_transformation() {
             route: "local".into(),
             authorized: true,
             timeout_seconds: 5,
+            authorized_route: None,
         })
         .await
         .unwrap();

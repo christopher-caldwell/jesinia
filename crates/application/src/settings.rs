@@ -67,6 +67,9 @@ pub struct DictationAppInput {
     pub instructions: String,
     /// Explicit consent to send this app's dictation to the configured provider.
     pub authorized: bool,
+    /// The provider and model shown at authorization time. Stored with the
+    /// consent so a later meeting destination change cannot redirect dictation.
+    pub route: Option<MeetingRoute>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TransformResult {
@@ -117,6 +120,7 @@ impl SettingsService {
             application_name,
             instructions,
             authorized,
+            route,
         } = input;
         let bundle_id = bundle_id.trim();
         let application_name = application_name.trim();
@@ -143,12 +147,31 @@ impl SettingsService {
                 "This app already has a dictation rewrite setting. Edit that app instead.".into(),
             ));
         }
-        if authorized && self.queries.configured_rewrite_route().await?.is_none() {
-            return Err(ValidationError(
-                "Choose and authorize a provider and model for meeting writing assistance before allowing dictation rewriting.".into(),
-            )
-            .into());
+        if let Some(route) = &route {
+            route.validate()?;
         }
+        let authorized_route = if authorized {
+            let Some(current) = self.queries.configured_rewrite_route().await? else {
+                return Err(ValidationError(
+                    "Choose and authorize a provider and model for meeting writing assistance before allowing dictation rewriting.".into(),
+                )
+                .into());
+            };
+            let Some(shown) = route else {
+                return Err(ValidationError(
+                    "Review the meeting provider and model before authorizing dictation rewriting for this app.".into(),
+                )
+                .into());
+            };
+            if current != shown {
+                return Err(SavePromptError::Conflict(
+                    "The meeting writing destination changed. Review the provider and model and authorize this app again.".into(),
+                ));
+            }
+            Some(shown)
+        } else {
+            route
+        };
         let profile = PromptProfile {
             id,
             bundle_id: bundle_id.to_owned(),
@@ -160,6 +183,7 @@ impl SettingsService {
             route: PromptProfile::CONFIGURED_PROVIDER_ROUTE.into(),
             authorized,
             timeout_seconds: 60,
+            authorized_route,
         };
         profile.validate()?;
         self.writes.save_prompt(&profile).await?;
@@ -175,6 +199,7 @@ impl SettingsService {
             .ok_or_else(|| RevokePromptError::NotFound(id.into()))?;
         profile.authorized = false;
         profile.enabled = false;
+        profile.authorized_route = None;
         self.writes.save_prompt(&profile).await?;
         Ok(profile)
     }
@@ -238,9 +263,15 @@ impl SettingsService {
                     match self.queries.configured_rewrite_route().await? {
                         Some(route) => {
                             route.validate()?;
-                            self.transformer
-                                .transform_configured(&route, &profile.prompt, raw)
-                                .await
+                            if profile.authorized_route.as_ref() != Some(&route) {
+                                Err(CapabilityError::message(
+                                    "The meeting writing destination changed since this app was authorized. Review the provider and model and authorize rewriting for this app again.",
+                                ))
+                            } else {
+                                self.transformer
+                                    .transform_configured(&route, &profile.prompt, raw)
+                                    .await
+                            }
                         }
                         None => Err(CapabilityError::message(
                             "Choose and authorize a provider and model for meeting writing assistance before rewriting dictation, or turn off rewriting for this app.",
