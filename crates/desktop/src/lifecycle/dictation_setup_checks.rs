@@ -6,7 +6,9 @@ use super::transcript_review_checks::{bounds, click, context};
 use super::*;
 use crate::availability::Blocker;
 use gpui::{Entity, px};
-use jesinia_application::settings::{AudioPreferencesQueries, AudioPreferencesWrites};
+use jesinia_application::settings::{
+    AudioPreferencesQueries, AudioPreferencesWrites, SettingsQueries, SettingsWrites,
+};
 
 const STEPS: [&str; 5] = [
     "dictation-setup",
@@ -319,4 +321,135 @@ fn dictation_setup_leads_from_first_launch_to_ready_and_back() {
     assert!(shown(&mut visual, "dictation-setup"));
     assert!(shown(&mut visual, "dictation-audio-actions-0"));
     bounds(&mut visual, "setup-add-right-control");
+}
+
+#[test]
+fn backup_only_dictation_enables_and_silently_restores_without_primary_uid() {
+    use crate::startup::{listener_preferences, save_listener_preferences};
+    use jesinia_application::settings::ListenerStartupPreferences;
+    use jesinia_domain::gestures::Shortcut;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let bridge = helper(&root);
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    let store = runtime.block_on(async {
+        let database = root.join("jesinia.db");
+        create_empty(&database).await.unwrap();
+        migrate(&database).await.unwrap();
+        let store = SqliteStore::new(open_existing(&database).await.unwrap());
+        store
+            .save_audio_preferences(&jesinia_domain::AudioPreferences {
+                microphone_uid: None,
+                meeting_backup_microphone_uid: Some("fixture-mic".into()),
+                meeting_audio_sources: jesinia_domain::MeetingAudioSources::Microphone,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .replace_shortcuts(&[Shortcut {
+                id: "fixture".into(),
+                key: "right_ctrl".into(),
+                modifiers: vec![],
+                enabled: true,
+            }])
+            .await
+            .unwrap();
+        store
+    });
+    verified_model_fixture(&root);
+    fs::create_dir_all(root.join("clipboard-recovery")).unwrap();
+    let reservation =
+        jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, &root)
+            .unwrap();
+    let (events, launch) = prepare_desktop(
+        root.clone(),
+        runtime.clone(),
+        reservation,
+        #[cfg(feature = "performance")]
+        None,
+        #[cfg(not(feature = "performance"))]
+        (),
+        bridge.into(),
+        None,
+        false,
+    )
+    .unwrap();
+    let cx = context();
+    let _release = crate::lifecycle::desktop_tests::release_on_drop(&cx);
+    cx.update(|cx| launch(cx, false));
+    until(&cx, |activity| {
+        activity.dictation == DictationStatus::Off
+            && activity.enable_dictation.is_none()
+            && !activity.has_listener
+    });
+
+    // Enable uses the backup as the saved microphone even though no primary UID exists.
+    menu_action(&cx, &events, Control::EnableDictation);
+    cx.run_until_parked();
+    until(&cx, |activity| {
+        activity.dictation == DictationStatus::Listening && activity.has_listener
+    });
+    assert_eq!(
+        fs::read_to_string(root.join("listeners")).unwrap(),
+        "start\n"
+    );
+    menu_action(&cx, &events, Control::DisableDictation);
+    until(&cx, |activity| {
+        activity.dictation == DictationStatus::Off && !activity.has_listener
+    });
+
+    // Silent restore resolves the same backup-only selection.
+    let saved = ListenerStartupPreferences {
+        restore_listener: true,
+        listener_requested: true,
+    };
+    save_listener_preferences(&root, saved).unwrap();
+    cx.update(|cx| {
+        let view = cx.global::<Desktop>().view.clone();
+        view.update(cx, |view, _| {
+            view.listener_preferences = listener_preferences(&root).unwrap();
+        });
+    });
+    events.send(AppEvent::RestoreDictation).unwrap();
+    cx.run_until_parked();
+    until(&cx, |activity| {
+        activity.dictation == DictationStatus::Listening && activity.has_listener
+    });
+    assert_eq!(
+        fs::read_to_string(root.join("silent-listeners")).unwrap(),
+        "start\n"
+    );
+    menu_action(&cx, &events, Control::DisableDictation);
+    until(&cx, |activity| {
+        activity.dictation == DictationStatus::Off && !activity.has_listener
+    });
+
+    // A saved backup change after the screen was loaded refuses the stale start.
+    let mut changed = runtime.block_on(store.audio_preferences()).unwrap();
+    changed.meeting_backup_microphone_uid = None;
+    runtime
+        .block_on(store.save_audio_preferences(&changed))
+        .unwrap()
+        .unwrap();
+    let before = fs::read_to_string(root.join("listeners")).unwrap();
+    menu_action(&cx, &events, Control::EnableDictation);
+    cx.run_until_parked();
+    until(&cx, |activity| {
+        activity.dictation == DictationStatus::Failed && !activity.has_listener
+    });
+    assert_eq!(fs::read_to_string(root.join("listeners")).unwrap(), before);
+    assert!(
+        cx.update(|cx| {
+            cx.global::<Desktop>()
+                .view
+                .read(cx)
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("Recording settings changed"))
+        }),
+        "stale backup settings should refuse the listener start"
+    );
 }
