@@ -3,8 +3,9 @@ use jesinia_application::CapabilityError;
 use jesinia_domain::AudioTrack;
 use serde_json::{Value, json};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::{Duration, UNIX_EPOCH},
 };
 use tokio::{process::Command, sync::oneshot};
@@ -433,6 +434,102 @@ pub(crate) fn stream_audio_sha256(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileWitnessStamp {
+    device: u64,
+    inode: u64,
+    size: u64,
+    mode: u32,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl FileWitnessStamp {
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.len(),
+            mode: metadata.mode(),
+            mtime: metadata.mtime(),
+            mtime_nsec: metadata.mtime_nsec(),
+            ctime: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
+        }
+    }
+}
+
+struct HeldFileWitnessState {
+    path: PathBuf,
+    file: std::fs::File,
+    stamp: FileWitnessStamp,
+}
+
+struct HeldFileWitness {
+    state: Arc<HeldFileWitnessState>,
+}
+
+impl HeldFileWitness {
+    async fn observe(
+        path: &Path,
+    ) -> Result<Box<dyn jesinia_application::audio_locations::AudioFileWitness>, CapabilityError>
+    {
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let file = std::fs::File::open(&path).map_err(CapabilityError::new)?;
+            let metadata = file.metadata().map_err(CapabilityError::new)?;
+            if !metadata.is_file() || metadata.len() == 0 {
+                return Err(CapabilityError::message(
+                    "source must be a nonempty regular file",
+                ));
+            }
+            let stamp = FileWitnessStamp::of(&metadata);
+            let current = std::fs::metadata(&path).map_err(CapabilityError::new)?;
+            if FileWitnessStamp::of(&current) != stamp {
+                return Err(CapabilityError::message(
+                    "source changed while observing its identity",
+                ));
+            }
+            let witness = HeldFileWitness {
+                state: Arc::new(HeldFileWitnessState { path, file, stamp }),
+            };
+            Ok(Box::new(witness)
+                as Box<
+                    dyn jesinia_application::audio_locations::AudioFileWitness,
+                >)
+        })
+        .await
+        .map_err(CapabilityError::new)?
+    }
+
+    async fn unchanged_inner(&self) -> Result<bool, CapabilityError> {
+        let state = self.state.clone();
+        tokio::task::spawn_blocking(move || {
+            let held = state.file.metadata().map_err(CapabilityError::new)?;
+            if FileWitnessStamp::of(&held) != state.stamp {
+                return Ok(false);
+            }
+            let current = match std::fs::metadata(&state.path) {
+                Ok(metadata) => metadata,
+                Err(_) => return Ok(false),
+            };
+            Ok(FileWitnessStamp::of(&current) == state.stamp)
+        })
+        .await
+        .map_err(CapabilityError::new)?
+    }
+}
+
+#[async_trait::async_trait]
+impl jesinia_application::audio_locations::AudioFileWitness for HeldFileWitness {
+    async fn unchanged(&self) -> Result<bool, CapabilityError> {
+        self.unchanged_inner().await
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct LocalAudioIdentity;
 #[async_trait::async_trait]
@@ -481,6 +578,14 @@ impl jesinia_application::audio_locations::AudioFileIdentityReader for LocalAudi
         })
         .await
         .map_err(CapabilityError::new)?
+    }
+
+    async fn witness(
+        &self,
+        path: &Path,
+    ) -> Result<Box<dyn jesinia_application::audio_locations::AudioFileWitness>, CapabilityError>
+    {
+        HeldFileWitness::observe(path).await
     }
 }
 

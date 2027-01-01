@@ -6,11 +6,13 @@
 //! a recording work lease keeps content removal away for the whole attempt.
 use super::assign_teach::assign_held;
 use super::*;
-use crate::audio_locations::AudioFileIdentityReader;
+use crate::audio_locations::{AudioFileIdentityReader, AudioFileWitness};
 use crate::processing::{EmbeddingRequest, VoiceEmbeddings};
 use crate::recording_work::{
     RecordingAdmissionError, RecordingWorkAdmission, RecordingWorkLease, RecordingWorkOwnership,
 };
+use jesinia_domain::recognition::embedding_identity;
+use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecuteSpeakerDecisionInput {
@@ -206,6 +208,24 @@ where
         let voice_model_ready = model_info.installed
             && model_info.verified
             && model_info.detail["provides_voice_embeddings"] == true;
+        if !voice_model_ready {
+            return self
+                .settle_skipped(
+                    &input,
+                    EligibilityReason::MissingSetup.explanation().to_owned(),
+                )
+                .await;
+        }
+        let Some((space, space_revision)) = embedding_identity(&model_id, &model_info.revision)
+        else {
+            return self
+                .settle_skipped(
+                    &input,
+                    "The selected voice model can't be used for teaching. Choose a supported voice model first."
+                        .into(),
+                )
+                .await;
+        };
         let profiles = self.queries.profiles().await?;
         let links = self
             .queries
@@ -215,7 +235,9 @@ where
             &detail,
             &profiles,
             &links,
-            EligibilitySetup { voice_model_ready },
+            EligibilitySetup {
+                voice_model_ready: true,
+            },
         )
         .naming(&profile_id, &segment_id);
         if let SpeakerEligibility::Blocked(reason) = eligibility {
@@ -263,13 +285,21 @@ where
                 start_ms: clip.interval.start_ms,
                 end_ms,
                 model: model_id.clone(),
-                yields_to_dictation: false,
+                yields_to_dictation: true,
             })
             .await
         {
             Ok(output) => output,
             Err(_) => return self.settle_failed(&input, EXTRACTION_FAILED).await,
         };
+        if output.model != space || output.revision != space_revision {
+            return self
+                .settle_failed(
+                    &input,
+                    "The voice model returned a different voice space or revision. Retry this decision.",
+                )
+                .await;
+        }
         if recognition::cosine(&output.vector, &output.vector).is_none() {
             return self.settle_failed(&input, EXTRACTION_FAILED).await;
         }
@@ -303,6 +333,31 @@ where
         }
         if lease.verify().await.is_err() {
             return self.settle_failed(&input, EXTRACTION_FAILED).await;
+        }
+        let witness: Box<dyn AudioFileWitness> =
+            match self.files.witness(Path::new(&track.path)).await {
+                Ok(witness) => witness,
+                Err(_) => {
+                    return self
+                        .settle_conflict(&input, "The reviewed audio source is missing or changed.")
+                        .await;
+                }
+            };
+        match enrollment::source_file(self.files.as_ref(), &track).await {
+            Ok(file) if file == heard => {}
+            _ => {
+                return self
+                    .settle_conflict(&input, "The reviewed audio source changed before saving.")
+                    .await;
+            }
+        }
+        match witness.unchanged().await {
+            Ok(true) => {}
+            _ => {
+                return self
+                    .settle_conflict(&input, "The reviewed audio source changed before saving.")
+                    .await;
+            }
         }
 
         let mut unit = self.store.begin_enrollment().await?;
@@ -412,15 +467,6 @@ where
                 .settle_skipped(&input, reason.explanation().to_owned())
                 .await;
         }
-        match enrollment::source_file(self.files.as_ref(), &held_track).await {
-            Ok(file) if file.sha256 == heard.sha256 => {}
-            _ => {
-                unit.rollback().await?;
-                return self
-                    .settle_conflict(&input, "The reviewed audio source changed before saving.")
-                    .await;
-            }
-        }
         let Some(turn) = held_detail.reviewed_turn(&segment_id) else {
             unit.rollback().await?;
             return self
@@ -485,6 +531,18 @@ where
             .await?;
         match completion {
             CompleteSpeakerDecisionOutcome::Settled(_) => {
+                match witness.unchanged().await {
+                    Ok(true) => {}
+                    _ => {
+                        unit.rollback().await?;
+                        return self
+                            .settle_conflict(
+                                &input,
+                                "The reviewed audio source changed before saving.",
+                            )
+                            .await;
+                    }
+                }
                 unit.commit().await?;
                 Ok(SpeakerDecisionExecution::Applied {
                     correction_id,

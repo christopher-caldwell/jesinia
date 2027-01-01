@@ -2,18 +2,22 @@
 use super::*;
 use jesinia_application::{
     CapabilityError, LocalModels, ModelInfo, ModelSelection,
+    audio_locations::{AudioFileIdentity, AudioFileIdentityReader, AudioFileWitness},
     processing::{EmbeddingOutput, EmbeddingRequest, VoiceEmbeddings},
     recording_work::RecordingWorkOwnership,
     speakers::*,
 };
+use jesinia_domain::recognition::embedding_identity;
 use jesinia_infrastructure::audio::LocalAudioIdentity;
 use jesinia_infrastructure::recording_work::LocalRecordingWorkOwnership;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 
 const WAIT: Duration = Duration::from_secs(10);
+const SELECTED_VOICE_MODEL: &str = "speakrs-community-1-cpu";
 
 #[derive(Default)]
 struct Models {
@@ -24,7 +28,7 @@ struct Models {
 impl Models {
     fn new() -> Self {
         Self {
-            embedding: Mutex::new("fixture-embed".into()),
+            embedding: Mutex::new(SELECTED_VOICE_MODEL.into()),
             revision: Mutex::new("1".into()),
         }
     }
@@ -79,11 +83,17 @@ struct Embeddings {
     calls: AtomicUsize,
     entered: Notify,
     resume: Notify,
+    output_model: Mutex<Option<String>>,
+    output_revision: Mutex<Option<String>>,
 }
 
 #[async_trait::async_trait]
 impl VoiceEmbeddings for Embeddings {
-    async fn embed(&self, _: &EmbeddingRequest) -> Result<EmbeddingOutput, CapabilityError> {
+    async fn embed(&self, request: &EmbeddingRequest) -> Result<EmbeddingOutput, CapabilityError> {
+        assert!(
+            request.yields_to_dictation,
+            "queued voice work must yield to dictation"
+        );
         self.calls.fetch_add(1, Ordering::SeqCst);
         if self.hold.swap(false, Ordering::SeqCst) {
             self.entered.notify_one();
@@ -92,12 +102,98 @@ impl VoiceEmbeddings for Embeddings {
         if self.fail.swap(false, Ordering::SeqCst) {
             return Err(CapabilityError::message("fixture embedding failure"));
         }
+        let (space, revision) = embedding_identity(&request.model, "1")
+            .ok_or_else(|| CapabilityError::message("unsupported fixture embedding model"))?;
+        let model = self
+            .output_model
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| space.into());
+        let revision = self
+            .output_revision
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or(revision);
         Ok(EmbeddingOutput {
-            model: "fixture-embed".into(),
-            revision: "1".into(),
+            model,
+            revision,
             vector: vec![1.0, 0.0],
             metrics: json!({"mock": true}),
         })
+    }
+}
+
+struct SpeakerEmbeddings;
+
+#[async_trait::async_trait]
+impl VoiceEmbeddings for SpeakerEmbeddings {
+    async fn embed(&self, request: &EmbeddingRequest) -> Result<EmbeddingOutput, CapabilityError> {
+        let (space, revision) = embedding_identity(&request.model, "1")
+            .ok_or_else(|| CapabilityError::message("unsupported fixture embedding model"))?;
+        Ok(EmbeddingOutput {
+            model: space.into(),
+            revision,
+            vector: vec![1.0, 0.0],
+            metrics: json!({"mock": true}),
+        })
+    }
+}
+
+#[derive(Default)]
+struct WitnessControl {
+    pause_on_unchanged: AtomicUsize,
+    unchanged_calls: AtomicUsize,
+    unchanged_entered: Notify,
+    unchanged_resume: Notify,
+}
+
+#[derive(Default)]
+struct ObservedReader {
+    inner: LocalAudioIdentity,
+    identify_calls: AtomicUsize,
+    pause_on_identify: AtomicUsize,
+    identify_entered: Notify,
+    identify_resume: Notify,
+    control: Arc<WitnessControl>,
+}
+
+struct ObservedWitness {
+    inner: Box<dyn AudioFileWitness>,
+    control: Arc<WitnessControl>,
+}
+
+#[async_trait::async_trait]
+impl AudioFileIdentityReader for ObservedReader {
+    async fn identify(&self, path: &Path) -> Result<AudioFileIdentity, CapabilityError> {
+        let call = self.identify_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.pause_on_identify.load(Ordering::SeqCst) == call {
+            self.pause_on_identify.store(0, Ordering::SeqCst);
+            self.identify_entered.notify_one();
+            self.identify_resume.notified().await;
+        }
+        self.inner.identify(path).await
+    }
+
+    async fn witness(&self, path: &Path) -> Result<Box<dyn AudioFileWitness>, CapabilityError> {
+        Ok(Box::new(ObservedWitness {
+            inner: self.inner.witness(path).await?,
+            control: self.control.clone(),
+        }))
+    }
+}
+
+#[async_trait::async_trait]
+impl AudioFileWitness for ObservedWitness {
+    async fn unchanged(&self) -> Result<bool, CapabilityError> {
+        let call = self.control.unchanged_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.control.pause_on_unchanged.load(Ordering::SeqCst) == call {
+            self.control.pause_on_unchanged.store(0, Ordering::SeqCst);
+            self.control.unchanged_entered.notify_one();
+            self.control.unchanged_resume.notified().await;
+        }
+        self.inner.unchanged().await
     }
 }
 
@@ -110,6 +206,7 @@ struct Scene {
     speakers: SpeakerService,
     embeddings: Arc<Embeddings>,
     models: Arc<Models>,
+    reader: Arc<ObservedReader>,
 }
 
 fn scene_bundle(tmp: &tempfile::TempDir) -> ImportBundle {
@@ -161,10 +258,10 @@ async fn scene() -> Scene {
     }
     let embeddings = Arc::new(Embeddings::default());
     let models = Arc::new(Models::new());
+    let reader = Arc::new(ObservedReader::default());
     let ownership: Arc<dyn RecordingWorkOwnership> =
         Arc::new(LocalRecordingWorkOwnership::new(&path));
-    let files: Arc<dyn jesinia_application::audio_locations::AudioFileIdentityReader> =
-        Arc::new(LocalAudioIdentity);
+    let files: Arc<dyn AudioFileIdentityReader> = reader.clone();
     let executor = Arc::new(SpeakerDecisionExecutor::new(
         store.clone(),
         store.clone(),
@@ -178,7 +275,7 @@ async fn scene() -> Scene {
         store.clone(),
         store.clone(),
         store.clone(),
-        embeddings.clone(),
+        Arc::new(SpeakerEmbeddings),
         models.clone(),
         store.clone(),
         ownership,
@@ -193,6 +290,7 @@ async fn scene() -> Scene {
         speakers,
         embeddings,
         models,
+        reader,
     }
 }
 
@@ -779,7 +877,7 @@ async fn changed_voice_model_during_processing_leaves_no_assignment_or_example()
     let task = spawn_execute(&scene, "decision-1", &token_1);
     wait_entered(&scene).await;
 
-    *scene.models.embedding.lock().unwrap() = "changed-embed".into();
+    *scene.models.embedding.lock().unwrap() = "speakrs-community-1-coreml".into();
     scene.embeddings.resume.notify_one();
     assert!(matches!(
         task.await.unwrap().unwrap(),
@@ -792,6 +890,200 @@ async fn changed_voice_model_during_processing_leaves_no_assignment_or_example()
         .await
         .unwrap()
         .unwrap();
+    assert!(matches!(
+        entry.outcome,
+        Some(SpeakerDecisionOutcome::Conflict { .. })
+    ));
+}
+
+#[tokio::test]
+async fn wrong_embedding_space_is_rejected_without_writes() {
+    let scene = scene().await;
+    *scene.embeddings.output_model.lock().unwrap() = Some("redimnet2-b2".into());
+    enqueue(&scene, "decision-1", "first", "person").await;
+    let token_1 = claim(&scene, "decision-1").await;
+    let outcome = scene
+        .executor
+        .execute_claimed_individual(ExecuteSpeakerDecisionInput {
+            decision_id: "decision-1".into(),
+            claim_token: token_1,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SpeakerDecisionExecution::Failed { .. }));
+    assert_eq!(scene.embeddings.calls.load(Ordering::SeqCst), 1);
+    assert_no_applied_evidence(&scene, "first").await;
+    let entry = scene
+        .store
+        .speaker_decision_entry("decision-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        entry.outcome,
+        Some(SpeakerDecisionOutcome::Failed { .. })
+    ));
+}
+
+#[tokio::test]
+async fn wrong_embedding_revision_is_rejected_without_writes() {
+    let scene = scene().await;
+    let (_, wrong_revision) = embedding_identity(SELECTED_VOICE_MODEL, "2").unwrap();
+    *scene.embeddings.output_revision.lock().unwrap() = Some(wrong_revision);
+    enqueue(&scene, "decision-1", "first", "person").await;
+    let token_1 = claim(&scene, "decision-1").await;
+    let outcome = scene
+        .executor
+        .execute_claimed_individual(ExecuteSpeakerDecisionInput {
+            decision_id: "decision-1".into(),
+            claim_token: token_1,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SpeakerDecisionExecution::Failed { .. }));
+    assert_eq!(scene.embeddings.calls.load(Ordering::SeqCst), 1);
+    assert_no_applied_evidence(&scene, "first").await;
+    let detail = scene.store.detail("r").await.unwrap().unwrap();
+    assert!(detail.corrections.is_empty());
+    assert!(
+        scene
+            .store
+            .examples(Some("person"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn unsupported_embedding_model_is_rejected_without_extraction() {
+    let scene = scene().await;
+    *scene.models.embedding.lock().unwrap() = "speakrs-community-9-experimental".into();
+    enqueue(&scene, "decision-1", "first", "person").await;
+    let token_1 = claim(&scene, "decision-1").await;
+    let outcome = scene
+        .executor
+        .execute_claimed_individual(ExecuteSpeakerDecisionInput {
+            decision_id: "decision-1".into(),
+            claim_token: token_1,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SpeakerDecisionExecution::Skipped { .. }));
+    assert_eq!(scene.embeddings.calls.load(Ordering::SeqCst), 0);
+    assert_no_applied_evidence(&scene, "first").await;
+    let entry = scene
+        .store
+        .speaker_decision_entry("decision-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        entry.outcome,
+        Some(SpeakerDecisionOutcome::Skipped { .. })
+    ));
+}
+
+#[tokio::test]
+async fn paused_post_embedding_file_identity_allows_other_queue_writes() {
+    let scene = scene().await;
+    scene.reader.pause_on_identify.store(2, Ordering::SeqCst);
+    enqueue(&scene, "decision-1", "first", "person").await;
+    let token_1 = claim(&scene, "decision-1").await;
+    let task = spawn_execute(&scene, "decision-1", &token_1);
+    tokio::time::timeout(WAIT, scene.reader.identify_entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(scene.reader.identify_calls.load(Ordering::SeqCst), 2);
+
+    tokio::time::timeout(WAIT, async {
+        enqueue(&scene, "decision-2", "second", "person").await;
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(
+            WAIT,
+            scene
+                .store
+                .cancel_speaker_decision("decision-2", "2026-01-01T00:00:01Z")
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        CancelSpeakerDecisionOutcome::Cancelled(_)
+    ));
+
+    std::fs::write(&scene.audio, b"replaced synthetic owned audio").unwrap();
+    scene.reader.identify_resume.notify_one();
+    assert!(matches!(
+        task.await.unwrap().unwrap(),
+        SpeakerDecisionExecution::Conflict { .. }
+    ));
+    assert_no_applied_evidence(&scene, "first").await;
+    let first = scene
+        .store
+        .speaker_decision_entry("decision-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.status, SpeakerDecisionQueueStatus::Settled);
+    assert!(matches!(
+        first.outcome,
+        Some(SpeakerDecisionOutcome::Conflict { .. })
+    ));
+    let second = scene
+        .store
+        .speaker_decision_entry("decision-2")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.status, SpeakerDecisionQueueStatus::Cancelled);
+    assert!(second.outcome.is_none());
+}
+
+#[tokio::test]
+async fn commit_file_witness_rejects_same_path_swap_and_rolls_back_both_writes() {
+    let scene = scene().await;
+    scene
+        .reader
+        .control
+        .pause_on_unchanged
+        .store(2, Ordering::SeqCst);
+    enqueue(&scene, "decision-1", "first", "person").await;
+    let token_1 = claim(&scene, "decision-1").await;
+    let task = spawn_execute(&scene, "decision-1", &token_1);
+    tokio::time::timeout(WAIT, scene.reader.control.unchanged_entered.notified())
+        .await
+        .unwrap();
+
+    let replacement = scene.path.parent().unwrap().join("replacement.audio");
+    std::fs::write(&replacement, b"replaced synthetic owned audio").unwrap();
+    std::fs::rename(&replacement, &scene.audio).unwrap();
+    scene.reader.control.unchanged_resume.notify_one();
+
+    assert!(matches!(
+        task.await.unwrap().unwrap(),
+        SpeakerDecisionExecution::Conflict { .. }
+    ));
+    assert_no_applied_evidence(&scene, "first").await;
+    let detail = scene.store.detail("r").await.unwrap().unwrap();
+    assert!(detail.corrections.is_empty());
+    assert!(
+        scene
+            .store
+            .examples(Some("person"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let entry = scene
+        .store
+        .speaker_decision_entry("decision-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.status, SpeakerDecisionQueueStatus::Settled);
     assert!(matches!(
         entry.outcome,
         Some(SpeakerDecisionOutcome::Conflict { .. })
