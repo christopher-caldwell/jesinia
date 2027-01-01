@@ -356,6 +356,8 @@ struct Workbench {
     naming: naming::Naming,
     batch_naming: batch_naming::BatchNaming,
     speaker_eligibility: speaker_eligibility::Evidence,
+    eligibility_focus: std::cell::RefCell<std::collections::HashMap<String, FocusHandle>>,
+    eligibility_focused: std::cell::RefCell<Option<String>>,
     records: Vec<Recording>,
     detail: Option<reader::Document>,
     profiles: Vec<SpeakerProfile>,
@@ -755,7 +757,9 @@ impl Workbench {
                                 this.meeting_recording_changed(id, cx);
                             }
                             Update::ResumeMeeting(id, models) => {
-                                if let Some(models) = models { this.model_list = models; }
+                                if let Some(models) = models {
+                                    this.note_voice_model_facts(models);
+                                }
                                 this.resume_meeting(id, cx);
                                 return;
                             }
@@ -887,7 +891,9 @@ impl Workbench {
                                 return;
                             },
                             Update::Transcribed(id, result, models) => {
-                                if let Some(models) = models { this.model_list = models; }
+                                if let Some(models) = models {
+                                    this.note_voice_model_facts(models);
+                                }
                                 match result {
                                     Ok(has_transcript) => {
                                         if has_transcript && this.area == Area::Library
@@ -953,7 +959,7 @@ impl Workbench {
                                 this.receive_profiles(generation, profiles, cx)
                             }
                             Update::Models(m) => {
-                                this.model_list = m;
+                                this.note_voice_model_facts(m);
                                 this.recognition_outdated(cx);
                             }
                             Update::RecognitionStatus(result) => {
@@ -964,7 +970,7 @@ impl Workbench {
                             Update::Dictations(receipts) => this.dictations = receipts,
                             Update::Preferences(selection, models) => {
                                 this.model_selection = Some(selection);
-                                this.model_list = models;
+                                this.note_voice_model_facts(models);
                                 this.recognition_outdated(cx);
                             }
                             Update::LoginChanged(snapshot, result) => {
@@ -1312,6 +1318,7 @@ impl Render for Workbench {
         self.sync_recording_folder(cx);
         self.follow_rematch_candidates(cx);
         self.follow_speaker_eligibility(cx);
+        self.sync_eligibility_focus(window);
         self.group_width = if self.area == Area::Library {
             // The reader's pane: what the recording list leaves it.
             let pane = width - sidebar_width(width, self.sidebar_collapsed);
@@ -2868,6 +2875,8 @@ fn prepare_desktop(
                             naming: Default::default(),
                             batch_naming: Default::default(),
                             speaker_eligibility: Default::default(),
+                            eligibility_focus: Default::default(),
+                            eligibility_focused: Default::default(),
                             records,
                             detail: None,
                             profiles,
@@ -3345,6 +3354,13 @@ impl Workbench {
                         this.library_list_only = false;
                     })),
             );
+        if let Some(notice) = self.speaker_eligibility_failure_notice(
+            "eligibility-retry-comparison",
+            "eligibility-retry-comparison-button",
+            cx,
+        ) {
+            panel = panel.child(notice);
+        }
         let suggestion = &review.suggestion;
         let resolved = suggestion
             .resolutions
@@ -3512,16 +3528,19 @@ impl Workbench {
                     .deciding()
                     .then_some(Blocker::SavingDecision)
                     .or_else(|| self.suggestion_eligibility_blocker(profile_id, &segment.id));
-                row = row.child(gated(
-                    id.clone(),
-                    button(id, "I listened — confirm speaker")
-                        .debug_selector(|| "accept-comparison".into())
-                        .self_start()
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.decide(accept.clone(), cx)),
-                        ),
-                    blocker,
-                ));
+                row = row.child(
+                    self.eligibility_gated(
+                        id.clone(),
+                        button(id, "I listened — confirm speaker")
+                            .debug_selector(|| "accept-comparison".into())
+                            .self_start()
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.decide(accept.clone(), cx)),
+                            ),
+                        blocker,
+                        cx,
+                    ),
+                );
             }
             if let Some(profile_id) = self.replacement_profile.as_deref() {
                 let id = format!("replace-comparison-{}", segment.id);
@@ -3529,24 +3548,29 @@ impl Workbench {
                     .deciding()
                     .then_some(Blocker::SavingDecision)
                     .or_else(|| self.suggestion_eligibility_blocker(profile_id, &segment.id));
-                row = row.child(gated(
-                    id.clone(),
-                    button(
-                        id,
-                        format!(
-                            "I listened — assign {} to this speech",
-                            self.profiles
-                                .iter()
-                                .find(|p| p.id.as_str() == profile_id)
-                                .map(|p| p.name.as_str())
-                                .unwrap_or("selected person")
+                row = row.child(
+                    self.eligibility_gated(
+                        id.clone(),
+                        button(
+                            id,
+                            format!(
+                                "I listened — assign {} to this speech",
+                                self.profiles
+                                    .iter()
+                                    .find(|p| p.id.as_str() == profile_id)
+                                    .map(|p| p.name.as_str())
+                                    .unwrap_or("selected person")
+                            ),
+                        )
+                        .debug_selector(|| "replace-comparison".into())
+                        .self_start()
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.decide(replace.clone(), cx)),
                         ),
-                    )
-                    .debug_selector(|| "replace-comparison".into())
-                    .self_start()
-                    .on_click(cx.listener(move |this, _, _, cx| this.decide(replace.clone(), cx))),
-                    blocker,
-                ));
+                        blocker,
+                        cx,
+                    ),
+                );
             }
             panel = panel.child(row);
         }

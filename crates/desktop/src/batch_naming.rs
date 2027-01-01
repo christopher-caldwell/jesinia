@@ -476,28 +476,43 @@ impl Workbench {
             let blocker = self
                 .busy_blocker()
                 .or_else(|| self.group_eligibility_blocker(&armed.profile_id, &segments));
-            Some(gated(
-                id.clone(),
-                primary(id, format!("Name {} {noun} as {name}", armed.turns.len()))
-                    .on_click(cx.listener(move |this, _, _, cx| this.commit_batch(shown, cx))),
-                blocker,
-            ))
+            Some(
+                self.eligibility_gated(
+                    id.clone(),
+                    primary(id, format!("Name {} {noun} as {name}", armed.turns.len()))
+                        .on_click(cx.listener(move |this, _, _, cx| this.commit_batch(shown, cx))),
+                    blocker,
+                    cx,
+                ),
+            )
         });
         // The panel scrolls, so a short window shows what takes input first.
         if short {
+            let notice = self.speaker_eligibility_failure_notice(
+                "eligibility-retry-batch",
+                "eligibility-retry-batch-button",
+                cx,
+            );
             panel
                 .children(commit)
                 .child(people)
                 .children(dropped)
                 .child(disclosure)
+                .when_some(notice, |panel, notice| panel.child(notice))
                 .children(summary)
         } else {
+            let notice = self.speaker_eligibility_failure_notice(
+                "eligibility-retry-batch",
+                "eligibility-retry-batch-button",
+                cx,
+            );
             panel
                 .children(summary)
                 .child(disclosure)
                 .children(dropped)
                 .child(people)
                 .children(commit.map(|commit| div().flex().child(commit)))
+                .when_some(notice, |panel, notice| panel.child(notice))
         }
     }
 }

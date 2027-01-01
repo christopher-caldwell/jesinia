@@ -447,11 +447,12 @@ impl Workbench {
                 let person = confirmed.profile_id.clone();
                 this.confirm_rematch(confirmed.clone(), person, cx)
             }));
-        let confirm = gated(
+        let confirm = self.eligibility_gated(
             selector.clone(),
             Self::tracked_review_control(&control, action),
             self.busy_blocker()
                 .or_else(|| self.suggestion_eligibility_blocker(&candidate.profile_id, &segment)),
+            cx,
         );
         let selector = format!("review-other-{segment}");
         let toggled = (segment.clone(), candidate.pass_id.clone());
@@ -508,12 +509,15 @@ impl Workbench {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.confirm_rematch(picked.clone(), id.clone(), cx)
                     }));
-                people = people.child(gated(
-                    selector.clone(),
-                    Self::tracked_review_control(&control, action),
-                    self.busy_blocker()
-                        .or_else(|| self.suggestion_eligibility_blocker(&person.id, &segment)),
-                ));
+                people = people.child(
+                    self.eligibility_gated(
+                        selector.clone(),
+                        Self::tracked_review_control(&control, action),
+                        self.busy_blocker()
+                            .or_else(|| self.suggestion_eligibility_blocker(&person.id, &segment)),
+                        cx,
+                    ),
+                );
             }
             actions = actions.child(if offered {
                 people
@@ -715,6 +719,12 @@ impl Workbench {
         let snapshots: Vec<_> = snapshots.collect();
         let saved = !snapshots.is_empty();
         let shown = note.is_some() || !next.is_empty() || saved;
+        let notice = self.speaker_eligibility_failure_notice(
+            "eligibility-retry-rematch",
+            "eligibility-retry-rematch-button",
+            cx,
+        );
+        let actions = actions.when_some(notice, |actions, notice| actions.child(notice));
         let details = div()
             .id("rematch-details")
             .debug_selector(|| "rematch-details".into())

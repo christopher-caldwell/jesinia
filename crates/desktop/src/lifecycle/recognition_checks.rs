@@ -19,10 +19,10 @@ use jesinia_domain::recognition::{
 };
 use jesinia_domain::{SpeakerProfile, VoiceExample};
 
-const SPEAKRS: &str = "speakrs-community-1-cpu";
+pub(super) const SPEAKRS: &str = "speakrs-community-1-cpu";
 
 /// Small files with the receipts a verified install leaves behind.
-fn model_fixture(root: &Path, runtime: &tokio::runtime::Runtime, id: &str) {
+pub(super) fn model_fixture(root: &Path, runtime: &tokio::runtime::Runtime, id: &str) {
     let models = root.join("models");
     let revision = runtime
         .block_on(jesinia_infrastructure::models::ModelFiles::new(models.clone()).list())
@@ -68,7 +68,7 @@ fn model_fixture(root: &Path, runtime: &tokio::runtime::Runtime, id: &str) {
     .unwrap();
 }
 
-fn selected_models(root: &Path) {
+pub(super) fn selected_models(root: &Path) {
     fs::create_dir_all(root.join("models")).unwrap();
     fs::write(
         root.join("models/selection.json"),
@@ -79,6 +79,14 @@ fn selected_models(root: &Path) {
         .to_string(),
     )
     .unwrap();
+}
+
+/// The real model service reads this catalog and selection, not the voice test
+/// doubles. Selected, installed and verified embedding facts are therefore
+/// synthetic files on disk.
+pub(super) fn configure_verified_embedding(root: &Path, runtime: &tokio::runtime::Runtime) {
+    selected_models(root);
+    model_fixture(root, runtime, SPEAKRS);
 }
 
 fn settled(cx: &TestAppContext, view: &Entity<Workbench>) {

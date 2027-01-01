@@ -111,6 +111,8 @@ pub(super) enum Blocker {
     IncompleteThresholds,
     SavedVoiceModelUnavailable,
     SpeakerEligibility(EligibilityReason),
+    SpeakerEvidenceLoading,
+    SpeakerEvidenceFailed,
 }
 
 impl Blocker {
@@ -232,6 +234,12 @@ impl Blocker {
             Self::DictationMicrophoneUnavailable => "The chosen microphone isn’t available.",
             Self::CheckingDictationSetup => "Dictation requirements are being checked.",
             Self::SpeakerEligibility(reason) => reason.explanation(),
+            Self::SpeakerEvidenceLoading => {
+                "Jesinia is checking this recording’s saved voice examples."
+            }
+            Self::SpeakerEvidenceFailed => {
+                "Jesinia couldn’t check this recording’s saved voice examples."
+            }
         }
     }
 
@@ -361,6 +369,8 @@ impl Blocker {
                 "Check each After age rule under App defaults, Meetings and Dictation."
             }
             Self::SpeakerEligibility(_) => "",
+            Self::SpeakerEvidenceLoading => "Wait for the check to finish.",
+            Self::SpeakerEvidenceFailed => "Choose Check again.",
         }
     }
 
@@ -409,6 +419,17 @@ pub(super) fn gated(
     control: impl Gate,
     blocker: Option<Blocker>,
 ) -> Stateful<Div> {
+    gated_with_focus(id, control, blocker, None)
+}
+
+/// Like `gated`, and when `focus` is supplied the cover is a keyboard stop
+/// whose focused state visibly shows the same short explanation.
+pub(super) fn gated_with_focus(
+    id: impl Into<ElementId>,
+    control: impl Gate,
+    blocker: Option<Blocker>,
+    focus: Option<(FocusHandle, bool)>,
+) -> Stateful<Div> {
     let id = id.into();
     let selector = id.to_string();
     let control = describe(control, blocker);
@@ -425,7 +446,7 @@ pub(super) fn gated(
         .max_w_full()
         .child(control)
         .when_some(blocker, |wrapper, blocker| {
-            let keyboard_reason = matches!(blocker, Blocker::SpeakerEligibility(_));
+            let keyboard_selector = selector.clone();
             let explanation = blocker.explanation();
             let overlay = div()
                 .id(format!("blocked:{explanation}"))
@@ -436,18 +457,45 @@ pub(super) fn gated(
                 .size_full()
                 .block_mouse_except_scroll()
                 .tooltip(move |_, cx| cx.new(|_| Explanation(blocker)).into());
-            // Speaker eligibility reasons stay reachable by keyboard too: the
-            // cover itself takes focus and carries the same short explanation.
-            let overlay = if keyboard_reason {
-                overlay
+            let overlay = if let Some((handle, focused)) = focus {
+                let reason = explanation.clone();
+                let overlay = overlay
                     .border_1()
                     .border_color(gpui::transparent_black())
-                    .focusable()
+                    .track_focus(&handle)
                     .tab_index(0)
                     .role(Role::Label)
-                    .aria_label(explanation.clone())
-                    .aria_description(explanation)
-                    .focus(|style| style.border_color(rgb(ACCENT)))
+                    .aria_label(explanation)
+                    .aria_description(reason.clone())
+                    .focus(|style| style.border_color(rgb(ACCENT)));
+                if focused {
+                    overlay.child(
+                        deferred(
+                            div()
+                                .debug_selector(move || {
+                                    format!("keyboard-reason:{keyboard_selector}")
+                                })
+                                .absolute()
+                                .top(px(30.))
+                                .left_0()
+                                .occlude()
+                                .child(
+                                    content_surface()
+                                        .shadow_md()
+                                        .px_2()
+                                        .py_1()
+                                        .max_w(px(220.))
+                                        .whitespace_normal()
+                                        .text_color(rgb(TEXT))
+                                        .text_size(px(12.))
+                                        .child(reason),
+                                ),
+                        )
+                        .with_priority(10),
+                    )
+                } else {
+                    overlay
+                }
             } else {
                 overlay
             };

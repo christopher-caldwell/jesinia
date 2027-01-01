@@ -126,6 +126,7 @@ fn launch_library() -> Desk {
     let bridge = helper(path);
     let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
     fixture_library(path, &runtime);
+    super::recognition_checks::configure_verified_embedding(path, &runtime);
     let store = runtime.block_on(async {
         let store = SqliteStore::new(open_existing(&path.join("jesinia.db")).await.unwrap());
         for (recording, turns) in [
@@ -204,7 +205,16 @@ impl Desk {
         self.visual.update(|window, cx| window.draw(cx).clear(cx));
     }
 
+    fn wait_eligibility(&mut self) {
+        until(&self.cx, |_| {
+            self.visual.update(|window, cx| window.draw(cx).clear(cx));
+            self.cx
+                .update(|cx| self.view.read(cx).speaker_eligibility_settled())
+        });
+    }
+
     fn click(&mut self, selector: &'static str) {
+        self.wait_eligibility();
         click(&mut self.visual, selector);
         self.visual.run_until_parked();
     }
