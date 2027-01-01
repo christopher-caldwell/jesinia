@@ -53,6 +53,18 @@ impl Opened {
         self.visual.run_until_parked();
     }
 
+    fn click_review_filter(&mut self, selector: &'static str) {
+        if !self.shown(selector) {
+            self.click("review-more-filters");
+        }
+        self.click(selector);
+    }
+
+    fn choose_source(&mut self, option: usize) {
+        self.click("review-source-picker");
+        self.click(leak(format!("review-source-option-{option}")));
+    }
+
     fn shown(&mut self, selector: &'static str) -> bool {
         self.visual.update(|window, cx| window.draw(cx).clear(cx));
         self.visual.debug_bounds(selector).is_some()
@@ -322,7 +334,7 @@ fn long_queue_scrolls_filters_steps_and_keeps_its_place_across_modes() {
         })
     });
     assert_eq!(app.queue(), [7, 107, 207]);
-    app.click("review-filter-confirmed");
+    app.click_review_filter("review-filter-confirmed");
     assert!(app.queue().is_empty());
     assert!(app.shown("review-empty"));
     app.click("review-filter-open");
@@ -417,7 +429,7 @@ fn queued_segments_play_keep_drafts_and_reflect_decisions() {
     // under another source, and switching modes keeps filter and draft.
     assert!(app.shown("review-row-source-0-System audio 1"));
     assert!(app.shown("review-row-source-2-System audio 2"));
-    app.click("review-source-2");
+    app.choose_source(2);
     assert_eq!(app.queue(), [0, 2]);
     app.click("segments-view");
     assert_eq!(draft(&app), "Unsaved draft");
@@ -425,7 +437,7 @@ fn queued_segments_play_keep_drafts_and_reflect_decisions() {
     assert_eq!(app.queue(), [0, 2]);
     assert_eq!(editing(&app), Some(ids[0].clone()));
     assert_eq!(draft(&app), "Unsaved draft");
-    app.click("review-source-0");
+    app.choose_source(0);
     assert_eq!(app.queue(), [0, 1, 2]);
     app.click(selector("review-identify", 1));
     assert_eq!(editing(&app), Some(ids[0].clone()));
@@ -442,7 +454,7 @@ fn queued_segments_play_keep_drafts_and_reflect_decisions() {
     assert!(app.shown("review-state-0-Unknown"));
     app.click(selector("review-identify", 0));
     assert_eq!(app.queue(), [1, 2]);
-    app.click("review-filter-unknown");
+    app.click_review_filter("review-filter-unknown");
     assert_eq!(app.queue(), [0]);
     app.click("review-filter-open");
 
@@ -543,7 +555,7 @@ fn filters_count_live_profiles_groups_removed_profiles_and_unknown_apart() {
     }
     reload(&app);
     assert_eq!(counts(&app), [1, 0, 0, 1, 2, 0, 1]);
-    app.click("review-filter-confirmed");
+    app.click_review_filter("review-filter-confirmed");
     assert_eq!(app.queue(), [0, 1]);
 
     // A removed profile stops counting as confirmed, before and after the
@@ -560,7 +572,7 @@ fn filters_count_live_profiles_groups_removed_profiles_and_unknown_apart() {
     app.click("review-filter-open");
     assert_eq!(app.queue(), [1, 3]);
     assert!(app.shown("review-state-1-ProfileRemoved"));
-    app.click("review-filter-unknown");
+    app.click_review_filter("review-filter-unknown");
     assert_eq!(app.queue(), [2]);
 
     // A group label is found under its own filter. It is injected last, because
@@ -586,7 +598,7 @@ fn filters_count_live_profiles_groups_removed_profiles_and_unknown_apart() {
         })
     });
     assert_eq!(counts(&app), [1, 0, 0, 1, 1, 1, 1]);
-    app.click("review-filter-grouped");
+    app.click_review_filter("review-filter-grouped");
     assert_eq!(app.queue(), [3]);
 }
 
@@ -665,7 +677,7 @@ fn picked_segments_are_reviewed_on_their_own_without_losing_drafts_or_place() {
 
     // Picked one at a time, across a source filter and a search.
     app.click(selector("review-select", 0));
-    app.click("review-source-2");
+    app.choose_source(2);
     assert_eq!(app.queue(), [1, 3, 5]);
     assert_eq!(selection(&app), (1, 1));
     app.click(selector("review-select", 3));
@@ -881,7 +893,7 @@ fn playback_stops_only_when_a_selection_change_hides_the_playing_row() {
 
     // Back and Clear hide a selected row that the queue's filter leaves out.
     app.click(selector("review-select", 0));
-    app.click("review-source-2");
+    app.choose_source(2);
     assert_eq!(app.queue(), [1]);
     for transition in ["review-back-to-queue", "review-clear-selection"] {
         app.click("review-selection");
@@ -949,7 +961,7 @@ fn the_reader_marks_me_from_startup_and_follows_switch_rename_and_deletion() {
     assert!(app.shown("reading-me-0"));
     assert!(!app.shown("reading-me-1"));
     app.click("speaker-review-view");
-    app.click("review-filter-confirmed");
+    app.click_review_filter("review-filter-confirmed");
     assert!(app.shown("review-me-0"));
     assert!(app.shown("review-state-0-Confirmed"));
     assert!(!app.shown("review-me-1"));
@@ -1662,7 +1674,7 @@ fn a_live_suggestion_is_rejected_and_restored_in_place_without_training() {
             .update(cx, |view, cx| view.open_recording(ID.into(), cx))
     });
     app.settle();
-    app.click("review-filter-unknown");
+    app.click_review_filter("review-filter-unknown");
     assert_eq!(app.queue(), [0]);
     app.click("review-undo-reject-row-0");
     wait_live(&mut app, &[("row-0", false)]);
@@ -2104,7 +2116,7 @@ fn a_batch_names_only_the_picks_and_keeps_what_was_not_saved_for_retry() {
         })
     });
     // The picks are hidden by this filter and still reviewed together.
-    app.click("review-filter-confirmed");
+    app.click_review_filter("review-filter-confirmed");
     assert_eq!(app.queue(), [1]);
     app.click("review-selection");
     assert_eq!(app.queue(), [0, 1, 2, 3]);
@@ -2251,7 +2263,7 @@ fn a_joined_retry_from_either_row_updates_the_group_and_counts_one_example() {
         // The unrelated row still offers its own retry.
         assert!(app.shown("review-back-to-queue"));
         app.click("review-back-to-queue");
-        app.click("review-filter-confirmed");
+        app.click_review_filter("review-filter-confirmed");
         assert!(app.shown("naming-note-2"));
         assert!(app.shown("retry-teaching-row-2"));
         assert!(!app.shown("retry-teaching-row-0"));
@@ -2370,7 +2382,7 @@ fn a_detail_refresh_clears_a_shared_note_group_after_an_external_change() {
         // The unrelated row is still reachable with its own note.
         assert!(app.shown("review-back-to-queue"));
         app.click("review-back-to-queue");
-        app.click("review-filter-confirmed");
+        app.click_review_filter("review-filter-confirmed");
         assert!(app.shown("naming-note-2"));
     }
 }
@@ -2479,15 +2491,19 @@ fn short_and_narrow_review_keeps_controls_and_rows_reachable() {
             .simulate_resize(gpui::size(px(width), px(height)));
         app.visual.run_until_parked();
         for selector in [
-            "rematch-start",
             "review-filter-open",
-            "review-filter-unknown",
             "review-selection",
             "review-clear-selection",
             "rematch-details",
         ] {
             reachable(&mut app, selector);
         }
+        let identify = bounds(&mut app.visual, "rematch-start");
+        let viewport = app.visual.update(|window, _| window.viewport_size());
+        assert!(
+            identify.top() >= px(0.) && identify.bottom() <= viewport.height,
+            "{width}x{height}: {identify:?} outside {viewport:?}"
+        );
         let rows = bounds(&mut app.visual, "review-list");
         assert!(rows.size.height >= px(47.), "{width}x{height}: {rows:?}");
         if width == 560. && height == 420. {
