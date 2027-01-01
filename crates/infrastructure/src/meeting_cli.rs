@@ -1,6 +1,9 @@
 //! Text-only Claude Code and Codex adapters for explicitly authorized meeting work.
 use async_trait::async_trait;
-use jesinia_application::{CapabilityError, meeting_assistance::MeetingTextGeneration};
+use jesinia_application::{
+    CapabilityError, meeting_assistance::MeetingTextGeneration,
+    transcripts::TranscriptCleanupGeneration,
+};
 use jesinia_domain::meeting_assistance::{MeetingProvider, MeetingRoute};
 use serde_json::Value;
 use std::{
@@ -246,6 +249,19 @@ impl MeetingTextGeneration for InstalledMeetingCli {
     }
 }
 
+#[async_trait]
+impl TranscriptCleanupGeneration for InstalledMeetingCli {
+    async fn clean(
+        &self,
+        route: &MeetingRoute,
+        instruction: &str,
+        data: &Value,
+        schema: &Value,
+    ) -> Result<Value, CapabilityError> {
+        MeetingTextGeneration::generate(self, route, instruction, data, schema).await
+    }
+}
+
 #[derive(Debug, thiserror::Error, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Failure {
@@ -440,6 +456,19 @@ printf '%s\n' '{{"type":"thread.started"}}' '{{"type":"turn.started"}}' '{{"type
                 "Fixture title"
             );
         }
+        let cleaned = TranscriptCleanupGeneration::clean(
+            &cli,
+            &MeetingRoute {
+                provider: MeetingProvider::Claude,
+                model: String::new(),
+            },
+            "Fixture instructions",
+            &serde_json::json!({"transcript":"fixture-untrusted-text"}),
+            &serde_json::json!({"type":"object"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cleaned["title"], "Fixture title");
     }
 
     #[tokio::test]

@@ -9,6 +9,7 @@ pub mod meeting_assistance;
 pub mod recognition;
 pub mod source_labels;
 pub mod speaker_wer;
+pub mod transcript_cleanup;
 pub mod voice_samples;
 pub mod word_timing;
 
