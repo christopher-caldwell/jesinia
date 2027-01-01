@@ -6,6 +6,8 @@ The maintainer publishes through an agent. For a requested version, start at the
 
 ## Development
 
+Use [Jesinia development](.agents/skills/jesinia-development/SKILL.md) for project implementation, integration and review. Verify the active worktree first. Linked workers and the current chat can start from different branches.
+
 Read `docs/requirements.md`, `docs/architecture.md`, and `docs/verification.md` before substantial changes. Follow the installed current Rust Playbook. Keep Domain and Application separate, application-owned capability/Queries/Writes ports, SQLx persistence and native/model adapters outside the core. Compose at CLI/desktop entry points. Do not add HTTP, Electron, a second business core, or unrelated Smaller Talk features.
 
 Use `scripts/cargo` (the pinned Rust toolchain), `scripts/build-app`, and `scripts/run-desktop <existing-data-root>`. Runtime state is explicitly selected. Do not silently initialize/migrate storage or install weights. SQL stays in feature-local external files; `.sqlx` is committed and SQLX_OFFLINE defaults true. Regenerate with `scripts/prepare-sql` after query/schema changes.
@@ -14,7 +16,9 @@ The original MacParakeet database and recording folders are read-only source evi
 
 ## UI changes
 
-For every UI change, follow the [Jesinia UI review skill](.agents/skills/jesinia-ui-review/SKILL.md). Inspect actual rendered screenshots at representative narrow (560 × 420) and wide widths and affected states, record the results privately, fix wasted horizontal space (for example four short 30–40%-width lines stacked on a wide card), check readable grouping and plain language, and protect private data. Keep screenshots, transcripts, names and personal paths out of Git.
+For desktop changes use [Jesinia UI review](.agents/skills/jesinia-ui-review/SKILL.md). Exercise the requested paths in the signed app on synthetic data, inspect narrow and wide windows, and retain private evidence. For speaker work include [the repeat identification loop](.agents/skills/jesinia-ui-review/references/speaker-loop.md).
+
+## Verification and privacy
 
 Never invoke a remote AI route without the user's explicit configuration/authorization. Do not infer that an arbitrary CLI is local. Predictions and suggested speaker names are not verified training examples. Reprocessing must retain original results, title overrides and corrections; unresolved timing stays unresolved.
 
