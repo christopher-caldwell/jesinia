@@ -699,5 +699,47 @@ async fn eligibility_links_are_recording_scoped_and_handle_inconsistent_provenan
     assert!(scene.store.example_audio_links("r").await.is_err());
 }
 
+#[tokio::test]
+async fn eligibility_links_query_uses_indexed_ids_and_direct_joins() {
+    use sqlx::Row;
+    let scene = Scene::new().await;
+    scene.assign(TURN, &scene.person).await;
+    scene.teach(TURN, &scene.person).await;
+    let pool = open_existing(&scene.tmp.path().join("test.db"))
+        .await
+        .unwrap();
+    sqlx::query("ANALYZE").execute(&pool).await.unwrap();
+    let query = include_str!("../../src/speakers/example_audio_links.sql");
+    let plan: Vec<String> = sqlx::query(&format!("EXPLAIN QUERY PLAN {query}"))
+        .bind("r")
+        .map(|row| row.get("detail"))
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    let joined = plan.join("\n");
+    for index in ["voice_examples_track_ref", "voice_examples_recording_ref"] {
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("SEARCH") && line.contains(index)),
+            "missing {index}\n{joined}"
+        );
+    }
+    for table in [
+        "voice_examples",
+        "example",
+        "voice_example_sources",
+        "source",
+        "segments",
+        "segment",
+    ] {
+        assert!(
+            !plan
+                .iter()
+                .any(|line| line.contains(&format!("SCAN {table}"))),
+            "full scan of {table}\n{joined}"
+        );
+    }
+}
+
 #[path = "joined_sources.rs"]
 mod joined;
