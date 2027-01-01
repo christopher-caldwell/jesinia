@@ -741,7 +741,7 @@ mod tests {
         })
     }
 
-    fn model(store: &Arc<FakeStore>, behavior: Behavior) -> Arc<FakeModel> {
+    fn fake_model(store: &Arc<FakeStore>, behavior: Behavior) -> Arc<FakeModel> {
         Arc::new(FakeModel {
             store: store.clone(),
             behavior: Mutex::new(behavior),
@@ -766,7 +766,7 @@ mod tests {
     async fn cleanup_requires_explicit_cleanup_consent_and_a_valid_route() {
         let store = fixture();
         store.state.lock().unwrap().consent = TranscriptCleanupConsent::default();
-        let model = model(&store, Behavior::Output(clean_output()));
+        let model = fake_model(&store, Behavior::Output(clean_output()));
         let service = TranscriptCleanupService::new(store.clone(), store.clone(), model.clone());
         let input = generate_input(&service, "rec-1").await;
         let error = service.generate(input).await.unwrap_err();
@@ -787,7 +787,7 @@ mod tests {
     #[tokio::test]
     async fn cleanup_uses_current_manual_text_and_preserves_speaker_timing_and_original() {
         let store = fixture();
-        let model = model(&store, Behavior::Output(clean_output()));
+        let model = fake_model(&store, Behavior::Output(clean_output()));
         let service = TranscriptCleanupService::new(store.clone(), store.clone(), model.clone());
         let source = service.source("rec-1").await.unwrap();
         assert_eq!(source.revision, 7);
@@ -863,7 +863,7 @@ mod tests {
     #[tokio::test]
     async fn stale_expected_snapshot_or_edits_during_generation_never_call_or_save() {
         let store = fixture();
-        let model = model(&store, Behavior::Output(clean_output()));
+        let model = fake_model(&store, Behavior::Output(clean_output()));
         let service = TranscriptCleanupService::new(store.clone(), store.clone(), model.clone());
         let source = service.source("rec-1").await.unwrap();
         let wrong_revision = service
@@ -895,7 +895,7 @@ mod tests {
         assert!(model.calls.lock().unwrap().is_empty());
 
         let store = fixture();
-        let model = model(&store, Behavior::EditThenOutput(clean_output()));
+        let model = fake_model(&store, Behavior::EditThenOutput(clean_output()));
         let service = TranscriptCleanupService::new(store.clone(), store.clone(), model.clone());
         let input = generate_input(&service, "rec-1").await;
         let error = service.generate(input).await.unwrap_err();
@@ -911,7 +911,7 @@ mod tests {
     async fn conditional_save_rejects_a_race_after_the_model_returns() {
         let store = fixture();
         store.state.lock().unwrap().reject_append = true;
-        let model = model(&store, Behavior::Output(clean_output()));
+        let model = fake_model(&store, Behavior::Output(clean_output()));
         let service = TranscriptCleanupService::new(store.clone(), store.clone(), model.clone());
         let input = generate_input(&service, "rec-1").await;
         let error = service.generate(input).await.unwrap_err();
@@ -922,7 +922,7 @@ mod tests {
     #[tokio::test]
     async fn comparison_marks_edits_stale_and_regeneration_links_the_previous_version() {
         let store = fixture();
-        let model = model(&store, Behavior::Output(clean_output()));
+        let model = fake_model(&store, Behavior::Output(clean_output()));
         let service = TranscriptCleanupService::new(store.clone(), store.clone(), model.clone());
         let input = generate_input(&service, "rec-1").await;
         let first = service.generate(input).await.unwrap();
@@ -992,7 +992,7 @@ mod tests {
             ),
         ] {
             let store = fixture();
-            let model = model(&store, behavior);
+            let model = fake_model(&store, behavior);
             let service =
                 TranscriptCleanupService::new(store.clone(), store.clone(), model.clone());
             let input = generate_input(&service, "rec-1").await;
@@ -1016,7 +1016,7 @@ mod tests {
                 segment.text.clear();
             }
         }
-        let model = model(&store, Behavior::Output(clean_output()));
+        let model = fake_model(&store, Behavior::Output(clean_output()));
         let service = TranscriptCleanupService::new(store.clone(), store.clone(), model.clone());
         let input = generate_input(&service, "rec-1").await;
         assert_eq!(
@@ -1028,7 +1028,7 @@ mod tests {
         let store = fixture();
         store.state.lock().unwrap().detail.corrections[1].replacement_text =
             Some("a".repeat(600 * 1024));
-        let model = model(&store, Behavior::Output(clean_output()));
+        let model = fake_model(&store, Behavior::Output(clean_output()));
         let service = TranscriptCleanupService::new(store.clone(), store.clone(), model.clone());
         let input = generate_input(&service, "rec-1").await;
         assert_eq!(

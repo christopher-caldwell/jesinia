@@ -647,6 +647,7 @@ impl Workbench {
                             Ok(Ok(Update::DictationStopped(Ok(())))) => None,
                             Ok(Ok(Update::DictationStopped(Err(error)))) => Some(error.clone()),
                             Ok(Ok(Update::RecordingSettingsChanged(_))) => {
+                                this.last_error = Some(SETTINGS_CHANGED.into());
                                 Some(SETTINGS_CHANGED.into())
                             }
                             Ok(Err(error)) => Some(format!("{error:#}")),

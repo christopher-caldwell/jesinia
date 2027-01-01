@@ -633,7 +633,8 @@ impl DictationObserver for Silent {
 }
 #[tokio::test]
 async fn saved_listener_restore_reads_missing_and_disconnected_primary_with_backup() {
-    struct RestoreKeys(Arc<Mutex<Vec<(String, Option<String>)>>>);
+    type MicrophonePair = (String, Option<String>);
+    struct RestoreKeys(Arc<Mutex<Vec<MicrophonePair>>>);
     struct Pending;
     #[async_trait]
     impl ShortcutStream for Pending {

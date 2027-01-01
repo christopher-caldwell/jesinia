@@ -171,9 +171,7 @@ impl Workbench {
         if !configured {
             return Some(Blocker::NoMicrophoneChosen);
         }
-        let Some(devices) = devices else {
-            return None;
-        };
+        let devices = devices?;
         self.audio_preferences
             .dictation_microphone(|uid| {
                 devices
