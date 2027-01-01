@@ -949,7 +949,7 @@ impl Workbench {
         }
         if let Some(binding) = note.retry {
             let selector = format!("retry-queue-{segment}");
-            let blocker = self.busy_blocker().or_else(|| {
+            let blocker = self.speaker_choice_blocker().or_else(|| {
                 binding
                     .profile_id
                     .as_deref()
@@ -1002,7 +1002,7 @@ impl Workbench {
             .as_ref()
             .filter(|detail| detail.recording.id == binding.recording_id)
             .is_some_and(|detail| self.failed_retry_is_current(&binding, detail));
-        if self.busy_blocker().is_some()
+        if self.speaker_choice_blocker().is_some()
             || self.requested_recording.as_deref() != Some(binding.recording_id.as_str())
             || !current
             || binding.profile_id.as_deref().is_some_and(|profile| {

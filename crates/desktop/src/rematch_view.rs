@@ -565,18 +565,7 @@ impl Workbench {
     /// Rejects exactly the suggestion that was on screen. The service refuses
     /// it if it has since been replaced.
     fn suggestion_queue_blocker(&self) -> Option<Blocker> {
-        if self.queue_shutdown_started
-            || self.quit.in_progress()
-            || self.update_installing
-            || self.recording_audio.deletion_in_progress()
-        {
-            return Some(Blocker::WorkInProgress);
-        }
-        if self.capture_stop.is_some() {
-            return Some(Blocker::RecordingMeeting);
-        }
-        self.busy_blocker()
-            .filter(|b| !matches!(b, Blocker::PlayingAudio))
+        self.speaker_choice_blocker()
     }
 
     pub(super) fn reject_rematch(&mut self, candidate: RematchCandidate, cx: &mut Context<Self>) {
