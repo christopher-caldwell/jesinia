@@ -22,6 +22,7 @@ pub(super) struct Rematch {
     /// The saved snapshots of one recording.
     pub(super) history: Option<(String, RematchHistory)>,
     pub(super) history_expanded: bool,
+    history_expanded_for: Option<String>,
     history_generation: u64,
     /// The open recording's suggestions that still stand, by segment. Read
     /// once per change and kept apart from the saved snapshots.
@@ -449,6 +450,10 @@ impl Workbench {
         let Some(recording) = self.requested_recording.clone() else {
             return;
         };
+        if self.rematch.history_expanded_for.as_deref() != Some(recording.as_str()) {
+            self.rematch.history_expanded_for = Some(recording.clone());
+            self.rematch.history_expanded = false;
+        }
         self.rematch.history_generation += 1;
         let generation = self.rematch.history_generation;
         if matches!(&self.rematch.history, Some((shown, _)) if *shown != recording) {
@@ -1025,6 +1030,15 @@ impl Workbench {
             })
         });
         let snapshots: Vec<_> = snapshots.collect();
+        let latest_summary = history
+            .and_then(|history| history.latest.as_ref())
+            .map(|pass| {
+                let counts = pass.counts();
+                format!(
+                    "Last pass · {} suggested · {} unresolved",
+                    counts.suggested, counts.unresolved
+                )
+            });
         let saved = !snapshots.is_empty();
         let shown = note.is_some() || !next.is_empty() || saved;
         let notice = self.speaker_eligibility_failure_notice(
@@ -1051,14 +1065,15 @@ impl Workbench {
             }))
             .when(saved, |panel| {
                 panel
-                    .child(button(
-                        "rematch-history-toggle",
-                        if self.rematch.history_expanded { "Hide history" } else { "History" },
-                    ).on_click(cx.listener(|this, _, _, cx| {
-                        this.rematch.history_expanded = !this.rematch.history_expanded;
-                        cx.notify();
-                    })))
-                    .when(!self.rematch.history_expanded, |panel| panel.child(caption(format!("{} saved comparisons", snapshots.len()))))
+                    .child(div().flex().items_center().gap_2()
+                        .when_some(latest_summary, |row, summary| row.child(caption(summary)))
+                        .child(button(
+                            "rematch-history-toggle",
+                            if self.rematch.history_expanded { "Hide history" } else { "History" },
+                        ).debug_selector(|| "rematch-history-toggle-control".into()).on_click(cx.listener(|this, _, _, cx| {
+                            this.rematch.history_expanded = !this.rematch.history_expanded;
+                            cx.notify();
+                        }))))
                     .when(self.rematch.history_expanded, |panel| panel.children(snapshots).child(caption(
                         "Snapshots from when each comparison ran. Later changes aren't shown, and nothing was assigned.",
                     )))

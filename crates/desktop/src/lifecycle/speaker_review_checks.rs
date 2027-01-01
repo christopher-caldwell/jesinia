@@ -1145,6 +1145,7 @@ fn reidentify_saves_only_finished_passes_for_their_own_recording() {
     until(&app.cx, |_| matches!(saved(&app), Some((Some(_), None))));
     let first = saved(&app).unwrap().0;
     assert!(!app.shown("rematch-latest"));
+    assert!(app.shown("rematch-history-toggle-control"));
     assert!(app.shown("rematch-history-toggle"));
     app.click("rematch-history-toggle");
     assert!(app.shown("rematch-latest"));
@@ -1607,6 +1608,8 @@ fn reidentify_saves_a_new_suggestion_and_an_unresolved_turn_and_changes_nothing_
         outcome("row-1").result,
         SavedRematchResult::Unresolved { .. }
     ));
+    assert!(!app.shown("rematch-latest"));
+    app.click("rematch-history-toggle");
     assert!(app.shown("rematch-latest"));
     assert!(!app.shown("rematch-next-detect"));
     assert!(!app.shown("rematch-next-examples"));
@@ -1628,7 +1631,7 @@ fn reidentify_saves_a_new_suggestion_and_an_unresolved_turn_and_changes_nothing_
         let history = &app.view.read(cx).rematch.history;
         assert_eq!(history.as_ref().unwrap().1.latest.as_ref(), Some(&pass));
     });
-    assert!(app.shown("rematch-latest"));
+    assert!(!app.shown("rematch-latest"));
     assert_eq!(retained(), before);
 }
 
