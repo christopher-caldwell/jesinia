@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE speaker_decision_queue\nSET status = 'queued',\n    claim_owner = NULL,\n    claim_token = NULL,\n    claimed_at = NULL,\n    claim_expires_at = NULL\nWHERE status = 'claimed' AND claim_expires_at <= ?1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "2e52807e3ad65e86e45228aa64d8face7c73fcb58eb5ec4fc035aa99823f0729"
+}

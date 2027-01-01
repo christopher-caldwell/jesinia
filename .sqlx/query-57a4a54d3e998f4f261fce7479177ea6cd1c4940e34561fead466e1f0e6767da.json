@@ -1,0 +1,86 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE speaker_decision_queue\nSET status = 'claimed',\n    attempts = attempts + 1,\n    claim_owner = ?1,\n    claim_token = ?2,\n    claimed_at = ?3,\n    claim_expires_at = ?4\nWHERE sequence = (\n    SELECT sequence FROM speaker_decision_queue\n    WHERE status = 'queued'\n    ORDER BY sequence\n    LIMIT 1\n)\nRETURNING id,\n          recording_id,\n          status,\n          attempts,\n          claim_owner AS \"claim_owner?: String\",\n          claim_token AS \"claim_token?: String\",\n          claimed_at AS \"claimed_at?: String\",\n          claim_expires_at AS \"claim_expires_at?: String\",\n          cancelled_at AS \"cancelled_at?: String\",\n          settled_at AS \"settled_at?: String\",\n          outcome AS \"outcome?: String\",\n          data\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "recording_id",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "status",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "attempts",
+        "ordinal": 3,
+        "type_info": "Integer"
+      },
+      {
+        "name": "claim_owner?: String",
+        "ordinal": 4,
+        "type_info": "Text"
+      },
+      {
+        "name": "claim_token?: String",
+        "ordinal": 5,
+        "type_info": "Text"
+      },
+      {
+        "name": "claimed_at?: String",
+        "ordinal": 6,
+        "type_info": "Text"
+      },
+      {
+        "name": "claim_expires_at?: String",
+        "ordinal": 7,
+        "type_info": "Text"
+      },
+      {
+        "name": "cancelled_at?: String",
+        "ordinal": 8,
+        "type_info": "Text"
+      },
+      {
+        "name": "settled_at?: String",
+        "ordinal": 9,
+        "type_info": "Text"
+      },
+      {
+        "name": "outcome?: String",
+        "ordinal": 10,
+        "type_info": "Text"
+      },
+      {
+        "name": "data",
+        "ordinal": 11,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "57a4a54d3e998f4f261fce7479177ea6cd1c4940e34561fead466e1f0e6767da"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO speaker_decision_queue(id, recording_id, dedupe_key, kind, data)\nVALUES (?1, ?2, ?3, ?4, ?5)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "807aee4c83ea73ca3b5cd6ffa3ddae621fd18e187b59a247125cbbed448cb8c4"
+}

@@ -27,6 +27,10 @@ pub struct RematchCandidate {
     decisions: usize,
 }
 impl RematchCandidate {
+    /// How many corrections this turn had when the candidate was read.
+    pub fn decisions(&self) -> usize {
+        self.decisions
+    }
     /// Whether this is still what was reviewed. Edits to other turns don't
     /// change it.
     fn same_review(&self, other: &Self) -> bool {

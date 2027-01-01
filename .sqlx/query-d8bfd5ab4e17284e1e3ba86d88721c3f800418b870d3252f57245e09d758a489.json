@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    json_extract(target.value, '$.segment_id') AS \"segment_id!: String\",\n    EXISTS (\n        SELECT 1 FROM current_transcript_segments s\n        WHERE s.recording_id = ?1\n          AND s.id = json_extract(target.value, '$.segment_id')\n          AND s.run_id = json_extract(target.value, '$.run_id')\n          AND json_extract(s.data, '$.track_id') IS json_extract(target.value, '$.track_id')\n    ) AS \"is_current!: bool\"\nFROM json_each(?2) target\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "segment_id!: String",
+        "ordinal": 0,
+        "type_info": "Null"
+      },
+      {
+        "name": "is_current!: bool",
+        "ordinal": 1,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      null,
+      false
+    ]
+  },
+  "hash": "d8bfd5ab4e17284e1e3ba86d88721c3f800418b870d3252f57245e09d758a489"
+}

@@ -1,0 +1,32 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n    (\n        SELECT id FROM rematch_passes\n        WHERE recording_id = ?1\n        ORDER BY sequence DESC\n        LIMIT 1\n    ) AS \"latest_pass_id?: String\",\n    (\n        SELECT profile_id FROM rematch_outcomes\n        WHERE pass_id = ?2 AND segment_id = ?3\n        ORDER BY ordinal\n        LIMIT 1\n    ) AS \"proposed_profile_id?: String\",\n    (\n        SELECT data FROM rematch_outcomes\n        WHERE pass_id = ?2 AND segment_id = ?3\n        ORDER BY ordinal\n        LIMIT 1\n    ) AS \"outcome_data?: String\"\n",
+  "describe": {
+    "columns": [
+      {
+        "name": "latest_pass_id?: String",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "proposed_profile_id?: String",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "outcome_data?: String",
+        "ordinal": 2,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "6d8882ab38a6fd827f06e54cf97c5b7077d54b7bc82319f8d84765d53da649e1"
+}
