@@ -2502,7 +2502,7 @@ fn prepare_desktop(
             store.clone(),
             models.clone(),
             processing.clone(),
-            ownership,
+            ownership.clone(),
         )
         .with_analysis(analysis.clone())
         .with_background_assistance(assistance.clone(), assistance_events),
@@ -2753,6 +2753,7 @@ fn prepare_desktop(
                                 store.clone(),
                                 &root,
                                 &database,
+                                ownership,
                                 cx,
                             ),
                             cleanup,
