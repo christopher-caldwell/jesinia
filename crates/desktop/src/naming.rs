@@ -201,7 +201,20 @@ impl Workbench {
             }
         };
         self.naming.forget(&recording, &segment);
-        self.queue_speaker_decision(item, cx);
+        let navigation = self.navigation_generation;
+        let admitted_recording = recording.clone();
+        let admitted_segment = segment.clone();
+        self.queue_speaker_decision_with(item, cx, move |this, result, cx| {
+            if result.is_ok() {
+                this.advance_review_after_choice(
+                    &admitted_recording,
+                    &admitted_segment,
+                    navigation,
+                    true,
+                    cx,
+                );
+            }
+        });
     }
 
     /// The single entry for any route that names a turn and teaches from it.

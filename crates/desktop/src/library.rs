@@ -751,7 +751,20 @@ impl Workbench {
             }
         };
         self.naming.forget(&recording, &id);
-        self.queue_speaker_decision(item, cx);
+        let navigation = self.navigation_generation;
+        let admitted_recording = recording.clone();
+        let admitted_segment = id.clone();
+        self.queue_speaker_decision_with(item, cx, move |this, result, cx| {
+            if result.is_ok() {
+                this.advance_review_after_choice(
+                    &admitted_recording,
+                    &admitted_segment,
+                    navigation,
+                    true,
+                    cx,
+                );
+            }
+        });
         cx.notify();
     }
     /// An editor holding unsaved words stays open through an undo.
@@ -2264,6 +2277,44 @@ impl Workbench {
         cx.notify();
     }
 
+    /// Opens the next turn's editor after a speaker choice was admitted. The
+    /// first speaker choice receives focus and is scrolled into view, so the
+    /// next decision is ready without another click.
+    pub(super) fn open_segment_editor_for_review_choice(
+        &mut self,
+        segment_id: &str,
+        words: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.draft_elsewhere(segment_id, cx).is_some() {
+            self.edit_blocked = Some(segment_id.to_owned());
+            self.reset_reader_rows(false);
+            cx.notify();
+            return;
+        }
+        self.edit_blocked = None;
+        let choice_selector = format!("unknown-{segment_id}");
+        if self.editing_segment.as_deref() != Some(segment_id) {
+            self.stop_hidden_editor_clip(cx);
+            self.editor_focus.borrow_mut().clear();
+            self.editor_scroll_request.replace(None);
+            self.editing_segment = Some(segment_id.to_owned());
+            let choice_focus = self.editor_control_focus(choice_selector.clone(), cx);
+            let words = words.to_owned();
+            let edit_text = self.edit_text.clone();
+            let _ = cx.update_window(self.main_window, |_, window, cx| {
+                edit_text.update(cx, |input, cx| input.set_value(words, window, cx));
+                choice_focus.focus(window, cx);
+            });
+            self.edit_baseline = self.edit_text.read(cx).value().to_string();
+            let anchor = self.review_anchor();
+            self.reset_reader_rows(false);
+            self.refresh_review_rows(anchor);
+        }
+        self.editor_scroll_request.replace(Some(choice_selector));
+        cx.notify();
+    }
+
     fn editor_control_focus(&self, key: String, cx: &mut Context<Self>) -> FocusHandle {
         let mut handles = self.editor_focus.borrow_mut();
         handles
@@ -2364,60 +2415,64 @@ impl Workbench {
                 gated(details_selector, details_button, None),
             ));
         }
-        let mut people = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(caption("Speaker").py_1());
-        // The turn as this frame shows it. A click names exactly this.
-        let shown = detail.reviewed_turn(&id);
-        let unknown_id = id.clone();
-        let selector = format!("unknown-{id}");
-        let focus = self.editor_control_focus(selector.clone(), cx);
-        let unknown_button = button(selector.clone(), "Unknown")
-            .track_focus(&focus)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.unknown_segment(unknown_id.clone(), cx);
-            }));
-        people = people.child(self.autoscroll_editor_control(
-            selector.clone(),
-            focus,
-            gated(selector, unknown_button, self.busy_blocker()),
-        ));
-        for profile in &self.profiles {
-            let profile_id = profile.id.clone();
-            let turn = shown.clone();
-            let me = self.marks_me(&profile.id, &profile.name);
-            let mark = me.then(|| me_view::me_mark(format!("assign-me-{}-{}", id, profile.id)));
-            let eligibility = if correction.speaker.is_some() {
-                self.reassignment_eligibility_blocker(&profile.id, &id)
-            } else {
-                self.naming_eligibility_blocker(&profile.id, &id)
-            };
-            let selector = format!("assign-{}-{}", id, profile.id);
+        let pending_group_review =
+            index.is_none() && self.segment_in_pending_group(&detail.recording.id, &id);
+        let mut people = div().flex().flex_wrap().items_center().gap_2();
+        if pending_group_review {
+            people = people.child(
+                caption("This segment is waiting for a pending group choice.").whitespace_normal(),
+            );
+        } else {
+            people = people.child(caption("Speaker").py_1());
+            // The turn as this frame shows it. A click names exactly this.
+            let shown = detail.reviewed_turn(&id);
+            let unknown_id = id.clone();
+            let selector = format!("unknown-{id}");
             let focus = self.editor_control_focus(selector.clone(), cx);
-            let assign_button = button(selector.clone(), profile.name.clone())
-                .accessibility_label(me_view::spoken_name(&profile.name, me))
-                .gap_1()
-                .children(mark)
+            let unknown_button = button(selector.clone(), "Unknown")
                 .track_focus(&focus)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(turn) = turn.clone() {
-                        this.name_turn(turn, profile_id.clone(), cx)
-                    }
+                    this.unknown_segment(unknown_id.clone(), cx);
                 }));
-            let assign = self.eligibility_gated(
-                selector,
-                assign_button,
-                self.busy_blocker().or(eligibility),
-                cx,
-            );
             people = people.child(self.autoscroll_editor_control(
-                format!("assign-{}-{}", id, profile.id),
+                selector.clone(),
                 focus,
-                assign,
+                gated(selector, unknown_button, self.busy_blocker()),
             ));
+            for profile in &self.profiles {
+                let profile_id = profile.id.clone();
+                let turn = shown.clone();
+                let me = self.marks_me(&profile.id, &profile.name);
+                let mark = me.then(|| me_view::me_mark(format!("assign-me-{}-{}", id, profile.id)));
+                let eligibility = if correction.speaker.is_some() {
+                    self.reassignment_eligibility_blocker(&profile.id, &id)
+                } else {
+                    self.naming_eligibility_blocker(&profile.id, &id)
+                };
+                let selector = format!("assign-{}-{}", id, profile.id);
+                let focus = self.editor_control_focus(selector.clone(), cx);
+                let assign_button = button(selector.clone(), profile.name.clone())
+                    .accessibility_label(me_view::spoken_name(&profile.name, me))
+                    .gap_1()
+                    .children(mark)
+                    .track_focus(&focus)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(turn) = turn.clone() {
+                            this.name_turn(turn, profile_id.clone(), cx)
+                        }
+                    }));
+                let assign = self.eligibility_gated(
+                    selector,
+                    assign_button,
+                    self.busy_blocker().or(eligibility),
+                    cx,
+                );
+                people = people.child(self.autoscroll_editor_control(
+                    format!("assign-{}-{}", id, profile.id),
+                    focus,
+                    assign,
+                ));
+            }
         }
         let disclosure = if segments {
             "Choosing a name teaches Jesinia that voice."

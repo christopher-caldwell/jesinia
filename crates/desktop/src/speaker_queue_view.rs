@@ -441,16 +441,6 @@ impl Workbench {
         .detach();
     }
 
-    /// Queue one prepared decision without waiting for execution or making the
-    /// rest of the workbench busy.
-    pub(super) fn queue_speaker_decision(
-        &mut self,
-        item: EnqueueSpeakerDecision,
-        cx: &mut Context<Self>,
-    ) {
-        self.queue_speaker_decision_with(item, cx, |_, _, _| {});
-    }
-
     /// Queue one prepared decision and hand its durable admission result to a
     /// caller that tracks the admitted queue ID. Failures are reported here.
     pub(super) fn queue_speaker_decision_with(
@@ -532,6 +522,34 @@ impl Workbench {
             });
         })
         .detach();
+    }
+
+    /// Whether this turn already has an admitted individual choice waiting.
+    pub(super) fn segment_has_active_individual_choice(
+        &self,
+        recording: &str,
+        segment_id: &str,
+    ) -> bool {
+        let Some(status) = self.speaker_queue_view.status.as_ref() else {
+            return false;
+        };
+        if self.speaker_queue_view.recording.as_deref() != Some(recording)
+            || status.recording_id != recording
+        {
+            return false;
+        }
+        status.entries.iter().any(|entry| {
+            matches!(
+                entry.status,
+                SpeakerDecisionQueueStatus::Queued | SpeakerDecisionQueueStatus::Claimed
+            ) && matches!(
+                &entry.decision,
+                SpeakerDecisionKind::Individual {
+                    segment_id: target,
+                    ..
+                } if target == segment_id
+            )
+        })
     }
 
     fn individual_entry<'a>(
@@ -785,6 +803,7 @@ impl Workbench {
             cx.notify();
             return;
         }
+        let navigation = self.navigation_generation;
         let controller = self.speaker_queue.clone();
         let failed_id = binding.decision_id.clone();
         let recording_id = binding.recording_id.clone();
@@ -797,7 +816,15 @@ impl Workbench {
             let result = handle.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(Ok(RetrySpeakerDecisionOutcome::Enqueued)) => {}
+                    Ok(Ok(RetrySpeakerDecisionOutcome::Enqueued)) => {
+                        this.advance_review_after_choice(
+                            &binding.recording_id,
+                            &binding.segment_id,
+                            navigation,
+                            false,
+                            cx,
+                        );
+                    }
                     Ok(Ok(RetrySpeakerDecisionOutcome::Stale)) => {
                         let recording = binding.recording_id.clone();
                         this.report_failure(

@@ -695,6 +695,74 @@ impl Workbench {
         cx.notify();
     }
 
+    /// Moves a continuous individual review to the next turn once the choice
+    /// is durably queued. An open draft, changed navigation/editor, or a turn
+    /// already in a pending group keeps the reader where it is.
+    pub(super) fn advance_review_after_choice(
+        &mut self,
+        recording: &str,
+        segment_id: &str,
+        navigation: u64,
+        from_editor: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.navigation_generation != navigation
+            || self.area != Area::Library
+            || !self.showing_review()
+            || self.requested_recording.as_deref() != Some(recording)
+        {
+            return;
+        }
+        if from_editor {
+            if self.editing_segment.as_deref() != Some(segment_id) {
+                return;
+            }
+            if *self.edit_text.read(cx).value() != *self.edit_baseline {
+                // Unsaved words stay in their open editor.
+                return;
+            }
+        } else if self.editing_segment.is_some() {
+            return;
+        }
+        let next = {
+            let Some(detail) = self
+                .detail
+                .as_ref()
+                .filter(|detail| detail.recording.id == recording)
+            else {
+                return;
+            };
+            let Some(current) = self.review_row(segment_id) else {
+                return;
+            };
+            let rows = Rc::clone(&self.speaker_review.rows);
+            (current + 1..rows.len()).find_map(|item| {
+                let &index = rows.get(item)?;
+                let segment = detail.segments.get(index)?;
+                if self.segment_in_pending_group(recording, &segment.id)
+                    || self.segment_has_active_individual_choice(recording, &segment.id)
+                {
+                    return None;
+                }
+                Some((item, segment.id.clone(), detail.text(index).to_owned()))
+            })
+        };
+        let Some((item, next_id, next_words)) = next else {
+            if from_editor {
+                self.close_segment_editor(cx);
+            }
+            return;
+        };
+        self.open_segment_editor_for_review_choice(&next_id, &next_words, cx);
+        self.speaker_review.current = Some(next_id);
+        self.speaker_review.list.scroll_to(ListOffset {
+            item_ix: item,
+            offset_in_item: px(0.),
+        });
+        self.suspend_playback_follow(cx);
+        cx.notify();
+    }
+
     pub(super) fn review_content(
         &self,
         detail: &reader::Document,
@@ -1285,6 +1353,7 @@ impl Workbench {
         // speech stays reachable without naming a second person.
         let live = self.rematch_candidate(&detail.recording.id, &id).is_some();
         let editing = self.editing_segment.as_deref() == Some(id.as_str());
+        let pending_group = self.segment_in_pending_group(&detail.recording.id, &id);
         let identify_id = id.clone();
         let identify_words = words.clone();
         let next_id = id.clone();
@@ -1379,22 +1448,25 @@ impl Workbench {
                 cx,
             ));
         }
-        let identify_selector = format!("review-identify-{id}");
-        let identify_control = self.review_control(&id, identify_selector.clone(), cx);
-        let identify_action = button(identify_selector.clone(), identify).on_click(cx.listener(
-            move |this, _, window, cx| {
-                if this.editing_segment.as_deref() == Some(identify_id.as_str()) {
-                    this.close_segment_editor(cx);
-                } else {
-                    this.open_segment_editor(&identify_id, &identify_words, window, cx);
-                }
-            },
-        ));
-        actions = actions.child(gated(
-            identify_selector,
-            Self::tracked_review_control(&identify_control, identify_action),
-            None,
-        ));
+        // A pending group already names these turns; offer no second route.
+        if !pending_group || editing {
+            let identify_selector = format!("review-identify-{id}");
+            let identify_control = self.review_control(&id, identify_selector.clone(), cx);
+            let identify_action = button(identify_selector.clone(), identify).on_click(
+                cx.listener(move |this, _, window, cx| {
+                    if this.editing_segment.as_deref() == Some(identify_id.as_str()) {
+                        this.close_segment_editor(cx);
+                    } else {
+                        this.open_segment_editor(&identify_id, &identify_words, window, cx);
+                    }
+                }),
+            );
+            actions = actions.child(gated(
+                identify_selector,
+                Self::tracked_review_control(&identify_control, identify_action),
+                None,
+            ));
+        }
         if has_next {
             let next_selector = format!("review-next-{id}");
             let next_control = self.review_control(&id, next_selector.clone(), cx);

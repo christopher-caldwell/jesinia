@@ -470,19 +470,21 @@ fn queued_segments_play_keep_drafts_and_reflect_decisions() {
     assert_eq!(editing(&app), Some(ids[0].clone()));
     assert!(app.shown("edit-blocked-1"));
 
-    // Close discards the draft explicitly; an Unknown decision is then shown.
+    // Close discards the draft explicitly; an Unknown decision is then shown
+    // and admission advances to the next turn's editor.
     app.click(selector("review-identify", 0));
     assert_eq!(editing(&app), None);
     app.click(selector("review-identify", 0));
     app.click(selector("unknown", 0));
     app.settle();
-    // The open editor keeps its row in view until it is closed.
-    assert_eq!(app.queue(), [0, 1, 2]);
-    assert!(app.shown("review-state-0-Unknown"));
-    app.click(selector("review-identify", 0));
+    assert_eq!(app.queue(), [1, 2]);
+    assert_eq!(editing(&app), Some(ids[1].clone()));
+    app.click(selector("review-identify", 1));
+    assert_eq!(editing(&app), None);
     assert_eq!(app.queue(), [1, 2]);
     app.click_review_filter("review-filter-unknown");
     assert_eq!(app.queue(), [0]);
+    assert!(app.shown("review-state-0-Unknown"));
     app.click("review-filter-open");
 
     // A saved suggestion covering two segments is pending on both. Review only

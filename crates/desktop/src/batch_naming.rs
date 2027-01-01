@@ -249,6 +249,13 @@ impl Workbench {
         pending
     }
 
+    /// Whether this turn already belongs to a durable or admitting group.
+    pub(super) fn segment_in_pending_group(&self, recording: &str, segment_id: &str) -> bool {
+        self.pending_batch_groups(recording)
+            .iter()
+            .any(|group| group.segment_ids.iter().any(|id| id == segment_id))
+    }
+
     fn receive_batch_admission(
         &mut self,
         item_id: String,

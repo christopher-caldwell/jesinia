@@ -310,7 +310,7 @@ fn launch_desk(extra_many: bool, restart_claim: bool) -> Desk {
     ];
     let second_turns = [("second-0", 0), ("second-1", 5_000)];
     let many_turns: Vec<(String, i64)> = (0..80)
-        .map(|i| (format!("many-{i:02}"), i as i64 * 1_000))
+        .map(|i| (format!("many-{i:02}"), i as i64 * 5_000))
         .collect();
     let store = runtime.block_on(async {
         let store = Arc::new(SqliteStore::new(
@@ -340,7 +340,7 @@ fn launch_desk(extra_many: bool, restart_claim: bool) -> Desk {
                 .map(|(id, start)| (id.as_str(), *start))
                 .collect();
             store
-                .import(&bundle(root, MANY, &turns, 120_000))
+                .import(&bundle(root, MANY, &turns, 420_000))
                 .await
                 .unwrap();
         }
@@ -436,8 +436,8 @@ fn open_first_ui(desk: &mut Desk) {
     });
 }
 
-fn wait_for(desk: &Desk, what: &str, mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + WAIT;
+fn wait_for_within(desk: &Desk, wait: Duration, what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + wait;
     loop {
         desk.cx.run_until_parked();
         if ready() {
@@ -445,6 +445,47 @@ fn wait_for(desk: &Desk, what: &str, mut ready: impl FnMut() -> bool) {
         }
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_for(desk: &Desk, what: &str, ready: impl FnMut() -> bool) {
+    wait_for_within(desk, WAIT, what, ready);
+}
+
+fn click_dynamic(desk: &mut Desk, selector: &str) {
+    let selector = Box::leak(selector.to_owned().into_boxed_str());
+    click(desk, selector);
+}
+
+fn assert_review_choices_ready(desk: &mut Desk, id: &str, expect_choice_focus: bool) {
+    draw(desk);
+    let viewport = desk.visual.update(|window, _| window.viewport_size());
+    let viewport = gpui::Bounds::new(gpui::point(gpui::px(0.), gpui::px(0.)), viewport);
+    for selector in [format!("unknown-{id}"), format!("assign-{id}-person")] {
+        let leaked = Box::leak(selector.clone().into_boxed_str());
+        let rect = desk
+            .visual
+            .debug_bounds(leaked)
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        assert!(
+            viewport.contains(&rect.center()),
+            "{selector} is outside the viewport: {rect:?} in {viewport:?}"
+        );
+    }
+    if expect_choice_focus {
+        let (focused, expected) = desk.visual.update(|window, cx| {
+            let view = desk.view.read(cx);
+            let expected = view
+                .editor_focus
+                .borrow()
+                .get(&format!("unknown-{id}"))
+                .cloned();
+            (window.focused(cx), expected)
+        });
+        assert_eq!(
+            focused, expected,
+            "focus should stay on the next row's first speaker choice"
+        );
     }
 }
 
@@ -615,8 +656,14 @@ fn speaker_review_slow_first_choice_queues_second_cancels_and_keeps_draft_on_com
     desk.visual
         .simulate_resize(gpui::size(gpui::px(1100.), gpui::px(1800.)));
 
-    // The second choice queues while the first is held.
-    click(&mut desk, "review-identify-first-1");
+    // Queue admission advances to the next turn's choices while the first is held.
+    wait_ui(&mut desk, "second choice ready after admission", |desk| {
+        desk.cx
+            .update(|cx| desk.view.read(cx).editing_segment.as_deref() == Some("first-1"))
+    });
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("assign-first-1-person").is_some());
+    assert!(desk.visual.debug_bounds("unknown-first-1").is_some());
     click(&mut desk, "assign-first-1-person");
     wait_ui(&mut desk, "second choice queued", |desk| {
         desk.cx.update(|cx| {
@@ -637,6 +684,14 @@ fn speaker_review_slow_first_choice_queues_second_cancels_and_keeps_draft_on_com
     });
     draw(&mut desk);
     assert!(desk.visual.debug_bounds("queue-pending-1").is_some());
+    wait_ui(
+        &mut desk,
+        "third choice ready after second admission",
+        |desk| {
+            desk.cx
+                .update(|cx| desk.view.read(cx).editing_segment.as_deref() == Some("first-2"))
+        },
+    );
     click(&mut desk, "queue-cancel-first-1");
     wait_ui(&mut desk, "second choice cancelled", |desk| {
         desk.cx.update(|cx| {
@@ -662,17 +717,20 @@ fn speaker_review_slow_first_choice_queues_second_cancels_and_keeps_draft_on_com
     draw(&mut desk);
     assert!(desk.visual.debug_bounds("naming-note-1").is_none());
 
-    // Keep an unsaved draft and a review position while navigating away and back.
+    // Open the cancelled turn again, then keep its unsaved draft and review
+    // position while navigating away and back.
+    desk.cx.update(|cx| {
+        desk.view.update(cx, |view, cx| {
+            view.show_review_row(1);
+            cx.notify();
+        });
+    });
+    draw(&mut desk);
+    click(&mut desk, "review-identify-first-1");
     desk.visual.update(|window, cx| {
         desk.view.update(cx, |view, cx| {
             view.edit_text
                 .update(cx, |input, cx| input.set_value("Unsaved draft", window, cx));
-            cx.notify();
-        });
-    });
-    desk.cx.update(|cx| {
-        desk.view.update(cx, |view, cx| {
-            view.show_review_row(1);
             cx.notify();
         });
     });
@@ -784,6 +842,305 @@ fn speaker_review_slow_first_choice_queues_second_cancels_and_keeps_draft_on_com
             "{width}: confirmed note {rect:?} leaves {reader:?}"
         );
     }
+    desk.runtime.block_on(controller(&desk).shutdown()).unwrap();
+}
+
+#[test]
+fn speaker_review_continuous_choices_admit_fifty_while_first_job_is_held() {
+    let mut desk = launch_desk(true, false);
+    wait_ui(&mut desk, "many-turn recording row", |desk| {
+        desk.cx
+            .update(|cx| desk.view.read(cx).records.iter().any(|row| row.id == MANY))
+    });
+    click(&mut desk, "recording-row:queue-many");
+    wait_ui(&mut desk, "many-turn recording ready", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.detail
+                .as_ref()
+                .is_some_and(|detail| detail.recording.id == MANY && detail.segments.len() == 80)
+                && !view.busy()
+                && view.speaker_queue_view.settled()
+                && view.speaker_eligibility_settled()
+        })
+    });
+    click(&mut desk, "speaker-review-view");
+    wait_ui(&mut desk, "review queue built", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.showing_review() && view.speaker_review.rows.len() == 80
+        })
+    });
+
+    desk.voices.hold_next();
+    click(&mut desk, "review-identify-many-00");
+    let unknown_rows = [7, 19, 31, 43, 49];
+    for i in 0..50usize {
+        let id = format!("many-{i:02}");
+        if i == 0 {
+            wait_ui(&mut desk, "first editor open", |desk| {
+                desk.cx
+                    .update(|cx| desk.view.read(cx).editing_segment.as_deref() == Some("many-00"))
+            });
+        } else {
+            wait_ui(&mut desk, "next choice ready after admission", |desk| {
+                desk.cx
+                    .update(|cx| desk.view.read(cx).editing_segment.as_deref() == Some(id.as_str()))
+            });
+        }
+        assert_review_choices_ready(&mut desk, &id, i > 0);
+        let choice = if unknown_rows.contains(&i) {
+            format!("unknown-{id}")
+        } else {
+            format!("assign-{id}-person")
+        };
+        click_dynamic(&mut desk, &choice);
+        if i == 0 {
+            desk.runtime
+                .block_on(async {
+                    tokio::time::timeout(WAIT, desk.voices.entered.notified()).await
+                })
+                .expect("first extraction was not held");
+        }
+        let next_id = format!("many-{:02}", i + 1);
+        wait_ui(&mut desk, "admission advances to next turn", |desk| {
+            desk.cx.update(|cx| {
+                desk.view.read(cx).editing_segment.as_deref() == Some(next_id.as_str())
+            })
+        });
+    }
+    assert_review_choices_ready(&mut desk, "many-50", true);
+
+    // All fifty distinct choices are durable while the first inference is held.
+    let entries = desk
+        .runtime
+        .block_on(desk.store.speaker_decision_queue(MANY))
+        .unwrap();
+    assert_eq!(entries.len(), 50);
+    assert_eq!(
+        desk.voices.calls.load(Ordering::SeqCst),
+        1,
+        "only the held first job should reach inference"
+    );
+    assert_eq!(desk.voices.completed.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry.status == SpeakerDecisionQueueStatus::Claimed)
+            .count(),
+        1
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry.status == SpeakerDecisionQueueStatus::Queued)
+            .count(),
+        49
+    );
+    let mut admitted = std::collections::HashSet::new();
+    for entry in &entries {
+        let SpeakerDecisionKind::Individual {
+            segment_id,
+            profile_id,
+        } = &entry.decision
+        else {
+            panic!("continuous review should admit only individual choices");
+        };
+        assert!(
+            admitted.insert(segment_id.clone()),
+            "duplicate {segment_id}"
+        );
+        let number: usize = segment_id.strip_prefix("many-").unwrap().parse().unwrap();
+        assert!(number < 50);
+        if unknown_rows.contains(&number) {
+            assert_eq!(profile_id.as_deref(), None, "{segment_id}");
+        } else {
+            assert_eq!(profile_id.as_deref(), Some(PERSON), "{segment_id}");
+        }
+    }
+    let before = desk
+        .runtime
+        .block_on(desk.store.detail(MANY))
+        .unwrap()
+        .unwrap();
+    assert!(
+        before.corrections.is_empty(),
+        "held choices must not look saved"
+    );
+
+    desk.voices.release();
+    wait_for_within(
+        &desk,
+        Duration::from_secs(30),
+        "all fifty choices saved",
+        || {
+            let rows = desk
+                .runtime
+                .block_on(desk.store.speaker_decision_queue(MANY))
+                .unwrap();
+            rows.len() == 50
+                && rows
+                    .iter()
+                    .all(|entry| entry.status == SpeakerDecisionQueueStatus::Settled)
+        },
+    );
+    wait_ui(&mut desk, "review reflects saved outcomes", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.speaker_queue_view.settled()
+                && view.detail.as_ref().is_some_and(|detail| {
+                    detail.recording.id == MANY && detail.corrections.len() == 50
+                })
+        })
+    });
+    let detail = desk
+        .runtime
+        .block_on(desk.store.detail(MANY))
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.corrections.len(), 50);
+    for i in 0..50usize {
+        let segment = format!("many-{i:02}");
+        let correction = detail
+            .corrections
+            .iter()
+            .find(|correction| correction.segment_id == segment)
+            .unwrap_or_else(|| panic!("missing saved outcome for {segment}"));
+        if unknown_rows.contains(&i) {
+            assert_eq!(correction.action, "unknown", "{segment}");
+            assert_eq!(correction.profile_id.as_deref(), None, "{segment}");
+        } else {
+            assert_eq!(correction.action, "assign", "{segment}");
+            assert_eq!(correction.profile_id.as_deref(), Some(PERSON), "{segment}");
+        }
+    }
+    assert!(
+        detail
+            .corrections
+            .iter()
+            .all(|correction| correction.segment_id != "many-50"),
+        "the ready next turn was not itself chosen"
+    );
+    desk.runtime.block_on(controller(&desk).shutdown()).unwrap();
+}
+
+#[test]
+fn continuous_review_skips_pending_group_members_and_does_not_offer_duplicate_choices() {
+    let mut desk = launch_desk(false, false);
+    open_first_ui(&mut desk);
+    click(&mut desk, "speaker-review-view");
+    click(&mut desk, "review-select-first-1");
+    click(&mut desk, "review-select-first-2");
+    click(&mut desk, "review-selection");
+    desk.voices.hold_next();
+    click(&mut desk, "batch-person-person");
+    let commit = format!(
+        "batch-commit-{}",
+        desk.cx
+            .update(|cx| desk.view.read(cx).batch_naming.armed_choice().unwrap())
+    );
+    click_dynamic(&mut desk, &commit);
+    wait_ui(&mut desk, "group decision admitted", |desk| {
+        desk.cx
+            .update(|cx| !desk.view.read(cx).batch_naming.tracked_ids().is_empty())
+    });
+    desk.runtime
+        .block_on(async { tokio::time::timeout(WAIT, desk.voices.entered.notified()).await })
+        .expect("group extraction was not held");
+    draw(&mut desk);
+    assert!(desk.visual.debug_bounds("batch-pending").is_some());
+    for id in ["first-1", "first-2"] {
+        assert!(
+            desk.visual
+                .debug_bounds(Box::leak(format!("review-identify-{id}").into_boxed_str()))
+                .is_none(),
+            "pending group member {id} must not offer individual choices"
+        );
+    }
+
+    // Back in the queue, pending group rows are not offered or auto-advanced
+    // into; the next free turn receives the individual choice.
+    click(&mut desk, "review-back-to-queue");
+    wait_ui(&mut desk, "full review queue", |desk| {
+        desk.cx
+            .update(|cx| desk.view.read(cx).speaker_review.rows.len() == 5)
+    });
+    draw(&mut desk);
+    for id in ["first-1", "first-2"] {
+        assert!(
+            desk.visual
+                .debug_bounds(Box::leak(format!("review-identify-{id}").into_boxed_str()))
+                .is_none(),
+            "pending group member {id} must not offer Identify speaker"
+        );
+    }
+    click(&mut desk, "review-identify-first-0");
+    click(&mut desk, "assign-first-0-person");
+    wait_ui(&mut desk, "individual choice skips pending group", |desk| {
+        desk.cx
+            .update(|cx| desk.view.read(cx).editing_segment.as_deref() == Some("first-3"))
+    });
+    assert_review_choices_ready(&mut desk, "first-3", true);
+
+    desk.voices.release();
+    wait_ui(&mut desk, "group and individual choices saved", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.speaker_queue_view.settled()
+                && view.detail.as_ref().is_some_and(|detail| {
+                    ["first-0", "first-1", "first-2"].iter().all(|id| {
+                        detail
+                            .corrections
+                            .iter()
+                            .any(|correction| correction.segment_id == *id)
+                    }) && detail
+                        .corrections
+                        .iter()
+                        .all(|correction| correction.segment_id != "first-3")
+                })
+        })
+    });
+    desk.runtime.block_on(controller(&desk).shutdown()).unwrap();
+}
+
+#[test]
+fn continuous_review_keeps_an_unsaved_draft_open_after_choice_admission() {
+    let mut desk = launch_desk(false, false);
+    open_first_ui(&mut desk);
+    click(&mut desk, "speaker-review-view");
+    click(&mut desk, "review-identify-first-0");
+    desk.visual.update(|window, cx| {
+        desk.view.update(cx, |view, cx| {
+            view.edit_text
+                .update(cx, |input, cx| input.set_value("Unsaved draft", window, cx));
+            cx.notify();
+        });
+    });
+    click(&mut desk, "assign-first-0-person");
+    wait_ui(&mut desk, "choice admitted behind draft", |desk| {
+        desk.cx.update(|cx| {
+            let view = desk.view.read(cx);
+            view.speaker_queue_view.settled()
+                && view.detail.as_ref().is_some_and(|detail| {
+                    detail.corrections.iter().any(|correction| {
+                        correction.segment_id == "first-0"
+                            && correction.profile_id.as_deref() == Some(PERSON)
+                    })
+                })
+        })
+    });
+    draw(&mut desk);
+    let (editing, draft) = desk.cx.update(|cx| {
+        let view = desk.view.read(cx);
+        (
+            view.editing_segment.clone(),
+            view.edit_text.read(cx).value().to_string(),
+        )
+    });
+    assert_eq!(editing.as_deref(), Some("first-0"));
+    assert_eq!(draft, "Unsaved draft");
+    assert!(desk.visual.debug_bounds("assign-first-1-person").is_none());
+    assert!(desk.visual.debug_bounds("unknown-first-1").is_none());
     desk.runtime.block_on(controller(&desk).shutdown()).unwrap();
 }
 
