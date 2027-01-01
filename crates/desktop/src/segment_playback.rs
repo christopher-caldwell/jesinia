@@ -69,6 +69,7 @@ impl Workbench {
         segment: &TranscriptSegment,
         id: String,
         tracked: Option<&ReviewControl>,
+        focus: Option<&FocusHandle>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let recording = detail.recording.id.clone();
@@ -89,6 +90,7 @@ impl Workbench {
         let play_segment = segment_id;
         let action = button(id.clone(), label)
             .accessibility_label(accessibility_label)
+            .when_some(focus, |button, focus| button.track_focus(focus))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if playing {
                     this.stop_playback(cx);

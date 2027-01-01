@@ -562,15 +562,22 @@ fn source_qualified_speakers_and_reasons_fit_narrow_readers() {
             cx.notify();
         })
     });
-    // Disclose the partly covered row's evidence by clicking.
+    // Collapsed Segments stays quiet: reasons and details open with Edit.
     let partial = cx.update(|cx| {
         view.read(cx).detail.as_ref().unwrap().segments[1]
             .id
             .clone()
     });
     let details: &'static str = Box::leak(format!("speaker-details-{partial}").into_boxed_str());
-    let hear: &'static str = Box::leak(format!("hear-segment-{partial}").into_boxed_str());
-    let identify: &'static str = Box::leak(format!("identify-segment-{partial}").into_boxed_str());
+    let edit: &'static str = Box::leak(format!("edit-segment-{partial}").into_boxed_str());
+    let play: &'static str = Box::leak(format!("play-segment-{partial}").into_boxed_str());
+    let copy: &'static str = Box::leak(format!("copy-segment-{partial}").into_boxed_str());
+    let editor: &'static str = Box::leak(format!("segment-editor-{partial}").into_boxed_str());
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(visual.debug_bounds("speaker-explanation-1").is_none());
+    assert!(visual.debug_bounds(details).is_none());
+    click(&mut visual, edit);
+    visual.run_until_parked();
     click(&mut visual, details);
     visual.run_until_parked();
     // The smallest window, both sides of the column layout, and a wide one.
@@ -582,11 +589,15 @@ fn source_qualified_speakers_and_reasons_fit_narrow_readers() {
             "speaker-label-0",
             "speaker-label-1",
             "speaker-label-2",
+            "current-segment-0",
+            "current-segment-1",
+            "current-segment-2",
             "speaker-explanation-1",
             "speaker-evidence-1",
-            hear,
-            identify,
+            play,
+            copy,
             details,
+            editor,
         ] {
             let rect = bounds(&mut visual, selector);
             assert!(
@@ -708,34 +719,22 @@ fn unresolved_segments_offer_listening_identifying_and_evidence_by_click() {
     });
     let selector =
         |prefix: &str| -> &'static str { Box::leak(format!("{prefix}-{id}").into_boxed_str()) };
-    let (hear, identify, details) = (
-        selector("hear-segment"),
-        selector("identify-segment"),
+    let (edit, play, copy, details, unknown) = (
+        selector("edit-segment"),
+        selector("play-segment"),
+        selector("copy-segment"),
         selector("speaker-details"),
+        selector("unknown"),
     );
-    bounds(&mut visual, "speaker-explanation-0");
-    assert!(visual.debug_bounds("speaker-explanation-1").is_none());
-    assert!(visual.debug_bounds("speaker-evidence-0").is_none());
-
-    click(&mut visual, details);
-    visual.run_until_parked();
-    bounds(&mut visual, "speaker-evidence-0");
-    click(&mut visual, details);
-    visual.run_until_parked();
     visual.update(|window, cx| window.draw(cx).clear(cx));
-    assert!(visual.debug_bounds("speaker-evidence-0").is_none());
+    assert!(visual.debug_bounds("speaker-explanation-0").is_none());
+    assert!(visual.debug_bounds("speaker-explanation-1").is_none());
+    assert!(visual.debug_bounds(details).is_none());
+    assert!(visual.debug_bounds(play).is_none());
+    assert!(visual.debug_bounds(copy).is_none());
+    bounds(&mut visual, edit);
 
-    click(&mut visual, hear);
-    until(&cx, |_| {
-        cx.update(|cx| view.read(cx).segment_playback_label(ID, &id) == "Replay")
-    });
-    settled(&cx);
-    assert_eq!(
-        std::fs::read_to_string(root.join("interval-plays")).unwrap(),
-        format!("{} 0 500\n", root.join("voice.wav").display())
-    );
-
-    click(&mut visual, identify);
+    click(&mut visual, edit);
     visual.run_until_parked();
     assert_eq!(
         cx.update(|cx| view.read(cx).editing_segment.clone()),
@@ -746,22 +745,60 @@ fn unresolved_segments_offer_listening_identifying_and_evidence_by_click() {
         words,
         cx.update(|cx| view.read(cx).detail.as_ref().unwrap().text(0).to_owned())
     );
-    // Identifying again keeps an unsaved draft.
+    bounds(&mut visual, "speaker-explanation-0");
+    assert!(visual.debug_bounds("speaker-evidence-0").is_none());
+    bounds(&mut visual, details);
+    bounds(&mut visual, play);
+    bounds(&mut visual, copy);
+    bounds(&mut visual, unknown);
+
+    click(&mut visual, details);
+    visual.run_until_parked();
+    bounds(&mut visual, "speaker-evidence-0");
+    click(&mut visual, details);
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(visual.debug_bounds("speaker-evidence-0").is_none());
+
+    click(&mut visual, play);
+    until(&cx, |_| {
+        cx.update(|cx| view.read(cx).segment_playback_label(ID, &id) == "Replay")
+    });
+    settled(&cx);
+    assert_eq!(
+        std::fs::read_to_string(root.join("interval-plays")).unwrap(),
+        format!("{} 0 500\n", root.join("voice.wav").display())
+    );
+
+    // An unsaved draft keeps the editor open for another row's Edit.
+    let other_edit = {
+        let other = cx.update(|cx| {
+            view.read(cx).detail.as_ref().unwrap().segments[1]
+                .id
+                .clone()
+        });
+        Box::leak(format!("edit-segment-{other}").into_boxed_str()) as &'static str
+    };
     visual.update(|window, cx| {
         view.update(cx, |view, cx| {
             view.edit_text
                 .update(cx, |input, cx| input.set_value("Unsaved draft", window, cx))
         })
     });
-    click(&mut visual, identify);
+    click(&mut visual, other_edit);
     visual.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| view.read(cx).editing_segment.clone()),
+        Some(id.clone())
+    );
     assert_eq!(
         cx.update(|cx| view.read(cx).edit_text.read(cx).value().to_string()),
         "Unsaved draft"
     );
+    bounds(&mut visual, "edit-blocked-1");
 
     // Naming the voice in the editor, here as Unknown, settles the notice.
-    click(&mut visual, selector("unknown"));
+    click(&mut visual, unknown);
     settled(&cx);
     visual.update(|window, cx| window.draw(cx).clear(cx));
     assert!(cx.update(|cx| {
@@ -770,7 +807,7 @@ fn unresolved_segments_offer_listening_identifying_and_evidence_by_click() {
             .is_some()
     }));
     assert!(visual.debug_bounds("speaker-explanation-0").is_none());
-    assert!(visual.debug_bounds(identify).is_none());
+    assert!(visual.debug_bounds(details).is_none());
 }
 
 #[test]
@@ -900,7 +937,8 @@ fn another_rows_editor_waits_until_an_unsaved_draft_is_saved_or_closed() {
         visual.debug_bounds(selector).is_some()
     };
 
-    for action in ["edit-segment", "identify-segment"] {
+    {
+        let action = "edit-segment";
         // An untouched editor moves freely.
         press_button(&mut visual, selector(action, 0));
         assert_eq!(editing(&cx).as_ref(), Some(&ids[0]), "{action}");
@@ -941,4 +979,348 @@ fn another_rows_editor_waits_until_an_unsaved_draft_is_saved_or_closed() {
         assert!(!blocked(&mut visual, "edit-blocked-1"));
         press_button(&mut visual, selector("edit-segment", 1));
     }
+}
+
+struct SegmentsFixture {
+    _fixture: tempfile::TempDir,
+    cx: TestAppContext,
+    view: Entity<Workbench>,
+    visual: VisualTestContext,
+    _runtime: Arc<tokio::runtime::Runtime>,
+    _release: crate::lifecycle::desktop_tests::ReleaseOnDrop,
+}
+
+fn open_segments_fixture(width: f32, height: f32) -> SegmentsFixture {
+    use jesinia_application::speakers::SpeakerWrites;
+    use jesinia_domain::{
+        AudioTrack, SpeakerInterval, SpeakerProfile, TrackKind, TranscriptSegment,
+        reconciliation::reconcile,
+    };
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let bridge = helper(root);
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    fixture_library(root, &runtime);
+    std::fs::copy(root.join("fixture.wav"), root.join("voice.wav")).unwrap();
+    runtime.block_on(async {
+        let store = SqliteStore::new(open_existing(&root.join("jesinia.db")).await.unwrap());
+        let track = AudioTrack {
+            id: "voice".into(),
+            recording_id: ID.into(),
+            kind: TrackKind::System,
+            path: root.join("voice.wav").display().to_string(),
+            start_offset_ms: Some(0),
+            sample_rate: Some(16000),
+            duration_ms: Some(10_000),
+            available: true,
+            size_bytes: None,
+            modified_unix_ms: None,
+            provenance: serde_json::json!({}),
+        };
+        let mut bundle = transcript(ID, 3);
+        bundle.tracks = vec![track];
+        bundle.segments = bundle
+            .segments
+            .into_iter()
+            .enumerate()
+            .map(|(row, segment)| {
+                let start = row as i64 * 1000;
+                let end = start + 1000;
+                TranscriptSegment {
+                    track_id: Some("voice".into()),
+                    speaker_claim: None,
+                    start_ms: Some(start),
+                    end_ms: Some(end),
+                    evidence: serde_json::json!({
+                        "local_start_ms": start,
+                        "local_end_ms": end,
+                    }),
+                    ..segment
+                }
+            })
+            .collect();
+        store.import(&bundle).await.unwrap();
+        for (id, name) in [("alex", "Alex"), ("sam", "Sam")] {
+            store
+                .create_profile(&SpeakerProfile {
+                    id: id.into(),
+                    name: name.into(),
+                    created_at: "2026-01-01".into(),
+                })
+                .await
+                .unwrap();
+        }
+    });
+    let reservation =
+        jesinia_infrastructure::priority::select_reservation(Some("local"), None, false, root)
+            .unwrap();
+    let (_events, launch) = prepare_desktop(
+        root.to_path_buf(),
+        runtime.clone(),
+        reservation,
+        #[cfg(feature = "performance")]
+        None,
+        #[cfg(not(feature = "performance"))]
+        (),
+        bridge.into(),
+        None,
+        false,
+    )
+    .unwrap();
+    let cx = context();
+    let release = crate::lifecycle::desktop_tests::release_on_drop(&cx);
+    cx.update(|cx| launch(cx, false));
+    let (window, view) = cx.update(|cx| {
+        let desktop = cx.global::<Desktop>();
+        (desktop.window, desktop.view.clone())
+    });
+    let visual = VisualTestContext::from_window(window, &cx);
+    visual.simulate_resize(gpui::size(px(width), px(height)));
+    cx.update(|cx| view.update(cx, |view, cx| view.open_recording(ID.into(), cx)));
+    until(&cx, |_| {
+        cx.update(|cx| {
+            let view = view.read(cx);
+            view.detail.is_some() && !view.busy()
+        })
+    });
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.refresh_profiles(cx);
+            let mut detail = (**view.detail.as_ref().unwrap()).clone();
+            let voice = |start_ms, end_ms, speaker: &str| SpeakerInterval {
+                start_ms,
+                end_ms,
+                speaker: format!("voice:{speaker}"),
+                track_id: Some("voice".into()),
+            };
+            detail.attributions = reconcile(
+                &detail.segments,
+                &[
+                    voice(0, 400, "SPEAKER_00"),
+                    voice(1000, 1600, "SPEAKER_00"),
+                    voice(1400, 2000, "SPEAKER_01"),
+                    voice(2000, 3000, "SPEAKER_00"),
+                ],
+            );
+            view.detail = Some(crate::reader::Document::new(detail));
+            view.refresh_reader_matches();
+            view.reset_reader_rows(true);
+            cx.notify();
+        })
+    });
+    until(&cx, |_| cx.update(|cx| view.read(cx).profiles.len() >= 2));
+    visual.run_until_parked();
+    SegmentsFixture {
+        _fixture: fixture,
+        cx,
+        view,
+        visual,
+        _runtime: runtime,
+        _release: release,
+    }
+}
+
+#[test]
+fn segments_collapsed_stays_quiet_and_editor_spans_the_row_below_the_header() {
+    let mut app = open_segments_fixture(1240., 900.);
+    app.visual.update(|window, cx| window.draw(cx).clear(cx));
+    for row in 0..3 {
+        let label = |prefix: &str| -> &'static str {
+            Box::leak(format!("{prefix}-{row}").into_boxed_str())
+        };
+        bounds(&mut app.visual, label("segment-time"));
+        bounds(&mut app.visual, label("speaker-label"));
+        bounds(&mut app.visual, label("current-segment"));
+        let id = app.cx.update(|cx| {
+            app.view.read(cx).detail.as_ref().unwrap().segments[row]
+                .id
+                .clone()
+        });
+        let edit = Box::leak(format!("edit-segment-{id}").into_boxed_str());
+        bounds(&mut app.visual, edit);
+        for absent in [
+            Box::leak(format!("copy-segment-{id}").into_boxed_str()),
+            Box::leak(format!("play-segment-{id}").into_boxed_str()),
+            Box::leak(format!("identify-segment-{id}").into_boxed_str()),
+            Box::leak(format!("hear-segment-{id}").into_boxed_str()),
+            Box::leak(format!("speaker-details-{id}").into_boxed_str()),
+            Box::leak(format!("save-text-{id}").into_boxed_str()),
+            Box::leak(format!("undo-{id}").into_boxed_str()),
+            Box::leak(format!("unknown-{id}").into_boxed_str()),
+        ] {
+            assert!(
+                app.visual.debug_bounds(absent).is_none(),
+                "collapsed row {row} exposed {absent}"
+            );
+        }
+        assert!(
+            app.visual
+                .debug_bounds(label("speaker-explanation"))
+                .is_none()
+        );
+        assert!(app.visual.debug_bounds(label("speaker-evidence")).is_none());
+    }
+
+    click(&mut app.visual, "edit-segment-row-0");
+    app.visual.run_until_parked();
+    let header = bounds(&mut app.visual, "segment-row-header-0");
+    let editor = bounds(&mut app.visual, "segment-editor-row-0");
+    let row = bounds(&mut app.visual, "segment-row-0");
+    let edit = bounds(&mut app.visual, "edit-segment-row-0");
+    assert!(
+        editor.top() >= header.bottom() - px(1.),
+        "editor {editor:?} did not start below header {header:?}"
+    );
+    assert!(
+        editor.left() <= header.left() + px(1.) && editor.right() >= header.right() - px(1.),
+        "editor {editor:?} did not span header {header:?}"
+    );
+    assert!(editor.left() <= row.left() + px(1.) && editor.right() >= row.right() - px(1.));
+    assert!(editor.right() >= edit.right() - px(1.));
+    for selector in [
+        "play-segment-row-0",
+        "copy-segment-row-0",
+        "speaker-details-row-0",
+        "speaker-explanation-0",
+        "unknown-row-0",
+        "assign-row-0-alex",
+        "assign-row-0-sam",
+        "naming-disclosure",
+        "save-text-row-0",
+        "undo-row-0",
+    ] {
+        let rect = bounds(&mut app.visual, selector);
+        assert!(
+            rect.left() >= editor.left() - px(1.) && rect.right() <= editor.right() + px(1.),
+            "{selector} {rect:?} leaves editor {editor:?}"
+        );
+    }
+}
+
+#[test]
+fn segments_editor_controls_are_reachable_by_scroll_and_keyboard_at_minimum_size() {
+    let mut app = open_segments_fixture(560., 420.);
+    click(&mut app.visual, "edit-segment-row-0");
+    app.visual.run_until_parked();
+    let reader = bounds(&mut app.visual, "current-reader-body");
+    let expected = [
+        "segment-row-header-0",
+        "edit-segment-row-0",
+        "play-segment-row-0",
+        "copy-segment-row-0",
+        "speaker-details-row-0",
+        "unknown-row-0",
+        "assign-row-0-alex",
+        "assign-row-0-sam",
+        "save-text-row-0",
+        "undo-row-0",
+        "naming-disclosure",
+    ];
+    for selector in expected {
+        let rect = bounds(&mut app.visual, selector);
+        assert!(
+            rect.left() >= reader.left() && rect.right() <= reader.right() + px(1.),
+            "{selector} {rect:?} leaves narrow reader {reader:?}"
+        );
+    }
+
+    // Wheel scrolling reaches every control while the tall row stays in view.
+    let list = app
+        .cx
+        .update(|cx| app.view.read(cx).reader_list.viewport_bounds());
+    let mut seen = std::collections::BTreeSet::new();
+    let collect = |app: &mut SegmentsFixture,
+                   seen: &mut std::collections::BTreeSet<&'static str>| {
+        app.visual.update(|window, cx| window.draw(cx).clear(cx));
+        for selector in expected {
+            if let Some(rect) = app.visual.debug_bounds(selector)
+                && rect.top() >= list.top() - px(1.)
+                && rect.bottom() <= list.bottom() + px(1.)
+            {
+                seen.insert(selector);
+            }
+        }
+    };
+    collect(&mut app, &mut seen);
+    // Opening the editor scrolls its focused textarea into view; scroll back
+    // up to the header, then all the way down through every control.
+    for step in 0..160 {
+        if seen.len() == expected.len() {
+            break;
+        }
+        let dy = if step < 80 { 80. } else { -80. };
+        app.visual.simulate_event(ScrollWheelEvent {
+            position: list.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+            modifiers: Modifiers::none(),
+            ..Default::default()
+        });
+        app.visual.run_until_parked();
+        collect(&mut app, &mut seen);
+    }
+    assert_eq!(
+        seen.len(),
+        expected.len(),
+        "scrolling did not reach every editor control: {:?}",
+        expected
+            .into_iter()
+            .filter(|selector| !seen.contains(selector))
+            .collect::<Vec<_>>()
+    );
+
+    // Keyboard traversal moves through the editor and scrolls focused controls in.
+    let view = app.view.clone();
+    let mut focused = Vec::new();
+    let mut seen_controls = std::collections::BTreeSet::new();
+    for _ in 0..40 {
+        app.visual.dispatch_action(crate::NextFocus);
+        app.visual.run_until_parked();
+        app.visual.update(|window, cx| window.draw(cx).clear(cx));
+        app.visual.run_until_parked();
+        app.visual.update(|window, cx| window.draw(cx).clear(cx));
+        let key = app.visual.update(|window, cx| {
+            let focused = window.focused(cx)?;
+            let view = view.read(cx);
+            let controls = view.editor_focus.borrow();
+            controls
+                .iter()
+                .find_map(|(key, handle)| (handle == &focused).then(|| key.clone()))
+        });
+        if let Some(key) = key {
+            if !seen_controls.contains(key.as_str()) {
+                let rect = bounds(&mut app.visual, Box::leak(key.clone().into_boxed_str()));
+                assert!(
+                    rect.top() >= list.top() - px(1.) && rect.bottom() <= list.bottom() + px(1.),
+                    "focused {key} {rect:?} was not scrolled into {list:?}"
+                );
+                seen_controls.insert(key);
+            }
+            app.visual.update(|window, cx| {
+                if let Some(handle) = window.focused(cx)
+                    && !focused.iter().any(|previous| previous == &handle)
+                {
+                    focused.push(handle);
+                }
+            });
+        }
+    }
+    for selector in [
+        "play-segment-row-0",
+        "copy-segment-row-0",
+        "speaker-details-row-0",
+        "unknown-row-0",
+        "save-text-row-0",
+        "transcript-input-context",
+    ] {
+        assert!(
+            seen_controls.contains(selector),
+            "keyboard traversal missed {selector}: {:?}",
+            seen_controls
+        );
+    }
+    assert!(
+        focused.len() >= 6,
+        "keyboard traversal reached too few controls: {} focused",
+        focused.len()
+    );
 }
