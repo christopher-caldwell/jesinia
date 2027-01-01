@@ -599,6 +599,7 @@ impl Workbench {
         if self.requested_recording.as_deref() != Some(id) {
             return;
         }
+        self.unbind_speaker_queue_recording(id);
         self.requested_recording = None;
         self.source_label.close();
         self.source_label_history.close();

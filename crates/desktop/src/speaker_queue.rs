@@ -2,29 +2,24 @@
 //!
 //! One controller and one sequential runner belong to each open library. Queue
 //! execution runs on the Tokio runtime beside the workbench, so it is not part
-//! of the workbench's busy state and navigation does not stop it. The next UI
-//! slice drives this controller for individual, selected-group and exact
-//! suggestion decisions, cancellation, and recording-scoped status reads.
-//!
-//! This slice composes and tests the controller; the next UI slice consumes
-//! these command and refresh methods.
-#![allow(dead_code)]
+//! of the workbench's busy state and navigation does not stop it. The workbench
+//! drives individual choices and cancellation through this controller. Only the
+//! recording currently shown is watched, so old snapshots are evicted and idle
+//! queue events never reread every prior meeting.
 use super::*;
 use chrono::{SecondsFormat, Utc};
+use jesinia_application::LibraryQueries;
 use jesinia_application::speakers::{
     CancelSpeakerDecisionOutcome, EnqueueSpeakerDecision, EnqueueSpeakerDecisionOutcome,
     RematchCandidate, SpeakerDecisionEvidence, SpeakerDecisionExecutor, SpeakerDecisionKind,
-    SpeakerDecisionQueueEntry, SpeakerDecisionQueueRunner, SpeakerDecisionQueueRunnerConfig,
-    SpeakerDecisionQueueRunnerError, SpeakerDecisionQueueRunnerEvent, SpeakerDecisionQueueStatus,
-    SuggestionQueueAction,
+    SpeakerDecisionOutcome, SpeakerDecisionQueueEntry, SpeakerDecisionQueueRunner,
+    SpeakerDecisionQueueRunnerConfig, SpeakerDecisionQueueRunnerError,
+    SpeakerDecisionQueueRunnerEvent, SpeakerDecisionQueueStatus, SuggestionQueueAction,
 };
 use jesinia_domain::ValidationError;
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
+use std::sync::{
+    Arc, Mutex, Weak,
+    atomic::{AtomicBool, Ordering},
 };
 use tokio::{
     sync::{Mutex as AsyncMutex, broadcast},
@@ -50,7 +45,7 @@ impl QueueRefreshTicket {
     }
 }
 
-/// Durable queue rows for one recording, at the generation that was applied.
+/// Durable queue rows for the current recording, at the generation applied.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RecordingQueueStatus {
     pub(super) recording_id: String,
@@ -59,6 +54,7 @@ pub(super) struct RecordingQueueStatus {
 }
 
 impl RecordingQueueStatus {
+    #[cfg(test)]
     pub(super) fn count(&self, status: SpeakerDecisionQueueStatus) -> usize {
         self.entries
             .iter()
@@ -66,6 +62,7 @@ impl RecordingQueueStatus {
             .count()
     }
 
+    #[cfg(test)]
     pub(super) fn all_terminal(&self) -> bool {
         !self.entries.is_empty()
             && self.entries.iter().all(|entry| {
@@ -84,6 +81,14 @@ pub(super) enum QueueRefresh {
     Stale,
 }
 
+/// A retry is only queued while its exact failed row is still current and its
+/// original reviewed evidence still matches the recording.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RetrySpeakerDecisionOutcome {
+    Enqueued,
+    Stale,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(super) enum DecisionQueueError {
     #[error("Speaker decision queue is shutting down")]
@@ -96,9 +101,8 @@ pub(super) enum DecisionQueueError {
     Runner(#[from] SpeakerDecisionQueueRunnerError),
 }
 
-#[derive(Default)]
-struct RecordingState {
-    watched: bool,
+struct ActiveRecording {
+    recording_id: String,
     latest_generation: u64,
     status: Option<RecordingQueueStatus>,
 }
@@ -106,48 +110,81 @@ struct RecordingState {
 #[derive(Default)]
 struct QueueState {
     next_generation: u64,
-    recordings: HashMap<String, RecordingState>,
+    current: Option<ActiveRecording>,
 }
 
 impl QueueState {
-    fn begin(&mut self, recording_id: &str) -> QueueRefreshTicket {
+    /// Replace the one watched recording. Switching recordings evicts the old
+    /// snapshot and makes every older ticket stale.
+    fn watch(&mut self, recording_id: &str) -> QueueRefreshTicket {
         self.next_generation += 1;
         let generation = self.next_generation;
-        let state = self.recordings.entry(recording_id.to_owned()).or_default();
-        state.watched = true;
-        state.latest_generation = generation;
+        let status = self
+            .current
+            .as_mut()
+            .filter(|current| current.recording_id == recording_id)
+            .and_then(|current| current.status.take());
+        self.current = Some(ActiveRecording {
+            recording_id: recording_id.to_owned(),
+            latest_generation: generation,
+            status,
+        });
         QueueRefreshTicket {
             recording_id: recording_id.to_owned(),
             generation,
         }
     }
 
-    fn begin_if_watched(&mut self, recording_id: &str) -> Option<QueueRefreshTicket> {
-        if !self
-            .recordings
-            .get(recording_id)
-            .is_some_and(|state| state.watched)
+    fn unwatch(&mut self, recording_id: &str) -> bool {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|current| current.recording_id == recording_id)
         {
-            return None;
+            self.current = None;
+            true
+        } else {
+            false
         }
-        Some(self.begin(recording_id))
     }
 
-    fn watched(&self) -> Vec<String> {
-        let mut recordings: Vec<_> = self
-            .recordings
-            .iter()
-            .filter(|(_, state)| state.watched)
-            .map(|(recording_id, _)| recording_id.clone())
-            .collect();
-        recordings.sort();
-        recordings
+    fn begin_current(&mut self, recording_id: &str) -> Option<QueueRefreshTicket> {
+        let same = self
+            .current
+            .as_ref()
+            .is_some_and(|current| current.recording_id == recording_id);
+        if !same {
+            return None;
+        }
+        self.next_generation += 1;
+        let generation = self.next_generation;
+        if let Some(current) = self.current.as_mut() {
+            current.latest_generation = generation;
+        }
+        Some(QueueRefreshTicket {
+            recording_id: recording_id.to_owned(),
+            generation,
+        })
+    }
+
+    fn current_recording(&self) -> Option<&str> {
+        self.current
+            .as_ref()
+            .map(|current| current.recording_id.as_str())
     }
 
     fn is_current(&self, ticket: &QueueRefreshTicket) -> bool {
-        self.recordings
-            .get(&ticket.recording_id)
-            .is_some_and(|state| state.latest_generation == ticket.generation)
+        self.current.as_ref().is_some_and(|current| {
+            current.recording_id == ticket.recording_id
+                && current.latest_generation == ticket.generation
+        })
+    }
+
+    fn snapshot(&self, recording_id: &str) -> Option<RecordingQueueStatus> {
+        self.current
+            .as_ref()
+            .filter(|current| current.recording_id == recording_id)
+            .and_then(|current| current.status.clone())
     }
 }
 
@@ -163,28 +200,40 @@ struct QueueInner {
     pause: TestEventPause,
     #[cfg(test)]
     lag_recoveries: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    idle_events: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    refresh_log: Mutex<Vec<String>>,
 }
 
 impl QueueInner {
-    fn begin_refresh(&self, recording_id: &str) -> QueueRefreshTicket {
+    fn watch_recording(&self, recording_id: &str) -> QueueRefreshTicket {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .begin(recording_id)
+            .watch(recording_id)
     }
 
-    fn begin_watched_refresh(&self, recording_id: &str) -> Option<QueueRefreshTicket> {
+    fn unwatch_recording(&self, recording_id: &str) -> bool {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .begin_if_watched(recording_id)
+            .unwatch(recording_id)
     }
 
-    fn watched(&self) -> Vec<String> {
+    fn begin_current_refresh(&self, recording_id: &str) -> Option<QueueRefreshTicket> {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .watched()
+            .begin_current(recording_id)
+    }
+
+    fn current_recording(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .current_recording()
+            .map(str::to_owned)
     }
 
     fn is_current(&self, ticket: &QueueRefreshTicket) -> bool {
@@ -198,15 +247,21 @@ impl QueueInner {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .recordings
-            .get(recording_id)
-            .and_then(|state| state.status.clone())
+            .snapshot(recording_id)
     }
 
     async fn read_refresh(
         &self,
         ticket: QueueRefreshTicket,
     ) -> Result<QueueRefresh, DecisionQueueError> {
+        if !self.is_current(&ticket) {
+            return Ok(QueueRefresh::Stale);
+        }
+        #[cfg(test)]
+        self.refresh_log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(ticket.recording_id.clone());
         let entries = self
             .store
             .speaker_decision_queue(&ticket.recording_id)
@@ -221,11 +276,13 @@ impl QueueInner {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !state.is_current(&ticket) {
-                false
-            } else if let Some(recording) = state.recordings.get_mut(&ticket.recording_id) {
-                recording.status = Some(status.clone());
-                true
+            if state.is_current(&ticket) {
+                if let Some(current) = state.current.as_mut() {
+                    current.status = Some(status.clone());
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             }
@@ -242,21 +299,23 @@ impl QueueInner {
         &self,
         recording_id: &str,
     ) -> Result<QueueRefresh, DecisionQueueError> {
-        let ticket = self.begin_refresh(recording_id);
+        let Some(ticket) = self.begin_current_refresh(recording_id) else {
+            return Ok(QueueRefresh::Stale);
+        };
         self.read_refresh(ticket).await
     }
 
     async fn refresh_watched(&self, recording_id: &str) {
-        if let Some(ticket) = self.begin_watched_refresh(recording_id) {
+        if let Some(ticket) = self.begin_current_refresh(recording_id) {
             let _ = self.read_refresh(ticket).await;
         }
     }
 
-    async fn refresh_all_watched(&self) {
-        for recording_id in self.watched() {
-            let ticket = self.begin_refresh(&recording_id);
-            let _ = self.read_refresh(ticket).await;
-        }
+    async fn refresh_current(&self) {
+        let Some(recording_id) = self.current_recording() else {
+            return;
+        };
+        self.refresh_watched(&recording_id).await;
     }
 
     async fn handle_event(&self, event: SpeakerDecisionQueueRunnerEvent) {
@@ -268,13 +327,17 @@ impl QueueInner {
             }
             SpeakerDecisionQueueRunnerEvent::Recovered { .. }
             | SpeakerDecisionQueueRunnerEvent::Idle
-            | SpeakerDecisionQueueRunnerEvent::Error { .. } => {
-                self.refresh_all_watched().await;
+            | SpeakerDecisionQueueRunnerEvent::Error { .. }
+            | SpeakerDecisionQueueRunnerEvent::Stopped => {
+                #[cfg(test)]
+                if matches!(event, SpeakerDecisionQueueRunnerEvent::Idle) {
+                    self.idle_events.fetch_add(1, Ordering::AcqRel);
+                }
+                // Idle and recovery are global events, but only the recording
+                // on screen is watched, so prior meetings are never reread.
+                self.refresh_current().await;
             }
             SpeakerDecisionQueueRunnerEvent::Renewed { .. } => {}
-            SpeakerDecisionQueueRunnerEvent::Stopped => {
-                self.refresh_all_watched().await;
-            }
         }
     }
 }
@@ -318,6 +381,10 @@ impl SpeakerQueueController {
             pause,
             #[cfg(test)]
             lag_recoveries: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            idle_events: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            refresh_log: Mutex::new(Vec::new()),
         });
         let weak = Arc::downgrade(&queue);
         let watcher = handle.spawn(async move {
@@ -331,25 +398,20 @@ impl SpeakerQueueController {
         Ok(Self { queue })
     }
 
-    /// Register a recording for event-driven durable refreshes without waiting
-    /// for a read. The next refresh uses this recording's scope.
+    /// Bind event-driven durable refreshes to the one recording on screen,
+    /// evicting any previous recording snapshot.
     pub(super) fn watch_recording(&self, recording_id: &str) -> QueueRefreshTicket {
-        self.queue.begin_refresh(recording_id)
+        self.queue.watch_recording(recording_id)
     }
 
-    /// Reserve the next refresh generation for one recording. Only this ticket
-    /// can replace the cached status when its durable read completes.
-    pub(super) fn begin_refresh(&self, recording_id: &str) -> QueueRefreshTicket {
-        self.queue.begin_refresh(recording_id)
+    /// Evict the current recording after leaving its reader. Late reads for it
+    /// become stale and cannot restore its snapshot.
+    pub(super) fn unwatch_recording(&self, recording_id: &str) -> bool {
+        self.queue.unwatch_recording(recording_id)
     }
 
-    /// Whether no newer refresh has superseded this ticket.
-    pub(super) fn is_current_refresh(&self, ticket: &QueueRefreshTicket) -> bool {
-        self.queue.is_current(ticket)
-    }
-
-    /// Read and apply one recording's durable queue rows. A stale ticket reads
-    /// the durable rows but never replaces newer status or notifies subscribers.
+    /// Read and apply the watched recording's durable queue rows. A stale
+    /// ticket never reads, replaces status, or notifies subscribers.
     pub(super) async fn read_refresh(
         &self,
         ticket: QueueRefreshTicket,
@@ -357,7 +419,8 @@ impl SpeakerQueueController {
         self.queue.read_refresh(ticket).await
     }
 
-    /// Refresh one recording's queue rows from durable storage.
+    /// Refresh the watched recording from durable storage. An unwatched
+    /// recording is stale and is not resurrected into the cache.
     pub(super) async fn refresh_recording(
         &self,
         recording_id: &str,
@@ -365,37 +428,37 @@ impl SpeakerQueueController {
         self.queue.refresh_recording(recording_id).await
     }
 
-    /// The newest applied durable status for a recording, if it has been read.
+    /// The newest applied durable status for the watched recording.
     pub(super) fn snapshot(&self, recording_id: &str) -> Option<RecordingQueueStatus> {
         self.queue.snapshot(recording_id)
     }
 
-    /// Durable status changes for UI subscribers. A lagging subscriber can
-    /// recover by calling `refresh_recording` or reading `snapshot`.
+    /// Durable status changes for UI subscribers while a recording is watched.
     pub(super) fn subscribe(&self) -> broadcast::Receiver<RecordingQueueStatus> {
         self.queue.updates.subscribe()
     }
 
-    /// Queue an exact individual assignment, or Unknown when `profile_id` is
-    /// `None`. Returns after the durable row is written, without waiting for
-    /// inference or assignment execution.
-    pub(super) async fn enqueue_individual(
+    /// Build one exact individual assignment, or Unknown when `profile_id` is
+    /// `None`, from the reviewed detail without cloning the transcript/history
+    /// into the background task. Call `enqueue_prepared` off the render thread.
+    pub(super) fn prepare_individual(
         &self,
         detail: &RecordingDetail,
-        segment_id: String,
-        profile_id: Option<String>,
-    ) -> Result<EnqueueSpeakerDecisionOutcome, DecisionQueueError> {
+        segment_id: &str,
+        profile_id: Option<&str>,
+    ) -> Result<EnqueueSpeakerDecision, DecisionQueueError> {
         self.ensure_open()?;
         let item = match profile_id {
             Some(profile_id) => EnqueueSpeakerDecision::from_individual(
                 new_decision_id(),
                 detail.recording.id.clone(),
-                segment_id,
-                profile_id,
+                segment_id.to_owned(),
+                profile_id.to_owned(),
                 detail,
                 timestamp(),
             )?,
             None => {
+                let segment_id = segment_id.to_owned();
                 let evidence =
                     SpeakerDecisionEvidence::review(detail, std::slice::from_ref(&segment_id))?;
                 let item = EnqueueSpeakerDecision {
@@ -412,10 +475,86 @@ impl SpeakerQueueController {
                 item
             }
         };
-        self.enqueue_item(item).await
+        Ok(item)
+    }
+
+    /// Queue one prepared decision without waiting for inference.
+    pub(super) async fn enqueue_prepared(
+        &self,
+        item: EnqueueSpeakerDecision,
+    ) -> Result<EnqueueSpeakerDecisionOutcome, DecisionQueueError> {
+        self.ensure_open()?;
+        let recording_id = item.recording_id.clone();
+        let outcome = self.queue.runner.enqueue(&item).await?;
+        let _ = self.queue.refresh_recording(&recording_id).await;
+        Ok(outcome)
+    }
+
+    /// Retry one exact failed individual row with its original reviewed
+    /// evidence. Before enqueue, recheck that this failed row is still the
+    /// latest individual decision for its turn and that its exact target still
+    /// matches the current recording. The original evidence stays on the retry
+    /// row, so writer-time preflight still rejects any later replacement.
+    pub(super) async fn retry_failed_individual(
+        &self,
+        failed_id: &str,
+        expected_recording_id: &str,
+    ) -> Result<RetrySpeakerDecisionOutcome, DecisionQueueError> {
+        self.ensure_open()?;
+        let Some(entry) = self.queue.store.speaker_decision_entry(failed_id).await? else {
+            return Ok(RetrySpeakerDecisionOutcome::Stale);
+        };
+        if entry.recording_id != expected_recording_id
+            || entry.status != SpeakerDecisionQueueStatus::Settled
+            || !matches!(entry.outcome, Some(SpeakerDecisionOutcome::Failed { .. }))
+        {
+            return Ok(RetrySpeakerDecisionOutcome::Stale);
+        }
+        let SpeakerDecisionKind::Individual { segment_id, .. } = &entry.decision else {
+            return Ok(RetrySpeakerDecisionOutcome::Stale);
+        };
+        let queue = self
+            .queue
+            .store
+            .speaker_decision_queue(&entry.recording_id)
+            .await?;
+        let latest = queue.iter().rev().find(|candidate| {
+            candidate
+                .evidence
+                .targets
+                .iter()
+                .any(|target| target.segment_id == *segment_id)
+        });
+        if latest.is_none_or(|latest| latest.id != entry.id) {
+            return Ok(RetrySpeakerDecisionOutcome::Stale);
+        }
+        let Some(detail) = self.queue.store.detail(&entry.recording_id).await? else {
+            return Ok(RetrySpeakerDecisionOutcome::Stale);
+        };
+        if detail.recording.id != entry.recording_id
+            || entry.evidence.targets.is_empty()
+            || !entry
+                .evidence
+                .targets
+                .iter()
+                .all(|target| target.matches_detail(&detail))
+        {
+            return Ok(RetrySpeakerDecisionOutcome::Stale);
+        }
+        let item = EnqueueSpeakerDecision {
+            id: new_decision_id(),
+            recording_id: entry.recording_id.clone(),
+            decision: entry.decision.clone(),
+            evidence: entry.evidence.clone(),
+            enqueued_at: timestamp(),
+        };
+        item.validate()?;
+        self.enqueue_prepared(item).await?;
+        Ok(RetrySpeakerDecisionOutcome::Enqueued)
     }
 
     /// Queue one exact selected-group assignment from the reviewed detail.
+    #[allow(dead_code)] // Connected to selected-group UI in the next slice.
     pub(super) async fn enqueue_group(
         &self,
         detail: &RecordingDetail,
@@ -435,11 +574,12 @@ impl SpeakerQueueController {
             enqueued_at: timestamp(),
         };
         item.validate()?;
-        self.enqueue_item(item).await
+        self.enqueue_prepared(item).await
     }
 
     /// Queue an exact suggestion decision from the candidate and reviewed
     /// detail the person answered. A replacement must name someone else.
+    #[allow(dead_code)] // Connected to suggestion UI in the next slice.
     pub(super) async fn enqueue_suggestion(
         &self,
         detail: &RecordingDetail,
@@ -457,18 +597,7 @@ impl SpeakerQueueController {
             detail,
             timestamp(),
         )?;
-        self.enqueue_item(item).await
-    }
-
-    async fn enqueue_item(
-        &self,
-        item: EnqueueSpeakerDecision,
-    ) -> Result<EnqueueSpeakerDecisionOutcome, DecisionQueueError> {
-        self.ensure_open()?;
-        let recording_id = item.recording_id.clone();
-        let outcome = self.queue.runner.enqueue(&item).await?;
-        let _ = self.queue.refresh_recording(&recording_id).await;
-        Ok(outcome)
+        self.enqueue_prepared(item).await
     }
 
     /// Cancel one queued or claimed decision by its durable queue ID. The
@@ -505,10 +634,6 @@ impl SpeakerQueueController {
         self.queue.shutting_down.store(true, Ordering::Release);
     }
 
-    pub(super) fn admission_closed(&self) -> bool {
-        self.queue.shutting_down.load(Ordering::Acquire)
-    }
-
     /// Safely stop claiming, wait for the current decision to settle, then
     /// stop the event watcher. Repeated and concurrent calls all wait for the
     /// same shutdown to finish.
@@ -535,7 +660,7 @@ impl SpeakerQueueController {
     }
 
     fn ensure_open(&self) -> Result<(), DecisionQueueError> {
-        if self.admission_closed() {
+        if self.queue.shutting_down.load(Ordering::Acquire) {
             Err(DecisionQueueError::ShuttingDown)
         } else {
             Ok(())
@@ -561,6 +686,22 @@ impl SpeakerQueueController {
     #[cfg(test)]
     pub(super) fn lag_recoveries(&self) -> usize {
         self.queue.lag_recoveries.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn idle_events(&self) -> usize {
+        self.queue.idle_events.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_refresh_log(&self) -> Vec<String> {
+        std::mem::take(
+            &mut *self
+                .queue
+                .refresh_log
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
     }
 }
 
@@ -629,7 +770,7 @@ async fn watch_runner_events(
                 };
                 #[cfg(test)]
                 queue.lag_recoveries.fetch_add(1, Ordering::AcqRel);
-                queue.refresh_all_watched().await;
+                queue.refresh_current().await;
             }
             Err(broadcast::error::RecvError::Closed) => return,
         }
@@ -701,13 +842,28 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn event_classification_keeps_watched_recordings_scoped() {
+    fn watching_one_recording_evicts_the_previous_snapshot_and_ticket() {
         let mut state = QueueState::default();
-        let _ = state.begin("r1");
-        assert!(state.begin_if_watched("r1").is_some());
-        assert!(state.begin_if_watched("r2").is_none());
-        assert_eq!(state.watched(), vec!["r1".to_owned()]);
-        assert_eq!(state.begin("r1").generation, 3);
-        assert_eq!(state.recordings[&"r1".to_owned()].latest_generation, 3);
+        let first = state.watch("r1");
+        assert!(state.is_current(&first));
+        assert_eq!(state.current_recording(), Some("r1"));
+        let second = state.watch("r1");
+        assert!(!state.is_current(&first));
+        assert!(state.is_current(&second));
+        let other = state.watch("r2");
+        assert!(!state.is_current(&second));
+        assert!(state.is_current(&other));
+        assert_eq!(state.current_recording(), Some("r2"));
+        assert!(state.snapshot("r1").is_none());
+        assert!(
+            state
+                .current
+                .as_ref()
+                .is_some_and(|current| current.status.is_none())
+        );
+        assert!(state.unwatch("r2"));
+        assert!(!state.unwatch("r1"));
+        assert!(!state.is_current(&other));
+        assert_eq!(state.current_recording(), None);
     }
 }

@@ -226,7 +226,10 @@ impl Desk {
 
     fn settle(&self) {
         until(&self.cx, |_| {
-            !self.cx.update(|cx| self.view.read(cx).busy())
+            self.cx.update(|cx| {
+                let view = self.view.read(cx);
+                !view.busy() && view.speaker_queue_view.settled()
+            })
         });
     }
 
@@ -422,6 +425,7 @@ fn a_named_voice_is_confirmed_then_recognized_in_another_recording() {
     desk.cx
         .update(|cx| desk.view.update(cx, |view, cx| view.refresh_profiles(cx)));
     desk.settle();
+    desk.click("review-more-filters");
     desk.click("review-filter-confirmed");
     assert!(desk.shown("review-state-0-Confirmed"));
     assert!(desk.shown("review-state-1-Confirmed"));

@@ -715,34 +715,44 @@ impl Workbench {
             cx,
         );
     }
-    /// Marking a turn Unknown names nobody, so nothing is taught.
+    /// Marking a turn Unknown names nobody and uses the durable queue.
     fn unknown_segment(&mut self, id: String, cx: &mut Context<Self>) {
         let Some(recording) = self.requested_recording.clone() else {
             return;
         };
+        if self.busy_blocker().is_some() {
+            cx.notify();
+            return;
+        }
+        let item = {
+            let Some(detail) = self.detail.as_ref() else {
+                return;
+            };
+            if detail.recording.id != recording
+                || !detail.segments.iter().any(|segment| segment.id == id)
+            {
+                self.report_failure(
+                    "This turn changed after it was shown.".into(),
+                    "Review the turn and try again.",
+                );
+                cx.notify();
+                return;
+            }
+            match self.speaker_queue.prepare_individual(detail, &id, None) {
+                Ok(item) => item,
+                Err(error) => {
+                    self.report_failure(
+                        format!("Couldn’t prepare this speaker choice. {error}"),
+                        "Check the turn and try again.",
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+        };
         self.naming.forget(&recording, &id);
-        let navigation = self.navigation_generation;
-        let service = self.speakers.clone();
-        let library = self.library.clone();
-        self.task(
-            "Saving speaker correction",
-            async move {
-                service
-                    .correct(CorrectSegmentInput {
-                        segment_id: id,
-                        profile_id: None,
-                        text: None,
-                        action: "unknown".into(),
-                    })
-                    .await?;
-                let detail = library.show(&recording).await?;
-                Ok(Update::SpeakerAssigned(
-                    navigation,
-                    reader::Document::new(detail),
-                ))
-            },
-            cx,
-        );
+        self.queue_speaker_decision(item, cx);
+        cx.notify();
     }
     /// An editor holding unsaved words stays open through an undo.
     fn undo_segment(&mut self, id: String, cx: &mut Context<Self>) {
@@ -2442,6 +2452,9 @@ impl Workbench {
                         .whitespace_normal()
                         .debug_selector(|| "naming-disclosure".into()),
                 );
+            if let Some(index) = index {
+                editor = editor.children(self.naming_note(detail, &id, index, cx));
+            }
         } else {
             editor = editor
                 .child(tools.child(caption("Plays only this segment from its original source.")))
@@ -2537,7 +2550,6 @@ impl Workbench {
                     );
                 }
             }
-            editor = editor.children(self.naming_note(detail, &id, index, cx));
         }
         let input_focus = self.edit_text.focus_handle(cx);
         self.editor_focus

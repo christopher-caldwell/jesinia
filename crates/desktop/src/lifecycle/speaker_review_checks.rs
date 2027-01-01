@@ -29,7 +29,7 @@ impl Opened {
         until(&self.cx, |_| {
             self.cx.update(|cx| {
                 let view = self.view.read(cx);
-                view.detail.is_some() && !view.busy()
+                view.detail.is_some() && !view.busy() && view.speaker_queue_view.settled()
             })
         })
     }
@@ -1839,8 +1839,22 @@ fn one_click_names_the_displayed_turn_and_reports_teaching_on_that_turn_alone() 
         jesinia_domain::corrections::resolve(&format!("row-{row}"), &detail.corrections).speaker
     };
     let held = |app: &Opened, row: usize| {
-        app.cx
-            .update(|cx| app.view.read(cx).naming.held(ID, &format!("row-{row}")))
+        app.cx.update(|cx| {
+            let view = app.view.read(cx);
+            let segment = format!("row-{row}");
+            let note = view
+                .detail
+                .as_ref()
+                .and_then(|detail| view.queue_note_text(detail, &segment));
+            note.map(|text| {
+                if text.starts_with("Not saved") {
+                    "not saved".to_owned()
+                } else {
+                    text
+                }
+            })
+            .or_else(|| view.naming.held(ID, &segment))
+        })
     };
     app.visual.simulate_resize(gpui::size(px(1100.), px(1800.)));
     app.click("segments-view");
@@ -2126,8 +2140,22 @@ fn a_batch_names_only_the_picks_and_keeps_what_was_not_saved_for_retry() {
         })
     };
     let held = |app: &Opened, row: usize| {
-        app.cx
-            .update(|cx| app.view.read(cx).naming.held(ID, &format!("row-{row}")))
+        app.cx.update(|cx| {
+            let view = app.view.read(cx);
+            let segment = format!("row-{row}");
+            let note = view
+                .detail
+                .as_ref()
+                .and_then(|detail| view.queue_note_text(detail, &segment));
+            note.map(|text| {
+                if text.starts_with("Not saved") {
+                    "not saved".to_owned()
+                } else {
+                    text
+                }
+            })
+            .or_else(|| view.naming.held(ID, &segment))
+        })
     };
     let armed = |app: &Opened| {
         app.cx
@@ -2225,6 +2253,39 @@ fn a_batch_names_only_the_picks_and_keeps_what_was_not_saved_for_retry() {
     assert!(!app.shown("batch-summary"));
 }
 
+/// Seeds one direct teaching result for the batch-retry tests without using
+/// the individual queue path those tests do not exercise.
+fn seed_direct_naming(app: &Opened, row: usize, profile: &str) {
+    use jesinia_application::speakers::AssignAndTeachInput;
+    let (library, speakers, runtime) = app.cx.update(|cx| {
+        let view = app.view.read(cx);
+        (
+            view.library.clone(),
+            view.speakers.clone(),
+            view.runtime.clone(),
+        )
+    });
+    let detail = runtime.block_on(library.show(ID)).unwrap();
+    let segment = format!("row-{row}");
+    let turn = detail.reviewed_turn(&segment).expect("the shown turn");
+    let result = runtime
+        .block_on(speakers.assign_and_teach(AssignAndTeachInput {
+            turn,
+            profile_id: profile.into(),
+            confirmed: true,
+        }))
+        .unwrap();
+    let updated = runtime.block_on(library.show(ID)).unwrap();
+    app.cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.receive_naming(ID, &segment, profile.into(), Ok(result));
+            view.receive_detail(crate::reader::Document::new(updated));
+            view.speaker_evidence_changed(cx);
+            cx.notify();
+        })
+    });
+}
+
 #[test]
 fn a_joined_retry_from_either_row_updates_the_group_and_counts_one_example() {
     use jesinia_application::speakers::SpeakerQueries;
@@ -2232,8 +2293,22 @@ fn a_joined_retry_from_either_row_updates_the_group_and_counts_one_example() {
         let unavailable = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let mut app = open_short_voices(unavailable.clone());
         let held = |app: &Opened, row: usize| {
-            app.cx
-                .update(|cx| app.view.read(cx).naming.held(ID, &format!("row-{row}")))
+            app.cx.update(|cx| {
+                let view = app.view.read(cx);
+                let segment = format!("row-{row}");
+                let note = view
+                    .detail
+                    .as_ref()
+                    .and_then(|detail| view.queue_note_text(detail, &segment));
+                note.map(|text| {
+                    if text.starts_with("Not saved") {
+                        "not saved".to_owned()
+                    } else {
+                        text
+                    }
+                })
+                .or_else(|| view.naming.held(ID, &segment))
+            })
         };
         let summary = |app: &Opened| {
             app.cx.update(|cx| {
@@ -2254,8 +2329,7 @@ fn a_joined_retry_from_either_row_updates_the_group_and_counts_one_example() {
 
         // An unrelated turn on the same recording already has its own retry.
         app.click("review-identify-row-2");
-        app.click("assign-row-2-alex");
-        app.settle();
+        seed_direct_naming(&app, 2, "alex");
         let unrelated = held(&app, 2).expect("the unrelated turn keeps its note");
         assert!(unrelated.contains("Teaching didn't finish"));
         assert!(app.shown("retry-teaching-row-2"));
@@ -2325,8 +2399,22 @@ fn a_detail_refresh_clears_a_shared_note_group_after_an_external_change() {
             )
         });
         let held = |app: &Opened, row: usize| {
-            app.cx
-                .update(|cx| app.view.read(cx).naming.held(ID, &format!("row-{row}")))
+            app.cx.update(|cx| {
+                let view = app.view.read(cx);
+                let segment = format!("row-{row}");
+                let note = view
+                    .detail
+                    .as_ref()
+                    .and_then(|detail| view.queue_note_text(detail, &segment));
+                note.map(|text| {
+                    if text.starts_with("Not saved") {
+                        "not saved".to_owned()
+                    } else {
+                        text
+                    }
+                })
+                .or_else(|| view.naming.held(ID, &segment))
+            })
         };
         let summary = |app: &Opened| {
             app.cx.update(|cx| {
@@ -2348,12 +2436,8 @@ fn a_detail_refresh_clears_a_shared_note_group_after_an_external_change() {
         };
 
         // An unrelated turn on the same recording keeps its own result.
-        app.click("review-identify-row-2");
-        app.click("assign-row-2-sam");
-        app.settle();
+        seed_direct_naming(&app, 2, "sam");
         let unrelated = held(&app, 2).expect("the unrelated turn keeps its note");
-        app.click("review-identify-row-2");
-        app.settle();
 
         // Name the adjacent pair together.
         app.click("review-select-row-0");

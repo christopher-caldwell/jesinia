@@ -693,7 +693,7 @@ fn unresolved_segments_offer_listening_identifying_and_evidence_by_click() {
         until(cx, |_| {
             cx.update(|cx| {
                 let view = view.read(cx);
-                view.detail.is_some() && !view.busy()
+                view.detail.is_some() && !view.busy() && view.speaker_queue_view.settled()
             })
         })
     };
@@ -882,7 +882,7 @@ fn another_rows_editor_waits_until_an_unsaved_draft_is_saved_or_closed() {
         until(cx, |_| {
             cx.update(|cx| {
                 let view = view.read(cx);
-                view.detail.is_some() && !view.busy()
+                view.detail.is_some() && !view.busy() && view.speaker_queue_view.settled()
             })
         })
     };
