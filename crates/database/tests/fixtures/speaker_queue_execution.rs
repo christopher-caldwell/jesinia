@@ -2,10 +2,11 @@
 use super::*;
 use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
 use jesinia_application::{
-    CapabilityError, LocalModels, ModelInfo, ModelSelection, PlayAudioInput,
+    CapabilityError, LocalModels, ModelInfo, ModelSelection, PersistenceError, PlayAudioInput,
+    RecordingDetail,
     audio_locations::{AudioFileIdentity, AudioFileIdentityReader, AudioFileWitness},
     processing::{EmbeddingOutput, EmbeddingRequest, RunWrites, VoiceEmbeddings},
-    recording_work::RecordingWorkOwnership,
+    recording_work::{RecordingWorkOwnership, RecordingWorkQueries},
     speakers::*,
 };
 use jesinia_domain::recognition::embedding_identity;
@@ -384,6 +385,37 @@ async fn group_scene() -> Scene {
     scene
 }
 
+fn walk_away_bundle(tmp: &tempfile::TempDir) -> ImportBundle {
+    let mut fixture = bundle();
+    let audio = tmp.path().join("synthetic.walkaway.audio");
+    std::fs::write(&audio, b"synthetic owned audio").unwrap();
+    fixture.tracks[0].available = true;
+    fixture.tracks[0].path = audio.to_string_lossy().into_owned();
+    fixture.tracks[0].duration_ms = Some(300_000);
+    fixture.recording.duration_ms = Some(300_000);
+    let template = fixture.segments[0].clone();
+    fixture.segments = (0..50)
+        .map(|i| {
+            let local_start = 4_000 + i as i64 * 5_000;
+            TranscriptSegment {
+                id: format!("turn-{i:02}"),
+                track_id: Some("track".into()),
+                ordinal: i,
+                start_ms: Some(local_start + 2_800),
+                end_ms: Some(local_start + 4_000 + 2_800),
+                ..template.clone()
+            }
+        })
+        .collect();
+    fixture
+}
+
+async fn walk_away_scene() -> Scene {
+    let (tmp, store) = database().await;
+    let fixture = walk_away_bundle(&tmp);
+    build_scene(tmp, store, fixture).await
+}
+
 async fn enqueue(scene: &Scene, id: &str, segment: &str, profile: &str) {
     let detail = scene.store.detail("r").await.unwrap().unwrap();
     let item = EnqueueSpeakerDecision::from_individual(
@@ -690,6 +722,571 @@ async fn mixed_extra_items(scene: &Scene, prefix: &str) -> Vec<EnqueueSpeakerDec
     }
     assert_eq!(items.len(), 49);
     items
+}
+
+struct RenewalProbe {
+    correction_entered: Notify,
+    correction_resume: Notify,
+    renew_entered: Notify,
+    hold_correction: AtomicBool,
+    correction_held: AtomicBool,
+}
+
+impl RenewalProbe {
+    fn new() -> Self {
+        Self {
+            correction_entered: Notify::new(),
+            correction_resume: Notify::new(),
+            renew_entered: Notify::new(),
+            hold_correction: AtomicBool::new(true),
+            correction_held: AtomicBool::new(false),
+        }
+    }
+}
+
+struct RenewalStore {
+    store: Arc<SqliteStore>,
+    probe: Arc<RenewalProbe>,
+}
+
+type RenewalUnit = <SqliteStore as EnrollmentTransactions>::Unit;
+
+#[async_trait::async_trait]
+impl EnrollmentTransactions for RenewalStore {
+    type Unit = RenewalUnit;
+
+    async fn begin_enrollment(&self) -> Result<RenewalUnit, PersistenceError> {
+        self.store.begin_enrollment().await
+    }
+}
+
+#[async_trait::async_trait]
+impl RecordingWorkQueries for RenewalStore {
+    async fn recording_work_blocked(&self, id: &str) -> Result<bool, PersistenceError> {
+        self.store.recording_work_blocked(id).await
+    }
+}
+
+#[async_trait::async_trait]
+impl RecordingEnrollmentStore<RenewalUnit> for RenewalStore {
+    async fn enrollment_track(
+        &self,
+        recording_id: &str,
+        track_id: &str,
+    ) -> Result<Option<AudioTrack>, PersistenceError> {
+        self.store.enrollment_track(recording_id, track_id).await
+    }
+
+    async fn held_track(
+        &self,
+        unit: &mut RenewalUnit,
+        recording_id: &str,
+        track_id: &str,
+    ) -> Result<Option<AudioTrack>, PersistenceError> {
+        self.store.held_track(unit, recording_id, track_id).await
+    }
+
+    async fn held_detail(
+        &self,
+        unit: &mut RenewalUnit,
+        recording_id: &str,
+    ) -> Result<Option<RecordingDetail>, PersistenceError> {
+        self.store.held_detail(unit, recording_id).await
+    }
+
+    async fn held_labeled_segments(
+        &self,
+        unit: &mut RenewalUnit,
+        recording_id: &str,
+    ) -> Result<Vec<TranscriptSegment>, PersistenceError> {
+        self.store.held_labeled_segments(unit, recording_id).await
+    }
+
+    async fn held_examples(
+        &self,
+        unit: &mut RenewalUnit,
+    ) -> Result<Vec<VoiceExample>, PersistenceError> {
+        self.store.held_examples(unit).await
+    }
+
+    async fn held_examples_for_profile(
+        &self,
+        unit: &mut RenewalUnit,
+        profile_id: &str,
+    ) -> Result<Vec<VoiceExample>, PersistenceError> {
+        self.store.held_examples_for_profile(unit, profile_id).await
+    }
+
+    async fn held_example_audio_links(
+        &self,
+        unit: &mut RenewalUnit,
+        recording_id: &str,
+    ) -> Result<Vec<ExampleAudioLink>, PersistenceError> {
+        self.store
+            .held_example_audio_links(unit, recording_id)
+            .await
+    }
+
+    async fn held_example_sources(
+        &self,
+        unit: &mut RenewalUnit,
+        id: &str,
+    ) -> Result<Option<Vec<ExampleSource>>, PersistenceError> {
+        self.store.held_example_sources(unit, id).await
+    }
+
+    async fn insert_recording_example(
+        &self,
+        unit: &mut RenewalUnit,
+        example: &VoiceExample,
+        sources: &[ExampleSource],
+    ) -> Result<RecordedExample, PersistenceError> {
+        self.store
+            .insert_recording_example(unit, example, sources)
+            .await
+    }
+}
+
+#[async_trait::async_trait]
+impl ReviewedCorrectionStore<RenewalUnit> for RenewalStore {
+    async fn held_profiles(
+        &self,
+        unit: &mut RenewalUnit,
+    ) -> Result<Vec<SpeakerProfile>, PersistenceError> {
+        self.store.held_profiles(unit).await
+    }
+
+    async fn insert_held_correction(
+        &self,
+        unit: &mut RenewalUnit,
+        correction: &Correction,
+        expected_revision: usize,
+        attributed: Option<&str>,
+    ) -> Result<bool, PersistenceError> {
+        if self.probe.hold_correction.swap(false, Ordering::SeqCst) {
+            self.probe.correction_held.store(true, Ordering::SeqCst);
+            self.probe.correction_entered.notify_one();
+            self.probe.correction_resume.notified().await;
+            self.probe.correction_held.store(false, Ordering::SeqCst);
+        }
+        self.store
+            .insert_held_correction(unit, correction, expected_revision, attributed)
+            .await
+    }
+}
+
+#[async_trait::async_trait]
+impl SpeakerDecisionQueueStore<RenewalUnit> for RenewalStore {
+    async fn held_speaker_decision_entry(
+        &self,
+        unit: &mut RenewalUnit,
+        id: &str,
+    ) -> Result<Option<SpeakerDecisionQueueEntry>, PersistenceError> {
+        self.store.held_speaker_decision_entry(unit, id).await
+    }
+
+    async fn preflight_speaker_decision(
+        &self,
+        unit: &mut RenewalUnit,
+        id: &str,
+        claim_token: &str,
+    ) -> Result<SpeakerDecisionPreflight, PersistenceError> {
+        self.store
+            .preflight_speaker_decision(unit, id, claim_token)
+            .await
+    }
+
+    async fn complete_speaker_decision(
+        &self,
+        unit: &mut RenewalUnit,
+        completion: &CompleteSpeakerDecisionInput,
+    ) -> Result<CompleteSpeakerDecisionOutcome, PersistenceError> {
+        self.store.complete_speaker_decision(unit, completion).await
+    }
+}
+
+#[async_trait::async_trait]
+impl SpeakerDecisionQueueQueries for RenewalStore {
+    async fn speaker_decision_entry(
+        &self,
+        id: &str,
+    ) -> Result<Option<SpeakerDecisionQueueEntry>, PersistenceError> {
+        self.store.speaker_decision_entry(id).await
+    }
+
+    async fn speaker_decision_queue(
+        &self,
+        recording_id: &str,
+    ) -> Result<Vec<SpeakerDecisionQueueEntry>, PersistenceError> {
+        self.store.speaker_decision_queue(recording_id).await
+    }
+
+    async fn speaker_decision_claim_state(
+        &self,
+        id: &str,
+    ) -> Result<Option<SpeakerDecisionClaimState>, PersistenceError> {
+        self.store.speaker_decision_claim_state(id).await
+    }
+
+    async fn speaker_decision_next_claim_expiry(&self) -> Result<Option<String>, PersistenceError> {
+        self.store.speaker_decision_next_claim_expiry().await
+    }
+}
+
+#[async_trait::async_trait]
+impl SpeakerDecisionQueueWrites for RenewalStore {
+    async fn enqueue_speaker_decision(
+        &self,
+        item: &EnqueueSpeakerDecision,
+    ) -> Result<EnqueueSpeakerDecisionOutcome, PersistenceError> {
+        self.store.enqueue_speaker_decision(item).await
+    }
+
+    async fn claim_next_speaker_decision(
+        &self,
+        owner: &str,
+        claimed_at: &str,
+        expires_at: &str,
+    ) -> Result<Option<SpeakerDecisionQueueEntry>, PersistenceError> {
+        self.store
+            .claim_next_speaker_decision(owner, claimed_at, expires_at)
+            .await
+    }
+
+    async fn recover_claimed_speaker_decisions(
+        &self,
+        now: &str,
+    ) -> Result<usize, PersistenceError> {
+        self.store.recover_claimed_speaker_decisions(now).await
+    }
+
+    async fn renew_speaker_decision_claim(
+        &self,
+        id: &str,
+        claim_token: &str,
+        expires_at: &str,
+    ) -> Result<bool, PersistenceError> {
+        if self.probe.correction_held.load(Ordering::SeqCst) {
+            self.probe.renew_entered.notify_one();
+        }
+        self.store
+            .renew_speaker_decision_claim(id, claim_token, expires_at)
+            .await
+    }
+
+    async fn cancel_speaker_decision(
+        &self,
+        id: &str,
+        cancelled_at: &str,
+    ) -> Result<CancelSpeakerDecisionOutcome, PersistenceError> {
+        self.store.cancel_speaker_decision(id, cancelled_at).await
+    }
+
+    async fn settle_speaker_decision(
+        &self,
+        settlement: &SettleSpeakerDecisionInput,
+    ) -> Result<SettleSpeakerDecisionOutcome, PersistenceError> {
+        self.store.settle_speaker_decision(settlement).await
+    }
+}
+
+#[async_trait::async_trait]
+impl RematchHistoryQueries for RenewalStore {
+    async fn rematch_pass(&self, id: &str) -> Result<Option<SavedRematchPass>, PersistenceError> {
+        self.store.rematch_pass(id).await
+    }
+
+    async fn latest_rematch_passes(
+        &self,
+        recording_id: &str,
+    ) -> Result<Vec<SavedRematchPass>, PersistenceError> {
+        self.store.latest_rematch_passes(recording_id).await
+    }
+}
+
+#[async_trait::async_trait]
+impl RematchHistoryStore<RenewalUnit> for RenewalStore {
+    async fn held_rematch_pass(
+        &self,
+        unit: &mut RenewalUnit,
+        id: &str,
+    ) -> Result<Option<SavedRematchPass>, PersistenceError> {
+        self.store.held_rematch_pass(unit, id).await
+    }
+
+    async fn held_latest_rematch_pass(
+        &self,
+        unit: &mut RenewalUnit,
+        recording_id: &str,
+    ) -> Result<Option<SavedRematchPass>, PersistenceError> {
+        self.store
+            .held_latest_rematch_pass(unit, recording_id)
+            .await
+    }
+
+    async fn held_recording_suggestions(
+        &self,
+        unit: &mut RenewalUnit,
+        recording_id: &str,
+    ) -> Result<Vec<SpeakerSuggestion>, PersistenceError> {
+        self.store
+            .held_recording_suggestions(unit, recording_id)
+            .await
+    }
+
+    async fn insert_rematch_pass(
+        &self,
+        unit: &mut RenewalUnit,
+        pass: &SavedRematchPass,
+    ) -> Result<(), PersistenceError> {
+        self.store.insert_rematch_pass(unit, pass).await
+    }
+
+    async fn held_segment(
+        &self,
+        unit: &mut RenewalUnit,
+        id: &str,
+    ) -> Result<Option<TranscriptSegment>, PersistenceError> {
+        self.store.held_segment(unit, id).await
+    }
+}
+
+#[tokio::test]
+async fn runner_renewal_waits_for_same_held_writer_without_blocking_execution() {
+    let (tmp, store) = database().await;
+    let fixture = scene_bundle(&tmp);
+    let real_store = Arc::new(store);
+    real_store.import(&fixture).await.unwrap();
+    for (id, name) in [("person", "Person"), ("other", "Other")] {
+        real_store
+            .create_profile(&SpeakerProfile {
+                id: id.into(),
+                name: name.into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .await
+            .unwrap();
+    }
+    let embeddings = Arc::new(Embeddings::default());
+    let models = Arc::new(Models::new());
+    let reader = Arc::new(ObservedReader::default());
+    let ownership: Arc<dyn RecordingWorkOwnership> = Arc::new(LocalRecordingWorkOwnership::new(
+        &tmp.path().join("test.db"),
+    ));
+    let probe = Arc::new(RenewalProbe::new());
+    let store = Arc::new(RenewalStore {
+        store: real_store.clone(),
+        probe: probe.clone(),
+    });
+    let files: Arc<dyn AudioFileIdentityReader> = reader;
+    let executor = Arc::new(SpeakerDecisionExecutor::new(
+        store.clone(),
+        real_store.clone(),
+        real_store.clone(),
+        embeddings.clone(),
+        models.clone(),
+        files,
+        ownership,
+    ));
+    let mut config = SpeakerDecisionQueueRunnerConfig::new("runner-held-writer");
+    config.claim_duration = Duration::from_millis(600);
+    config.renew_every = Duration::from_millis(100);
+    let runner = SpeakerDecisionQueueRunner::new(store, executor, config).unwrap();
+    let mut events = runner.subscribe();
+    runner.start().unwrap();
+    let detail = real_store.detail("r").await.unwrap().unwrap();
+    let item = EnqueueSpeakerDecision::from_individual(
+        "held-writer".into(),
+        "r".into(),
+        "first".into(),
+        "person".into(),
+        &detail,
+        "2026-01-01T00:00:00Z".into(),
+    )
+    .unwrap();
+    runner.enqueue(&item).await.unwrap();
+    tokio::time::timeout(WAIT, probe.correction_entered.notified())
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, probe.renew_entered.notified())
+        .await
+        .unwrap();
+    probe.correction_resume.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match events.recv().await {
+                Ok(SpeakerDecisionQueueRunnerEvent::Settled {
+                    decision_id,
+                    outcome: SpeakerDecisionExecution::Applied { .. },
+                    ..
+                }) if decision_id == "held-writer" => break,
+                Ok(SpeakerDecisionQueueRunnerEvent::Error { message }) => {
+                    panic!("renewal hit writer contention error: {message}")
+                }
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => panic!("runner events closed"),
+            }
+        }
+    })
+    .await
+    .expect("execution must advance while renewal waits on its held writer");
+    runner.shutdown().await.unwrap();
+    let detail = real_store.detail("r").await.unwrap().unwrap();
+    assert_eq!(detail.corrections.len(), 1);
+    assert_eq!(detail.corrections[0].segment_id, "first");
+    assert_eq!(detail.corrections[0].action, "assign");
+    assert_eq!(real_store.examples(Some("person")).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn runner_walks_away_through_50_distinct_turns_for_two_people() {
+    let scene = walk_away_scene().await;
+    let runner = queue_runner(
+        &scene,
+        SpeakerDecisionQueueRunnerConfig::new("runner-walk-away"),
+    );
+    scene.embeddings.pause_on_call.store(1, Ordering::SeqCst);
+    runner.start().unwrap();
+    let first = individual_item(&scene, "walk-00", "turn-00", "person").await;
+    runner.enqueue(&first).await.unwrap();
+    wait_entered(&scene).await;
+
+    let mut extras = Vec::new();
+    for i in 1..50 {
+        let profile = if i % 2 == 0 { "person" } else { "other" };
+        extras.push(
+            individual_item(
+                &scene,
+                &format!("walk-{i:02}"),
+                &format!("turn-{i:02}"),
+                profile,
+            )
+            .await,
+        );
+    }
+    tokio::time::timeout(WAIT, async {
+        for item in &extras {
+            assert!(matches!(
+                runner.enqueue(item).await.unwrap(),
+                EnqueueSpeakerDecisionOutcome::Enqueued(_)
+            ));
+        }
+    })
+    .await
+    .expect("enqueues must not wait for held extraction");
+    let queue = scene.store.speaker_decision_queue("r").await.unwrap();
+    assert_eq!(queue.len(), 50);
+    assert_eq!(
+        queue
+            .iter()
+            .filter(|entry| entry.status == SpeakerDecisionQueueStatus::Claimed)
+            .count(),
+        1
+    );
+    assert_eq!(
+        queue
+            .iter()
+            .filter(|entry| entry.status == SpeakerDecisionQueueStatus::Queued)
+            .count(),
+        49
+    );
+    scene.embeddings.resume.notify_one();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let queue = scene.store.speaker_decision_queue("r").await.unwrap();
+            if queue
+                .iter()
+                .all(|entry| entry.status == SpeakerDecisionQueueStatus::Settled)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("all 50 decisions must complete unattended");
+    runner.shutdown().await.unwrap();
+
+    let detail = scene.store.detail("r").await.unwrap().unwrap();
+    assert_eq!(detail.corrections.len(), 50);
+    for i in 0..50 {
+        let segment = format!("turn-{i:02}");
+        let expected = if i % 2 == 0 { "person" } else { "other" };
+        let corrections: Vec<_> = detail
+            .corrections
+            .iter()
+            .filter(|correction| correction.segment_id == segment)
+            .collect();
+        assert_eq!(corrections.len(), 1, "{segment} has one correction");
+        assert_eq!(corrections[0].action, "assign");
+        assert_eq!(corrections[0].profile_id.as_deref(), Some(expected));
+    }
+    let examples = scene.store.examples(None).await.unwrap();
+    assert_eq!(examples.len(), 50);
+    assert_eq!(
+        examples
+            .iter()
+            .filter(|example| example.profile_id == "person")
+            .count(),
+        25
+    );
+    assert_eq!(
+        examples
+            .iter()
+            .filter(|example| example.profile_id == "other")
+            .count(),
+        25
+    );
+    let links = group_links(&scene).await;
+    assert_eq!(links.len(), 50);
+    let unique_examples: std::collections::BTreeSet<_> = links
+        .iter()
+        .map(|(example, _, _)| example.as_str())
+        .collect();
+    assert_eq!(unique_examples.len(), 50);
+
+    let reopened = SqliteStore::new(open_existing(&scene.path).await.unwrap());
+    let queue = reopened.speaker_decision_queue("r").await.unwrap();
+    assert_eq!(queue.len(), 50);
+    let ids: std::collections::BTreeSet<_> = queue.iter().map(|entry| entry.id.as_str()).collect();
+    assert_eq!(ids.len(), 50);
+    let reopened_detail = reopened.detail("r").await.unwrap().unwrap();
+    assert_eq!(reopened_detail.corrections.len(), 50);
+    assert_eq!(reopened.examples(None).await.unwrap().len(), 50);
+    for i in 0..50 {
+        let segment = format!("turn-{i:02}");
+        let correction_id = reopened_detail
+            .corrections
+            .iter()
+            .find(|correction| correction.segment_id == segment)
+            .unwrap()
+            .id
+            .clone();
+        let entry = queue
+            .iter()
+            .find(|entry| entry.id == format!("walk-{i:02}"))
+            .unwrap();
+        assert_eq!(entry.status, SpeakerDecisionQueueStatus::Settled);
+        assert_eq!(entry.evidence.targets[0].segment_id, segment);
+        assert_eq!(
+            entry.outcome,
+            Some(SpeakerDecisionOutcome::Applied {
+                correction_ids: vec![correction_id],
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn runner_config_rejects_overflowing_claim_duration() {
+    let scene = scene().await;
+    let mut config = SpeakerDecisionQueueRunnerConfig::new("runner-overflow");
+    config.claim_duration = Duration::from_secs(u64::MAX);
+    config.renew_every = Duration::from_secs(1);
+    assert!(matches!(
+        SpeakerDecisionQueueRunner::new(scene.store.clone(), scene.executor.clone(), config),
+        Err(SpeakerDecisionQueueRunnerError::InvalidConfig(_))
+    ));
 }
 
 #[tokio::test]

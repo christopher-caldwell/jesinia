@@ -64,6 +64,10 @@ pub enum SpeakerDecisionQueueRunnerEvent {
         recording_id: String,
         message: String,
     },
+    /// No queued work is waiting for this consumer right now. Unexpired claims
+    /// (including another owner's or work that expires later) may still exist.
+    /// Idle is not a completion signal for a recording and must never trigger a
+    /// rematch or other dependent work before durable claims are terminal.
     Idle,
     Error {
         message: String,
@@ -124,9 +128,17 @@ where
         let claim_duration = ChronoDuration::from_std(config.claim_duration).map_err(|_| {
             SpeakerDecisionQueueRunnerError::InvalidConfig("claim duration is too large")
         })?;
+        let renewal_duration = ChronoDuration::from_std(config.renew_every).map_err(|_| {
+            SpeakerDecisionQueueRunnerError::InvalidConfig("renew interval is too large")
+        })?;
         if claim_duration <= ChronoDuration::zero() {
             return Err(SpeakerDecisionQueueRunnerError::InvalidConfig(
                 "claim duration must be positive",
+            ));
+        }
+        if duration_overflows_now(claim_duration, renewal_duration) {
+            return Err(SpeakerDecisionQueueRunnerError::InvalidConfig(
+                "claim or renew duration overflows supported timestamps",
             ));
         }
         if config.renew_every.is_zero() || config.renew_every >= config.claim_duration {
@@ -247,7 +259,13 @@ where
             break;
         }
         let claimed_at = Utc::now();
-        let expires_at = claimed_at + inner.claim_duration;
+        let Some(expires_at) = claimed_at.checked_add_signed(inner.claim_duration) else {
+            let _ = inner.events.send(SpeakerDecisionQueueRunnerEvent::Error {
+                message: "claim expiry timestamp overflowed".into(),
+            });
+            wait_for_work(&inner, Some(Duration::from_secs(1))).await;
+            continue;
+        };
         match inner
             .store
             .claim_next_speaker_decision(
@@ -384,37 +402,56 @@ where
         claim_token: claim_token.into(),
     };
     let mut execution = Box::pin(async move { executor.execute_claimed(input).await });
+    let renewal = renew_claims(inner, decision_id, claim_token);
+    tokio::pin!(renewal);
+    tokio::select! {
+        result = &mut execution => result,
+        _ = &mut renewal => execution.await,
+    }
+}
+
+async fn renew_claims<E>(inner: &Arc<RunnerInner<E>>, decision_id: &str, claim_token: &str)
+where
+    E: EnrollmentTransactions
+        + RecordingEnrollmentStore<E::Unit>
+        + ReviewedCorrectionStore<E::Unit>
+        + SpeakerDecisionQueueStore<E::Unit>
+        + SpeakerDecisionQueueQueries
+        + SpeakerDecisionQueueWrites
+        + RematchHistoryQueries
+        + RematchHistoryStore<E::Unit>
+        + 'static,
+{
     let mut renewal = tokio::time::interval(inner.config.renew_every);
     renewal.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     renewal.tick().await;
-    let mut renewing = true;
     loop {
-        tokio::select! {
-            result = &mut execution => return result,
-            _ = renewal.tick(), if renewing => {
-                let expires_at = stamp(Utc::now() + inner.claim_duration);
-                match inner.store.renew_speaker_decision_claim(
-                    decision_id,
-                    claim_token,
-                    &expires_at,
-                ).await {
-                    Ok(true) => {
-                        let _ = inner.events.send(
-                            SpeakerDecisionQueueRunnerEvent::Renewed {
-                                decision_id: decision_id.into(),
-                                expires_at,
-                            },
-                        );
-                    }
-                    Ok(false) => renewing = false,
-                    Err(error) => {
-                        let _ = inner.events.send(
-                            SpeakerDecisionQueueRunnerEvent::Error {
-                                message: error.to_string(),
-                            },
-                        );
-                    }
-                }
+        renewal.tick().await;
+        let Some(expires_at) = Utc::now()
+            .checked_add_signed(inner.claim_duration)
+            .map(stamp)
+        else {
+            let _ = inner.events.send(SpeakerDecisionQueueRunnerEvent::Error {
+                message: "claim renewal timestamp overflowed".into(),
+            });
+            continue;
+        };
+        match inner
+            .store
+            .renew_speaker_decision_claim(decision_id, claim_token, &expires_at)
+            .await
+        {
+            Ok(true) => {
+                let _ = inner.events.send(SpeakerDecisionQueueRunnerEvent::Renewed {
+                    decision_id: decision_id.into(),
+                    expires_at,
+                });
+            }
+            Ok(false) => return,
+            Err(error) => {
+                let _ = inner.events.send(SpeakerDecisionQueueRunnerEvent::Error {
+                    message: error.to_string(),
+                });
             }
         }
     }
@@ -439,6 +476,14 @@ async fn wait_for_work<E>(inner: &RunnerInner<E>, deadline: Option<Duration>) {
             }
         }
     }
+}
+
+fn duration_overflows_now(claim: ChronoDuration, renew: ChronoDuration) -> bool {
+    let now = Utc::now();
+    let Some(first) = now.checked_add_signed(claim) else {
+        return true;
+    };
+    now.checked_add_signed(renew).is_none() || first.checked_add_signed(claim).is_none()
 }
 
 fn stamp(time: DateTime<Utc>) -> String {
