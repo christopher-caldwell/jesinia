@@ -67,6 +67,36 @@ use std::{
 pub(crate) struct OfflineAssistance(pub std::path::PathBuf);
 
 #[async_trait::async_trait]
+impl jesinia_application::transcripts::TranscriptCleanupGeneration for OfflineAssistance {
+    async fn clean(
+        &self,
+        _: &jesinia_domain::meeting_assistance::MeetingRoute,
+        _: &str,
+        data: &serde_json::Value,
+        _: &serde_json::Value,
+    ) -> Result<serde_json::Value, crate::CapabilityError> {
+        let segments = data["segments"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| {
+                        serde_json::json!({
+                            "id": row["id"],
+                            "text": row["text"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .replace(" uh", "")
+                                .trim()
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Ok(serde_json::json!({ "segments": segments }))
+    }
+}
+
+#[async_trait::async_trait]
 impl jesinia_application::meeting_assistance::MeetingTextGeneration for OfflineAssistance {
     async fn check(
         &self,

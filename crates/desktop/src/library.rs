@@ -29,6 +29,7 @@ pub enum RecordingTab {
     Transcript,
     Preview,
     Notes,
+    Cleanup,
     Audio,
     Processing,
 }
@@ -1517,6 +1518,7 @@ impl Workbench {
             (RecordingTab::Transcript, "Current transcript"),
             (RecordingTab::Preview, "Preview"),
             (RecordingTab::Notes, "Notes"),
+            (RecordingTab::Cleanup, "Cleanup"),
             (RecordingTab::Audio, "Audio & sources"),
             (RecordingTab::Processing, "Processing"),
         ]
@@ -1556,6 +1558,12 @@ impl Workbench {
                     {
                         this.refresh_meeting_notes(id, cx);
                     }
+                    if tab == RecordingTab::Cleanup
+                        && let Some(id) = this.requested_recording.clone()
+                    {
+                        let selected = this.transcript_cleanup.selected_for(&id);
+                        this.refresh_transcript_cleanup(id, selected, cx);
+                    }
                     this.reset_reader_rows(true);
                     cx.notify();
                 }));
@@ -1569,6 +1577,7 @@ impl Workbench {
                     match tab {
                         RecordingTab::Transcript => "current-transcript-tab",
                         RecordingTab::Notes => "notes-tab",
+                        RecordingTab::Cleanup => "cleanup-tab",
                         RecordingTab::Audio => "audio-tab",
                         RecordingTab::Processing => "processing-tab",
                         RecordingTab::Preview => unreachable!(),
@@ -1585,6 +1594,7 @@ impl Workbench {
             RecordingTab::Transcript => reader.child(self.transcript_view(detail, cx)),
             RecordingTab::Preview => reader.child(self.transcript_preview_view(cx)),
             RecordingTab::Notes => reader.child(self.meeting_notes_view(detail, cx)),
+            RecordingTab::Cleanup => reader.child(self.transcript_cleanup_view(detail, cx)),
             RecordingTab::Audio => reader.child(self.audio_view(detail, cx)),
             RecordingTab::Processing => reader.child(self.processing_view(detail, cx)),
         }

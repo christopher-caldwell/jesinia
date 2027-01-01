@@ -45,6 +45,7 @@ mod speaker_view;
 mod startup;
 mod storage;
 mod suggestion_summary;
+mod transcript_cleanup_view;
 mod transcript_review;
 mod ui;
 #[cfg(target_os = "macos")]
@@ -180,6 +181,7 @@ enum Update {
     SourceLabelHistory(Box<source_label_history::Change>),
     VoiceSamples(Box<voice_sample_view::Change>),
     Settings(Vec<gestures::Shortcut>, Vec<PromptProfile>),
+    Cleanup(Box<transcript_cleanup_view::Change>),
     Devices(Result<serde_json::Value, String>),
     DictationRequirements {
         devices: Result<serde_json::Value, String>,
@@ -273,6 +275,7 @@ struct Workbench {
     capture: Arc<CaptureService>,
     meeting: Arc<jesinia_application::meeting::MeetingService>,
     assistance: meeting_assistance::MeetingAssistanceView,
+    transcript_cleanup: transcript_cleanup_view::View,
     transcript_review: transcript_review::TranscriptReview,
     meeting_work: meeting_processing::MeetingWork,
     meeting_plans: Vec<(Recording, jesinia_application::meeting::MeetingFinalization)>,
@@ -857,6 +860,7 @@ impl Workbench {
                                 return;
                             }
                             Update::Assistance(change) => { this.status = "Ready".into(); this.receive_assistance(*change, cx); cx.notify(); return; }
+                            Update::Cleanup(change) => { this.status = "Ready".into(); this.receive_cleanup(*change, cx); cx.notify(); return; }
                             Update::CopyText(text) => {cx.write_to_clipboard(ClipboardItem::new_string(text));this.status="Transcript copied".into();cx.notify();return;},
                             Update::LibrarySearch(generation, query, result) => {
                                 if this.meeting_work.library_loading == Some(generation) {
@@ -1117,6 +1121,7 @@ impl Workbench {
         self.library_list_only = false;
         self.detail = None;
         self.assistance.change_recording();
+        self.transcript_cleanup.change_recording();
         self.transcript_review.change_recording();
         self.dismiss_transcript_overlay();
         self.reader_matches = Default::default();
@@ -2466,11 +2471,21 @@ fn prepare_desktop(
             store.clone(),
             store.clone(),
             store.clone(),
-            generation,
+            generation.clone(),
             recording_work.clone(),
         ),
     );
     let assistance_preferences = runtime.block_on(assistance.preferences())?;
+    let transcript_cleanup = Arc::new(
+        jesinia_application::transcripts::TranscriptCleanupService::new(
+            store.clone(),
+            store.clone(),
+            generation.clone(),
+        ),
+    );
+    let transcript_cleanup_consent = runtime
+        .block_on(transcript_cleanup.consent())
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let transcript_decisions = Arc::new(
         jesinia_application::transcripts::TranscriptDecisionService::new(
             store.clone(),
@@ -2761,6 +2776,10 @@ fn prepare_desktop(
                                 meeting_worker,
                             ),
                             assistance,
+                            transcript_cleanup: transcript_cleanup_view::View::new(
+                                transcript_cleanup,
+                                transcript_cleanup_consent,
+                            ),
                             transcript_review: transcript_review::TranscriptReview::new(
                                 transcript_decisions,
                                 cx,

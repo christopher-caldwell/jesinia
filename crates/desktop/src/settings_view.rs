@@ -77,7 +77,18 @@ impl Workbench {
             .flex()
             .flex_col()
             .gap_6()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(section_heading("AI post-processing"))
+                    .child(supporting(
+                        "Choose what AI can do with your words and which saved provider can receive them. Transcription and speaker detection stay on this Mac.",
+                    )),
+            )
             .child(self.meeting_assistance_settings(cx))
+            .child(self.transcript_cleanup_settings(cx))
             .child(self.writing_assistance(cx))
             .when(self.editing_prompt, |view| {
                 view.child(self.writing_assistance_editor(cx))
@@ -282,7 +293,7 @@ impl Workbench {
             ))
             .child(supporting(DICTATION_REWRITE_DESCRIPTION))
             .child(supporting(
-                "Transcription and speaker detection run on this Mac. Only the app you choose is rewritten, and your original words are always saved.",
+                "Rewrites send only dictation from the app you choose to the meeting provider and model above. Audio and your original words stay on this Mac.",
             ))
             .child(list)
             .child(supporting(
