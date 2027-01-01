@@ -738,6 +738,13 @@ pub enum CompleteSpeakerDecisionOutcome {
     UnlinkedResult,
 }
 
+/// The status and claim token only, without loading decision targets or payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeakerDecisionClaimState {
+    pub status: SpeakerDecisionQueueStatus,
+    pub claim_token: Option<String>,
+}
+
 #[async_trait]
 pub trait SpeakerDecisionQueueQueries: Send + Sync {
     async fn speaker_decision_entry(
@@ -750,6 +757,12 @@ pub trait SpeakerDecisionQueueQueries: Send + Sync {
         &self,
         recording_id: &str,
     ) -> Result<Vec<SpeakerDecisionQueueEntry>, PersistenceError>;
+
+    /// Lightweight status and claim token for progress polling.
+    async fn speaker_decision_claim_state(
+        &self,
+        id: &str,
+    ) -> Result<Option<SpeakerDecisionClaimState>, PersistenceError>;
 }
 
 #[async_trait]

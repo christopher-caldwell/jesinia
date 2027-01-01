@@ -1575,3 +1575,81 @@ async fn queued_selected_group_undo_retires_the_joined_example_only() {
             .any(|correction| correction.segment_id == "short-a" && correction.action == "undo")
     );
 }
+
+#[tokio::test]
+async fn queued_selected_group_cancellation_during_first_clip_stops_further_inference() {
+    let scene = group_scene().await;
+    let segments = ["long", "short-a", "short-b"];
+    enqueue_group(&scene, "group-cancel-first", "person", &segments).await;
+    let token = claim(&scene, "group-cancel-first").await;
+    scene.embeddings.pause_on_call.store(1, Ordering::SeqCst);
+    let task = spawn_execute(&scene, "group-cancel-first", &token);
+    wait_entered(&scene).await;
+    assert_eq!(scene.embeddings.calls.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        scene
+            .store
+            .cancel_speaker_decision("group-cancel-first", "2026-01-01T00:00:01Z")
+            .await
+            .unwrap(),
+        CancelSpeakerDecisionOutcome::Cancelled(_)
+    ));
+    scene.embeddings.resume.notify_one();
+    assert!(matches!(
+        task.await.unwrap().unwrap(),
+        SpeakerDecisionExecution::Cancelled
+    ));
+    assert_eq!(scene.embeddings.calls.load(Ordering::SeqCst), 1);
+    assert_group_not_applied(&scene, &segments).await;
+    let entry = scene
+        .store
+        .speaker_decision_entry("group-cancel-first")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.status, SpeakerDecisionQueueStatus::Cancelled);
+    assert!(entry.outcome.is_none());
+}
+
+#[tokio::test]
+async fn queued_selected_group_lost_claim_during_first_clip_stops_further_inference() {
+    let scene = group_scene().await;
+    let segments = ["long", "short-a", "short-b"];
+    enqueue_group(&scene, "group-lost-first", "person", &segments).await;
+    let token_1 = claim(&scene, "group-lost-first").await;
+    scene.embeddings.pause_on_call.store(1, Ordering::SeqCst);
+    let task = spawn_execute(&scene, "group-lost-first", &token_1);
+    wait_entered(&scene).await;
+    assert_eq!(
+        scene
+            .store
+            .recover_claimed_speaker_decisions("2026-01-01T00:02:00Z")
+            .await
+            .unwrap(),
+        1
+    );
+    let reclaimed = scene
+        .store
+        .claim_next_speaker_decision("worker-2", "2026-01-01T00:03:00Z", "2026-01-01T00:04:00Z")
+        .await
+        .unwrap()
+        .unwrap();
+    let token_2 = reclaimed.claim.as_ref().unwrap().token.clone();
+    assert_ne!(token_2, token_1);
+    scene.embeddings.resume.notify_one();
+    assert!(matches!(
+        task.await.unwrap().unwrap(),
+        SpeakerDecisionExecution::ClaimLost
+    ));
+    assert_eq!(scene.embeddings.calls.load(Ordering::SeqCst), 1);
+    assert_group_not_applied(&scene, &segments).await;
+    let entry = scene
+        .store
+        .speaker_decision_entry("group-lost-first")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.status, SpeakerDecisionQueueStatus::Claimed);
+    assert_eq!(entry.claim.as_ref().unwrap().token, token_2);
+    assert!(entry.outcome.is_none());
+}

@@ -1041,6 +1041,32 @@ where
             })
     }
 
+    async fn stop_if_claim_changed(
+        &self,
+        input: &ExecuteSpeakerDecisionInput,
+    ) -> Result<Option<SpeakerDecisionExecution>, ExecuteSpeakerDecisionError> {
+        let state = self
+            .store
+            .speaker_decision_claim_state(&input.decision_id)
+            .await?;
+        Ok(match state {
+            None => Some(SpeakerDecisionExecution::ClaimLost),
+            Some(state) => match state.status {
+                SpeakerDecisionQueueStatus::Cancelled => Some(SpeakerDecisionExecution::Cancelled),
+                SpeakerDecisionQueueStatus::Settled => {
+                    Some(SpeakerDecisionExecution::AlreadySettled)
+                }
+                SpeakerDecisionQueueStatus::Queued => Some(SpeakerDecisionExecution::ClaimLost),
+                SpeakerDecisionQueueStatus::Claimed
+                    if state.claim_token.as_deref() == Some(input.claim_token.as_str()) =>
+                {
+                    None
+                }
+                SpeakerDecisionQueueStatus::Claimed => Some(SpeakerDecisionExecution::ClaimLost),
+            },
+        })
+    }
+
     async fn preflight_stop(
         &self,
         unit: &mut E::Unit,
@@ -1208,10 +1234,12 @@ where
         }
         let mut outputs = Vec::with_capacity(jobs.len());
         for (clip, _) in &jobs {
-            let track = tracks
-                .get(&clip.track_id)
-                .map(|(track, _)| track)
-                .expect("prepared group track was registered");
+            if let Some(outcome) = self.stop_if_claim_changed(input).await? {
+                return Ok(outcome);
+            }
+            let Some(track) = tracks.get(&clip.track_id).map(|(track, _)| track) else {
+                return Err(ExecuteSpeakerDecisionError::UnsupportedDecision);
+            };
             let output = match self
                 .extract_audio(track, clip.start_ms, clip.end_ms, &model.model_id)
                 .await
@@ -1223,6 +1251,9 @@ where
                 return self.settle_unapplied(input, settlement).await;
             }
             outputs.push(output);
+        }
+        if let Some(outcome) = self.stop_if_claim_changed(input).await? {
+            return Ok(outcome);
         }
         if let Err(settlement) = self.confirm_model_unchanged(&model).await {
             return self.settle_unapplied(input, settlement).await;
@@ -1345,8 +1376,19 @@ where
         }
 
         let mut examples = Vec::with_capacity(jobs.len());
+        let mut correction_ids = Vec::with_capacity(targets.len());
+        for target in targets {
+            let Some(correction_id) = correction_ids_by_segment.get(&target.segment_id) else {
+                unit.rollback().await?;
+                return Err(ExecuteSpeakerDecisionError::UnsupportedDecision);
+            };
+            correction_ids.push(correction_id.clone());
+        }
         for ((clip, _), output) in jobs.iter().zip(outputs) {
-            let track = &tracks[&clip.track_id].0;
+            let Some((track, _)) = tracks.get(&clip.track_id) else {
+                unit.rollback().await?;
+                return Err(ExecuteSpeakerDecisionError::UnsupportedDecision);
+            };
             let example = VoiceExample {
                 id: enrollment::example_id(
                     profile_id,
@@ -1384,10 +1426,6 @@ where
                 .await?;
             examples.push(VoiceExampleSummary::from(saved.example));
         }
-        let correction_ids: Vec<String> = targets
-            .iter()
-            .map(|target| correction_ids_by_segment[&target.segment_id].clone())
-            .collect();
         let completion = self
             .store
             .complete_speaker_decision(

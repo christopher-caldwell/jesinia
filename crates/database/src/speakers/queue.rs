@@ -5,9 +5,10 @@ use jesinia_application::speakers::{
     CancelSpeakerDecisionOutcome, CompleteSpeakerDecisionInput, CompleteSpeakerDecisionOutcome,
     EnqueueSpeakerDecision, EnqueueSpeakerDecisionOutcome, SavedRematchResult,
     SettleSpeakerDecisionInput, SettleSpeakerDecisionOutcome, SpeakerDecisionClaim,
-    SpeakerDecisionEvidence, SpeakerDecisionKind, SpeakerDecisionOutcome, SpeakerDecisionPreflight,
-    SpeakerDecisionQueueEntry, SpeakerDecisionQueueQueries, SpeakerDecisionQueueStatus,
-    SpeakerDecisionQueueStore, SpeakerDecisionQueueWrites,
+    SpeakerDecisionClaimState, SpeakerDecisionEvidence, SpeakerDecisionKind,
+    SpeakerDecisionOutcome, SpeakerDecisionPreflight, SpeakerDecisionQueueEntry,
+    SpeakerDecisionQueueQueries, SpeakerDecisionQueueStatus, SpeakerDecisionQueueStore,
+    SpeakerDecisionQueueWrites,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
@@ -31,6 +32,18 @@ fn canonical_time(value: &str) -> Result<String, PersistenceError> {
         .map_err(PersistenceError::new)
 }
 
+fn queue_status(value: &str) -> Result<SpeakerDecisionQueueStatus, PersistenceError> {
+    match value {
+        "queued" => Ok(SpeakerDecisionQueueStatus::Queued),
+        "claimed" => Ok(SpeakerDecisionQueueStatus::Claimed),
+        "settled" => Ok(SpeakerDecisionQueueStatus::Settled),
+        "cancelled" => Ok(SpeakerDecisionQueueStatus::Cancelled),
+        other => Err(PersistenceError::new(std::io::Error::other(format!(
+            "unknown speaker decision queue status: {other}"
+        )))),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_entry(
     id: String,
@@ -47,17 +60,7 @@ fn build_entry(
     data: String,
 ) -> Result<SpeakerDecisionQueueEntry, PersistenceError> {
     let payload: QueuePayload = decode(&data)?;
-    let status = match status.as_str() {
-        "queued" => SpeakerDecisionQueueStatus::Queued,
-        "claimed" => SpeakerDecisionQueueStatus::Claimed,
-        "settled" => SpeakerDecisionQueueStatus::Settled,
-        "cancelled" => SpeakerDecisionQueueStatus::Cancelled,
-        other => {
-            return Err(PersistenceError::new(std::io::Error::other(format!(
-                "unknown speaker decision queue status: {other}"
-            ))));
-        }
-    };
+    let status = queue_status(&status)?;
     let claim = match (claim_owner, claim_token, claimed_at, claim_expires_at) {
         (None, None, None, None) => None,
         (Some(owner), Some(token), Some(claimed_at), Some(expires_at))
@@ -401,6 +404,23 @@ impl SpeakerDecisionQueueQueries for SqliteStore {
                 )
             })
             .collect()
+    }
+
+    async fn speaker_decision_claim_state(
+        &self,
+        id: &str,
+    ) -> Result<Option<SpeakerDecisionClaimState>, PersistenceError> {
+        let row = sqlx::query_file!("src/speakers/queue_claim_state.sql", id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(PersistenceError::new)?;
+        row.map(|row| {
+            Ok(SpeakerDecisionClaimState {
+                status: queue_status(&row.status)?,
+                claim_token: row.claim_token,
+            })
+        })
+        .transpose()
     }
 }
 
