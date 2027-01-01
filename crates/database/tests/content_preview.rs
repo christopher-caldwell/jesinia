@@ -1032,3 +1032,6 @@ mod bulk_carry_approval;
 mod bulk_content_removal_review;
 #[path = "fixtures/bulk_execution.rs"]
 mod bulk_execution;
+
+#[path = "fixtures/recording_deletion.rs"]
+mod recording_deletion;

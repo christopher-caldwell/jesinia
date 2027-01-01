@@ -73,6 +73,15 @@ pub trait TranscriptDeletionStore: ContentRemovalExecutionStore {
         recording: &str,
         scope: ContentInventoryScope,
     ) -> Result<Option<LiveTranscriptDeletion>, PersistenceError>;
+
+    /// Exact receipt by operation ID, including completed whole-recording
+    /// deletions whose recording and review rows are already gone.
+    async fn transcript_deletion_receipt(
+        &self,
+        _operation: Uuid,
+    ) -> Result<Option<TranscriptDeletionReceipt>, PersistenceError> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

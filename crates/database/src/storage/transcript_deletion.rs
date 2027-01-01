@@ -21,25 +21,15 @@ impl TranscriptDeletionStore for SqliteStore {
         unit: &mut SqliteAudioRemovalUnit,
         operation: Uuid,
     ) -> Result<Option<TranscriptDeletionReceipt>, PersistenceError> {
-        let operation = operation.to_string();
-        sqlx::query_file!("src/storage/transcript_deletion.sql", operation)
-            .fetch_optional(&mut *unit.transaction)
-            .await
-            .map_err(PersistenceError::new)?
-            .map(|row| {
-                Ok(TranscriptDeletionReceipt {
-                    operation_id: Uuid::parse_str(&row.operation_id)
-                        .map_err(PersistenceError::new)?,
-                    review_id: Uuid::parse_str(&row.review_id).map_err(PersistenceError::new)?,
-                    recording_id: row.recording_id,
-                    review_revision: row.review_revision,
-                    scope: super::content_removal_review::decode_scope(&row.scope)?,
-                    library_identity: row.library_identity,
-                    started_at_ms: row.started_at_ms,
-                    completed_at_ms: row.completed_at_ms,
-                })
-            })
-            .transpose()
+        read_receipt(&mut unit.transaction, operation).await
+    }
+
+    async fn transcript_deletion_receipt(
+        &self,
+        operation: Uuid,
+    ) -> Result<Option<TranscriptDeletionReceipt>, PersistenceError> {
+        let mut connection = self.pool.acquire().await.map_err(PersistenceError::new)?;
+        read_receipt(&mut connection, operation).await
     }
 
     async fn start_transcript_deletion(
@@ -126,4 +116,28 @@ impl TranscriptDeletionStore for SqliteStore {
             })
             .transpose()
     }
+}
+
+async fn read_receipt(
+    connection: &mut sqlx::SqliteConnection,
+    operation: Uuid,
+) -> Result<Option<TranscriptDeletionReceipt>, PersistenceError> {
+    let operation = operation.to_string();
+    sqlx::query_file!("src/storage/transcript_deletion.sql", operation)
+        .fetch_optional(&mut *connection)
+        .await
+        .map_err(PersistenceError::new)?
+        .map(|row| {
+            Ok(TranscriptDeletionReceipt {
+                operation_id: Uuid::parse_str(&row.operation_id).map_err(PersistenceError::new)?,
+                review_id: Uuid::parse_str(&row.review_id).map_err(PersistenceError::new)?,
+                recording_id: row.recording_id,
+                review_revision: row.review_revision,
+                scope: super::content_removal_review::decode_scope(&row.scope)?,
+                library_identity: row.library_identity,
+                started_at_ms: row.started_at_ms,
+                completed_at_ms: row.completed_at_ms,
+            })
+        })
+        .transpose()
 }

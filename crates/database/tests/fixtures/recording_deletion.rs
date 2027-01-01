@@ -1,0 +1,510 @@
+use super::{capture_source_inventory::captured_sidecars, exact_owned_files::gate, *};
+use jesinia_application::{
+    LibraryQueries,
+    jobs::{ProcessingLease, ProcessingOwnership, ProcessingQueries},
+    processing::RunWrites,
+    storage::content::{
+        ContentRetentionQueries, ContentRetentionWrites, inventory::InventoryDependency,
+        removal::OwnedAudioScopeInspection, removal_review::*,
+    },
+    transcripts::{
+        TranscriptCandidateError, TranscriptCandidateQueries, TranscriptCandidateWrites,
+        TranscriptSelectionQueries,
+    },
+};
+use jesinia_infrastructure::{
+    jobs::FileProcessingOwnership,
+    storage::{LocalExactOwnedFileInspection, LocalStorageInspection},
+};
+
+async fn deletion_service(library: &Library) -> RecordingDeletionService<SqliteStore> {
+    let read = Arc::new(SqliteStore::new(
+        open_read_only(&library.database).await.unwrap(),
+    ));
+    let inspection = Arc::new(LocalExactOwnedFileInspection {
+        root: library.root.clone(),
+        database: library.database.clone(),
+    });
+    let removal = ContentRemovalReviewService::new(
+        library.store.clone(),
+        ContentRemovalReviewPlanner::new(read, inspection.clone()),
+        inspection,
+    );
+    let processing: Arc<dyn ProcessingOwnership> =
+        Arc::new(FileProcessingOwnership::for_database(&library.database).unwrap());
+    RecordingDeletionService::new(removal, processing)
+}
+
+async fn review_input(library: &Library, recording: &str) -> ReviewRecordingDeletionInput {
+    ReviewRecordingDeletionInput {
+        recording_id: recording.into(),
+        library: LocalStorageInspection {
+            root: library.root.clone(),
+            database: library.database.clone(),
+        }
+        .owned_audio_scope()
+        .await
+        .unwrap(),
+        at_ms: NOW,
+    }
+}
+
+fn legacy_running_run(seed: &Seed, id: &str) -> ProcessingRun {
+    let request = RunProcessingInput {
+        recording_id: seed.id.clone(),
+        track_id: seed.track.clone(),
+        model: "fixture".into(),
+        start_ms: 0,
+        duration_ms: None,
+        word_timestamps: false,
+    };
+    ProcessingRun {
+        id: id.into(),
+        recording_id: seed.id.clone(),
+        kind: "transcription".into(),
+        model: "fixture".into(),
+        model_revision: "1".into(),
+        started_at: THEN.into(),
+        completed_at: None,
+        status: "running".into(),
+        result: json!({}),
+        error: None,
+        configuration: json!({
+            "request": request,
+            "track": {"id": seed.track, "recording_id": seed.id},
+            "ownership_protocol": OWNERSHIP_PROTOCOL,
+            "control_protocol": CONTROL_PROTOCOL,
+        }),
+    }
+}
+
+async fn pending_preview(library: &Library, seed: &Seed) -> TranscriptCandidate {
+    let revision = library
+        .store
+        .transcript_selection(&seed.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    library
+        .store
+        .create_transcript_candidate(&CreateTranscriptCandidate {
+            recording_id: seed.id.clone(),
+            expected_revision: revision,
+            track_ids: vec![seed.track.clone()],
+            model: "fixture".into(),
+            model_revision: "1".into(),
+        })
+        .await
+        .unwrap()
+}
+
+async fn hold_run_lease(library: &Library, run_id: &str) -> Box<dyn ProcessingLease> {
+    FileProcessingOwnership::for_database(&library.database)
+        .unwrap()
+        .try_acquire(run_id)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn ready(outcome: RecordingDeletionReviewOutcome) -> RecordingDeletionReview {
+    match outcome {
+        RecordingDeletionReviewOutcome::Ready(review) => review,
+        RecordingDeletionReviewOutcome::Blocked { report } => {
+            panic!("review blocked: {:?}", report.blockers)
+        }
+    }
+}
+
+#[tokio::test]
+async fn simultaneous_running_work_and_preview_stop_and_wait_before_one_deletion() {
+    let library = Library::new().await;
+    let seed = library.seed(A, None, &TEXT).await;
+    captured_sidecars(&library, &seed, A);
+    gate(&library).await;
+    let run = legacy_running_run(&seed, &uuid::Uuid::new_v4().to_string());
+    library.store.start(&run).await.unwrap();
+    let preview = pending_preview(&library, &seed).await;
+    let held = hold_run_lease(&library, &run.id).await;
+    let service = deletion_service(&library).await;
+
+    let review = ready(
+        service
+            .review(review_input(&library, &seed.id).await)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(review.stops_running_runs, 1);
+    assert!(review.discards_preview);
+
+    let first = service.confirm(&review, NOW + 1).await.unwrap();
+    let RecordingDeletionOutcome::Stopping(pending) = first else {
+        panic!("active lease was not waited for");
+    };
+    assert_eq!(pending.stopping_runs, 1);
+    assert!(!pending.waiting_for_recording_work);
+    let stored = library.store.run(&run.id).await.unwrap().unwrap();
+    assert_eq!(stored.status, "running");
+    assert!(
+        stored.configuration["cancellation_requested_at"]
+            .as_str()
+            .is_some()
+    );
+    assert!(library.store.detail(&seed.id).await.unwrap().is_some());
+    assert!(seed.path.is_file());
+    assert_eq!(
+        library
+            .store
+            .transcript_candidate(&seed.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        preview.id
+    );
+    assert!(
+        FileProcessingOwnership::for_database(&library.database)
+            .unwrap()
+            .try_acquire(&run.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // The owner settles its run, but its lease is still held: deletion must
+    // wait rather than weakening the lease or touching the preview.
+    let mut stopped = stored;
+    stopped.status = "interrupted".into();
+    stopped.completed_at = Some(THEN.into());
+    stopped.error = Some("synthetic cancellation".into());
+    library.store.finish(&stopped, &[]).await.unwrap();
+    let still_held = service.confirm(&review, NOW + 2).await.unwrap();
+    assert!(matches!(
+        still_held,
+        RecordingDeletionOutcome::Stopping(RecordingDeletionPending {
+            stopping_runs: 1,
+            ..
+        })
+    ));
+    assert!(library.store.detail(&seed.id).await.unwrap().is_some());
+    assert!(
+        library
+            .store
+            .transcript_candidate(&seed.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    drop(held);
+
+    let RecordingDeletionOutcome::Deleted(receipt) =
+        service.confirm(&review, NOW + 3).await.unwrap()
+    else {
+        panic!("confirmed deletion did not finish");
+    };
+    assert_eq!(receipt.recording_id, seed.id);
+    assert!(receipt.completed_at_ms.is_some());
+    assert!(library.store.detail(&seed.id).await.unwrap().is_none());
+    assert!(!seed.path.exists());
+    assert!(
+        library
+            .store
+            .transcript_candidate(&seed.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn late_candidate_completion_cannot_restore_a_deleted_recording() {
+    let library = Library::new().await;
+    let seed = library.seed(A, None, &TEXT).await;
+    captured_sidecars(&library, &seed, A);
+    gate(&library).await;
+    let candidate = pending_preview(&library, &seed).await;
+    let owner = CandidateRunOwner {
+        candidate_id: candidate.id.clone(),
+        track_id: seed.track.clone(),
+    };
+    let request = RunProcessingInput {
+        recording_id: seed.id.clone(),
+        track_id: seed.track.clone(),
+        model: "fixture".into(),
+        start_ms: 0,
+        duration_ms: None,
+        word_timestamps: false,
+    };
+    let mut attempt = library
+        .store
+        .start_candidate_run(
+            &owner,
+            &ProcessingRun {
+                id: uuid::Uuid::new_v4().to_string(),
+                recording_id: seed.id.clone(),
+                kind: "transcription".into(),
+                model: "fixture".into(),
+                model_revision: "1".into(),
+                started_at: THEN.into(),
+                completed_at: None,
+                status: "running".into(),
+                result: json!({}),
+                error: None,
+                configuration: json!({
+                    "request": request,
+                    "track": {"id": seed.track, "recording_id": seed.id},
+                    "ownership_protocol": OWNERSHIP_PROTOCOL,
+                    "control_protocol": CONTROL_PROTOCOL,
+                }),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let service = deletion_service(&library).await;
+    let review = ready(
+        service
+            .review(review_input(&library, &seed.id).await)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(review.stops_running_runs, 1);
+    assert!(review.discards_preview);
+    let RecordingDeletionOutcome::Deleted(receipt) =
+        service.confirm(&review, NOW + 1).await.unwrap()
+    else {
+        panic!("abandoned run and preview were not deleted together");
+    };
+    assert!(receipt.completed_at_ms.is_some());
+    assert!(library.store.detail(&seed.id).await.unwrap().is_none());
+
+    attempt.status = "completed".into();
+    attempt.completed_at = Some(THEN.into());
+    attempt.result = json!({"late": true});
+    let late = TranscriptSegment {
+        id: format!("{}-late", attempt.id),
+        recording_id: seed.id.clone(),
+        run_id: attempt.id.clone(),
+        track_id: Some(seed.track.clone()),
+        ordinal: 0,
+        start_ms: Some(0),
+        end_ms: Some(999),
+        text: "late synthetic words".into(),
+        speaker_claim: None,
+        evidence: json!({}),
+    };
+    assert!(matches!(
+        library
+            .store
+            .finish_candidate_run(&owner, &attempt, &[late])
+            .await,
+        Err(TranscriptCandidateError::NotFound)
+    ));
+    assert!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM segments WHERE recording_id=?1")
+            .bind(&seed.id)
+            .fetch_one(&library.pool)
+            .await
+            .unwrap()
+            == 0
+    );
+    assert!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM transcript_candidates WHERE recording_id=?1"
+        )
+        .bind(&seed.id)
+        .fetch_one(&library.pool)
+        .await
+        .unwrap()
+            == 0
+    );
+}
+
+#[tokio::test]
+async fn stale_confirmation_keeps_recording_preview_and_audio() {
+    let library = Library::new().await;
+    let seed = library.seed(A, None, &TEXT).await;
+    captured_sidecars(&library, &seed, A);
+    gate(&library).await;
+    let preview = pending_preview(&library, &seed).await;
+    let service = deletion_service(&library).await;
+    let review = ready(
+        service
+            .review(review_input(&library, &seed.id).await)
+            .await
+            .unwrap(),
+    );
+    assert!(review.discards_preview);
+    library
+        .store
+        .rename(&seed.id, "changed after deletion review")
+        .await
+        .unwrap();
+    assert!(matches!(
+        service.confirm(&review, NOW + 1).await,
+        Err(RecordingDeletionError::StaleConfirmation)
+    ));
+    assert!(library.store.detail(&seed.id).await.unwrap().is_some());
+    assert!(seed.path.is_file());
+    assert_eq!(
+        library
+            .store
+            .transcript_candidate(&seed.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        preview.id
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM transcript_deletions")
+            .fetch_one(&library.pool)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn protected_and_linked_recording_remains_blocked() {
+    let library = Library::new().await;
+    let seed = library.seed(A, None, &TEXT).await;
+    captured_sidecars(&library, &seed, A);
+    gate(&library).await;
+    library.profile().await;
+    library.enroll(&seed).await;
+    library
+        .store
+        .set_content_protection(&SetContentProtectionInput {
+            recording_id: seed.id.clone(),
+            keep_indefinitely: true,
+            expected_revision: 0,
+        })
+        .await
+        .unwrap();
+    let service = deletion_service(&library).await;
+    let RecordingDeletionReviewOutcome::Blocked { report } = service
+        .review(review_input(&library, &seed.id).await)
+        .await
+        .unwrap()
+    else {
+        panic!("protected recording was offered for deletion");
+    };
+    assert!(
+        report
+            .blockers
+            .contains(&ContentRemovalReviewBlocker::Dependency(
+                InventoryDependency::RecordingProtection
+            ))
+    );
+    assert!(
+        report
+            .blockers
+            .contains(&ContentRemovalReviewBlocker::Dependency(
+                InventoryDependency::LinkedEnrollment
+            ))
+    );
+    assert!(library.store.detail(&seed.id).await.unwrap().is_some());
+    assert!(seed.path.is_file());
+    assert!(
+        library
+            .store
+            .content_protection(&seed.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .keep_indefinitely
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM transcript_deletions")
+            .fetch_one(&library.pool)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn normal_single_recording_deletion_preserves_unrelated_data_and_profiles() {
+    use jesinia_application::{
+        capture::{CaptureExclusion, CaptureRecoveryQueries},
+        speakers::SpeakerQueries,
+    };
+
+    let library = Library::new().await;
+    let deleted = library
+        .seed(A, None, &["delete only this synthetic marker"])
+        .await;
+    let kept = library
+        .seed(B, None, &["keep unrelated synthetic marker"])
+        .await;
+    captured_sidecars(&library, &deleted, A);
+    captured_sidecars(&library, &kept, B);
+    gate(&library).await;
+    library.profile().await;
+    let independent = SpeakerProfile {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: "Independent synthetic person".into(),
+        created_at: THEN.into(),
+    };
+    library.store.create_profile(&independent).await.unwrap();
+    let service = deletion_service(&library).await;
+    let review = ready(
+        service
+            .review(review_input(&library, &deleted.id).await)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(review.stops_running_runs, 0);
+    assert!(!review.discards_preview);
+    assert!(review.report.blockers.is_empty());
+    assert!(review.report.manifest.is_some());
+
+    let RecordingDeletionOutcome::Deleted(receipt) =
+        service.confirm(&review, NOW + 1).await.unwrap()
+    else {
+        panic!("normal recording deletion was blocked");
+    };
+    assert_eq!(receipt.recording_id, deleted.id);
+    assert_eq!(receipt.scope, ContentInventoryScope::WholeRecording);
+    assert!(receipt.completed_at_ms.is_some());
+    assert!(library.store.detail(&deleted.id).await.unwrap().is_none());
+    assert!(!deleted.path.exists());
+    assert!(library.store.detail(&kept.id).await.unwrap().is_some());
+    assert!(kept.path.is_file());
+    assert!(kept.path.with_file_name("transcript.json").is_file());
+    assert_eq!(
+        library
+            .store
+            .list(Some("keep unrelated synthetic marker"))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        library
+            .store
+            .profiles()
+            .await
+            .unwrap()
+            .iter()
+            .any(|profile| profile.id == independent.id)
+    );
+    let session = CaptureSessionId::parse(A).unwrap();
+    assert_eq!(
+        library
+            .store
+            .exclusions(std::slice::from_ref(&session))
+            .await
+            .unwrap()
+            .get(&session),
+        Some(&CaptureExclusion::Removed)
+    );
+    let copy = service.confirm(&review, NOW + 2).await.unwrap();
+    let RecordingDeletionOutcome::Deleted(copy) = copy else {
+        panic!("exact confirmation retry lost its receipt");
+    };
+    assert_eq!(copy.completed_at_ms, receipt.completed_at_ms);
+}
