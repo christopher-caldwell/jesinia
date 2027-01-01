@@ -20,6 +20,7 @@ use jesinia_application::{
 };
 use jesinia_infrastructure::{
     jobs::FileProcessingOwnership,
+    recording_work::LocalRecordingWorkOwnership,
     storage::{LocalExactOwnedFileInspection, LocalStorageInspection},
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -354,6 +355,168 @@ async fn simultaneous_running_work_and_preview_stop_and_wait_before_one_deletion
 }
 
 #[tokio::test]
+async fn shared_recording_work_waits_before_prepare_and_commit_without_losing_preview() {
+    let library = Library::new().await;
+    let direct = library.seed(A, None, &TEXT).await;
+    captured_sidecars(&library, &direct, A);
+    gate(&library).await;
+    let direct_preview = pending_preview(&library, &direct).await;
+    let direct_service = deletion_service(&library).await;
+    let direct_review = ready(
+        direct_service
+            .review(review_input(&library, &direct.id).await)
+            .await
+            .unwrap(),
+    );
+    let work = LocalRecordingWorkOwnership::new(&library.database);
+    let held = work
+        .try_acquire(&direct.id, RecordingWorkAccess::Shared)
+        .await
+        .unwrap()
+        .unwrap();
+    match direct_service
+        .confirm(&direct_review, NOW + 1)
+        .await
+        .unwrap()
+    {
+        RecordingDeletionOutcome::Stopping(pending) => {
+            assert_eq!(pending.stopping_runs, 0);
+            assert!(pending.waiting_for_recording_work);
+        }
+        _ => panic!("shared recording work did not wait"),
+    }
+    assert!(library.store.detail(&direct.id).await.unwrap().is_some());
+    assert!(direct.path.is_file());
+    assert_eq!(
+        library
+            .store
+            .transcript_candidate(&direct.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        direct_preview.id
+    );
+    drop(held);
+    let RecordingDeletionOutcome::Deleted(_) = direct_service
+        .confirm(&direct_review, NOW + 2)
+        .await
+        .unwrap()
+    else {
+        panic!("direct confirmation did not finish after shared work ended");
+    };
+    assert!(!direct.path.exists());
+
+    let split_library = Library::new().await;
+    let split = split_library.seed(B, None, &TEXT).await;
+    captured_sidecars(&split_library, &split, B);
+    gate(&split_library).await;
+    let split_preview = pending_preview(&split_library, &split).await;
+    let split_service = deletion_service(&split_library).await;
+    let split_review = ready(
+        split_service
+            .review(review_input(&split_library, &split.id).await)
+            .await
+            .unwrap(),
+    );
+    let split_work = LocalRecordingWorkOwnership::new(&split_library.database);
+    let held = split_work
+        .try_acquire(&split.id, RecordingWorkAccess::Shared)
+        .await
+        .unwrap()
+        .unwrap();
+    match split_service.prepare(&split_review, NOW + 3).await.unwrap() {
+        RecordingDeletionPrepareOutcome::Waiting(pending) => {
+            assert_eq!(pending.stopping_runs, 0);
+            assert!(pending.waiting_for_recording_work);
+        }
+        _ => panic!("shared recording work did not wait in prepare"),
+    }
+    assert!(
+        split_library
+            .store
+            .detail(&split.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(split.path.is_file());
+    assert_eq!(
+        split_library
+            .store
+            .transcript_candidate(&split.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        split_preview.id
+    );
+    drop(held);
+    assert!(matches!(
+        split_service.prepare(&split_review, NOW + 4).await.unwrap(),
+        RecordingDeletionPrepareOutcome::Ready
+    ));
+
+    let late_held = split_work
+        .try_acquire(&split.id, RecordingWorkAccess::Shared)
+        .await
+        .unwrap()
+        .unwrap();
+    match split_service
+        .execute_confirmed(&split_review, NOW + 5)
+        .await
+        .unwrap()
+    {
+        RecordingDeletionOutcome::Stopping(pending) => {
+            assert_eq!(pending.stopping_runs, 0);
+            assert!(pending.waiting_for_recording_work);
+        }
+        _ => panic!("late shared recording work was not stopped before discard"),
+    }
+    assert!(
+        split_library
+            .store
+            .detail(&split.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(split.path.is_file());
+    assert_eq!(
+        split_library
+            .store
+            .transcript_candidate(&split.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        split_preview.id
+    );
+    for table in [
+        "content_removal_reviews",
+        "content_removal_intents",
+        "transcript_deletions",
+    ] {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) FROM {table}"))
+                .fetch_one(&split_library.pool)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    drop(late_held);
+    let RecordingDeletionOutcome::Deleted(_) = split_service
+        .execute_confirmed(&split_review, NOW + 6)
+        .await
+        .unwrap()
+    else {
+        panic!("late shared work race did not finish on the same token");
+    };
+    assert!(!split.path.exists());
+}
+
+#[tokio::test]
 async fn late_candidate_completion_cannot_restore_a_deleted_recording() {
     let library = Library::new().await;
     let seed = library.seed(A, None, &TEXT).await;
@@ -620,7 +783,7 @@ async fn same_path_replacement_at_final_handoff_is_not_authorized() {
             .unwrap(),
     );
     inspection.replace_on_acquire.store(
-        inspection.acquires.load(Ordering::SeqCst) + 3,
+        inspection.acquires.load(Ordering::SeqCst) + 2,
         Ordering::SeqCst,
     );
     assert!(matches!(

@@ -10,6 +10,7 @@ use crate::{
     LibraryQueries,
     jobs::{OWNERSHIP_PROTOCOL, ProcessingOwnership, ProcessingQueries, RecoveryWrites},
     processing_control::{CONTROL_PROTOCOL, RunControlWrites},
+    recording_work::RecordingWorkAccess,
     storage::content::{
         evidence::ContentFactsRevision,
         inventory::{
@@ -144,6 +145,8 @@ pub enum RecordingDeletionError {
     Delete(#[from] DeleteTranscriptError),
     #[error(transparent)]
     Decision(#[from] DecideCandidateError),
+    #[error(transparent)]
+    RecordingWork(#[from] crate::recording_work::RecordingWorkError),
     #[error("recording not found")]
     NotFound,
     #[error("recording deletion requires an owned native capture")]
@@ -314,9 +317,26 @@ where
                 ));
             }
             let current = self.validate_confirmation(reviewed).await?;
-            if current.running.is_empty() {
-                break;
+            if !current.running.is_empty() {
+                continue;
             }
+            let Some(lease) = self
+                .removal
+                .ownership
+                .try_acquire(&reviewed.recording_id, RecordingWorkAccess::Exclusive)
+                .await?
+            else {
+                return Ok(RecordingDeletionPrepareOutcome::Waiting(
+                    RecordingDeletionPending {
+                        operation_id: reviewed.operation_id,
+                        recording_id: reviewed.recording_id.clone(),
+                        stopping_runs: 0,
+                        waiting_for_recording_work: true,
+                    },
+                ));
+            };
+            drop(lease);
+            break;
         }
         match self
             .preflight(
@@ -384,6 +404,22 @@ where
                 return Ok(RecordingDeletionOutcome::Blocked { report });
             }
         }
+        let Some(lease) = self
+            .removal
+            .ownership
+            .try_acquire(&reviewed.recording_id, RecordingWorkAccess::Exclusive)
+            .await?
+        else {
+            return Ok(RecordingDeletionOutcome::Stopping(
+                RecordingDeletionPending {
+                    operation_id: reviewed.operation_id,
+                    recording_id: reviewed.recording_id.clone(),
+                    stopping_runs: 0,
+                    waiting_for_recording_work: true,
+                },
+            ));
+        };
+        drop(lease);
         self.discard_preview(reviewed).await?;
         let receipt = match self.save_confirmed(reviewed, at_ms).await? {
             SaveContentRemovalReviewOutcome::Saved(receipt) => receipt,
@@ -404,25 +440,29 @@ where
         &self,
         reviewed: &RecordingDeletionReview,
     ) -> Result<Option<ContentRemovalIntentSelection>, RecordingDeletionError> {
-        let selected = ContentRemovalIntentSelection {
-            operation_id: reviewed.operation_id,
-            review: reviewed.selection.clone(),
-            expected_revision: 0,
-        };
-        if self
+        if let Some(receipt) = self
             .removal
             .store
             .transcript_deletion_receipt(reviewed.operation_id)
             .await?
-            .is_some()
-            || self
-                .removal
-                .store
-                .saved_content_removal_intent(reviewed.operation_id)
-                .await?
-                .is_some()
         {
-            return Ok(Some(selected));
+            return Ok(Some(ContentRemovalIntentSelection {
+                operation_id: reviewed.operation_id,
+                review: reviewed.selection.clone(),
+                expected_revision: receipt.review_revision,
+            }));
+        }
+        if let Some(intent) = self
+            .removal
+            .store
+            .saved_content_removal_intent(reviewed.operation_id)
+            .await?
+        {
+            return Ok(Some(ContentRemovalIntentSelection {
+                operation_id: reviewed.operation_id,
+                review: reviewed.selection.clone(),
+                expected_revision: intent.status.receipt.review_revision,
+            }));
         }
         if let Some(saved) = ContentRemovalReviewQueries::saved_content_removal_review(
             &*self.removal.store,
@@ -446,140 +486,15 @@ where
         reviewed: &RecordingDeletionReview,
         at_ms: i64,
     ) -> Result<RecordingDeletionOutcome, RecordingDeletionError> {
-        if at_ms < 0 {
-            return Err(ValidationError("confirmation time must be nonnegative".into()).into());
+        match self.prepare(reviewed, at_ms).await? {
+            RecordingDeletionPrepareOutcome::Waiting(pending) => {
+                Ok(RecordingDeletionOutcome::Stopping(pending))
+            }
+            RecordingDeletionPrepareOutcome::Blocked { report } => {
+                Ok(RecordingDeletionOutcome::Blocked { report })
+            }
+            RecordingDeletionPrepareOutcome::Ready => self.execute_confirmed(reviewed, at_ms).await,
         }
-        let selected = ContentRemovalIntentSelection {
-            operation_id: reviewed.operation_id,
-            review: reviewed.selection.clone(),
-            expected_revision: 0,
-        };
-        if self
-            .removal
-            .store
-            .transcript_deletion_receipt(reviewed.operation_id)
-            .await?
-            .is_some()
-            || self
-                .removal
-                .store
-                .saved_content_removal_intent(reviewed.operation_id)
-                .await?
-                .is_some()
-        {
-            return self
-                .run_deletion(selected, at_ms, &reviewed.recording_id)
-                .await;
-        }
-        if let Some(saved) = ContentRemovalReviewQueries::saved_content_removal_review(
-            &*self.removal.store,
-            reviewed.review_id,
-        )
-        .await?
-            && saved.selection.key == reviewed.selection.key
-            && saved.selection.library == reviewed.selection.library
-        {
-            let selected = ContentRemovalIntentSelection {
-                operation_id: reviewed.operation_id,
-                review: reviewed.selection.clone(),
-                expected_revision: saved.receipt.revision,
-            };
-            return self
-                .run_deletion(selected, at_ms, &reviewed.recording_id)
-                .await;
-        }
-
-        self.validate_confirmation(reviewed).await?;
-        match self
-            .preflight(
-                &reviewed.recording_id,
-                &reviewed.selection.library,
-                false,
-                true,
-                &reviewed.planned_run_ids,
-            )
-            .await?
-        {
-            DeletionPreflight::Ready { files, .. } => {
-                let files = files.ok_or(RecordingDeletionError::StaleConfirmation)?;
-                if !reviewed
-                    .confirmed_files
-                    .matches_binding(&files, &reviewed.planned_run_ids)
-                {
-                    return Err(RecordingDeletionError::StaleConfirmation);
-                }
-            }
-            DeletionPreflight::Blocked(report) => {
-                if confirmation_is_stale(&report) {
-                    return Err(RecordingDeletionError::StaleConfirmation);
-                }
-                return Ok(RecordingDeletionOutcome::Blocked { report });
-            }
-        }
-
-        loop {
-            if let StopWait::Waiting(stopping_runs) =
-                self.stop_related_work(reviewed, at_ms).await?
-            {
-                return Ok(RecordingDeletionOutcome::Stopping(
-                    RecordingDeletionPending {
-                        operation_id: reviewed.operation_id,
-                        recording_id: reviewed.recording_id.clone(),
-                        stopping_runs,
-                        waiting_for_recording_work: false,
-                    },
-                ));
-            }
-            let current = self.validate_confirmation(reviewed).await?;
-            if current.running.is_empty() {
-                break;
-            }
-        }
-
-        // Recheck files and all other blockers only after active work is idle.
-        // Planned run scratch may now be present, but stable original files and
-        // references must still match the reviewed binding.
-        match self
-            .preflight(
-                &reviewed.recording_id,
-                &reviewed.selection.library,
-                true,
-                true,
-                &BTreeSet::new(),
-            )
-            .await?
-        {
-            DeletionPreflight::Ready { files, .. } => {
-                let files = files.ok_or(RecordingDeletionError::StaleConfirmation)?;
-                if !reviewed
-                    .confirmed_files
-                    .matches_binding(&files, &reviewed.planned_run_ids)
-                {
-                    return Err(RecordingDeletionError::StaleConfirmation);
-                }
-            }
-            DeletionPreflight::Blocked(report) => {
-                if confirmation_is_stale(&report) {
-                    return Err(RecordingDeletionError::StaleConfirmation);
-                }
-                return Ok(RecordingDeletionOutcome::Blocked { report });
-            }
-        }
-        self.discard_preview(reviewed).await?;
-
-        let receipt = match self.save_confirmed(reviewed, at_ms).await? {
-            SaveContentRemovalReviewOutcome::Saved(receipt) => receipt,
-            SaveContentRemovalReviewOutcome::Blocked(report) => {
-                return Ok(RecordingDeletionOutcome::Blocked { report });
-            }
-        };
-        let selected = ContentRemovalIntentSelection {
-            operation_id: reviewed.operation_id,
-            review: reviewed.selection.clone(),
-            expected_revision: receipt.revision,
-        };
-        self.run_deletion(selected, at_ms, &reviewed.recording_id)
-            .await
     }
 
     async fn preflight(

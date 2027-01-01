@@ -363,10 +363,17 @@ impl Workbench {
             if scope == ContentInventoryScope::WholeRecording
                 && matches!(action, TranscriptRequest::Confirm)
             {
+                let resumed = panel.deletion_review.is_none();
                 if let Some(review) = panel.deletion_review.as_ref() {
                     panel.busy_note = Some(recording_deletion_waiting_note(review).into());
+                } else {
+                    panel.busy_note = Some("Resuming the reviewed deletion…".into());
                 }
-                let control = Arc::new(AtomicU8::new(DELETION_CANCELLABLE));
+                let control = Arc::new(AtomicU8::new(if resumed {
+                    DELETION_COMMITTING
+                } else {
+                    DELETION_CANCELLABLE
+                }));
                 panel.deletion_control = Some(control.clone());
                 deletion_control = Some(control);
                 confirm_review = panel.deletion_review.take();
@@ -1211,40 +1218,56 @@ impl TranscriptActions {
                             {
                                 return Ok(ResultData::RecordingDeletionCancelled);
                             }
-                            let at = chrono::Utc::now().timestamp_millis();
-                            return match deletion.execute_confirmed(&reviewed, at).await {
-                                Ok(RecordingDeletionOutcome::Deleted(_)) => {
-                                    Ok(ResultData::ContentDeleted(kind))
+                            let mut commit_delay = Duration::from_millis(100);
+                            loop {
+                                let at = chrono::Utc::now().timestamp_millis();
+                                match deletion.execute_confirmed(&reviewed, at).await {
+                                    Ok(RecordingDeletionOutcome::Deleted(_)) => {
+                                        return Ok(ResultData::ContentDeleted(kind));
+                                    }
+                                    Ok(RecordingDeletionOutcome::Stopping(_)) => {
+                                        if started.elapsed() >= stop_timeout {
+                                            return Ok(self
+                                                .recording_deletion_recovery(
+                                                    recording,
+                                                    &scope,
+                                                    &service,
+                                                    preview_candidate.as_deref(),
+                                                    "Deletion didn’t finish. Check again before retrying.",
+                                                    "Deletion didn’t finish. Check again before retrying.",
+                                                )
+                                                .await);
+                                        }
+                                        let remaining =
+                                            stop_timeout.saturating_sub(started.elapsed());
+                                        tokio::time::sleep(commit_delay.min(remaining)).await;
+                                        commit_delay =
+                                            (commit_delay * 2).min(Duration::from_millis(1000));
+                                    }
+                                    Ok(RecordingDeletionOutcome::Blocked { report }) => {
+                                        return Ok(self
+                                            .recording_deletion_blocked(
+                                                recording,
+                                                &scope,
+                                                &service,
+                                                report,
+                                                preview_candidate.as_deref(),
+                                            )
+                                            .await);
+                                    }
+                                    Err(error) => {
+                                        return Ok(self
+                                            .recording_deletion_failed(
+                                                recording,
+                                                &scope,
+                                                &service,
+                                                preview_candidate.as_deref(),
+                                                error,
+                                            )
+                                            .await);
+                                    }
                                 }
-                                Ok(RecordingDeletionOutcome::Stopping(_)) => Ok(self
-                                    .recording_deletion_recovery(
-                                        recording,
-                                        &scope,
-                                        &service,
-                                        preview_candidate.as_deref(),
-                                        "Deletion didn’t finish. Check again before retrying.",
-                                        "Deletion didn’t finish. Check again before retrying.",
-                                    )
-                                    .await),
-                                Ok(RecordingDeletionOutcome::Blocked { report }) => Ok(self
-                                    .recording_deletion_blocked(
-                                        recording,
-                                        &scope,
-                                        &service,
-                                        report,
-                                        preview_candidate.as_deref(),
-                                    )
-                                    .await),
-                                Err(error) => Ok(self
-                                    .recording_deletion_failed(
-                                        recording,
-                                        &scope,
-                                        &service,
-                                        preview_candidate.as_deref(),
-                                        error,
-                                    )
-                                    .await),
-                            };
+                            }
                         }
                         Ok(RecordingDeletionPrepareOutcome::Blocked { report }) => {
                             if control.load(Ordering::SeqCst) != DELETION_CANCELLABLE {
@@ -1293,6 +1316,52 @@ impl TranscriptActions {
                     })
                     .ok_or_else(|| "Review this deletion before confirming.".to_string())?;
                 match request {
+                    TranscriptRequest::Confirm if kind == ContentInventoryScope::WholeRecording => {
+                        let started = Instant::now();
+                        let mut delay = Duration::from_millis(100);
+                        loop {
+                            let at = chrono::Utc::now().timestamp_millis();
+                            match service.delete_content(selection.clone(), at).await {
+                                Ok(DeleteTranscriptOutcome::Deleted(_)) => {
+                                    return Ok(ResultData::ContentDeleted(kind));
+                                }
+                                Ok(DeleteTranscriptOutcome::Blocked { review }) => {
+                                    return Ok(ResultData::TranscriptMessage(transcript_blockers(
+                                        &review,
+                                    )));
+                                }
+                                Err(error) if deletion_busy_error(&error) => {
+                                    if started.elapsed() >= stop_timeout {
+                                        let status = service
+                                            .live_content_deletion(recording, &scope, kind)
+                                            .await
+                                            .ok()
+                                            .flatten();
+                                        return Ok(ResultData::TranscriptStatus(
+                                            status,
+                                            Some(
+                                                "Deletion is waiting for other recording work. Resume the reviewed deletion to finish it, or cancel it."
+                                                    .into(),
+                                            ),
+                                        ));
+                                    }
+                                    let remaining = stop_timeout.saturating_sub(started.elapsed());
+                                    tokio::time::sleep(delay.min(remaining)).await;
+                                    delay = (delay * 2).min(Duration::from_millis(1000));
+                                }
+                                Err(error) => {
+                                    let status = service
+                                        .live_content_deletion(recording, &scope, kind)
+                                        .await
+                                        .map_err(|_| error.to_string())?;
+                                    return Ok(ResultData::TranscriptStatus(
+                                        status,
+                                        Some(error.to_string()),
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     TranscriptRequest::Confirm => {
                         match service.delete_content(selection, at_ms).await {
                             Ok(DeleteTranscriptOutcome::Deleted(_)) => {
@@ -1483,6 +1552,14 @@ impl TranscriptActions {
             ),
         }
     }
+}
+
+fn deletion_busy_error(error: &DeleteTranscriptError) -> bool {
+    matches!(
+        error,
+        DeleteTranscriptError::Busy
+            | DeleteTranscriptError::Intent(ContentRemovalIntentError::RecordingWorkBusy)
+    )
 }
 
 fn recording_deletion_waiting_note(review: &RecordingDeletionReview) -> &'static str {
