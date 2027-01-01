@@ -1707,7 +1707,7 @@ impl Workbench {
                     .child(supporting(target))
             }))
             .child(body(if whole {
-                "This permanently deletes the recording, its local audio, all transcript versions, edits and notes. External originals and shared voice profiles stay."
+                "This permanently deletes the recording, local audio, transcripts, edits and notes. External originals and shared voice profiles stay."
             } else {
                 "This permanently deletes all transcript versions, edits and notes. Your audio and recording title stay."
             }));
@@ -1732,6 +1732,11 @@ impl Workbench {
             )));
         }
         if let Some(review) = &panel.deletion_review {
+            if review.pending_speaker_choices > 0 {
+                details = details.child(supporting(
+                    "Pending speaker choices will stop and won’t restart if you cancel deletion.",
+                ));
+            }
             let jobs = review.stops_running_runs;
             if jobs > 0 {
                 details = details.child(

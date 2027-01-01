@@ -11,6 +11,9 @@ use crate::{
     jobs::{OWNERSHIP_PROTOCOL, ProcessingOwnership, ProcessingQueries, RecoveryWrites},
     processing_control::{CONTROL_PROTOCOL, RunControlWrites},
     recording_work::RecordingWorkAccess,
+    speakers::{
+        SpeakerDecisionQueueQueries, SpeakerDecisionQueueStatus, SpeakerDecisionQueueWrites,
+    },
     storage::content::{
         evidence::ContentFactsRevision,
         inventory::{
@@ -72,6 +75,7 @@ pub struct RecordingDeletionReview {
     pub review_id: Uuid,
     pub operation_id: Uuid,
     pub stops_running_runs: usize,
+    pub pending_speaker_choices: usize,
     pub discards_preview: bool,
     pub report: Box<ContentRemovalReviewReport>,
     #[serde(skip)]
@@ -185,6 +189,8 @@ where
         + RecoveryWrites
         + TranscriptDecisionQueries
         + TranscriptDecisionWrites
+        + SpeakerDecisionQueueQueries
+        + SpeakerDecisionQueueWrites
         + 'static,
 {
     pub fn new(
@@ -242,6 +248,19 @@ where
             }
             return Ok(RecordingDeletionReviewOutcome::Blocked { report });
         }
+        let pending_speaker_choices = self
+            .removal
+            .store
+            .speaker_decision_queue(&input.recording_id)
+            .await?
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.status,
+                    SpeakerDecisionQueueStatus::Queued | SpeakerDecisionQueueStatus::Claimed
+                )
+            })
+            .count();
         let planned_preview = observed.preview.as_ref().map(PreviewFingerprint::from);
         let target_signature =
             self.signature(&observed, &planned_run_ids, planned_preview.is_some());
@@ -259,6 +278,7 @@ where
                 review_id: selection.key.id,
                 operation_id: Uuid::new_v4(),
                 stops_running_runs: planned_run_ids.len(),
+                pending_speaker_choices,
                 discards_preview: planned_preview.is_some(),
                 report,
                 selection,
@@ -304,6 +324,8 @@ where
             }
         }
         loop {
+            self.cancel_recording_speaker_decisions(&reviewed.recording_id, at_ms)
+                .await?;
             if let StopWait::Waiting(stopping_runs) =
                 self.stop_related_work(reviewed, at_ms).await?
             {
@@ -404,6 +426,8 @@ where
                 return Ok(RecordingDeletionOutcome::Blocked { report });
             }
         }
+        self.cancel_recording_speaker_decisions(&reviewed.recording_id, at_ms)
+            .await?;
         let Some(lease) = self
             .removal
             .ownership
@@ -603,6 +627,31 @@ where
             return Err(RecordingDeletionError::StaleConfirmation);
         }
         Ok(observed)
+    }
+
+    async fn cancel_recording_speaker_decisions(
+        &self,
+        recording_id: &str,
+        at_ms: i64,
+    ) -> Result<(), RecordingDeletionError> {
+        let cancelled_at = timestamp(at_ms)?;
+        for entry in self
+            .removal
+            .store
+            .speaker_decision_queue(recording_id)
+            .await?
+        {
+            if matches!(
+                entry.status,
+                SpeakerDecisionQueueStatus::Queued | SpeakerDecisionQueueStatus::Claimed
+            ) {
+                self.removal
+                    .store
+                    .cancel_speaker_decision(&entry.id, &cancelled_at)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     async fn stop_related_work(
