@@ -19,6 +19,7 @@ use std::{path::PathBuf, sync::Arc};
 mod audio_commands;
 mod automatic_retention;
 mod content_commands;
+mod review_commands;
 mod transcript_commands;
 mod transcript_deletion;
 use content_commands::ContentCommand;
@@ -109,6 +110,8 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum Storage {
+    /// Review and optionally confirm an exact set of native recordings.
+    BulkDelete(review_commands::recordings::BulkDelete),
     /// Review, remove, restore, or protect one recording’s audio.
     Audio {
         #[command(subcommand)]
@@ -414,6 +417,10 @@ enum MeetingNotesCommand {
 
 #[derive(Subcommand)]
 enum Meetings {
+    /// Publish Current into the owned recording folder and return the checked path.
+    PrepareFolder {
+        id: String,
+    },
     /// Inspect or decide which transcript the library uses.
     Transcript {
         #[command(subcommand)]
@@ -575,6 +582,35 @@ impl ProcessArgs {
 }
 #[derive(Subcommand)]
 enum Speakers {
+    /// Read or change which saved person is marked as Me.
+    Me {
+        #[command(subcommand)]
+        command: review_commands::speakers::MeCommand,
+    },
+    /// Read verified example and distinct-recording counts.
+    ExampleCounts,
+    /// Name reviewed turns and teach from eligible audio.
+    Teach(review_commands::speakers::TeachTurns),
+    /// Compare a recording again and review saved rematch suggestions.
+    Rematch {
+        #[command(subcommand)]
+        command: review_commands::speakers::RematchCommand,
+    },
+    /// Preview, apply and undo a reviewed source label.
+    SourceLabel {
+        #[command(subcommand)]
+        command: review_commands::recordings::SourceLabelCommand,
+    },
+    /// Screen, audition and teach voice samples from saved source labels.
+    VoiceSamples {
+        #[command(subcommand)]
+        command: review_commands::speakers::VoiceSamplesCommand,
+    },
+    /// Configure future speaker suggestions or restart reviewed recognition.
+    Recognition {
+        #[command(subcommand)]
+        command: review_commands::recognition::RecognitionCommand,
+    },
     Clusters {
         recording: String,
         #[arg(long)]
@@ -779,6 +815,16 @@ fn source_root() -> PathBuf {
     home().join("Library/Application Support/MacParakeet/meeting-recordings")
 }
 fn writes(command: &Command) -> bool {
+    if let Command::Speakers { command } = command {
+        match command {
+            Speakers::Me { command } => return command.writes(),
+            Speakers::Rematch { command } => return command.writes(),
+            Speakers::SourceLabel { command } => return command.writes(),
+            Speakers::VoiceSamples { command } => return command.writes(),
+            Speakers::Recognition { command } => return command.writes(),
+            _ => {}
+        }
+    }
     if let Command::Capture {
         command:
             Capture::Settings {
@@ -810,7 +856,8 @@ fn writes(command: &Command) -> bool {
     matches!(
         command,
         Command::Storage {
-            command: Storage::SetPolicy { .. }
+            command: Storage::BulkDelete(_)
+                | Storage::SetPolicy { .. }
                 | Storage::Cleanup {
                     command: Cleanup::Review { .. }
                         | Cleanup::Apply { .. }
@@ -829,6 +876,7 @@ fn writes(command: &Command) -> bool {
                         | TranscriptCommand::RestoreOriginal { .. }
                 }
                 | Meetings::Finalize { .. }
+                | Meetings::PrepareFolder { .. }
                 | Meetings::Analyze { .. }
                 | Meetings::Rename { .. }
                 | Meetings::GenerateTitle { .. }
@@ -855,6 +903,7 @@ fn writes(command: &Command) -> bool {
             | Command::Speakers {
                 command: Speakers::Create { .. }
                     | Speakers::Rename { .. }
+                    | Speakers::Teach(_)
                     | Speakers::Delete { .. }
                     | Speakers::RemoveExample { .. }
                     | Speakers::RebuildExample { .. }
@@ -1234,13 +1283,11 @@ async fn execute(
             models.clone(),
         )?),
     );
-    let playback = PlaybackService::new(
-        store.clone(),
-        Arc::new(jesinia_infrastructure::audio::LocalPlayback::new(
-            root.join("playback"),
-            native_helper("jesinia-bridge", "JESINIA_NATIVE_BRIDGE"),
-        )),
-    );
+    let player = Arc::new(jesinia_infrastructure::audio::LocalPlayback::new(
+        root.join("playback"),
+        native_helper("jesinia-bridge", "JESINIA_NATIVE_BRIDGE"),
+    ));
+    let playback = PlaybackService::new(store.clone(), player.clone());
     let library = Arc::new(LibraryService::new(
         store.clone(),
         guarded_audio.clone(),
@@ -1333,6 +1380,7 @@ async fn execute(
     let transcript_decisions = TranscriptDecisionService::new(store.clone(), store.clone());
     let result = match cli.command {
         Command::Storage { command } => match command {
+            Storage::BulkDelete(command) => command.execute(&root, &database, store, library).await,
             Storage::Content { .. }
             | Storage::Audio { .. }
             | Storage::DeleteTranscript { .. }
@@ -1425,6 +1473,16 @@ async fn execute(
         },
         Command::Meetings { command } => match command {
             Meetings::Transcript { .. } => unreachable!(),
+            Meetings::PrepareFolder { id } => {
+                review_commands::recordings::prepare_folder(
+                    root,
+                    store,
+                    &library,
+                    recording_work,
+                    &id,
+                )
+                .await
+            }
             Meetings::Assistance { command } => match command {
                 Assistance::Show => value(assistance.preferences().await?),
                 Assistance::Providers => value(assistance.provider_status().await),
@@ -1922,6 +1980,38 @@ async fn execute(
             Ok(result)
         }
         Command::Speakers { command } => match command {
+            Speakers::Me { command } => command.execute(&speakers).await,
+            Speakers::ExampleCounts => review_commands::speakers::example_counts(&speakers).await,
+            Speakers::Teach(command) => command.execute(&library, &speakers).await,
+            Speakers::SourceLabel { command } => command.execute(store, &library).await,
+            Speakers::VoiceSamples { command } => {
+                command
+                    .execute(store, recording_work, player, &speakers)
+                    .await
+            }
+            Speakers::Recognition { command } => command.execute(store, models, &meeting).await,
+            Speakers::Rematch { command } => {
+                let files = Arc::new(jesinia_infrastructure::audio::LocalAudioIdentity);
+                let pass = RematchService::new(RematchDependencies {
+                    library: store.clone(),
+                    speakers: store.clone(),
+                    embeddings: engine,
+                    models: models.clone(),
+                    ownership: recording_work.clone(),
+                    work: store.clone(),
+                    files: files.clone(),
+                    history: store.clone(),
+                });
+                let history = RematchHistoryService::new(
+                    store.clone(),
+                    models,
+                    recording_work,
+                    store.clone(),
+                    files.clone(),
+                );
+                let review = RematchReviewService::new(store, files);
+                command.execute(pass, history, review, &speakers).await
+            }
             Speakers::Clusters {
                 recording,
                 track,
@@ -2228,6 +2318,9 @@ impl std::fmt::Display for IncompleteMedia {
 }
 impl std::error::Error for IncompleteMedia {}
 fn kind(error: &anyhow::Error) -> &'static str {
+    if error.is::<review_commands::recordings::IncompleteBulk>() {
+        return "incomplete";
+    }
     if error.downcast_ref::<IncompleteCleanup>().is_some() {
         return "storage";
     }
@@ -2235,6 +2328,9 @@ fn kind(error: &anyhow::Error) -> &'static str {
         return "processing";
     }
     for cause in error.chain() {
+        if let Some(failure) = cause.downcast_ref::<review_commands::ReviewRefused>() {
+            return failure.0;
+        }
         if let Some(failure) = cause.downcast_ref::<content_commands::ContentFailure>() {
             return failure.kind();
         }
@@ -2294,6 +2390,29 @@ fn kind(error: &anyhow::Error) -> &'static str {
             jesinia_application::jobs::ListProcessingJobsError,
             jesinia_application::jobs::RecoverProcessingJobsError,
             ListSpeakersError,
+            ReadMeError,
+            MarkMeError,
+            ClearMeError,
+            AssignSpeakerError,
+            BatchAssignError,
+            RematchError,
+            SaveRematchError,
+            LoadRematchHistoryError,
+            ListRematchCandidatesError,
+            ConfirmRematchError,
+            RejectRematchError,
+            UndoRematchRejectionError,
+            TeachSpeakerTurnError,
+            jesinia_application::settings::ReadMeetingRecognitionError,
+            jesinia_application::settings::EnableMeetingRecognitionError,
+            jesinia_application::meeting::RestartRecognitionError,
+            jesinia_application::source_labels::PreviewSourceLabelError,
+            jesinia_application::source_labels::ApplySourceLabelError,
+            jesinia_application::source_labels::ReviewSourceLabelUndoError,
+            jesinia_application::source_labels::UndoSourceLabelError,
+            jesinia_application::voice_review::SelectVoiceSamplesError,
+            jesinia_application::voice_review::ScreenVoiceSamplesError,
+            jesinia_application::voice_review::AuditionVoiceSampleError,
             ListSuggestionsError,
             ReviewSuggestionError,
             jesinia_application::cluster_edits::InspectClustersError,
@@ -2402,6 +2521,11 @@ async fn main() {
             let retained = error
                 .downcast_ref::<IncompleteMedia>()
                 .map(|e| json!(e.0))
+                .or_else(|| {
+                    error
+                        .downcast_ref::<review_commands::recordings::IncompleteBulk>()
+                        .map(|e| e.0.clone())
+                })
                 .or_else(|| {
                     error
                         .downcast_ref::<IncompleteCleanup>()

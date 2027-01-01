@@ -1621,6 +1621,14 @@ mod transcript_contract {
             json!(["accepted-B-mic", "accepted-B-system"])
         );
         let after_accept = &published["resulting_revision"];
+        let retained = success(command(root, &["history", RECORDING, &original_id]));
+        assert_eq!(retained["segment_id"], original_id);
+        assert_eq!(retained["resolved"]["text"], "Corrected anchor");
+        assert_eq!(retained["total_events"], 2);
+        assert_eq!(
+            inspect()["retained_correction_targets"],
+            json!([original_id])
+        );
         assert_eq!(
             conflict(restore(root, revision), "revision_conflict")["actual_revision"],
             *after_accept
@@ -3789,3 +3797,6 @@ async fn snapshot_access_refuses_an_interrupted_prepared_deletion() {
     assert!(!capture.folder.join(SNAPSHOT_TEMP).exists());
     assert!(capture.audio[0].exists());
 }
+
+#[path = "fixtures/review_commands.rs"]
+mod review_commands;

@@ -18,6 +18,19 @@ pub(super) enum TranscriptCommand {
         #[arg(long, default_value_t = 40, value_parser = clap::value_parser!(u32).range(1..=500))]
         limit: u32,
     },
+    /// Read the original and saved correction history for a retained turn.
+    History {
+        recording_id: String,
+        segment_id: String,
+        #[arg(long, default_value_t = 0)]
+        offset: u32,
+        /// Use the impact scope for accepting this Preview.
+        #[arg(long, conflicts_with = "before_restore")]
+        candidate_id: Option<String>,
+        /// Use the impact scope for restoring Original.
+        #[arg(long)]
+        before_restore: bool,
+    },
     /// Select the exact ready Preview as Current at the inspected revision.
     Accept(CandidateArgs),
     /// Release the exact Preview at the inspected revision.
@@ -80,7 +93,53 @@ impl TranscriptCommand {
                     "original": impact(&result.original, correction_offset, limit),
                     "preview": preview,
                     "restore": result.restore,
+                    "retained_correction_targets": result.retained_correction_targets.iter().skip(correction_offset as usize).take(limit as usize).collect::<Vec<_>>(),
+                    "retained_correction_target_count": result.retained_correction_targets.len(),
                     "correction_page": { "offset": correction_offset, "limit": limit }
+                }));
+            }
+            Self::History {
+                recording_id,
+                segment_id,
+                offset,
+                candidate_id,
+                before_restore,
+            } => {
+                let selection = service
+                    .inspect_page(
+                        &recording_id,
+                        PreviewPage {
+                            offset: 0,
+                            limit: 1,
+                        },
+                    )
+                    .await?
+                    .selection;
+                let scope = if let Some(candidate_id) = candidate_id {
+                    RetainedCorrectionScope::BeforeAccept { candidate_id }
+                } else if before_restore {
+                    RetainedCorrectionScope::BeforeRestore
+                } else {
+                    RetainedCorrectionScope::OutsideCurrent
+                };
+                let history = service
+                    .retained_correction_history(RetainedCorrectionInput {
+                        recording_id,
+                        segment_id,
+                        selection,
+                        scope,
+                        offset,
+                    })
+                    .await?;
+                return Ok(json!({
+                    "segment_id": history.segment_id, "original_text": history.original_text,
+                    "original_speaker_claim": history.original_speaker_claim, "start_ms": history.start_ms,
+                    "resolved": history.resolved, "speaker_name": history.speaker_name,
+                    "offset": history.offset, "total_events": history.total_events,
+                    "events": history.events.iter().map(|event| json!({
+                        "correction": event.correction, "effect": format!("{:?}", event.effect),
+                        "speaker_name": event.speaker_name,
+                    })).collect::<Vec<_>>(),
                 }));
             }
             Self::Accept(args) => (args, CandidateDecision::Accept),
@@ -141,6 +200,13 @@ fn impact(impact: &TranscriptSelectionImpact, offset: u32, limit: u32) -> Value 
 }
 
 pub(super) fn error_kind(error: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    if let Some(error) = error.downcast_ref::<ReadRetainedCorrectionError>() {
+        return Some(match error {
+            ReadRetainedCorrectionError::NotFound => "not_found",
+            ReadRetainedCorrectionError::SelectionChanged => "conflict",
+            ReadRetainedCorrectionError::Persistence(_) => "persistence",
+        });
+    }
     if let Some(error) = error.downcast_ref::<DecideCandidateError>() {
         return Some(match error {
             DecideCandidateError::NotFound => "not_found",
