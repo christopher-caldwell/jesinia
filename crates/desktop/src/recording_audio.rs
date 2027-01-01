@@ -1723,8 +1723,13 @@ impl Workbench {
                     ))
                 },
             );
+        let heading = match (panel.unsupported, whole) {
+            (false, _) => label_text,
+            (true, true) => "Can’t delete this recording",
+            (true, false) => "Can’t delete this transcript",
+        };
         let mut details = div().flex().flex_col().gap_2()
-            .child(section_heading(if whole && panel.unsupported { "Can’t delete this recording" } else { label_text }))
+            .child(section_heading(heading))
             .child(label(panel.title.clone()).whitespace_normal())
             .children(panel.target.clone().map(|target| {
                 let selector = format!("deletion-target:{target}");
@@ -1732,7 +1737,7 @@ impl Workbench {
                     .debug_selector(move || selector)
                     .child(supporting(target))
             }))
-            .when(!(whole && panel.unsupported), |details| details.child(body(if whole {
+            .when(!panel.unsupported, |details| details.child(body(if whole {
                 "This permanently deletes the recording, local audio, transcripts, edits and notes. External originals and shared voice profiles stay."
             } else {
                 "This permanently deletes all transcript versions, edits and notes. Your audio and recording title stay."
@@ -1843,7 +1848,7 @@ impl Workbench {
                 ));
             }
             actions = actions.child(confirm);
-        } else if !whole || (!panel.busy && !panel.unsupported) {
+        } else if !panel.unsupported && (!whole || !panel.busy) {
             actions = actions.child(gated(
                 "review-transcript-deletion",
                 button(
@@ -1860,7 +1865,7 @@ impl Workbench {
                         cx,
                     )
                 })),
-                blocked.or(panel.unsupported.then_some(Blocker::NotVerifiedOwned)),
+                blocked,
             ));
         }
         let busy_text = if deletion_committing {
