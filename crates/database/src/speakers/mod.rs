@@ -356,6 +356,14 @@ impl RecordingEnrollmentStore<SqliteEnrollmentUnit> for SqliteStore {
         example_records(&mut unit.transaction, None).await
     }
 
+    async fn held_example_audio_links(
+        &self,
+        unit: &mut SqliteEnrollmentUnit,
+        recording_id: &str,
+    ) -> Result<Vec<ExampleAudioLink>, PersistenceError> {
+        example_audio_links(&mut unit.transaction, recording_id).await
+    }
+
     async fn held_example_sources(
         &self,
         unit: &mut SqliteEnrollmentUnit,

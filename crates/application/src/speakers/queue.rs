@@ -7,6 +7,11 @@ use super::*;
 use jesinia_domain::corrections::{SpeakerOverride, resolve, speaker_decision};
 use sha2::{Digest, Sha256};
 
+fn identity_digest(value: &impl Serialize) -> Result<String, ValidationError> {
+    let encoded = serde_json::to_vec(value).map_err(|error| ValidationError(error.to_string()))?;
+    Ok(format!("{:x}", Sha256::digest(encoded)))
+}
+
 /// The reviewed rematch candidate identity from `RematchCandidate::same_review`.
 ///
 /// The proposed profile is the pass's original suggestion. A replacement is
@@ -131,16 +136,46 @@ impl SpeakerDecisionKind {
     }
 }
 
+/// The reviewed timing and digest of one target turn. The digest covers the
+/// whole turn identity without storing its words or body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeakerDecisionSegmentIdentity {
+    pub ordinal: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<i64>,
+    pub digest: String,
+}
+
+/// The reviewed source track identity and timing. The digest covers the track
+/// locator, availability, metadata and provenance without copying an audio file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeakerDecisionAudioIdentity {
+    pub track_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_offset_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_rate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
+    pub digest: String,
+}
+
 /// The minimal retained identity of one target turn at review time.
 ///
-/// IDs and small counters only: no transcript text, segment body, correction
-/// history copy, audio or embedding vector is persisted here.
+/// IDs, timing, compact digests and small counters only: no transcript text,
+/// segment body, correction history copy, audio or embedding vector is
+/// persisted here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpeakerDecisionTargetEvidence {
     pub segment_id: String,
     pub run_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track_id: Option<String>,
+    pub segment: SpeakerDecisionSegmentIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SpeakerDecisionAudioIdentity>,
     pub correction_count: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correction_id: Option<String>,
@@ -148,6 +183,80 @@ pub struct SpeakerDecisionTargetEvidence {
     pub decision_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_profile_id: Option<String>,
+}
+
+impl SpeakerDecisionTargetEvidence {
+    /// Whether this target still names the same turn, source and decision in a
+    /// current detail snapshot.
+    pub fn matches_detail(&self, detail: &RecordingDetail) -> bool {
+        self.matches_detail_value(detail).unwrap_or(false)
+    }
+
+    fn matches_detail_value(&self, detail: &RecordingDetail) -> Result<bool, ValidationError> {
+        let Some(segment) = detail
+            .segments
+            .iter()
+            .find(|segment| segment.id == self.segment_id)
+        else {
+            return Ok(false);
+        };
+        if segment.recording_id != detail.recording.id
+            || segment.run_id != self.run_id
+            || segment.track_id != self.track_id
+            || segment.ordinal != self.segment.ordinal
+            || segment.start_ms != self.segment.start_ms
+            || segment.end_ms != self.segment.end_ms
+            || identity_digest(segment)? != self.segment.digest
+        {
+            return Ok(false);
+        }
+        let history: Vec<_> = detail
+            .corrections
+            .iter()
+            .filter(|correction| correction.segment_id == self.segment_id)
+            .collect();
+        if i64::try_from(history.len()).ok() != Some(self.correction_count)
+            || history.last().map(|correction| correction.id.as_str())
+                != self.correction_id.as_deref()
+        {
+            return Ok(false);
+        }
+        let decision = speaker_decision(&self.segment_id, &detail.corrections);
+        if decision.map(|correction| correction.id.as_str()) != self.decision_id.as_deref() {
+            return Ok(false);
+        }
+        let speaker = resolve(&self.segment_id, &detail.corrections).speaker;
+        let profile_id = match speaker {
+            Some(SpeakerOverride::Profile(profile_id)) => Some(profile_id),
+            _ => None,
+        };
+        if profile_id != self.decision_profile_id {
+            return Ok(false);
+        }
+        let current_source = segment.track_id.as_ref().and_then(|id| {
+            detail
+                .tracks
+                .iter()
+                .find(|track| &track.id == id && track.recording_id == detail.recording.id)
+        });
+        match &self.source {
+            Some(source) => {
+                let Some(track) = current_source else {
+                    return Ok(false);
+                };
+                if source.track_id != track.id
+                    || source.start_offset_ms != track.start_offset_ms
+                    || source.sample_rate != track.sample_rate
+                    || source.duration_ms != track.duration_ms
+                    || identity_digest(track)? != source.digest
+                {
+                    return Ok(false);
+                }
+                Ok(true)
+            }
+            None => Ok(current_source.is_none()),
+        }
+    }
 }
 
 /// Freshness evidence for the exact reviewed targets.
@@ -182,10 +291,32 @@ impl SpeakerDecisionEvidence {
                 .collect();
             let decision = speaker_decision(id, &detail.corrections);
             let speaker = resolve(id, &detail.corrections).speaker;
+            let source = segment.track_id.as_ref().and_then(|track_id| {
+                detail.tracks.iter().find(|track| {
+                    &track.id == track_id && track.recording_id == detail.recording.id
+                })
+            });
+            let source = match source {
+                Some(track) => Some(SpeakerDecisionAudioIdentity {
+                    track_id: track.id.clone(),
+                    start_offset_ms: track.start_offset_ms,
+                    sample_rate: track.sample_rate,
+                    duration_ms: track.duration_ms,
+                    digest: identity_digest(track)?,
+                }),
+                None => None,
+            };
             targets.push(SpeakerDecisionTargetEvidence {
                 segment_id: id.clone(),
                 run_id: segment.run_id.clone(),
                 track_id: segment.track_id.clone(),
+                segment: SpeakerDecisionSegmentIdentity {
+                    ordinal: segment.ordinal,
+                    start_ms: segment.start_ms,
+                    end_ms: segment.end_ms,
+                    digest: identity_digest(segment)?,
+                },
+                source,
                 correction_count: i64::try_from(history.len())
                     .map_err(|_| ValidationError("too many corrections".into()))?,
                 correction_id: history.last().map(|correction| correction.id.clone()),
@@ -294,6 +425,31 @@ impl EnqueueSpeakerDecision {
                 candidate: Box::new(QueuedRematchCandidate::from_reviewed(candidate)),
                 action,
                 replacement_profile_id,
+            },
+            evidence,
+            enqueued_at,
+        };
+        item.validate()?;
+        Ok(item)
+    }
+
+    /// Build one exact individual named-speaker decision from a reviewed detail
+    /// snapshot, keeping compact turn timing and source identity.
+    pub fn from_individual(
+        id: String,
+        recording_id: String,
+        segment_id: String,
+        profile_id: String,
+        detail: &RecordingDetail,
+        enqueued_at: String,
+    ) -> Result<Self, ValidationError> {
+        let evidence = SpeakerDecisionEvidence::review(detail, std::slice::from_ref(&segment_id))?;
+        let item = Self {
+            id,
+            recording_id,
+            decision: SpeakerDecisionKind::Individual {
+                segment_id,
+                profile_id: Some(profile_id),
             },
             evidence,
             enqueued_at,
@@ -449,6 +605,30 @@ fn validate_target(target: &SpeakerDecisionTargetEvidence) -> Result<(), Validat
         return Err(ValidationError(
             "target evidence needs a segment and transcript run".into(),
         ));
+    }
+    if target.segment.digest.trim().is_empty() {
+        return Err(ValidationError(
+            "target evidence needs a reviewed segment identity".into(),
+        ));
+    }
+    if let (Some(start), Some(end)) = (target.segment.start_ms, target.segment.end_ms)
+        && start > end
+    {
+        return Err(ValidationError(
+            "target segment timing cannot end before it starts".into(),
+        ));
+    }
+    if let Some(source) = &target.source {
+        if source.track_id.trim().is_empty() || source.digest.trim().is_empty() {
+            return Err(ValidationError(
+                "target source evidence needs its track and identity".into(),
+            ));
+        }
+        if target.track_id.as_deref() != Some(source.track_id.as_str()) {
+            return Err(ValidationError(
+                "target source identity does not match its track".into(),
+            ));
+        }
     }
     if target.correction_count < 0 {
         return Err(ValidationError(

@@ -4449,6 +4449,8 @@ mod assign_teach;
 mod example_sources;
 #[path = "fixtures/speaker_queue.rs"]
 mod speaker_queue;
+#[path = "fixtures/speaker_queue_execution.rs"]
+mod speaker_queue_execution;
 
 #[tokio::test]
 async fn configured_dictation_app_persists_bound_route_and_detects_changed_destination() {
