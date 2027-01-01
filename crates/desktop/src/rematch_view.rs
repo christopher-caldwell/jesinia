@@ -21,6 +21,7 @@ pub(super) struct Rematch {
     pub(super) running: Option<RunningRematch>,
     /// The saved snapshots of one recording.
     pub(super) history: Option<(String, RematchHistory)>,
+    pub(super) history_expanded: bool,
     history_generation: u64,
     /// The open recording's suggestions that still stand, by segment. Read
     /// once per change and kept apart from the saved snapshots.
@@ -452,6 +453,7 @@ impl Workbench {
         let generation = self.rematch.history_generation;
         if matches!(&self.rematch.history, Some((shown, _)) if *shown != recording) {
             self.rematch.history = None;
+            self.rematch.history_expanded = false;
         }
         let service = self.rematch_history_service.clone();
         let id = recording.clone();
@@ -1047,11 +1049,19 @@ impl Workbench {
                     .debug_selector(move || selector.into())
                     .child(caption(step).text_color(rgb(WARNING)))
             }))
-            .children(snapshots)
             .when(saved, |panel| {
-                panel.child(caption(
-                    "Snapshots from when each comparison ran. Later changes aren't shown, and nothing was assigned.",
-                ))
+                panel
+                    .child(button(
+                        "rematch-history-toggle",
+                        if self.rematch.history_expanded { "Hide history" } else { "History" },
+                    ).on_click(cx.listener(|this, _, _, cx| {
+                        this.rematch.history_expanded = !this.rematch.history_expanded;
+                        cx.notify();
+                    })))
+                    .when(!self.rematch.history_expanded, |panel| panel.child(caption(format!("{} saved comparisons", snapshots.len()))))
+                    .when(self.rematch.history_expanded, |panel| panel.children(snapshots).child(caption(
+                        "Snapshots from when each comparison ran. Later changes aren't shown, and nothing was assigned.",
+                    )))
             });
         (actions, shown.then_some(details))
     }
