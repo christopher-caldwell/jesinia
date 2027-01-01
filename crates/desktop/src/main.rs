@@ -1477,6 +1477,9 @@ impl Render for Workbench {
                 if this.close_recording_menu(window, cx) {
                     return;
                 }
+                if this.close_review_source_picker(cx) {
+                    return;
+                }
                 if this.close_bulk_deletion(window, cx)
                     || this.close_recording_audio(window, cx)
                     || this.close_retained_review(window, cx)

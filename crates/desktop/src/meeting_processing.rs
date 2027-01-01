@@ -220,6 +220,7 @@ impl Workbench {
     }
 
     pub(super) fn meeting_recording_changed(&mut self, id: String, cx: &mut Context<Self>) {
+        self.speaker_review.source_picker_open = false;
         self.wake_automatic_retention();
         self.refresh_meeting_reader(&id, cx);
         self.meeting_work.changed_rows.insert(id);
