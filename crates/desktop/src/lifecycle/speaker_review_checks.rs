@@ -29,7 +29,17 @@ impl Opened {
         until(&self.cx, |_| {
             self.cx.update(|cx| {
                 let view = self.view.read(cx);
-                view.detail.is_some() && !view.busy() && view.speaker_queue_view.settled()
+                // The previous snapshot can still be settled between the click
+                // and admission, or before its status broadcast reaches the view.
+                let queue = &view.speaker_queue_view;
+                view.detail.is_some()
+                    && !view.busy()
+                    && view.speaker_queue_enqueues.is_empty()
+                    && queue.settled()
+                    && queue.recording.as_deref().is_none_or(|id| {
+                        view.speaker_queue.snapshot(id).map(|s| s.generation)
+                            == queue.status.as_ref().map(|s| s.generation)
+                    })
             })
         })
     }

@@ -217,6 +217,12 @@ case "$1" in
         echo '{"event":"first_buffer","source":"microphone","microphone":{"is_receiving":true}}'
         read -r command
         test "$command" = stop
+        remaining=500
+        while [ -e "$root/hold-meeting-save" ]; do
+            test "$remaining" -gt 0 || exit 1
+            remaining=$((remaining - 1))
+            /bin/sleep 0.02
+        done
         cp "$root/fixture.wav" "$dir/microphone-raw.caf"
         printf '{"schema":"com.parakeet.local.capture","schemaVersion":1,"meeting":{"id":"%s"}}\n' "$(basename "$dir")" > "$dir/manifest.json"
         echo '{"requestedMicrophoneUID":"fixture-mic","effectiveMicrophoneUID":"fixture-mic","effectiveMicrophoneName":"Saved synthetic microphone","requestedSystemAudio":false,"sourceAlignment":{"microphone":{"startOffsetMs":0,"sampleRate":16000,"writtenFrameCount":16000,"timelineFrameCount":16000,"droppedBuffers":0,"gaps":[],"errors":[],"firstBufferReceived":true}}}' > "$dir/meeting-recording-metadata.json"

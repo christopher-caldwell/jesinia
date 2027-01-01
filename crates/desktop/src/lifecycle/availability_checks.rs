@@ -138,9 +138,13 @@ fn recording_and_dictation_controls_say_why_they_are_disabled() {
     );
 
     go(&cx, Area::Capture);
+    // Keep the simulated save active until the tooltip has actually drawn.
+    let hold = root.join("hold-meeting-save");
+    fs::write(&hold, []).unwrap();
     click(&mut visual, "stop-recording");
     assert_eq!(read(&cx).stop_meeting, Some(Blocker::SavingMeeting));
     hover_explains(&mut visual, "stop-recording", "reason:SavingMeeting");
+    fs::remove_file(hold).unwrap();
     until(&cx, |state| state.meeting == MeetingStatus::Idle);
     idle(&cx);
 
