@@ -921,6 +921,6 @@ async fn explicit_index_and_generation_migration_preserves_populated_schema_14()
     );
     assert_eq!(
         jesinia_database::verify(&path).await.unwrap()["schema_version"],
-        33
+        34
     );
 }

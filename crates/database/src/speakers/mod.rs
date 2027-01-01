@@ -5,6 +5,7 @@ use jesinia_application::speakers::{
     RecordingEnrollmentStore, ReviewedCorrectionStore, SpeakerQueries, SpeakerSuggestion,
     SpeakerWrites, SuggestionDecisionStore, SuggestionResolution, VoiceExampleCount,
 };
+mod queue;
 mod rematch;
 
 #[async_trait]

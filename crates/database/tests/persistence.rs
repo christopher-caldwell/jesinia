@@ -4447,6 +4447,8 @@ async fn example_counts_group_by_person_and_distinct_recording() {
 mod assign_teach;
 #[path = "fixtures/example_sources.rs"]
 mod example_sources;
+#[path = "fixtures/speaker_queue.rs"]
+mod speaker_queue;
 
 #[tokio::test]
 async fn configured_dictation_app_persists_bound_route_and_detects_changed_destination() {
