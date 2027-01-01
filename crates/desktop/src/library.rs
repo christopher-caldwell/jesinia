@@ -1610,6 +1610,12 @@ impl Workbench {
         } else {
             segments
         };
+        let (review_action, review_details) = if reviewing {
+            let (action, details) = self.rematch_panel(detail, cx);
+            (Some(action), details)
+        } else {
+            (None, None)
+        };
         let toolbar = div()
             .flex_shrink_0()
             .px_5()
@@ -1650,6 +1656,13 @@ impl Workbench {
                 })
                 .flex_1(),
             )
+            .when_some(review_action, |row, action| {
+                row.child(
+                    div()
+                        .debug_selector(|| "review-mode-action-row".into())
+                        .child(action),
+                )
+            })
             .when(
                 !reading
                     && !reviewing
@@ -1678,7 +1691,8 @@ impl Workbench {
             )
             .children(self.follow_control(cx));
         let content = if reviewing {
-            self.review_content(detail, cx).into_any_element()
+            self.review_content(detail, review_details, cx)
+                .into_any_element()
         } else if reading {
             self.reading_content(detail, cx)
         } else {

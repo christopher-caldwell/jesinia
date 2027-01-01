@@ -206,25 +206,24 @@ fn long_queue_scrolls_filters_steps_and_keeps_its_place_across_modes() {
                 "{width}: {selector} {rect:?} leaves {reader:?}"
             );
         }
-        let primary = bounds(&mut app.visual, "review-toolbar-primary");
         let filters = bounds(&mut app.visual, "review-toolbar-filters");
-        assert!(
-            primary.top() < filters.top(),
-            "{width}: primary {primary:?}, filters {filters:?}"
-        );
         assert!(
             filters.bottom() <= reader.bottom(),
             "{width}: filters {filters:?} leaves {reader:?}"
         );
+        let mode = bounds(&mut app.visual, "speaker-review-view");
         let identify = bounds(&mut app.visual, "rematch-start");
+        if width >= 850. {
+            assert!(
+                (identify.top() - mode.top()).abs() <= px(2.),
+                "{width}: mode and identify do not share a row: {mode:?} {identify:?}"
+            );
+        }
         assert!(
-            identify.right() <= primary.right(),
-            "{width}: identify {identify:?}, primary {primary:?}"
+            identify.left() > mode.right(),
+            "{width}: identify does not follow the mode/count: {mode:?} {identify:?}"
         );
-        assert!(
-            identify.left() > primary.left() + px(100.),
-            "{width}: identify is not at the trailing side: {identify:?} {primary:?}"
-        );
+        assert!(bounds(&mut app.visual, "review-list").bottom() > filters.bottom());
     }
 
     // One continuous list: the wheel advances row by row.

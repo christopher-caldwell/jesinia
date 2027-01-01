@@ -555,7 +555,12 @@ impl Workbench {
         cx.notify();
     }
 
-    pub(super) fn review_content(&self, detail: &reader::Document, cx: &mut Context<Self>) -> Div {
+    pub(super) fn review_content(
+        &self,
+        detail: &reader::Document,
+        details: Option<Stateful<Div>>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let review = &self.speaker_review;
         let filters: Vec<_> = ReviewFilter::ALL
             .into_iter()
@@ -699,7 +704,6 @@ impl Workbench {
             .flex_col()
             .overflow_hidden();
         if !selected_only {
-            let (actions, details) = self.rematch_panel(detail, cx);
             let controls = || {
                 div()
                     .flex_shrink_0()
@@ -711,28 +715,20 @@ impl Workbench {
             };
             // A short window has no room for a line per group of controls.
             view = if short {
-                view.child(
-                    controls()
-                        .child(actions)
-                        .children(filters)
-                        .children(source_filters),
-                )
-                .children(details)
+                view.child(controls().children(filters).children(source_filters))
+                    .children(details)
             } else {
                 view.child(
                     controls()
-                        .debug_selector(|| "review-toolbar-primary".into())
-                        .py_1()
-                        .child(div().flex_1().min_w_0().children(details))
-                        .child(actions),
-                )
-                .child(
-                    controls()
                         .debug_selector(|| "review-toolbar-filters".into())
                         .py_1()
+                        .child(caption("Review filters"))
                         .children(filters)
+                        .child(div().w(px(1.)).h(px(20.)).bg(rgb(BORDER)))
+                        .child(caption("Source"))
                         .children(source_filters),
                 )
+                .children(details)
             };
         }
         view.children(selection)
