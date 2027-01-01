@@ -1101,6 +1101,9 @@ impl Workbench {
     }
     /// Clears the reader for another recording. Its detail arrives separately.
     fn begin_recording(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.recording_audio.is_committing() {
+            return;
+        }
         self.stop_playback(cx);
         self.segment_playback = None;
         self.speaker_details = None;

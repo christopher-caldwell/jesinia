@@ -37,6 +37,9 @@ impl Workbench {
         self.pending > usize::from(self.dictation_stop.is_some())
     }
     pub(super) fn navigate(&mut self, area: Area, cx: &mut Context<Self>) {
+        if self.recording_audio.is_committing() {
+            return;
+        }
         if area != Area::Library {
             self.stop_bulk_deletion(cx);
         }

@@ -119,6 +119,15 @@ pub enum RecordingDeletionOutcome {
     },
 }
 
+/// Progress of the cancellable wait and final preflight before destructive execution.
+pub enum RecordingDeletionPrepareOutcome {
+    Waiting(RecordingDeletionPending),
+    Ready,
+    Blocked {
+        report: Box<ContentRemovalReviewReport>,
+    },
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RecordingDeletionError {
     #[error(transparent)]
@@ -256,6 +265,180 @@ where
                 confirmed_files,
             },
         )))
+    }
+
+    /// Cancellable waiting and file preflight. Repeated calls while related
+    /// work holds its lease avoid file hashing and only stop/wait and validate
+    /// the database scope. Final file hashing happens once work is idle.
+    pub async fn prepare(
+        &self,
+        reviewed: &RecordingDeletionReview,
+        at_ms: i64,
+    ) -> Result<RecordingDeletionPrepareOutcome, RecordingDeletionError> {
+        if at_ms < 0 {
+            return Err(ValidationError("confirmation time must be nonnegative".into()).into());
+        }
+        if self.started_selection(reviewed).await?.is_some() {
+            return Ok(RecordingDeletionPrepareOutcome::Ready);
+        }
+        self.validate_confirmation(reviewed).await?;
+        match self
+            .preflight(
+                &reviewed.recording_id,
+                &reviewed.selection.library,
+                false,
+                false,
+                &reviewed.planned_run_ids,
+            )
+            .await?
+        {
+            DeletionPreflight::Ready { .. } => {}
+            DeletionPreflight::Blocked(report) => {
+                if confirmation_is_stale(&report) {
+                    return Err(RecordingDeletionError::StaleConfirmation);
+                }
+                return Ok(RecordingDeletionPrepareOutcome::Blocked { report });
+            }
+        }
+        loop {
+            if let StopWait::Waiting(stopping_runs) =
+                self.stop_related_work(reviewed, at_ms).await?
+            {
+                return Ok(RecordingDeletionPrepareOutcome::Waiting(
+                    RecordingDeletionPending {
+                        operation_id: reviewed.operation_id,
+                        recording_id: reviewed.recording_id.clone(),
+                        stopping_runs,
+                        waiting_for_recording_work: false,
+                    },
+                ));
+            }
+            let current = self.validate_confirmation(reviewed).await?;
+            if current.running.is_empty() {
+                break;
+            }
+        }
+        match self
+            .preflight(
+                &reviewed.recording_id,
+                &reviewed.selection.library,
+                true,
+                true,
+                &BTreeSet::new(),
+            )
+            .await?
+        {
+            DeletionPreflight::Ready { files, .. } => {
+                let files = files.ok_or(RecordingDeletionError::StaleConfirmation)?;
+                if !reviewed
+                    .confirmed_files
+                    .matches_binding(&files, &reviewed.planned_run_ids)
+                {
+                    return Err(RecordingDeletionError::StaleConfirmation);
+                }
+                Ok(RecordingDeletionPrepareOutcome::Ready)
+            }
+            DeletionPreflight::Blocked(report) => {
+                if confirmation_is_stale(&report) {
+                    return Err(RecordingDeletionError::StaleConfirmation);
+                }
+                Ok(RecordingDeletionPrepareOutcome::Blocked { report })
+            }
+        }
+    }
+
+    /// Irreversible execution after the caller has committed its atomic guard.
+    /// The guarded save still rechecks file binding and database freshness.
+    pub async fn execute_confirmed(
+        &self,
+        reviewed: &RecordingDeletionReview,
+        at_ms: i64,
+    ) -> Result<RecordingDeletionOutcome, RecordingDeletionError> {
+        if at_ms < 0 {
+            return Err(ValidationError("confirmation time must be nonnegative".into()).into());
+        }
+        if let Some(selected) = self.started_selection(reviewed).await? {
+            return self
+                .run_deletion(selected, at_ms, &reviewed.recording_id)
+                .await;
+        }
+        let observed = self.validate_confirmation(reviewed).await?;
+        if !observed.running.is_empty() {
+            return Err(RecordingDeletionError::StaleConfirmation);
+        }
+        match self
+            .preflight(
+                &reviewed.recording_id,
+                &reviewed.selection.library,
+                false,
+                false,
+                &BTreeSet::new(),
+            )
+            .await?
+        {
+            DeletionPreflight::Ready { .. } => {}
+            DeletionPreflight::Blocked(report) => {
+                if confirmation_is_stale(&report) {
+                    return Err(RecordingDeletionError::StaleConfirmation);
+                }
+                return Ok(RecordingDeletionOutcome::Blocked { report });
+            }
+        }
+        self.discard_preview(reviewed).await?;
+        let receipt = match self.save_confirmed(reviewed, at_ms).await? {
+            SaveContentRemovalReviewOutcome::Saved(receipt) => receipt,
+            SaveContentRemovalReviewOutcome::Blocked(report) => {
+                return Ok(RecordingDeletionOutcome::Blocked { report });
+            }
+        };
+        let selected = ContentRemovalIntentSelection {
+            operation_id: reviewed.operation_id,
+            review: reviewed.selection.clone(),
+            expected_revision: receipt.revision,
+        };
+        self.run_deletion(selected, at_ms, &reviewed.recording_id)
+            .await
+    }
+
+    async fn started_selection(
+        &self,
+        reviewed: &RecordingDeletionReview,
+    ) -> Result<Option<ContentRemovalIntentSelection>, RecordingDeletionError> {
+        let selected = ContentRemovalIntentSelection {
+            operation_id: reviewed.operation_id,
+            review: reviewed.selection.clone(),
+            expected_revision: 0,
+        };
+        if self
+            .removal
+            .store
+            .transcript_deletion_receipt(reviewed.operation_id)
+            .await?
+            .is_some()
+            || self
+                .removal
+                .store
+                .saved_content_removal_intent(reviewed.operation_id)
+                .await?
+                .is_some()
+        {
+            return Ok(Some(selected));
+        }
+        if let Some(saved) = ContentRemovalReviewQueries::saved_content_removal_review(
+            &*self.removal.store,
+            reviewed.review_id,
+        )
+        .await?
+            && saved.selection.key == reviewed.selection.key
+            && saved.selection.library == reviewed.selection.library
+        {
+            return Ok(Some(ContentRemovalIntentSelection {
+                operation_id: reviewed.operation_id,
+                review: reviewed.selection.clone(),
+                expected_revision: saved.receipt.revision,
+            }));
+        }
+        Ok(None)
     }
 
     pub async fn confirm(
