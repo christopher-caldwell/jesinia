@@ -180,6 +180,7 @@ enum Update {
     SourceLabelSaved(Box<source_label_view::Outcome>),
     SourceLabelHistory(Box<source_label_history::Change>),
     VoiceSamples(Box<voice_sample_view::Change>),
+    RewriteSaved(Vec<PromptProfile>),
     Settings(Vec<gestures::Shortcut>, Vec<PromptProfile>),
     Cleanup(Box<transcript_cleanup_view::Change>),
     Devices(Result<serde_json::Value, String>),
@@ -985,6 +986,7 @@ impl Workbench {
                                 cx.notify();
                                 return;
                             }
+                            Update::RewriteSaved(profiles) => {this.prompts = profiles; this.editing_prompt = false;}
                             Update::Settings(s, p) => {
                                 this.shortcuts = s;
                                 this.prompts = p;
@@ -2667,7 +2669,11 @@ fn prepare_desktop(
                         let profile_name = input(window, cx, "", "Application name");
                         let profile_prompt = cx.new(|cx| {
                             let mut state = TextareaState::new(window, cx).auto_grow(3, 8);
-                            state.set_placeholder("Transformation prompt", window, cx);
+                            state.set_placeholder(
+                                "Keep it casual and fix punctuation.",
+                                window,
+                                cx,
+                            );
                             state
                         });
                         let profile_executable = input(window, cx, "", "/absolute/path/to/cli");

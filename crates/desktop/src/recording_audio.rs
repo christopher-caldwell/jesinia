@@ -1062,7 +1062,7 @@ impl Workbench {
                 summary.proposed_files,
                 crate::storage::size_label(summary.proposed_logical_bytes)
             )));
-            if whole {
+            if whole && summary.proposed_audio_files != summary.proposed_files {
                 details = details.child(supporting(format!(
                     "Audio files included: {} · {}",
                     summary.proposed_audio_files,
@@ -1117,10 +1117,13 @@ impl Workbench {
             if whole && panel.message.is_some() && !panel.unsupported {
                 let id = panel.recording.clone();
                 let title = panel.title.clone();
-                actions = actions.child(quiet("manage-deletion-audio", "Manage audio…").on_click(
-                    cx.listener(move |this, _, window, cx| {
-                        this.open_recording_audio(id.clone(), title.clone(), window, cx);
-                    }),
+                actions = actions.child(control(
+                    "manage-deletion-audio",
+                    quiet("manage-deletion-audio", "Manage audio…").on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.open_recording_audio(id.clone(), title.clone(), window, cx);
+                        },
+                    )),
                 ));
             }
             actions = actions.child(gated(
@@ -1142,9 +1145,9 @@ impl Workbench {
                 blocked.or(panel.unsupported.then_some(Blocker::NotVerifiedOwned)),
             ));
         }
-        if panel.busy {
-            details = details.child(supporting("Checking local files…"));
-        }
+        details = details.child(div().h(px(18.)).when(panel.busy, |row| {
+            row.child(supporting("Checking local files…"))
+        }));
         div()
             .flex_1()
             .min_h_0()

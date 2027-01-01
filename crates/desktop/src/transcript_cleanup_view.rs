@@ -445,13 +445,13 @@ impl Workbench {
             ConsentState::Off => (
                 "Off",
                 MUTED,
-                "Nothing is cleaned until you allow it and choose Clean transcript in a recording. Cleanup never runs automatically.".to_owned(),
+                selected_label.as_ref().map_or_else(|| "Choose an AI provider above to clean up transcripts.".to_owned(), |name| format!("When you choose Clean transcript, {name} gets the text and speaker labels. Audio stays on this Mac.")),
             ),
             ConsentState::Ready => (
                 "On",
                 ACCENT,
                 format!(
-                    "When on, Clean transcript can send the current corrected text and speaker labels to {}. Audio stays on this Mac. Original words, manual edits, speakers and timing stay unchanged.",
+                    "Clean transcript sends text and speaker labels to {} only when you ask. Audio stays on this Mac.",
                     selected_label.as_deref().unwrap_or("the selected provider")
                 ),
             ),
@@ -517,24 +517,11 @@ impl Workbench {
                         )),
                     ),
             ))
-            .child(supporting(description))
-            .child(group([setting_row(
-                "Provider and model",
-                Some("Uses the same saved destination as Meeting titles & notes. Changing it requires a new cleanup opt-in.".into()),
-                if let Some(route_label) = selected_label {
-                    div().child(label(route_label)).into_any_element()
-                } else {
-                    caption("Not chosen. Save a provider above first.").into_any_element()
-                },
-                stacked(self.group_width),
-            )]))
+            .child(supporting("Remove filler words and fix misheard words in a separate copy. Your original and edits stay intact."))
+            .child(group([setting_row("Clean up transcripts", Some(description.into()), actions, stacked(self.group_width))]))
             .when_some(state.consent_error.clone(), |view, error| {
                 view.child(inline_error("Couldn’t update cleanup settings", error))
             })
-            .child(actions)
-            .child(supporting(
-                "You choose when to clean a transcript. A cleanup version is separate from the original transcript and your manual edits.",
-            ))
     }
 
     pub(super) fn transcript_cleanup_view(
@@ -564,20 +551,20 @@ impl Workbench {
                 || comparison.is_some_and(|comparison| comparison.stale)
         });
         let mut actions = div().flex().flex_wrap().items_center().gap_2();
-        actions = actions.child(
-            primary(
-                "clean-transcript",
-                if generating_here {
-                    "Cleaning…"
-                } else if state.versions.is_empty() {
-                    "Clean transcript"
-                } else {
-                    "Clean transcript again"
-                },
-            )
-            .disabled(!allowed || busy || detail.segments.is_empty())
-            .on_click(cx.listener(|this, _, _, cx| this.start_cleanup(None, cx))),
-        );
+        if selected_version.is_none() {
+            actions = actions.child(
+                primary(
+                    "clean-transcript",
+                    if generating_here {
+                        "Cleaning…"
+                    } else {
+                        "Clean transcript"
+                    },
+                )
+                .disabled(!allowed || busy || detail.segments.is_empty())
+                .on_click(cx.listener(|this, _, _, cx| this.start_cleanup(None, cx))),
+            );
+        }
         if let Some(version) = selected_version {
             let previous = version.id.clone();
             let regenerating_here = state.regenerating.as_deref() == Some(previous.as_str());
@@ -588,7 +575,7 @@ impl Workbench {
                         if regenerating_here {
                             "Regenerating…"
                         } else {
-                            "Regenerate selected"
+                            "Clean transcript again"
                         },
                     )
                     .disabled(!allowed || busy || detail.segments.is_empty())
@@ -609,7 +596,7 @@ impl Workbench {
         } else if !allowed && state.consent.authorized {
             "The selected provider changed. Review transcript cleanup in Privacy & AI before cleaning this transcript.".into()
         } else if !allowed {
-            "Turn on transcript cleanup in Privacy & AI before cleaning this transcript.".into()
+            "Turn on transcript cleanup in Privacy & AI.".into()
         } else if let Some(route) = &selected_route {
             format!(
                 "Clean transcript sends only the current corrected text and speaker labels to {} when you choose it. Audio stays on this Mac.",
@@ -654,7 +641,7 @@ impl Workbench {
         }
         if state.versions.is_empty() {
             view = view.child(caption(
-                "No cleaned versions yet. Clean transcript creates a separate version and leaves your current transcript as it is.",
+                "Cleanup saves a separate copy. Your original and edits stay intact.",
             ));
         } else {
             let versions = state.versions.iter().enumerate().map(|(index, version)| {
@@ -686,41 +673,21 @@ impl Workbench {
             });
             view = view
                 .child(section_heading("Cleaned versions"))
-                .child(caption(
-                    "Choose a version to compare. Versions are saved separately; your current transcript is never replaced.",
-                ))
+                .child(caption("Choose a copy to compare with your transcript."))
                 .child(div().flex().flex_col().gap_1().children(versions));
         }
         let Some(version) = selected_version else {
             return view;
         };
-        view = view
-            .child(section_heading("Compare versions"))
-            .child(caption(
-                "Original is the first saved speech result. Current (your edits) includes your manual corrections. Cleaned is this saved version.",
-            ));
+        view = view.child(section_heading("Compare versions"));
         if stale {
             view = view
                 .child(status_tag("Based on an older transcript", WARNING))
                 .child(caption(
-                    "Your manual edits are kept. Regenerate to clean the current text before using this version.",
+                    "Choose Clean transcript again to include your latest edits.",
                 ));
         }
-        let removed = version.removed_count();
-        view = view.child(caption(if removed > 0 {
-            format!(
-                "{} segments · {} changed · {} removed · speaker and timing copied from your transcript",
-                version.rows.len(),
-                version.changed_count(),
-                removed
-            )
-        } else {
-            format!(
-                "{} segments · {} changed · speaker and timing copied from your transcript",
-                version.rows.len(),
-                version.changed_count()
-            )
-        }));
+        view = view.child(caption("Speaker labels and timestamps stay the same."));
         let wide = self.group_width >= px(720.);
         let rows = comparison_rows(version, detail);
         let rows = rows.into_iter().enumerate().map(|(index, row)| {
@@ -747,7 +714,7 @@ impl Workbench {
                     .flex_col()
                     .gap_1()
                     .min_w_0()
-                    .flex_1()
+                    .when(wide, |col| col.flex_1())
                     .child(caption(title))
                     .child(
                         div()

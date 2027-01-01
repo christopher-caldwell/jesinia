@@ -45,7 +45,7 @@ impl TranscriptCleanupQueries for SqliteStore {
         recording_id: &str,
     ) -> Result<Option<TranscriptCleanupRecording>, PersistenceError> {
         let mut tx = self.pool.begin().await.map_err(PersistenceError::new)?;
-        let recording = load_recording(&mut *tx, recording_id).await?;
+        let recording = load_recording(&mut tx, recording_id).await?;
         tx.commit().await.map_err(PersistenceError::new)?;
         Ok(recording)
     }
@@ -98,12 +98,12 @@ impl TranscriptCleanupWrites for SqliteStore {
             .await
             .map_err(PersistenceError::new)?;
         // Consent, current transcript source and insertion share one write lock.
-        let consent = read_consent(&mut *tx).await?;
+        let consent = read_consent(&mut tx).await?;
         if !consent.authorized || consent.route.as_ref() != Some(&version.route) {
             tx.rollback().await.map_err(PersistenceError::new)?;
             return Ok(false);
         }
-        let Some(recording) = load_recording(&mut *tx, &version.recording_id).await? else {
+        let Some(recording) = load_recording(&mut tx, &version.recording_id).await? else {
             tx.rollback().await.map_err(PersistenceError::new)?;
             return Ok(false);
         };

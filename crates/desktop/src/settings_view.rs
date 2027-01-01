@@ -73,6 +73,9 @@ impl Workbench {
     }
 
     pub(super) fn privacy_settings(&self, cx: &mut Context<Self>) -> Div {
+        if self.editing_prompt {
+            return self.writing_assistance_editor(cx);
+        }
         div()
             .flex()
             .flex_col()
@@ -84,15 +87,12 @@ impl Workbench {
                     .gap_1()
                     .child(section_heading("AI post-processing"))
                     .child(supporting(
-                        "Choose what AI can do with your words and which saved provider can receive them. Transcription and speaker detection stay on this Mac.",
+                        "Transcription and speaker detection stay on this Mac. You choose which text goes to your AI provider.",
                     )),
             )
             .child(self.meeting_assistance_settings(cx))
             .child(self.transcript_cleanup_settings(cx))
             .child(self.writing_assistance(cx))
-            .when(self.editing_prompt, |view| {
-                view.child(self.writing_assistance_editor(cx))
-            })
     }
 
     fn edit_prompt(
@@ -208,10 +208,7 @@ impl Workbench {
                         route,
                     })
                     .await?;
-                Ok(Update::Settings(
-                    service.shortcuts().await?,
-                    service.prompts().await?,
-                ))
+                Ok(Update::RewriteSaved(service.prompts().await?))
             },
             cx,
         );
@@ -286,19 +283,13 @@ impl Workbench {
             .gap_2()
             .child(section_header(
                 "Writing assistance",
-                button("new-prompt", "Add app")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.edit_prompt(None, window, cx)
-                    })),
+                button("new-prompt", "Add app").on_click(cx.listener(|this, _, window, cx| {
+                    this.edit_prompt(None, window, cx);
+                    this.choose_rewrite_app(cx);
+                })),
             ))
             .child(supporting(DICTATION_REWRITE_DESCRIPTION))
-            .child(supporting(
-                "Rewrites send only dictation from the app you choose to the meeting provider and model above. Audio and your original words stay on this Mac.",
-            ))
             .child(list)
-            .child(supporting(
-                "Review the instructions and meeting provider before sending text off this Mac.",
-            ))
     }
 
     fn writing_assistance_editor(&self, cx: &mut Context<Self>) -> Div {
@@ -324,7 +315,7 @@ impl Workbench {
         let route_text = current_route
             .as_ref()
             .map(writing_route_label)
-            .unwrap_or_else(|| "No meeting provider authorized".into());
+            .unwrap_or_else(|| "No AI provider selected".into());
         let choose_label = if selected_name.is_empty() {
             "Choose app…"
         } else {
@@ -366,7 +357,7 @@ impl Workbench {
             })
             .when_some(mismatch, |view, bound| {
                 view.child(supporting(format!(
-                    "Previously authorized for {}. Changing the meeting destination does not move that consent.",
+                    "You allowed {}. Turn rewriting back on to use the new provider.",
                     writing_route_label(&bound)
                 )))
             })
@@ -389,7 +380,7 @@ impl Workbench {
                     .bg(rgb(SIDEBAR))
                     .child(Textarea::new(&self.profile_prompt)),
             ))
-            .child(labeled("Meeting provider and model", provider))
+            .child(labeled("AI provider and model", provider))
             .child(supporting(
                 "Only dictation from this app is sent to this provider, using these instructions. Your original words are always saved.",
             ))
@@ -399,14 +390,14 @@ impl Workbench {
                     .flex_wrap()
                     .gap_2()
                     .child(
-                        primary("authorize-prompt", "Authorize & save")
+                        primary("authorize-prompt", "Save and turn on")
                             .disabled(!can_authorize)
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.save_rewrite_app(true, cx)),
                             ),
                     )
                     .child(
-                        button("save-prompt-draft", "Save disabled draft")
+                        button("save-prompt-draft", "Save for later")
                             .disabled(!can_save_draft)
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.save_rewrite_app(false, cx)),
@@ -486,7 +477,7 @@ impl Workbench {
                             cx.listener(|this, _, _, cx| this.save_prompt(true, cx)),
                         ),
                     )
-                    .child(button("save-prompt-draft", "Save disabled draft").on_click(
+                    .child(button("save-prompt-draft", "Save for later").on_click(
                         cx.listener(|this, _, _, cx| this.save_prompt(false, cx)),
                     ))
                     .child(quiet("close-prompt", "Close").on_click(cx.listener(

@@ -767,7 +767,6 @@ async fn scoped_transcript_and_enrollment_queries_use_indexes() {
         "voice_examples_recording_ref",
         "voice_examples_track_ref",
         "meeting_notes_revisions_recording",
-        "transcript_cleanup_versions_recording",
         "meeting_assistance_unfinished",
     ] {
         assert!(
@@ -776,6 +775,20 @@ async fn scoped_transcript_and_enrollment_queries_use_indexes() {
             "{plan}"
         );
     }
+    let cleanup = format!(
+        "EXPLAIN QUERY PLAN {}",
+        include_str!("../src/storage/cleanup_count.sql")
+    );
+    let rows = sqlx::query(&cleanup)
+        .bind("fixture")
+        .bind(2_i64)
+        .fetch_all(&library.pool)
+        .await
+        .unwrap();
+    assert!(rows.iter().any(|row| {
+        let line = row.get::<String, _>("detail");
+        line.contains("SEARCH") && line.contains("transcript_cleanup_versions_recording")
+    }));
     let uncertain = format!(
         "EXPLAIN QUERY PLAN {}",
         include_str!("../src/storage/content_preview_enrollment.sql")

@@ -1847,6 +1847,14 @@ async fn execute(
                     .get()
                     .await?;
                 let devices = if preferences.meeting_audio_sources.includes_microphone() {
+                    if preferences.microphone_uid.is_none()
+                        && preferences.meeting_backup_microphone_uid.is_none()
+                    {
+                        return Err(ValidationError(
+                            "Choose a preferred or backup microphone first".into(),
+                        )
+                        .into());
+                    }
                     AudioInspectionService::new(native.clone())
                         .devices()
                         .await?
