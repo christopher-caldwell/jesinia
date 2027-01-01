@@ -12,6 +12,8 @@ use std::path::Path;
 #[async_trait]
 pub trait EnrollmentUnit: Send {
     async fn commit(self) -> Result<(), PersistenceError>;
+    /// Release the writer explicitly before settling elsewhere or returning.
+    async fn rollback(self) -> Result<(), PersistenceError>;
 }
 
 #[async_trait]

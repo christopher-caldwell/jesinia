@@ -295,6 +295,13 @@ impl EnrollmentUnit for SqliteEnrollmentUnit {
             .await
             .map_err(PersistenceError::new)
     }
+
+    async fn rollback(self) -> Result<(), PersistenceError> {
+        self.transaction
+            .rollback()
+            .await
+            .map_err(PersistenceError::new)
+    }
 }
 
 #[async_trait]

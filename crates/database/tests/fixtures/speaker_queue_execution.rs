@@ -388,6 +388,40 @@ async fn cancel_during_processing_leaves_no_assignment_or_example() {
 }
 
 #[tokio::test]
+async fn cancel_during_processing_wins_over_failure_without_outcome_write() {
+    let scene = scene().await;
+    scene.embeddings.hold.store(true, Ordering::SeqCst);
+    scene.embeddings.fail.store(true, Ordering::SeqCst);
+    enqueue(&scene, "decision-1", "first", "person").await;
+    let token_1 = claim(&scene, "decision-1").await;
+    let task = spawn_execute(&scene, "decision-1", &token_1);
+    wait_entered(&scene).await;
+
+    assert!(matches!(
+        scene
+            .store
+            .cancel_speaker_decision("decision-1", "2026-01-01T00:00:01Z")
+            .await
+            .unwrap(),
+        CancelSpeakerDecisionOutcome::Cancelled(_)
+    ));
+    scene.embeddings.resume.notify_one();
+    assert!(matches!(
+        task.await.unwrap().unwrap(),
+        SpeakerDecisionExecution::Cancelled
+    ));
+    assert_no_applied_evidence(&scene, "first").await;
+    let entry = scene
+        .store
+        .speaker_decision_entry("decision-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.status, SpeakerDecisionQueueStatus::Cancelled);
+    assert!(entry.outcome.is_none());
+}
+
+#[tokio::test]
 async fn undo_during_processing_leaves_no_assignment_or_example() {
     let scene = scene().await;
     scene

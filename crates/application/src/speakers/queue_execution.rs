@@ -23,7 +23,7 @@ pub struct ExecuteSpeakerDecisionInput {
 pub enum SpeakerDecisionExecution {
     Applied {
         correction_id: String,
-        example: VoiceExampleSummary,
+        example: Box<VoiceExampleSummary>,
         already_present: bool,
     },
     Skipped {
@@ -313,23 +313,23 @@ where
         {
             SpeakerDecisionPreflight::Ready(_) => {}
             SpeakerDecisionPreflight::ClaimLost => {
-                drop(unit);
+                unit.rollback().await?;
                 return Ok(SpeakerDecisionExecution::ClaimLost);
             }
             SpeakerDecisionPreflight::Cancelled => {
-                drop(unit);
+                unit.rollback().await?;
                 return Ok(SpeakerDecisionExecution::Cancelled);
             }
             SpeakerDecisionPreflight::AlreadySettled => {
-                drop(unit);
+                unit.rollback().await?;
                 return Ok(SpeakerDecisionExecution::AlreadySettled);
             }
             SpeakerDecisionPreflight::NotFound => {
-                drop(unit);
+                unit.rollback().await?;
                 return Err(ExecuteSpeakerDecisionError::NotFound);
             }
             SpeakerDecisionPreflight::StaleTarget => {
-                drop(unit);
+                unit.rollback().await?;
                 return self
                     .settle_conflict(
                         &input,
@@ -344,13 +344,13 @@ where
             .held_detail(&mut unit, &entry.recording_id)
             .await?
         else {
-            drop(unit);
+            unit.rollback().await?;
             return self
                 .settle_conflict(&input, "Reopen the recording before naming this turn.")
                 .await;
         };
         if held_detail.recording.id != entry.recording_id || !target.matches_detail(&held_detail) {
-            drop(unit);
+            unit.rollback().await?;
             return self
                 .settle_conflict(
                     &input,
@@ -363,7 +363,7 @@ where
             .iter()
             .find(|segment| segment.id == segment_id)
         else {
-            drop(unit);
+            unit.rollback().await?;
             return self
                 .settle_conflict(&input, "This turn is no longer in the current transcript.")
                 .await;
@@ -371,20 +371,20 @@ where
         let held_clip = match held_detail.voice_clip(held_segment) {
             Ok(clip) => clip,
             Err(_) => {
-                drop(unit);
+                unit.rollback().await?;
                 return self
                     .settle_skipped(&input, EligibilityReason::TurnChanged.explanation().into())
                     .await;
             }
         };
         let Some(held_track) = available_source(&held_detail, held_segment).cloned() else {
-            drop(unit);
+            unit.rollback().await?;
             return self
                 .settle_skipped(&input, EligibilityReason::MissingAudio.explanation().into())
                 .await;
         };
         if held_clip.interval != clip.interval || held_track != track {
-            drop(unit);
+            unit.rollback().await?;
             return self
                 .settle_conflict(
                     &input,
@@ -407,7 +407,7 @@ where
         )
         .naming(&profile_id, &segment_id);
         if let SpeakerEligibility::Blocked(reason) = held_eligibility {
-            drop(unit);
+            unit.rollback().await?;
             return self
                 .settle_skipped(&input, reason.explanation().to_owned())
                 .await;
@@ -415,14 +415,14 @@ where
         match enrollment::source_file(self.files.as_ref(), &held_track).await {
             Ok(file) if file.sha256 == heard.sha256 => {}
             _ => {
-                drop(unit);
+                unit.rollback().await?;
                 return self
                     .settle_conflict(&input, "The reviewed audio source changed before saving.")
                     .await;
             }
         }
         let Some(turn) = held_detail.reviewed_turn(&segment_id) else {
-            drop(unit);
+            unit.rollback().await?;
             return self
                 .settle_conflict(&input, "This turn is no longer in the current transcript.")
                 .await;
@@ -439,8 +439,8 @@ where
             Ok(id) => id,
             Err(AssignSpeakerError::Persistence(error)) => return Err(error.into()),
             Err(error) => {
-                drop(unit);
-                return self.settle_conflict(&input, error.to_string()).await;
+                unit.rollback().await?;
+                return self.settle_conflict(&input, &error.to_string()).await;
             }
         };
         let example = VoiceExample {
@@ -488,29 +488,29 @@ where
                 unit.commit().await?;
                 Ok(SpeakerDecisionExecution::Applied {
                     correction_id,
-                    example: saved.example.into(),
+                    example: Box::new(saved.example.into()),
                     already_present: !saved.inserted,
                 })
             }
             CompleteSpeakerDecisionOutcome::ClaimLost => {
-                drop(unit);
+                unit.rollback().await?;
                 Ok(SpeakerDecisionExecution::ClaimLost)
             }
             CompleteSpeakerDecisionOutcome::Cancelled => {
-                drop(unit);
+                unit.rollback().await?;
                 Ok(SpeakerDecisionExecution::Cancelled)
             }
             CompleteSpeakerDecisionOutcome::AlreadySettled => {
-                drop(unit);
+                unit.rollback().await?;
                 Ok(SpeakerDecisionExecution::AlreadySettled)
             }
             CompleteSpeakerDecisionOutcome::NotFound => {
-                drop(unit);
+                unit.rollback().await?;
                 Err(ExecuteSpeakerDecisionError::NotFound)
             }
             CompleteSpeakerDecisionOutcome::StaleTarget
             | CompleteSpeakerDecisionOutcome::UnlinkedResult => {
-                drop(unit);
+                unit.rollback().await?;
                 self.settle_conflict(
                     &input,
                     "The assignment could not be verified before saving. Review it again.",
