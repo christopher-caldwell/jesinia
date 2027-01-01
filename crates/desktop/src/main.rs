@@ -1109,6 +1109,9 @@ impl Workbench {
     }
     /// Clears the reader for another recording. Its detail arrives separately.
     fn begin_recording(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.recording_audio.is_committing() {
+            return;
+        }
         self.stop_playback(cx);
         self.segment_playback = None;
         self.speaker_details = None;
@@ -2514,7 +2517,7 @@ fn prepare_desktop(
             store.clone(),
             models.clone(),
             processing.clone(),
-            ownership,
+            ownership.clone(),
         )
         .with_analysis(analysis.clone())
         .with_background_assistance(assistance.clone(), assistance_events),
@@ -2765,6 +2768,7 @@ fn prepare_desktop(
                                 store.clone(),
                                 &root,
                                 &database,
+                                ownership,
                                 cx,
                             ),
                             cleanup,

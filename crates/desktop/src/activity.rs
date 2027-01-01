@@ -36,7 +36,10 @@ impl Workbench {
                         || !this.window_processing.is_empty();
                     let refresh = (downloads && this.models.download_progress().is_some())
                         || (!models && this.dictation_stop.is_some());
-                    if this.capture_stop.is_some() || refresh {
+                    if this.capture_stop.is_some()
+                        || refresh
+                        || this.recording_audio.deletion_in_progress()
+                    {
                         cx.notify();
                     }
                     let metrics = this.metrics_path.as_ref().map(|path| {

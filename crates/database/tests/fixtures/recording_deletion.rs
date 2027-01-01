@@ -20,6 +20,7 @@ use jesinia_application::{
 };
 use jesinia_infrastructure::{
     jobs::FileProcessingOwnership,
+    recording_work::LocalRecordingWorkOwnership,
     storage::{LocalExactOwnedFileInspection, LocalStorageInspection},
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -182,6 +183,84 @@ async fn review_input(library: &Library, recording: &str) -> ReviewRecordingDele
         .await
         .unwrap(),
         at_ms: NOW,
+    }
+}
+
+struct DiscardBoundaryProbe {
+    inner: LocalExactOwnedFileInspection,
+    acquire_count: AtomicUsize,
+    pause_acquire_on: AtomicUsize,
+    acquired_save: Arc<tokio::sync::Semaphore>,
+    release_save: Arc<tokio::sync::Semaphore>,
+    exclusive_count: AtomicUsize,
+    pause_exclusive_on: AtomicUsize,
+    acquired_exclusive: Arc<tokio::sync::Semaphore>,
+    release_exclusive: Arc<tokio::sync::Semaphore>,
+}
+
+#[async_trait::async_trait]
+impl RecordingWorkOwnership for DiscardBoundaryProbe {
+    async fn try_acquire(
+        &self,
+        recording_id: &str,
+        access: RecordingWorkAccess,
+    ) -> Result<Option<Box<dyn RecordingWorkLease>>, RecordingWorkError> {
+        let lease = RecordingWorkOwnership::try_acquire(&self.inner, recording_id, access).await?;
+        if matches!(access, RecordingWorkAccess::Exclusive) && lease.is_some() {
+            let count = self.exclusive_count.fetch_add(1, Ordering::SeqCst) + 1;
+            if count == self.pause_exclusive_on.load(Ordering::SeqCst) {
+                self.acquired_exclusive.add_permits(1);
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    self.release_exclusive.acquire(),
+                )
+                .await
+                .expect("test did not release exclusive gate")
+                .unwrap()
+                .forget();
+            }
+        }
+        Ok(lease)
+    }
+}
+
+#[async_trait::async_trait]
+impl ContentRemovalReviewOwnership for DiscardBoundaryProbe {
+    async fn current_library(
+        &self,
+        library: &jesinia_application::storage::content::removal::OwnedAudioScope,
+    ) -> Result<bool, ExactFileGuardError> {
+        self.inner.current_library(library).await
+    }
+
+    async fn provision_storage_marker(
+        &self,
+        library: &jesinia_application::storage::content::removal::OwnedAudioScope,
+    ) -> Result<(), ExactFileGuardError> {
+        self.inner.provision_storage_marker(library).await
+    }
+}
+
+#[async_trait::async_trait]
+impl ExactOwnedFileInspection for DiscardBoundaryProbe {
+    async fn acquire(
+        &self,
+        expected: &jesinia_application::storage::content::removal::OwnedAudioScope,
+    ) -> Result<Box<dyn ExactOwnedFileAccess>, ExactFileGuardError> {
+        let count = self.acquire_count.fetch_add(1, Ordering::SeqCst) + 1;
+        let access = ExactOwnedFileInspection::acquire(&self.inner, expected).await?;
+        if count == self.pause_acquire_on.load(Ordering::SeqCst) {
+            self.acquired_save.add_permits(1);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                self.release_save.acquire(),
+            )
+            .await
+            .expect("test did not release save gate")
+            .unwrap()
+            .forget();
+        }
+        Ok(access)
     }
 }
 
@@ -351,6 +430,295 @@ async fn simultaneous_running_work_and_preview_stop_and_wait_before_one_deletion
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn shared_recording_work_waits_before_prepare_and_commit_without_losing_preview() {
+    let library = Library::new().await;
+    let direct = library.seed(A, None, &TEXT).await;
+    captured_sidecars(&library, &direct, A);
+    gate(&library).await;
+    let direct_preview = pending_preview(&library, &direct).await;
+    let direct_service = deletion_service(&library).await;
+    let direct_review = ready(
+        direct_service
+            .review(review_input(&library, &direct.id).await)
+            .await
+            .unwrap(),
+    );
+    let work = LocalRecordingWorkOwnership::new(&library.database);
+    let held = work
+        .try_acquire(&direct.id, RecordingWorkAccess::Shared)
+        .await
+        .unwrap()
+        .unwrap();
+    match direct_service
+        .confirm(&direct_review, NOW + 1)
+        .await
+        .unwrap()
+    {
+        RecordingDeletionOutcome::Stopping(pending) => {
+            assert_eq!(pending.stopping_runs, 0);
+            assert!(pending.waiting_for_recording_work);
+        }
+        _ => panic!("shared recording work did not wait"),
+    }
+    assert!(library.store.detail(&direct.id).await.unwrap().is_some());
+    assert!(direct.path.is_file());
+    assert_eq!(
+        library
+            .store
+            .transcript_candidate(&direct.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        direct_preview.id
+    );
+    drop(held);
+    let RecordingDeletionOutcome::Deleted(_) = direct_service
+        .confirm(&direct_review, NOW + 2)
+        .await
+        .unwrap()
+    else {
+        panic!("direct confirmation did not finish after shared work ended");
+    };
+    assert!(!direct.path.exists());
+
+    let split_library = Library::new().await;
+    let split = split_library.seed(B, None, &TEXT).await;
+    captured_sidecars(&split_library, &split, B);
+    gate(&split_library).await;
+    let split_preview = pending_preview(&split_library, &split).await;
+    let split_service = deletion_service(&split_library).await;
+    let split_review = ready(
+        split_service
+            .review(review_input(&split_library, &split.id).await)
+            .await
+            .unwrap(),
+    );
+    let split_work = LocalRecordingWorkOwnership::new(&split_library.database);
+    let held = split_work
+        .try_acquire(&split.id, RecordingWorkAccess::Shared)
+        .await
+        .unwrap()
+        .unwrap();
+    match split_service.prepare(&split_review, NOW + 3).await.unwrap() {
+        RecordingDeletionPrepareOutcome::Waiting(pending) => {
+            assert_eq!(pending.stopping_runs, 0);
+            assert!(pending.waiting_for_recording_work);
+        }
+        _ => panic!("shared recording work did not wait in prepare"),
+    }
+    assert!(
+        split_library
+            .store
+            .detail(&split.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(split.path.is_file());
+    assert_eq!(
+        split_library
+            .store
+            .transcript_candidate(&split.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        split_preview.id
+    );
+    drop(held);
+    assert!(matches!(
+        split_service.prepare(&split_review, NOW + 4).await.unwrap(),
+        RecordingDeletionPrepareOutcome::Ready
+    ));
+
+    let late_held = split_work
+        .try_acquire(&split.id, RecordingWorkAccess::Shared)
+        .await
+        .unwrap()
+        .unwrap();
+    match split_service
+        .execute_confirmed(&split_review, NOW + 5)
+        .await
+        .unwrap()
+    {
+        RecordingDeletionOutcome::Stopping(pending) => {
+            assert_eq!(pending.stopping_runs, 0);
+            assert!(pending.waiting_for_recording_work);
+        }
+        _ => panic!("late shared recording work was not stopped before discard"),
+    }
+    assert!(
+        split_library
+            .store
+            .detail(&split.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(split.path.is_file());
+    assert_eq!(
+        split_library
+            .store
+            .transcript_candidate(&split.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        split_preview.id
+    );
+    for table in [
+        "content_removal_reviews",
+        "content_removal_intents",
+        "transcript_deletions",
+    ] {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) FROM {table}"))
+                .fetch_one(&split_library.pool)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    drop(late_held);
+    let RecordingDeletionOutcome::Deleted(_) = split_service
+        .execute_confirmed(&split_review, NOW + 6)
+        .await
+        .unwrap()
+    else {
+        panic!("late shared work race did not finish on the same token");
+    };
+    assert!(!split.path.exists());
+}
+
+#[tokio::test]
+async fn shared_recording_work_is_blocked_through_preview_discard_and_save() {
+    let library = Library::new().await;
+    let seed = library.seed(A, None, &TEXT).await;
+    captured_sidecars(&library, &seed, A);
+    gate(&library).await;
+    let preview = pending_preview(&library, &seed).await;
+    let probe = Arc::new(DiscardBoundaryProbe {
+        inner: LocalExactOwnedFileInspection {
+            root: library.root.clone(),
+            database: library.database.clone(),
+        },
+        acquire_count: AtomicUsize::new(0),
+        pause_acquire_on: AtomicUsize::new(usize::MAX),
+        acquired_save: Arc::new(tokio::sync::Semaphore::new(0)),
+        release_save: Arc::new(tokio::sync::Semaphore::new(0)),
+        exclusive_count: AtomicUsize::new(0),
+        pause_exclusive_on: AtomicUsize::new(usize::MAX),
+        acquired_exclusive: Arc::new(tokio::sync::Semaphore::new(0)),
+        release_exclusive: Arc::new(tokio::sync::Semaphore::new(0)),
+    });
+    let service = deletion_service_with_inspection(&library, probe.clone()).await;
+    let review = ready(
+        service
+            .review(review_input(&library, &seed.id).await)
+            .await
+            .unwrap(),
+    );
+    let work = LocalRecordingWorkOwnership::new(&library.database);
+    assert!(matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            service.prepare(&review, NOW + 1)
+        )
+        .await
+        .expect("prepare timed out")
+        .unwrap(),
+        RecordingDeletionPrepareOutcome::Ready
+    ));
+    // Arm the phase gates only after prepare completed. The first exclusive
+    // acquire below is therefore execution's discard/save guard.
+    let next_exclusive = probe.exclusive_count.load(Ordering::SeqCst) + 1;
+    let next_file_inspection = probe.acquire_count.load(Ordering::SeqCst) + 1;
+    probe
+        .pause_exclusive_on
+        .store(next_exclusive, Ordering::SeqCst);
+    probe
+        .pause_acquire_on
+        .store(next_file_inspection, Ordering::SeqCst);
+    let execute = tokio::spawn(async move { service.execute_confirmed(&review, NOW + 1).await });
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        probe.acquired_exclusive.acquire(),
+    )
+    .await
+    .expect("execution exclusive lease timed out")
+    .unwrap()
+    .forget();
+    assert!(
+        work.try_acquire(&seed.id, RecordingWorkAccess::Shared)
+            .await
+            .unwrap()
+            .is_none(),
+        "shared work entered while the exclusive lease guarded discard"
+    );
+    assert_eq!(
+        library
+            .store
+            .transcript_candidate(&seed.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        preview.id
+    );
+    assert!(seed.path.is_file());
+    assert_eq!(probe.exclusive_count.load(Ordering::SeqCst), next_exclusive);
+    probe.release_exclusive.add_permits(1);
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        probe.acquired_save.acquire(),
+    )
+    .await
+    .expect("preview discard/save file inspection timed out")
+    .unwrap()
+    .forget();
+    assert_eq!(
+        probe.acquire_count.load(Ordering::SeqCst),
+        next_file_inspection
+    );
+    assert!(
+        library
+            .store
+            .transcript_candidate(&seed.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        work.try_acquire(&seed.id, RecordingWorkAccess::Shared)
+            .await
+            .unwrap()
+            .is_none(),
+        "shared work entered after preview discard during saved review"
+    );
+    assert!(seed.path.is_file());
+    probe.release_save.add_permits(1);
+
+    let RecordingDeletionOutcome::Deleted(_) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), execute)
+            .await
+            .expect("confirmed deletion task timed out")
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("guarded deletion did not finish after shared-work probes");
+    };
+    assert!(!seed.path.exists());
+    let remaining = work
+        .try_acquire(&seed.id, RecordingWorkAccess::Shared)
+        .await
+        .unwrap();
+    assert!(remaining.is_some());
 }
 
 #[tokio::test]
@@ -620,7 +988,7 @@ async fn same_path_replacement_at_final_handoff_is_not_authorized() {
             .unwrap(),
     );
     inspection.replace_on_acquire.store(
-        inspection.acquires.load(Ordering::SeqCst) + 3,
+        inspection.acquires.load(Ordering::SeqCst) + 2,
         Ordering::SeqCst,
     );
     assert!(matches!(
