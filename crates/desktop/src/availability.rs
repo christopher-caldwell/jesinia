@@ -1,8 +1,10 @@
 //! One eligibility decision per control: a `Blocker` both disables it and says why.
 use super::*;
 use crate::activity::MeetingStatus;
-use gpui_base::Radio;
+use gpui::{Anchor, Point};
+use gpui_base::{ElementExt as _, Radio};
 use jesinia_application::speakers::EligibilityReason;
+use std::{cell::Cell, rc::Rc};
 
 /// A real condition that makes a control unavailable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -422,13 +424,22 @@ pub(super) fn gated(
     gated_with_focus(id, control, blocker, None)
 }
 
+/// Focus facts for a blocked control whose reason is shown visibly on
+/// keyboard focus. Bounds are recorded by the cover each frame.
+pub(super) struct KeyboardReason {
+    pub(super) handle: FocusHandle,
+    pub(super) bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub(super) focused: bool,
+    pub(super) viewport: Size<Pixels>,
+}
+
 /// Like `gated`, and when `focus` is supplied the cover is a keyboard stop
 /// whose focused state visibly shows the same short explanation.
 pub(super) fn gated_with_focus(
     id: impl Into<ElementId>,
     control: impl Gate,
     blocker: Option<Blocker>,
-    focus: Option<(FocusHandle, bool)>,
+    focus: Option<KeyboardReason>,
 ) -> Stateful<Div> {
     let id = id.into();
     let selector = id.to_string();
@@ -457,38 +468,47 @@ pub(super) fn gated_with_focus(
                 .size_full()
                 .block_mouse_except_scroll()
                 .tooltip(move |_, cx| cx.new(|_| Explanation(blocker)).into());
-            let overlay = if let Some((handle, focused)) = focus {
-                let reason = explanation.clone();
+            let overlay = if let Some(focus) = focus {
+                let KeyboardReason {
+                    handle,
+                    bounds,
+                    focused,
+                    viewport,
+                } = focus;
+                let paint_bounds = bounds.clone();
                 let overlay = overlay
                     .border_1()
                     .border_color(gpui::transparent_black())
                     .track_focus(&handle)
                     .tab_index(0)
                     .role(Role::Label)
-                    .aria_label(explanation)
-                    .aria_description(reason.clone())
-                    .focus(|style| style.border_color(rgb(ACCENT)));
+                    .aria_label(explanation.clone())
+                    .aria_description(explanation.clone())
+                    .focus(|style| style.border_color(rgb(ACCENT)))
+                    .on_prepaint(move |rect, _, _| paint_bounds.set(rect));
                 if focused {
+                    let (anchor, position) = reason_anchor(bounds.get(), viewport);
+                    let max_width = (viewport.width - px(16.)).min(px(220.)).max(px(1.));
                     overlay.child(
                         deferred(
-                            div()
-                                .debug_selector(move || {
-                                    format!("keyboard-reason:{keyboard_selector}")
-                                })
-                                .absolute()
-                                .top(px(30.))
-                                .left_0()
-                                .occlude()
+                            anchored()
+                                .anchor(anchor)
+                                .position(position)
+                                .snap_to_window_with_margin(px(8.))
                                 .child(
                                     content_surface()
+                                        .debug_selector(move || {
+                                            format!("keyboard-reason:{keyboard_selector}")
+                                        })
+                                        .occlude()
                                         .shadow_md()
                                         .px_2()
                                         .py_1()
-                                        .max_w(px(220.))
+                                        .max_w(max_width)
                                         .whitespace_normal()
                                         .text_color(rgb(TEXT))
                                         .text_size(px(12.))
-                                        .child(reason),
+                                        .child(explanation),
                                 ),
                         )
                         .with_priority(10),
@@ -505,6 +525,39 @@ pub(super) fn gated_with_focus(
                 overlay,
             )
         })
+}
+
+/// Place the keyboard reason on the side with room, aligned away from the
+/// nearest side edge. Anchored snapping keeps the full surface in the window.
+fn reason_anchor(control: Bounds<Pixels>, viewport: Size<Pixels>) -> (Anchor, Point<Pixels>) {
+    let margin = px(8.);
+    let gap = px(4.);
+    let preferred_height = px(160.);
+    let below_space = viewport.height - margin - (control.bottom() + gap);
+    let above_space = control.top() - gap - margin;
+    let below = below_space >= preferred_height || below_space >= above_space;
+    let align_right =
+        control.left() + px(220.) > viewport.width - margin && control.right() - px(220.) >= margin;
+    let x = if align_right {
+        control.right()
+    } else {
+        control.left()
+    };
+    if below {
+        let anchor = if align_right {
+            Anchor::TopRight
+        } else {
+            Anchor::TopLeft
+        };
+        (anchor, point(x, control.bottom() + gap))
+    } else {
+        let anchor = if align_right {
+            Anchor::BottomRight
+        } else {
+            Anchor::BottomLeft
+        };
+        (anchor, point(x, control.top() - gap))
+    }
 }
 
 /// The state the control itself carries, including for accessibility clients.

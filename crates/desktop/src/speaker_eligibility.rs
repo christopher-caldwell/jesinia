@@ -2,9 +2,14 @@
 //! asynchronous and cached; checking a control or a click only reads what is
 //! already in hand and never touches storage, a file or a model.
 use super::*;
-use crate::availability::Gate;
+use crate::availability::{Gate, KeyboardReason};
 use jesinia_application::speakers::{
     EligibilitySetup, EligibilitySnapshot, ExampleAudioLink, SpeakerEligibility,
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +38,97 @@ enum ModelState {
     Failed,
 }
 
+struct FocusEntry {
+    focus: FocusHandle,
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+    seen: Cell<u64>,
+}
+
+/// Focus handles only for disabled speaker controls rendered in the current
+/// frame. Entries not seen in the previous frame are pruned, and focus state is
+/// reused without scanning when the window focus has not changed.
+#[derive(Default)]
+pub(super) struct FocusState {
+    entries: RefCell<HashMap<String, FocusEntry>>,
+    epoch: Cell<u64>,
+    focused: RefCell<Option<String>>,
+    window_focus: RefCell<Option<FocusHandle>>,
+    viewport: Cell<Size<Pixels>>,
+}
+
+impl FocusState {
+    pub(super) fn clear(&self) {
+        self.entries.borrow_mut().clear();
+        *self.focused.borrow_mut() = None;
+        *self.window_focus.borrow_mut() = None;
+    }
+
+    fn begin_frame(&self, window: &Window, cx: &App) {
+        let epoch = self.epoch.get() + 1;
+        self.epoch.set(epoch);
+        let mut entries = self.entries.borrow_mut();
+        entries.retain(|_, entry| entry.seen.get() + 1 >= epoch);
+        let focus = window.focused(cx);
+        if self.window_focus.borrow().as_ref() != focus.as_ref() {
+            let key = focus.as_ref().and_then(|focus| {
+                entries
+                    .iter()
+                    .find_map(|(key, entry)| (&entry.focus == focus).then(|| key.clone()))
+            });
+            *self.focused.borrow_mut() = key;
+            *self.window_focus.borrow_mut() = focus;
+        } else if self
+            .focused
+            .borrow()
+            .as_ref()
+            .is_some_and(|key| !entries.contains_key(key))
+        {
+            *self.focused.borrow_mut() = None;
+        }
+        self.viewport.set(window.viewport_size());
+    }
+
+    fn control(
+        &self,
+        key: &str,
+        cx: &Context<Workbench>,
+    ) -> (FocusHandle, Rc<Cell<Bounds<Pixels>>>) {
+        let epoch = self.epoch.get();
+        let mut entries = self.entries.borrow_mut();
+        if let Some(entry) = entries.get(key) {
+            entry.seen.set(epoch);
+            return (entry.focus.clone(), entry.bounds.clone());
+        }
+        let focus = cx.focus_handle().tab_stop(true).tab_index(0);
+        let bounds = Rc::new(Cell::new(Bounds::default()));
+        entries.insert(
+            key.to_owned(),
+            FocusEntry {
+                focus: focus.clone(),
+                bounds: bounds.clone(),
+                seen: Cell::new(epoch),
+            },
+        );
+        (focus, bounds)
+    }
+
+    fn remove(&self, key: &str) {
+        if self.entries.borrow_mut().remove(key).is_some()
+            && self.focused.borrow().as_deref() == Some(key)
+        {
+            *self.focused.borrow_mut() = None;
+        }
+    }
+
+    fn focused(&self, key: &str) -> bool {
+        self.focused.borrow().as_deref() == Some(key)
+    }
+
+    fn viewport(&self) -> Size<Pixels> {
+        self.viewport.get()
+    }
+}
+
 /// What is loaded for the recording on screen. A reply is accepted only for
 /// the latest request, while that recording and transcript state remain open.
 #[derive(Default)]
@@ -42,9 +138,7 @@ pub(super) struct Evidence {
     failed: Option<Basis>,
     links: Vec<ExampleAudioLink>,
     generation: u64,
-    error: Option<String>,
     model: ModelState,
-    model_error: Option<String>,
     model_generation: u64,
     #[cfg(test)]
     hold: Option<Arc<tokio::sync::Semaphore>>,
@@ -88,7 +182,6 @@ impl Evidence {
         self.loaded = None;
         self.failed = None;
         self.links.clear();
-        self.error = None;
     }
 
     fn evidence_loaded(&self, basis: &Basis) -> bool {
@@ -118,7 +211,6 @@ impl Workbench {
         self.speaker_eligibility.model_generation += 1;
         let generation = self.speaker_eligibility.model_generation;
         self.speaker_eligibility.model = ModelState::Loading;
-        self.speaker_eligibility.model_error = None;
         let models = self.models.clone();
         #[cfg(test)]
         let hold = self.speaker_eligibility.model_hold.take();
@@ -161,12 +253,10 @@ impl Workbench {
         match result {
             Ok(models) => {
                 self.speaker_eligibility.model = ModelState::Ready;
-                self.speaker_eligibility.model_error = None;
                 self.model_list = models;
             }
-            Err(error) => {
+            Err(_) => {
                 self.speaker_eligibility.model = ModelState::Failed;
-                self.speaker_eligibility.model_error = Some(error);
             }
         }
         cx.notify();
@@ -177,7 +267,6 @@ impl Workbench {
     pub(super) fn note_voice_model_facts(&mut self, models: Vec<ModelInfo>) {
         self.speaker_eligibility.model_generation += 1;
         self.speaker_eligibility.model = ModelState::Ready;
-        self.speaker_eligibility.model_error = None;
         self.model_list = models;
     }
 
@@ -203,7 +292,6 @@ impl Workbench {
         self.speaker_eligibility.loaded = None;
         self.speaker_eligibility.failed = None;
         self.speaker_eligibility.links.clear();
-        self.speaker_eligibility.error = None;
         let service = self.speakers.clone();
         let recording = basis.recording.clone();
         #[cfg(test)]
@@ -260,13 +348,11 @@ impl Workbench {
                 self.speaker_eligibility.loaded = Some(basis);
                 self.speaker_eligibility.failed = None;
                 self.speaker_eligibility.links = links;
-                self.speaker_eligibility.error = None;
             }
-            Err(error) => {
+            Err(_) => {
                 self.speaker_eligibility.loaded = None;
                 self.speaker_eligibility.failed = Some(basis);
                 self.speaker_eligibility.links.clear();
-                self.speaker_eligibility.error = Some(error);
             }
         }
         cx.notify();
@@ -382,35 +468,20 @@ impl Workbench {
         }
     }
 
-    fn eligibility_failure_message(&self) -> Option<String> {
+    fn eligibility_failure_message(&self) -> Option<&'static str> {
         let model_failed = self.speaker_eligibility.model == ModelState::Failed;
         let evidence_failed = self.detail.as_ref().is_some_and(|detail| {
             let basis = Basis::of(detail);
             self.speaker_eligibility.evidence_failed(&basis)
         });
-        let mut message = match (model_failed, evidence_failed) {
+        Some(match (model_failed, evidence_failed) {
             (true, true) => {
                 "Jesinia couldn’t check the voice model or this recording’s saved voice examples."
-                    .to_owned()
             }
-            (true, false) => "Jesinia couldn’t check the voice model.".to_owned(),
-            (false, true) => {
-                "Jesinia couldn’t check this recording’s saved voice examples.".to_owned()
-            }
+            (true, false) => "Jesinia couldn’t check the voice model.",
+            (false, true) => "Jesinia couldn’t check this recording’s saved voice examples.",
             (false, false) => return None,
-        };
-        let detail = if model_failed {
-            self.speaker_eligibility.model_error.as_deref()
-        } else {
-            self.speaker_eligibility.error.as_deref()
-        };
-        if let Some(detail) = detail
-            && !detail.is_empty()
-        {
-            message.push(' ');
-            message.push_str(detail);
-        }
-        Some(message)
+        })
     }
 
     /// A visible reason and retry beside speaker choices when a background read
@@ -428,9 +499,9 @@ impl Workbench {
                 .w_full()
                 .min_w_0()
                 .flex()
-                .flex_col()
-                .items_start()
-                .gap_1()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
                 .child(
                     caption(message)
                         .min_w_0()
@@ -454,33 +525,48 @@ impl Workbench {
         blocker: Option<Blocker>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let id = id.into();
+        let key = id.to_string();
         if blocker.is_some() {
-            let id = id.into();
-            let key = id.to_string();
-            let handle = {
-                let mut handles = self.eligibility_focus.borrow_mut();
-                if let Some(handle) = handles.get(&key) {
-                    handle.clone()
-                } else {
-                    let handle = cx.focus_handle().tab_stop(true).tab_index(0);
-                    handles.insert(key.clone(), handle.clone());
-                    handle
-                }
-            };
-            let focused = self.eligibility_focused.borrow().as_deref() == Some(key.as_str());
-            crate::availability::gated_with_focus(id, control, blocker, Some((handle, focused)))
+            let (handle, bounds) = self.eligibility_focus.control(&key, cx);
+            let focused = self.eligibility_focus.focused(&key);
+            crate::availability::gated_with_focus(
+                id,
+                control,
+                blocker,
+                Some(KeyboardReason {
+                    handle,
+                    bounds,
+                    focused,
+                    viewport: self.eligibility_focus.viewport(),
+                }),
+            )
         } else {
+            self.eligibility_focus.remove(&key);
             crate::availability::gated(id, control, blocker)
         }
     }
 
-    pub(super) fn sync_eligibility_focus(&self, window: &Window) {
-        let focused = self
+    pub(super) fn sync_eligibility_focus(&self, window: &Window, cx: &App) {
+        self.eligibility_focus.begin_frame(window, cx);
+    }
+
+    #[cfg(test)]
+    pub(super) fn eligibility_focus_count(&self) -> usize {
+        self.eligibility_focus.entries.borrow().len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn eligibility_focus_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
             .eligibility_focus
+            .entries
             .borrow()
-            .iter()
-            .find_map(|(id, handle)| handle.is_focused(window).then(|| id.clone()));
-        *self.eligibility_focused.borrow_mut() = focused;
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
     }
 
     #[cfg(test)]
@@ -511,7 +597,6 @@ impl Workbench {
     #[cfg(test)]
     pub(super) fn reload_voice_model_facts_for_test(&mut self, cx: &mut Context<Self>) {
         self.speaker_eligibility.model = ModelState::Idle;
-        self.speaker_eligibility.model_error = None;
         self.load_voice_model_facts(cx);
     }
 

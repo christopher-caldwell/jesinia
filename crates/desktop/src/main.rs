@@ -356,8 +356,7 @@ struct Workbench {
     naming: naming::Naming,
     batch_naming: batch_naming::BatchNaming,
     speaker_eligibility: speaker_eligibility::Evidence,
-    eligibility_focus: std::cell::RefCell<std::collections::HashMap<String, FocusHandle>>,
-    eligibility_focused: std::cell::RefCell<Option<String>>,
+    eligibility_focus: speaker_eligibility::FocusState,
     records: Vec<Recording>,
     detail: Option<reader::Document>,
     profiles: Vec<SpeakerProfile>,
@@ -1116,6 +1115,7 @@ impl Workbench {
         self.naming.forget_refusals();
         self.batch_naming.disarm();
         self.speaker_eligibility.reset();
+        self.eligibility_focus.clear();
         self.edit_blocked = None;
         self.conversation.reset_selection();
         self.selection = Default::default();
@@ -1318,7 +1318,7 @@ impl Render for Workbench {
         self.sync_recording_folder(cx);
         self.follow_rematch_candidates(cx);
         self.follow_speaker_eligibility(cx);
-        self.sync_eligibility_focus(window);
+        self.sync_eligibility_focus(window, cx);
         self.group_width = if self.area == Area::Library {
             // The reader's pane: what the recording list leaves it.
             let pane = width - sidebar_width(width, self.sidebar_collapsed);
@@ -2876,7 +2876,6 @@ fn prepare_desktop(
                             batch_naming: Default::default(),
                             speaker_eligibility: Default::default(),
                             eligibility_focus: Default::default(),
-                            eligibility_focused: Default::default(),
                             records,
                             detail: None,
                             profiles,

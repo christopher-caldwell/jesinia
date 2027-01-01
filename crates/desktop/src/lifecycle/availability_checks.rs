@@ -4,7 +4,7 @@ use super::transcript_review_checks::{bounds, click, context};
 use super::*;
 use crate::availability::Blocker;
 use crate::settings_view::SettingsTab;
-use gpui::{Modifiers, point, px};
+use gpui::{Modifiers, div, point, prelude::*, px, size};
 
 /// Draws, then returns whether the selector is on screen.
 pub(crate) fn shown(visual: &mut VisualTestContext, selector: &'static str) -> bool {
@@ -706,4 +706,144 @@ fn processing_scratch_controls_say_why_they_are_disabled() {
         &mut visual,
         &[("restore-cleanup", "blocked:restore-cleanup")],
     );
+}
+
+struct EdgeReasonView {
+    start: gpui::FocusHandle,
+    blocked: gpui::FocusHandle,
+    bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
+    place_bottom: bool,
+}
+
+impl gpui::Render for EdgeReasonView {
+    fn render(
+        &mut self,
+        window: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl IntoElement {
+        use crate::availability::{KeyboardReason, gated_with_focus};
+        use gpui_base::Button;
+        let placement = div()
+            .absolute()
+            .right(px(8.))
+            .w(px(120.))
+            .flex()
+            .justify_end();
+        let placement = if self.place_bottom {
+            placement.bottom(px(8.))
+        } else {
+            placement.top(px(8.))
+        };
+        div()
+            .size_full()
+            .child(
+                div().absolute().top(px(8.)).left(px(8.)).child(
+                    Button::new("edge-start")
+                        .debug_selector(|| "edge-start".into())
+                        .track_focus(&self.start)
+                        .tab_index(0)
+                        .child("Start"),
+                ),
+            )
+            .child(placement.child(gated_with_focus(
+                "edge-blocked",
+                Button::new("edge-blocked-choice").child("Blocked choice"),
+                Some(Blocker::SpeakerEligibility(
+                    jesinia_application::speakers::EligibilityReason::TooShort,
+                )),
+                Some(KeyboardReason {
+                    handle: self.blocked.clone(),
+                    bounds: self.bounds.clone(),
+                    focused: self.blocked.is_focused(window),
+                    viewport: window.viewport_size(),
+                }),
+            )))
+    }
+}
+
+#[test]
+fn keyboard_reason_is_clamped_inside_window_beside_edges() {
+    for width in [560., 1100.] {
+        for place_bottom in [true, false] {
+            let mut cx = context();
+            cx.update(|cx| {
+                gpui_base::init(cx);
+                let theme = gpui_base::Theme::global_mut(cx);
+                theme.appearance = gpui_base::ThemeAppearance::Dark;
+                theme.tokens.colors = gpui_base::ColorTokens::dark();
+            });
+            let start = cx.update(|cx| cx.focus_handle().tab_stop(true).tab_index(0));
+            let blocked = cx.update(|cx| cx.focus_handle().tab_stop(true).tab_index(0));
+            let view_start = start.clone();
+            let view_blocked = blocked.clone();
+            let window = cx.open_window(size(px(width), px(420.)), move |_, _| EdgeReasonView {
+                start: view_start,
+                blocked: view_blocked,
+                bounds: std::rc::Rc::new(std::cell::Cell::new(gpui::Bounds::default())),
+                place_bottom,
+            });
+            let mut visual = VisualTestContext::from_window(window.into(), &cx);
+            visual.simulate_resize(size(px(width), px(420.)));
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            visual.update(|window, cx| start.focus(window, cx));
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            assert!(visual.update(|window, _| start.is_focused(window)));
+            assert!(
+                visual
+                    .debug_bounds("keyboard-reason:edge-blocked")
+                    .is_none()
+            );
+            visual.update(|window, cx| window.focus_next(cx));
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            assert!(
+                visual.update(|window, _| blocked.is_focused(window)),
+                "{width}x420 bottom={place_bottom}: Tab did not focus blocked choice"
+            );
+            let reason = visual
+                .debug_bounds("keyboard-reason:edge-blocked")
+                .unwrap_or_else(|| {
+                    panic!("{width}x420 bottom={place_bottom}: missing keyboard reason")
+                });
+            let blocked_rect = visual
+                .debug_bounds("blocked:edge-blocked")
+                .unwrap_or_else(|| panic!("{width}x420: missing blocked cover"));
+            let viewport = visual.update(|window, _| window.viewport_size());
+            let margin = px(8.);
+            assert!(
+                blocked_rect.right() >= viewport.width - margin - px(1.),
+                "{width}x420 bottom={place_bottom}: choice {blocked_rect:?} is not near the right edge of {viewport:?}"
+            );
+            if place_bottom {
+                assert!(
+                    blocked_rect.bottom() >= viewport.height - margin - px(1.),
+                    "{width}x420: choice {blocked_rect:?} is not near the bottom edge of {viewport:?}"
+                );
+            } else {
+                assert!(
+                    blocked_rect.top() <= margin + px(1.),
+                    "{width}x420: choice {blocked_rect:?} is not near the top edge of {viewport:?}"
+                );
+            }
+            assert!(
+                reason.left() >= margin - px(1.)
+                    && reason.right() <= viewport.width - margin + px(1.)
+                    && reason.top() >= margin - px(1.)
+                    && reason.bottom() <= viewport.height - margin + px(1.),
+                "{width}x420 bottom={place_bottom}: reason {reason:?} leaves {viewport:?}"
+            );
+            let overlaps = reason.left() < blocked_rect.right()
+                && reason.right() > blocked_rect.left()
+                && reason.top() < blocked_rect.bottom()
+                && reason.bottom() > blocked_rect.top();
+            assert!(
+                !overlaps,
+                "{width}x420 bottom={place_bottom}: reason {reason:?} covers focused choice {blocked_rect:?}"
+            );
+            if place_bottom {
+                assert!(reason.bottom() <= blocked_rect.top() + px(0.5));
+            } else {
+                assert!(reason.top() >= blocked_rect.bottom() - px(0.5));
+            }
+        }
+    }
 }

@@ -2656,6 +2656,25 @@ fn a_blocked_speaker_choice_explains_and_saves_nothing() {
         explained,
         "Tab must reach the blocked speaker choice and visibly show its reason"
     );
+    assert_eq!(
+        app.cx
+            .update(|cx| app.view.read(cx).eligibility_focus_keys()),
+        ["assign-row-0-alex"]
+    );
+    // A refresh changes the blocker but keeps the same live control and focus.
+    app.cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.reset_speaker_eligibility();
+            cx.notify();
+        })
+    });
+    app.wait_eligibility();
+    assert!(app.shown("keyboard-reason:assign-row-0-alex"));
+    assert_eq!(
+        app.cx
+            .update(|cx| app.view.read(cx).eligibility_focus_keys()),
+        ["assign-row-0-alex"]
+    );
     app.click("assign-row-0-alex");
     app.settle();
     app.cx.update(|cx| {
@@ -2925,6 +2944,14 @@ fn delayed_and_failed_evidence_reads_block_safely_and_recover() {
     assert!(app.shown("blocked:assign-row-0-alex"));
     assert!(app.shown("eligibility-retry-editor"));
     assert!(app.shown("eligibility-retry-editor-button"));
+    let notice_bounds = bounds(&mut app.visual, "eligibility-retry-editor");
+    let retry_bounds = bounds(&mut app.visual, "eligibility-retry-editor-button");
+    assert!(
+        notice_bounds.size.height <= px(32.),
+        "wide failure notice should keep Check again on one wrapping row: {notice_bounds:?}"
+    );
+    assert!(retry_bounds.left() > notice_bounds.left());
+    assert!(retry_bounds.right() <= notice_bounds.right() + px(1.));
     hover_explains(
         &mut app.visual,
         "blocked:assign-row-0-alex",
@@ -3197,4 +3224,78 @@ fn comparison_handler_rechecks_navigation_and_stale_source() {
     });
     app.visual.run_until_parked();
     assert!(stored_corrections(&app, ID).is_empty());
+}
+
+#[test]
+fn keyboard_focus_handles_prune_when_controls_leave_or_recording_changes() {
+    const SECOND: &str = "speaker-review-focus-second";
+    let fixture = tempfile::tempdir().unwrap();
+    let first = eligibility_bundle(&fixture, ID, "row", "voice", &[(5_000, 9_000)]);
+    let second = eligibility_bundle(
+        &fixture,
+        SECOND,
+        "second",
+        "second-track",
+        &[(5_000, 9_000)],
+    );
+    use_fake_voices(Default::default());
+    let mut app = open_with_people(fixture, first, &[("alex", "Alex"), ("sam", "Sam")], None);
+    seed_example(
+        &app,
+        &saved_example("blocking-example", "sam", ID, "voice", 5_000, 9_000),
+    );
+    app.cx.update(|cx| {
+        app.view.update(cx, |view, cx| {
+            view.reset_speaker_eligibility();
+            cx.notify();
+        })
+    });
+    app.click("segments-view");
+    app.click("edit-segment-row-0");
+    assert!(app.shown("blocked:assign-row-0-alex"));
+    assert_eq!(
+        app.cx
+            .update(|cx| app.view.read(cx).eligibility_focus_keys()),
+        ["assign-row-0-alex"]
+    );
+
+    // Closing the editor removes its disabled control; stale handles prune.
+    app.click("edit-segment-row-0");
+    assert!(!app.shown("blocked:assign-row-0-alex"));
+    assert!(!app.shown("blocked:assign-row-0-alex"));
+    assert_eq!(
+        app.cx
+            .update(|cx| app.view.read(cx).eligibility_focus_count()),
+        0
+    );
+
+    app.click("edit-segment-row-0");
+    assert!(app.shown("blocked:assign-row-0-alex"));
+    assert_eq!(
+        app.cx
+            .update(|cx| app.view.read(cx).eligibility_focus_keys()),
+        ["assign-row-0-alex"]
+    );
+
+    // Switching recordings drops the previous recording's handles immediately.
+    import_recording(&app, &second);
+    app.cx.update(|cx| {
+        app.view
+            .update(cx, |view, cx| view.open_recording(SECOND.into(), cx))
+    });
+    app.settle();
+    app.wait_eligibility();
+    assert_eq!(
+        app.cx
+            .update(|cx| app.view.read(cx).eligibility_focus_count()),
+        0
+    );
+    app.click("segments-view");
+    app.click("edit-segment-second-0");
+    app.visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(
+        app.cx
+            .update(|cx| app.view.read(cx).eligibility_focus_count()),
+        0
+    );
 }
