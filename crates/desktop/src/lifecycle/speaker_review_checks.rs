@@ -266,6 +266,19 @@ fn long_queue_scrolls_filters_steps_and_keeps_its_place_across_modes() {
                 "{width}: source is not with primary filters {source:?} {primary:?}"
             );
         }
+        app.click("review-source-picker");
+        let menu = bounds(&mut app.visual, "review-source-picker-menu");
+        let viewport = app.visual.update(|window, _| window.viewport_size());
+        assert!(
+            menu.left() >= px(0.) && menu.right() <= viewport.width,
+            "{width}: chooser outside viewport: {menu:?} {viewport:?}"
+        );
+        assert!(
+            menu.top() >= px(-1.) && menu.bottom() <= viewport.height + px(1.),
+            "{width}: chooser outside viewport: {menu:?} {viewport:?}"
+        );
+        press(&mut app.visual, "escape");
+        assert!(!app.shown("review-source-picker-menu"));
     }
 
     app.click("review-more-filters");
@@ -747,6 +760,14 @@ fn picked_segments_are_reviewed_on_their_own_without_losing_drafts_or_place() {
         })
     });
     let kept = (Some(ids[1].clone()), "Unsaved draft".to_owned());
+    app.click("review-source-picker");
+    press(&mut app.visual, "escape");
+    assert!(!app.shown("review-source-picker-menu"));
+    assert_eq!(
+        draft(&app),
+        kept,
+        "Escape on source picker changed the open draft"
+    );
     app.click("review-selection");
     assert_eq!(app.queue(), [1, 3]);
     app.click("review-clear-selection");

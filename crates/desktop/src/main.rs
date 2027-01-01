@@ -1466,6 +1466,9 @@ impl Render for Workbench {
                 if this.close_recording_menu(window, cx) {
                     return;
                 }
+                if this.close_review_source_picker(cx) {
+                    return;
+                }
                 if this.close_bulk_deletion(window, cx)
                     || this.close_recording_audio(window, cx)
                     || this.close_retained_review(window, cx)
@@ -1499,14 +1502,6 @@ impl Render for Workbench {
                         .update(cx, |input, cx| input.set_value("", window, cx));
                     this.transcript_review.current_focus.focus(window, cx);
                     cx.notify();
-                    return;
-                }
-                if !this.editing_title
-                    && this.editing_segment.is_none()
-                    && !this.show_media_import
-                    && !this.show_import_path
-                    && this.close_review_source_picker(cx)
-                {
                     return;
                 }
                 if !this.editing_title

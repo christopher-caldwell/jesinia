@@ -144,7 +144,7 @@ pub(super) struct SpeakerReview {
     /// The queue shows only the selection.
     pub(super) selected_only: bool,
     more_filters_open: bool,
-    source_picker_open: bool,
+    pub(super) source_picker_open: bool,
     /// Where the queue was when the selection was opened on its own.
     queue_place: Option<ReviewAnchor>,
     /// Selected segments that the rows don't currently include.
@@ -650,6 +650,8 @@ impl Workbench {
                         .into_any_element()
                 })
                 .collect::<Vec<_>>();
+            let anchor_bounds = Rc::new(Cell::new(Bounds::default()));
+            let paint_anchor = anchor_bounds.clone();
             Some(
                 div()
                     .debug_selector(|| "review-source-picker".into())
@@ -660,6 +662,7 @@ impl Workbench {
                     .child(
                         quiet("review-source-picker-control", full_label)
                             .accessibility_label("Choose a recording source")
+                            .on_prepaint(move |bounds, _, _| paint_anchor.set(bounds))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.speaker_review.source_picker_open =
                                     !this.speaker_review.source_picker_open;
@@ -668,29 +671,35 @@ impl Workbench {
                     )
                     .when(picker_open, |picker| {
                         picker.child(
-                            div()
-                                .debug_selector(|| "review-source-picker-menu".into())
-                                .absolute()
-                                .top(px(30.))
-                                .left(px(0.))
-                                .occlude()
-                                .w(px(200.))
-                                .p_1()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .bg(rgb(PANEL))
-                                .border_1()
-                                .border_color(rgb(BORDER))
-                                .rounded_md()
-                                .shadow_lg()
-                                .on_mouse_down_out(cx.listener(
-                                    |this, _: &MouseDownEvent, _, cx| {
-                                        this.speaker_review.source_picker_open = false;
-                                        cx.notify();
-                                    },
-                                ))
-                                .children(menu_options),
+                            deferred(
+                                anchored()
+                                    .anchor(Anchor::TopLeft)
+                                    .position(anchor_bounds.get().bottom_left())
+                                    .snap_to_window_with_margin(px(8.))
+                                    .child(
+                                        div()
+                                            .debug_selector(|| "review-source-picker-menu".into())
+                                            .occlude()
+                                            .w(px(220.))
+                                            .p_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .bg(rgb(PANEL))
+                                            .border_1()
+                                            .border_color(rgb(BORDER))
+                                            .rounded_md()
+                                            .shadow_lg()
+                                            .on_mouse_down_out(cx.listener(
+                                                |this, _: &MouseDownEvent, _, cx| {
+                                                    this.speaker_review.source_picker_open = false;
+                                                    cx.notify();
+                                                },
+                                            ))
+                                            .children(menu_options),
+                                    ),
+                            )
+                            .with_priority(10),
                         )
                     }),
             )
@@ -783,6 +792,22 @@ impl Workbench {
             .into_any_element()
         };
         let short = self.short_window;
+        let more_label = if review.more_filters_open {
+            "Less".to_owned()
+        } else if ReviewFilter::ALL
+            .iter()
+            .skip(3)
+            .any(|(filter, _, _)| *filter == review.filter)
+        {
+            let label = ReviewFilter::ALL
+                .iter()
+                .find(|(filter, _, _)| *filter == review.filter)
+                .map(|(_, _, label)| *label)
+                .unwrap_or("More");
+            format!("More · {label}")
+        } else {
+            "More".to_owned()
+        };
         let mut view = div()
             .debug_selector(|| "speaker-review".into())
             .flex_1()
@@ -811,11 +836,7 @@ impl Workbench {
                             div().debug_selector(|| "review-more-filters".into()).child(
                                 choice(
                                     "review-more-filters",
-                                    if review.more_filters_open {
-                                        "Less"
-                                    } else {
-                                        "More"
-                                    },
+                                    more_label.clone(),
                                     review.more_filters_open,
                                 )
                                 .on_click(cx.listener(
@@ -843,11 +864,7 @@ impl Workbench {
                             div().debug_selector(|| "review-more-filters".into()).child(
                                 choice(
                                     "review-more-filters",
-                                    if review.more_filters_open {
-                                        "Less"
-                                    } else {
-                                        "More"
-                                    },
+                                    more_label.clone(),
                                     review.more_filters_open,
                                 )
                                 .on_click(cx.listener(

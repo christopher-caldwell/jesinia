@@ -203,6 +203,7 @@ impl Workbench {
         if self.transcript_mode == mode {
             return;
         }
+        self.speaker_review.source_picker_open = false;
         let mut top = self.top_visible_segment();
         // Leaving review without moving returns to where it was opened from.
         if self.showing_review()
